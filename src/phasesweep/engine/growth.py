@@ -21,7 +21,7 @@ from phasesweep.config.search import (
 )
 from phasesweep.engine.grid_order import _SEARCH_PARAM, _json_text
 from phasesweep.engine.optuna import _grid_axis_kind
-from phasesweep.errors import PathFreeStep, continue_or_new_phase
+from phasesweep.errors import PHASE_COPY, PathFreeStep, continue_or_new_phase
 from phasesweep.runtime.json import JsonObject
 
 
@@ -44,7 +44,7 @@ _CUT = _GrowthVerdict(
     grows=False, step=continue_or_new_phase("Keep the recorded values and only add new ones")
 )
 _ADDED_CHOICES_STEP = PathFreeStep(
-    "Restore the choices and search only the added ones in a new phase."
+    f"Restore the choices and search only the added ones in {PHASE_COPY}."
 )
 
 
@@ -153,7 +153,7 @@ def _search_space_growth(
             "study",
             step=_choices_step(old, new)
             or PathFreeStep(
-                "Restore the range and search the new one with `random` or `tpe` in a new phase."
+                f"Restore the range and search the new one with `random` or `tpe` in {PHASE_COPY}."
             ),
         )
     if sampler.type == "grid":

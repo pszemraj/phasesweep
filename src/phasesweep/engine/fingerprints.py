@@ -42,10 +42,11 @@ from phasesweep.engine.state import (
 )
 from phasesweep.errors import (
     FRESH_STUDY,
+    NEW_PHASE,
     NEW_PHASE_STEP,
+    PathFreeStep,
     changed_variables_step,
     continue_or_new_phase,
-    restore_or_new_study,
 )
 from phasesweep.evidence.models import WANDB_DESTINATION_ENV, Gate, compile_wandb_query
 from phasesweep.formats import (
@@ -1402,14 +1403,24 @@ def _mismatch_refusal(
     )
     ways = {verdict.step for verdict in (growth or {}).values() if not verdict.grows}
     way = ways.pop() if len(ways) == 1 else None
+    outside = [(path, new) for path, _old, new in changes if not path.startswith("phase.")]
     if {path.partition(".")[0] for path, _old, _new in changes} == {"env"}:
         step = changed_variables_step(FRESH_STUDY)
     elif way is not None:
         step = way
-    elif any(_every_phase_reads(path, experiment) for path, _old, _new in changes):
-        step = restore_or_new_study("the recorded value(s)")
-    else:
+    elif not outside:
         step = continue_or_new_phase("Restore the recorded value(s)")
+    else:
+        # A copy of the phase would leave the original refused, since both read the changed key.
+        restore = "Restore the recorded value(s)"
+        if all(path.startswith("trainer_config.") and new is not _ABSENT for path, new in outside):
+            restore += " and set the new one(s) in a later phase's `fixed_overrides`"
+        elif outside == [("execution.inherit_env", "all")]:
+            restore = (
+                "Restore it and list the variables the trainer needs in `execution.inherit_env`"
+            )
+        shared = any(_every_phase_reads(path, experiment) for path, _new in outside)
+        step = PathFreeStep(f"{restore}, or {FRESH_STUDY if shared else NEW_PHASE}.")
     return StudyFingerprintMismatchError(
         f"Study {study_name!r} was created with a different config. Changed: "
         f"{capped_listing(entries)}.{reason}",

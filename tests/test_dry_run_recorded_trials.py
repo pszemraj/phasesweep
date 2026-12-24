@@ -46,7 +46,13 @@ from phasesweep.engine.state import (
 )
 from phasesweep.engine.study_policy import _record_reruns
 from phasesweep.engine.trial import _environment_identity
-from phasesweep.errors import OperatorAction, PhaseSweepError
+from phasesweep.errors import (
+    NEW_PHASE,
+    PHASE_COPY,
+    OperatorAction,
+    PhaseSweepError,
+    continue_or_new_phase,
+)
 from phasesweep.evidence.baseline import write_evidence_baseline
 from phasesweep.evidence.models import JsonExtractor
 from phasesweep.mcp import failures as mcp_failures
@@ -514,14 +520,16 @@ def test_a_top_up_of_a_changed_phase_is_refused_as_a_changed_study_first(
     )
     assert isinstance(refusal, StudyFingerprintMismatchError)
     assert refusal.remediation is not None
-    assert refusal.remediation.endswith("or train the phase again under a new `name`.")
+    assert refusal.remediation == continue_or_new_phase(
+        "Keep the recorded values and only add new ones"
+    )
 
 
 @pytest.mark.integration
 def test_a_changed_shared_value_is_answered_by_renaming_the_one_phase_that_reads_it(
     tmp_path: Path,
 ) -> None:
-    """A phase that sets the changed `trainer_config` key itself is not refused, so the step names a new phase `name`: following it launches the refused phase's trials alone, while a new `experiment` name would launch every phase again."""
+    """A phase that sets the changed `trainer_config` key itself is not refused. Either step then trains one phase: the value in a later phase's `fixed_overrides`, or the refused phase under a new `name`."""
     setter = _phase("a", 2).model_copy(update={"fixed_overrides": {"k": 1}})
     reader = _phase("b", 1)
     run_experiment(
@@ -536,10 +544,14 @@ def test_a_changed_shared_value_is_answered_by_renaming_the_one_phase_that_reads
         r"^Study 't::b(::[0-9a-f]{16})?' was created .* Changed: trainer_config\.k: 0 -> 5\.$",
     )
     assert isinstance(refusal, StudyFingerprintMismatchError)
-    assert refusal.remediation == (
-        "Restore the recorded value(s) to continue this study, or train the phase again under a "
-        "new `name`."
+    assert refusal.remediation is not None and refusal.remediation.endswith(f"or {NEW_PHASE}.")
+    assert "in a later phase's `fixed_overrides`" in refusal.remediation
+    later = _phase("c", 1).model_copy(update={"fixed_overrides": {"k": 5}})
+    restored = _persistent(tmp_path, setter, reader, later).model_copy(
+        update={"trainer_config": {"k": 0}}
     )
+    run_experiment(restored)
+    assert [len(phase_trials(restored, name)) for name in ("a", "b", "c")] == [2, 1, 1]
     renamed = reader.model_copy(update={"name": "b2"})
     followed = _persistent(tmp_path, setter, renamed).model_copy(update=changed)
     run_experiment(followed)
@@ -566,7 +578,7 @@ def test_repeats_over_a_shared_key_are_refused_as_a_change_of_that_phase_alone(
     )
 
     assert "Study 't::b" in str(refusal)
-    assert "train the phase again under a new `name`" in str(refusal.remediation)
+    assert PHASE_COPY in str(refusal.remediation)
 
 
 @pytest.mark.integration

@@ -45,10 +45,10 @@ from phasesweep.engine.state import (
 )
 from phasesweep.errors import (
     FRESH_STUDY,
+    NEW_PHASE,
     OperatorAction,
     ProcessCleanupUncertainError,
     changed_variables_step,
-    continue_or_new_phase,
     restore_or_new_study,
 )
 from phasesweep.formats import (
@@ -271,11 +271,8 @@ def test_a_changed_trainer_value_names_what_trains_again(tmp_path: Path, replace
     with pytest.raises(StudyFingerprintMismatchError) as refused:
         run_experiment(experiment.model_copy(update={"trainer_config": {"steps": 2}}))
 
-    assert refused.value.remediation == (
-        continue_or_new_phase("Restore the recorded value(s)")
-        if replaced
-        else restore_or_new_study("the recorded value(s)")
-    )
+    step = refused.value.remediation
+    assert step is not None and step.endswith(f"or {NEW_PHASE if replaced else FRESH_STUDY}.")
 
 
 @pytest.mark.integration

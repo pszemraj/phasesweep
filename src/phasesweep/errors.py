@@ -69,17 +69,19 @@ class PathFreeStep(str):
 
 
 NEW_PHASE = "train the phase again under a new `name`"
+#: Where a refused change goes, so that the recorded trials and the phase's other values stay.
+PHASE_COPY = "a copy of the phase under a new `name`"
 FRESH_STUDY = "train everything again under a new `experiment` name"
 NEW_PHASE_STEP = PathFreeStep(f"{NEW_PHASE[0].upper()}{NEW_PHASE[1:]}.")
 
 
 def continue_or_new_phase(how: str) -> PathFreeStep:
-    """Offer the edit that continues a refused study, or a new study for its phase alone.
+    """Offer the edit that continues a refused study, or a phase of its own for the change.
 
     :param str how: The edit, such as ``Restore the recorded value(s)``, without any value.
     :return PathFreeStep: The step.
     """
-    return PathFreeStep(f"{how} to continue this study, or {NEW_PHASE}.")
+    return PathFreeStep(f"{how} to continue this study, or make the change in {PHASE_COPY}.")
 
 
 def changed_variables_step(otherwise: str) -> PathFreeStep:

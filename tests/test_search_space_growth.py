@@ -35,6 +35,7 @@ from phasesweep.engine.state import (
     Winner,
     _recorded_identity,
 )
+from phasesweep.errors import PHASE_COPY, continue_or_new_phase
 from phasesweep.evidence.models import LogRegexExtractor
 from phasesweep.runtime.json import JsonObject, dump_json
 from tests.conftest import (
@@ -51,16 +52,10 @@ from tests.recovery_helpers import RerunHarness
 
 _ORIGINAL = [1e-4, 3e-4, 1e-3, 3e-3]
 _GROWN = [1e-5, *_ORIGINAL, 1e-2, 3e-2]
-_RESTORE = (
-    "Restore the recorded value(s) to continue this study, or train the phase again under a new "
-    "`name`."
-)
+_RESTORE = continue_or_new_phase("Restore the recorded value(s)")
 
 
-_KEEP = (
-    "Keep the recorded values and only add new ones to continue this study, or train the phase "
-    "again under a new `name`."
-)
+_KEEP = continue_or_new_phase("Keep the recorded values and only add new ones")
 
 
 def _trainer(
@@ -341,7 +336,7 @@ def test_int_to_float_choice_is_a_removal(
         (
             ["0.1", "0.2"],
             ["0.1", "0.2", "0.3"],
-            "Restore the choices and search only the added ones in a new phase.",
+            f"Restore the choices and search only the added ones in {PHASE_COPY}.",
             [["0.1", "0.2"], ["0.3"]],
         ),
         (

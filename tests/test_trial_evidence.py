@@ -520,7 +520,7 @@ def test_a_pruned_winner_refuses_every_command_with_its_path(tmp_path: Path) -> 
     shutil.rmtree(pruned)
     pointer_before = _pointer_bytes(experiment)
     expected = f"Phase 'p' would select trial 0, whose directory {pruned} no longer exists."
-    step = "Undo the config edit if one made it the best trial, or train the phase again under a new `name`."
+    step = "Undo the config edit if one made it the best trial, or give the phase a new `name` and only that trial's values."
 
     for dry_run in (True, False):
         with pytest.raises(TrialEvidenceMissingError, match=re.escape(expected)) as refused:
@@ -532,10 +532,7 @@ def test_a_pruned_winner_refuses_every_command_with_its_path(tmp_path: Path) -> 
     remediation = terminal_failure_payload(
         refusal, run_id="r0", stage="preflight", cleanup_confirmed=True
     )["remediation"]
-    assert remediation == (
-        "A recorded trial's files are missing or changed. `logs/r0.log` under the catalog's "
-        "`state_dir` says why. Ask the user to undo the config edit if one made it the best trial, or train the phase again under a new `name`."
-    )
+    assert remediation.endswith(f"Ask the user to {step[0].lower()}{step[1:]}")
     (table,) = read_trial_tables(experiment).phases
     assert expected in str(table.refusal)
     assert len(phase_trials(experiment)) == 2

@@ -38,7 +38,6 @@ from phasesweep.engine.trial_dirs import (
     producing_attempts,
 )
 from phasesweep.errors import (
-    NEW_PHASE,
     NEW_PHASE_STEP,
     OTHER_FORMAT_STEP,
     OperatorAction,
@@ -941,7 +940,8 @@ def _selection_evidence(
                 f"Phase {phase.name!r} would select trial {member.number}, whose directory "
                 f"{gone} no longer exists.",
                 remediation=PathFreeStep(
-                    f"Undo the config edit if one made it the best trial, or {NEW_PHASE}."
+                    "Undo the config edit if one made it the best trial, or give the phase a new "
+                    "`name` and only that trial's values."
                 ),
             )
 
