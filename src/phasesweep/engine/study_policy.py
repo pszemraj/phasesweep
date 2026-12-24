@@ -1127,8 +1127,12 @@ def with_next_launch(
         ended = _ending_trials(experiment, study, abort)
         failed = [trial for trial in ended if trial.state == optuna.trial.TrialState.FAIL]
         key = f"phases[{phase.name}].n_trials"
-        lost = any(_failure_reason_starts(trial, LOST_RUN_REASON_PREFIX) for trial in failed)
-        if any(map(_trainer_finished, failed)) and not lost:
+        if any(_failure_reason_starts(trial, LOST_RUN_REASON_PREFIX) for trial in failed):
+            text = (
+                f"{text} Some results went with their MLflow runs; a score read earlier still "
+                "counts under the settings that read it."
+            )
+        elif any(map(_trainer_finished, failed)):
             text = f"{text} {_unread_results(ended)}"
             if not raised.covers:
                 return text
@@ -1141,7 +1145,9 @@ def with_next_launch(
             if left is None or left <= phase.n_trials:
                 return text
             return f"{text} {key}={left} runs every missing result."
-        if failed and all(_failure_reason_starts(trial, TIMEOUT_REASON_PREFIX) for trial in failed):
+        elif failed and all(
+            _failure_reason_starts(trial, TIMEOUT_REASON_PREFIX) for trial in failed
+        ):
             text = f"{text} Every failed trial was stopped by timeout_seconds_per_trial."
         elif not failed and any(
             _trial_count_state(trial, experiment) == "INFEASIBLE" for trial in ended

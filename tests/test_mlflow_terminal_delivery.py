@@ -294,7 +294,7 @@ def test_a_config_without_mlflow_reads_a_trial_its_server_never_answered_for(
 def test_a_result_that_went_with_a_store_given_up_is_trained_again(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A finished trial no run had read keeps every run waiting while a store without its runs is served; once ``--new-store`` gives its own up, the next run records the trial as interrupted, trains its value again in a fresh directory and keeps the scored trial. A changed reading setting then fails the scored trial for its missing run, never waits for it, and names the target that trains the missing results."""
+    """A finished trial no run had read keeps every run waiting while a store without its runs is served; once ``--new-store`` gives its own up, the next run records the trial as interrupted, trains its value again in a fresh directory and keeps the scored trial. A changed reading setting then fails the scored trial for its missing run, never waits for it, and says that its score still counts under the earlier settings beside the target that trains the missing results."""
     config, _ = remote_mlflow_example(tmp_path, monkeypatch)
     config["storage"] = "auto"
     config["phases"] = config["phases"][:1]
@@ -349,7 +349,10 @@ def test_a_result_that_went_with_a_store_given_up_is_trained_again(
 
     config["metric"]["extractor"]["metric_key"] = "alt"
     edited = Experiment.model_validate(config)
-    with pytest.raises(NoFeasibleTrialError, match=r"phases\[depth\]\.n_trials=4 runs"):
+    with pytest.raises(
+        NoFeasibleTrialError,
+        match=r"under the settings that read it\. phases\[depth\]\.n_trials=4 runs",
+    ):
         run_experiment(edited)
     reread = addressed_phase_study(edited, "depth").get_trials(deepcopy=False)[0]
     assert reread.user_attrs[FAILURE_REASON_ATTR].startswith(LOST_RUN_REASON_PREFIX)

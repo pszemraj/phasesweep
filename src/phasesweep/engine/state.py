@@ -561,7 +561,7 @@ def _unique_trial_outcomes(
     return outcomes
 
 
-#: How the reason of a trial begins whose result went with its MLflow run, so no setting reads it.
+#: How the reason of a trial begins whose result went with its MLflow run, so no changed setting reads it.
 LOST_RUN_REASON_PREFIX = "its result was in MLflow run "
 
 
