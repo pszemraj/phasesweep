@@ -1,4 +1,4 @@
-"""Discover, materialize, and police the golden ledger fixtures.
+"""Materialize golden ledger fixtures and check read-only access.
 
 The fixture archives under ``tests/fixtures/ledgers`` contain real on-disk PhaseSweep
 output, so a test that reads one has to answer two questions before it can
@@ -39,8 +39,9 @@ from phasesweep.engine.paths import (
 )
 from phasesweep.engine.publication import _resolve_publication_pointer
 from phasesweep.engine.state import ARTIFACT_ROOT_ATTR
-from phasesweep.runtime.json import JsonObject, json_list, json_object
+from phasesweep.runtime.json import JsonObject, json_object
 from tests.fixtures.make_ledger_fixtures import (
+    FIXTURE_MODES,
     LEDGER_FILENAME,
     experiment_payload,
     storage_url,
@@ -54,13 +55,6 @@ class _Refusal(Protocol):
     """A stand-in constructor that records its call and always raises."""
 
     def __call__(self, *args: object, **kwargs: object) -> NoReturn: ...
-
-
-#: Read modes a fixture can be exercised under. ``tree`` keeps the fixture's own
-#: artifact root, so the artifact-root binding participates; ``ledger-only``
-#: points the same ledger at a workdir that has never existed, which is what a
-#: fresh checkout reading an inherited ledger actually looks like.
-LEDGER_MODES = ("tree", "ledger-only")
 
 
 def append_journal_tail(path: Path, tail: bytes) -> tuple[bytes, bytes]:
@@ -139,35 +133,6 @@ def readonly_tree(root: Path) -> Iterator[None]:
 
 
 @dataclass(frozen=True)
-class LedgerFixture:
-    """One committed golden ledger archive and its manifest."""
-
-    name: str
-    path: Path
-    manifest: JsonObject
-
-    @property
-    def modes(self) -> tuple[str, ...]:
-        """Return the read modes this fixture declares.
-
-        :return tuple[str, ...]: Declared modes, possibly empty.
-        """
-        modes = json_list(self.manifest["modes"], str)
-        assert modes is not None, f"{self.name} manifest modes are not a list of strings"
-        return tuple(modes)
-
-    def expected(self, mode: str) -> str:
-        """Return the verdict this fixture owes a read path in one mode.
-
-        :param str mode: ``"tree"`` or ``"ledger-only"``.
-        :return str: ``"ok"``, ``"schema-mismatch"``, or ``"root-conflict"``.
-        """
-        expect = self.manifest["expect"]
-        assert isinstance(expect, dict), f"{self.name} manifest expect is not an object"
-        return str(expect[mode])
-
-
-@dataclass(frozen=True)
 class Materialized:
     """A fixture copied into a temporary tree, ready to be read."""
 
@@ -175,6 +140,7 @@ class Materialized:
     experiment: Experiment
     config_path: Path
     ledger_path: Path
+    manifest: JsonObject
     before: dict[str, TreeEntry]
 
     def unchanged(self) -> bool:
@@ -192,52 +158,6 @@ class Materialized:
             :func:`tree_changes`.
         """
         return tree_changes(self.before, tree_snapshot(self.root))
-
-
-def discover_ledger_fixtures() -> list[LedgerFixture]:
-    """Load every committed golden ledger fixture, in name order.
-
-    :return list[LedgerFixture]: Fixtures with their parsed manifests.
-    :raises KeyError: A fixture archive carries no manifest.
-    """
-    fixtures: list[LedgerFixture] = []
-    for path in sorted(LEDGER_FIXTURE_ROOT.glob("*.zip")):
-        with ZipFile(path) as archive:
-            manifest = json_object(json.loads(archive.read("manifest.json")))
-        fixtures.append(
-            LedgerFixture(
-                name=path.stem,
-                path=path,
-                manifest=manifest,
-            )
-        )
-    return fixtures
-
-
-def fixture_by_name(name: str) -> LedgerFixture:
-    """Return one committed fixture by name.
-
-    :param str name: Fixture archive stem.
-    :return LedgerFixture: The matching fixture.
-    :raises KeyError: No committed fixture carries that name.
-    """
-    for fixture in discover_ledger_fixtures():
-        if fixture.name == name:
-            return fixture
-    raise KeyError(f"no golden ledger fixture named {name!r}")
-
-
-def copy_fixture(name: str, dest: Path) -> Path:
-    """Extract one committed fixture archive to a writable location.
-
-    :param str name: Fixture archive stem.
-    :param Path dest: Destination directory, which must not already exist.
-    :return Path: The extracted fixture root.
-    """
-    dest.mkdir(parents=True)
-    with ZipFile(fixture_by_name(name).path) as archive:
-        archive.extractall(dest)
-    return dest
 
 
 def write_fixture_config(config_path: Path, *, ledger_dir: Path, workdir: Path) -> Experiment:
@@ -327,28 +247,28 @@ def materialize(name: str, tmp_path: Path, *, mode: str) -> Materialized:
     :return Materialized: Copied tree, its experiment, and its byte snapshot.
     :raises ValueError: ``mode`` is not a supported read mode.
     """
-    if mode not in LEDGER_MODES:
+    if mode not in FIXTURE_MODES:
         raise ValueError(f"unsupported ledger fixture mode: {mode!r}")
-    fixture = fixture_by_name(name)
     root = tmp_path / "fixture"
-    if mode == "tree":
-        copy_fixture(name, root)
-        workdir = root / "artifact_root"
-    else:
-        root.mkdir()
-        with ZipFile(fixture.path) as archive:
+    with ZipFile(LEDGER_FIXTURE_ROOT / f"{name}.zip") as archive:
+        manifest = json_object(json.loads(archive.read("manifest.json")))
+        root.mkdir(parents=True)
+        if mode == "tree":
+            archive.extractall(root)
+            workdir = root / "artifact_root"
+        else:
             archive.extractall(
-                root, members=(name for name in archive.namelist() if name.startswith("ledger/"))
+                root, members=(entry for entry in archive.namelist() if entry.startswith("ledger/"))
             )
-        # Never created: a read path that materializes it has written.
-        workdir = root / "unvisited_workdir"
+            # Never created: a read path that materializes it has written.
+            workdir = root / "unvisited_workdir"
     experiment = write_fixture_config(
         tmp_path / "experiment.yaml",
         ledger_dir=root / "ledger",
         workdir=workdir,
     )
     if mode == "tree":
-        binding_version = fixture.manifest["binding_schema_version"]
+        binding_version = manifest["binding_schema_version"]
         assert binding_version is None or isinstance(binding_version, int)
         _rebind(experiment, binding_version)
         _rebind_studies(experiment, root / "ledger" / LEDGER_FILENAME)
@@ -357,6 +277,7 @@ def materialize(name: str, tmp_path: Path, *, mode: str) -> Materialized:
         experiment=experiment,
         config_path=tmp_path / "experiment.yaml",
         ledger_path=root / "ledger" / LEDGER_FILENAME,
+        manifest=manifest,
         before=tree_snapshot(root),
     )
 

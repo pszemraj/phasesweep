@@ -388,7 +388,7 @@ A valid terminal failure takes precedence over cancellation's cleanup marker. Wi
 
 #### 25. Refusals are tested against a real ledger
 
-The [golden ledger fixture](../tests/fixtures/ledgers/README.md) supplies the real ledger for [invariant 6](#6-read-paths-construct-and-write-nothing). Separate checks compare its study and binding schema stamps with the current format constants. They also require each fixture to appear by name in the README, record its generator revision and declare an expected verdict for each read mode.
+The [golden ledger fixture](../tests/fixtures/ledgers/README.md) supplies the real ledger for [invariant 6](#6-read-paths-construct-and-write-nothing). Separate checks compare its study and binding schema stamps with the current format constants. The generator checks the expected format verdict for each mode before packing the archive. The read-path tests specify which commands must succeed or refuse in each mode.
 
 **Held by:** `tests/fixtures/make_ledger_fixtures.py`, `tests/ledger_fixtures.py::forbid_file_backed_storage`
 

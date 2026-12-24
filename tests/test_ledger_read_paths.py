@@ -18,7 +18,6 @@ from phasesweep.mcp.runs import RunStore
 from phasesweep.mcp.snapshots import capture_result_snapshot
 from tests.conftest import invoke_cli_boundary
 from tests.ledger_fixtures import (
-    fixture_by_name,
     forbid_file_backed_storage,
     materialize,
     tree_changes,
@@ -100,7 +99,8 @@ def test_a_recovery_preview_writes_no_bytes(tmp_path: Path, mode: str) -> None:
 
 def test_current_fixture_carries_this_release_format(tmp_path: Path) -> None:
     """The golden fixture declares the schema versions this release writes, or must be regenerated."""
-    ledger = materialize("current-journal", tmp_path, mode="tree").ledger_path
+    fixture = materialize("current-journal", tmp_path, mode="tree")
+    ledger = fixture.ledger_path
     records = [json.loads(line) for line in ledger.read_text(encoding="utf-8").splitlines() if line]
     stamps = [
         record["user_attr"][STUDY_SCHEMA_ATTR]
@@ -109,5 +109,4 @@ def test_current_fixture_carries_this_release_format(tmp_path: Path) -> None:
     ]
 
     assert stamps == [STUDY_SCHEMA_VERSION]
-    manifest = fixture_by_name("current-journal").manifest
-    assert manifest["binding_schema_version"] == ARTIFACT_ROOT_BINDING_SCHEMA_VERSION
+    assert fixture.manifest["binding_schema_version"] == ARTIFACT_ROOT_BINDING_SCHEMA_VERSION
