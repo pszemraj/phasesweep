@@ -124,7 +124,7 @@ from phasesweep.engine.study_policy import (
     _scheduled_reruns,
     _standing_abort,
 )
-from phasesweep.engine.taking import Lending, _attempt_id, taken_row
+from phasesweep.engine.taking import Lending, _attempt_id, draws_whole_space, taken_row
 from phasesweep.engine.trainings import _launched_at, redrawn_params
 from phasesweep.engine.trial import (
     EnvironmentIdentity,
@@ -212,6 +212,8 @@ class _Candidate(NamedTuple):
     tried_under: int = 0
     #: Whether it fills the next draw as part of the phase's search so far. Another attempt waits until the sampler draws its params, since the search may never go there.
     unasked: bool = True
+    #: Only the search being continued owns its retry budget. A full grid can also take independent results.
+    continues: bool = True
     #: Reading settings of the studies that read its result: of those with the current extraction,
     #: else of all, the launching study's among them.
     readings: Sequence[JsonObject] = ()
@@ -424,6 +426,7 @@ def kept_attempts(
     :return list[_Candidate]: The terminal and interrupted attempts whose input a draw of this study trains.
     """
     present = {trial.user_attrs.get(ATTEMPT_ID_ATTR) for trial in study.get_trials(deepcopy=False)}
+    whole = draws_whole_space(phase)
     lent = [
         _Candidate(
             owner=owner,
@@ -433,9 +436,10 @@ def kept_attempts(
             recorded=recorded,
             measurements=measurements,
             lent=True,
-            unasked=unasked,
+            unasked=whole or continues,
+            continues=continues,
         )
-        for owner, recorded, unasked, measurements in lending.attempts
+        for owner, recorded, continues, measurements in lending.attempts
         if owner.trial.user_attrs[ATTEMPT_ID_ATTR] not in present
     ]
     record = _recorded_identity(study)
@@ -933,7 +937,7 @@ def _repeat_history(
     crashes: list[_Candidate] = []
     retried = False
     for kept in pool:
-        if not kept.terminal or not kept.unasked or not _same_search(study, kept.owner.study):
+        if not kept.terminal or not kept.continues or not _same_search(study, kept.owner.study):
             continue
         # A local retry can have a borrowed predecessor. Its physical producer's phase
         # and the lender's preference order say nothing about the slots this search spent.

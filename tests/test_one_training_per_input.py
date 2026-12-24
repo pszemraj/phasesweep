@@ -921,7 +921,10 @@ def test_changing_the_metric_preserves_spent_repeat_slots(
 
 
 @pytest.mark.integration
-def test_a_renamed_search_breaks_ties_by_its_own_retried_draws(tmp_path: Path) -> None:
+@pytest.mark.parametrize("later_seed", [0, 1])
+def test_a_renamed_search_breaks_ties_by_its_own_retried_draws(
+    tmp_path: Path, later_seed: int
+) -> None:
     """A later lender's measurement cannot replace a paid retry or reorder the tied groups."""
     _, log = write_launching_trainer(
         tmp_path,
@@ -937,7 +940,7 @@ def test_a_renamed_search_breaks_ties_by_its_own_retried_draws(tmp_path: Path) -
     later: JsonObject = {
         **first,
         "name": "later",
-        "sampler": {"type": "random", "seed": 1},
+        "sampler": {"type": "random", "seed": later_seed},
         "gates": [{"type": "required_file", "path": "ok.txt"}],
     }
     for phase, phases in ((first, [first]), (later, [first, later])):

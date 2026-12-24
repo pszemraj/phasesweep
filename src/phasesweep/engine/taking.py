@@ -70,8 +70,8 @@ class LentAttempt(NamedTuple):
     owner: ProducingAttempt
     #: The study and row recording its result as the taking phase reads it, or ``None`` when its evidence has to be read again.
     recorded: tuple[optuna.Study, optuna.trial.FrozenTrial] | None
-    #: Whether the phase draws it for certain, so that it takes it before its sampler asks.
-    unasked: bool
+    #: Whether the phase continues the search that trained it under another name.
+    continues: bool
     #: Gate verdicts from every study that read it.
     measurements: Sequence[GateMeasurement] = ()
 
@@ -153,14 +153,15 @@ def lend(
         if params is None:
             continue
         gone = attempt.phase not in searches or _attempt_id(attempt.owner.trial) in moved
-        unasked = whole or (not own and gone)
+        continues = not own and gone
+        unasked = whole or continues
         first_drawn = start is not None and start == inheritance_cell(
             phase.search_space, {key: params[key] for key in start}
         )
         certain = (unasked or first_drawn) and not own.get(unnamed or attempt.trained.key)
         if environment is None or same_cohort(environment, attempt.owner.trial):
             if unnamed is None and (unasked or finite):
-                matches.append((attempt, params, unasked))
+                matches.append((attempt, params, continues))
             elif unnamed is not None and certain:
                 named[unnamed] = attempt.phase
         elif certain and unnamed is None and not attempt.planned:
@@ -193,9 +194,14 @@ def lend(
     readings = _readings(pool.studies, {_attempt_id(match[0].owner.trial) for match in matches})
     lent = (
         _as_lent(
-            experiment, phase, attempt, params, readings[_attempt_id(attempt.owner.trial)], unasked
+            experiment,
+            phase,
+            attempt,
+            params,
+            readings[_attempt_id(attempt.owner.trial)],
+            continues,
         )
-        for attempt, params, unasked in matches
+        for attempt, params, continues in matches
     )
     return Lending([each for each in lent if each is not None], pool.studies, left_out)
 
@@ -294,7 +300,7 @@ def _as_lent(
     attempt: ExperimentAttempt,
     params: JsonObject,
     readings: Sequence[_Reading],
-    unasked: bool,
+    continues: bool,
 ) -> LentAttempt | None:
     """Give an attempt the form a draw of the taking phase holds it in.
 
@@ -303,7 +309,7 @@ def _as_lent(
     :param ExperimentAttempt attempt: The attempt.
     :param JsonObject params: The taking phase's params at its input.
     :param Sequence[_Reading] readings: Every row that holds it.
-    :param bool unasked: Whether the phase takes it before its sampler asks.
+    :param bool continues: Whether the phase continues the search that trained it.
     :return LentAttempt | None: The attempt, or ``None`` when its evidence has to be read again and a file for it went with its directory.
     """
     source = TakenFrom(attempt.phase, attempt.owner.trial.number)
@@ -319,7 +325,7 @@ def _as_lent(
     target = min(held_at, default=phase.n_trials)
     owner = attempt.owner._replace(trial=taken_row(attempt.owner.trial, params, source, target))
     if attempt.planned:
-        return LentAttempt(owner, (owner.study, owner.trial), unasked)
+        return LentAttempt(owner, (owner.study, owner.trial), continues)
     measurements = [
         GateMeasurement(row, recorded_gates(reading), study.study_name == owner.study.study_name)
         for study, reading, row in readings
@@ -338,12 +344,12 @@ def _as_lent(
     if results:
         # A study that measured it goes before the one that recorded its failure.
         results.sort(key=lambda result: result[1].state == optuna.trial.TrialState.COMPLETE)
-        return LentAttempt(owner, results[-1], unasked, measurements)
+        return LentAttempt(owner, results[-1], continues, measurements)
     record = _trial_attempt(attempt.owner.trial, attempt.phase, _experiment_dir(experiment))
     verdicts = artifact_gate_verdicts(record, gates=phase.gates, measurements=measurements)
     if uncopied_value_files(record, experiment) or (verdicts is not None and verdicts.untested):
         return None
-    return LentAttempt(owner, None, unasked, measurements)
+    return LentAttempt(owner, None, continues, measurements)
 
 
 def _as_read(
