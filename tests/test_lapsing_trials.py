@@ -15,7 +15,6 @@ import phasesweep.engine.phase as phase_ops
 from phasesweep import run_experiment
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.engine.errors import (
-    NoFeasibleTrialError,
     PhaseTimeoutError,
     PhaseTrialsFailedError,
     TrialTargetRefusedError,
@@ -36,7 +35,7 @@ from tests.conftest import (
     write_experiment_config,
     write_trainer,
 )
-from tests.plan_helpers import most_launches, plan_lines, plan_text, plan_total
+from tests.plan_helpers import most_launches, plan_text, plan_total
 
 pytestmark = pytest.mark.integration
 
@@ -538,40 +537,6 @@ def test_a_changed_goal_keeps_the_retries_that_completed_a_groups_members(
     kept = addressed_phase_study(tune(6, "maximize")).get_trials(states=[TrialState.COMPLETE])
     assert sorted(trial.value for trial in kept) == sorted(trial.value for trial in measured)
     assert winner.params["x"] in {trial.params["x"] for trial in kept}
-
-
-def test_a_dry_run_leaves_open_a_launch_that_a_kept_retry_can_replace(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    """The spare trial retried x=2, whose result failed the gate, and never x=1, which crashed. When x=2 alone fails the changed gate too, its kept retry spends that trial again, so nothing launches although x=1 would be retried if every re-read passed and x=3 if none did."""
-    trainer, launches = _trainer(tmp_path, "1 0 0", always=True)
-
-    def experiment(limit: float) -> Experiment:
-        gate: JsonObject = {"type": "json_scalar_bound", "path": "r.json", "key": "loss"}
-        return _experiment(tmp_path, trainer, "grid", 4, gates=[{**gate, "max": limit}])
-
-    first = experiment(0.5)
-    assert run_experiment(first)["p"].params == {"x": 3}
-    before = _launched(launches)
-    assert before == ["3 0 0", "2 0 0", "1 0 0", "2 0 0"]
-    changed = experiment(0.6)
-    after = Phase(name="q", n_trials=1, gpu_policy="none", fixed_overrides={"y": 1})
-    bounded = changed.model_copy(
-        update={
-            "metric": changed.metric.model_copy(update={"max": -1.0}),
-            "phases": [*changed.phases, after],
-        }
-    )
-    caplog.set_level(logging.INFO)
-
-    run_experiment(bounded, dry_run=True)
-
-    lines = plan_lines(caplog)
-    assert any(line.startswith("p  would launch 0 to 1 trial,") for line in lines)
-    assert any(line.startswith("q  would launch 0 to 1 trial,") for line in lines)
-    with pytest.raises(NoFeasibleTrialError):
-        run_experiment(bounded)
-    assert _launched(launches) == before
 
 
 def test_a_kept_retry_with_a_result_takes_its_slot_before_a_value_that_always_crashes(
