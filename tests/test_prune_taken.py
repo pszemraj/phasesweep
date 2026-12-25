@@ -18,6 +18,7 @@ from phasesweep.engine.paths import (
     _trial_dir_reference,
 )
 from phasesweep.engine.state import TRIAL_DIR_ATTR
+from phasesweep.errors import PhaseSweepError
 from phasesweep.runtime.json import JsonObject
 from tests.conftest import (
     addressed_phase_study,
@@ -65,7 +66,7 @@ def _parent_reference(experiment: Experiment, x: float) -> str:
 
 
 def _write_saving_trainer(tmp_path: Path) -> tuple[Path, Path]:
-    """Drop a trainer that logs each launch, scores a higher ``x`` better and a higher ``y`` or ``mode`` worse, and saves ``best.ckpt``."""
+    """Drop a trainer that logs each launch, scores a higher ``x`` better and a higher ``y`` or ``mode`` worse, and saves ``best.ckpt``. A file ``broken`` beside it holds a condition under which it crashes."""
     launches = tmp_path / "launches.txt"
     trainer = write_trainer(
         tmp_path / "trainer.py",
@@ -81,6 +82,9 @@ def _write_saving_trainer(tmp_path: Path) -> tuple[Path, Path]:
         args = parser.parse_args()
         with Path({str(launches)!r}).open("a", encoding="utf-8") as log:
             log.write(f"{{args.x}}\\n")
+        broken = Path({str(tmp_path / "broken")!r})
+        if broken.exists() and eval(broken.read_text(), vars(args)):
+            raise SystemExit(1)
         loss = 5 - args.x + args.y / 2 + args.mode / 4
         args.out.write_text(json.dumps({{"loss": loss}}), encoding="utf-8")
         (args.out.parent / "best.ckpt").write_bytes(bytes([args.x]))
@@ -207,6 +211,50 @@ def test_prune_keeps_a_parents_loser_that_a_fixed_value_makes_the_childs_draw(
     assert winners["c"].trial_dir == rows[1, 0]
     # Phase b trains its mode=1 alone: p's winner is its mode=0.
     assert count_launches(launches) == 6 + settled
+
+
+@pytest.mark.parametrize("case", ["only its own trials crashed", "stopped at a failure streak"])
+def test_prune_keeps_what_a_phase_without_a_winner_continues_from(
+    tmp_path: Path, case: str
+) -> None:
+    """A crashing trainer leaves a phase without a winner, beside a trial it took or before one it would take. The next run selects that trial after the edit the error names, so prune in between costs neither a training nor the winner's files."""
+    trainer, launches = _write_saving_trainer(tmp_path)
+    took = case == "only its own trials crashed"
+
+    def sweep(**raised: object) -> Experiment:
+        if took:
+            other = _phase("q", {"x": [1, 2, 3]})
+            fields = {"inherits": ["q"], "fixed_overrides": {"x": 1}, "n_trials": 3, **raised}
+            phase = _phase("p", {"y": [0, 1, 2]}, **fields)
+        else:
+            other = _phase("q", {"x": [3, 4]})
+            fields = {"n_trials": 4, "max_consecutive_failures": 2, **raised}
+            phase = _phase("p", {"x": [0, 1, 2, 3, 4]}, allow_partial_grid=True, **fields)
+        return make_experiment(
+            persistent=tmp_path,
+            trainer=trainer,
+            trainer_config={"x": 0, "y": 0, "mode": 0},
+            metric=json_key_metric("loss"),
+            phases=[other, phase, _phase("c", {"mode": [0, 1]}, inherits=["p"], gates=_CHECKPOINT)],
+        )
+
+    broken = tmp_path / "broken"
+    broken.write_text("y > 0" if took else "x < 3", encoding="utf-8")
+    with pytest.raises(PhaseSweepError):
+        run_experiment(sweep())
+    broken.unlink()
+    before = count_launches(launches)
+
+    config = write_experiment_config(tmp_path / "exp.yaml", sweep())
+    invoke_cli(["prune", str(config), "--confirm"])
+    edited = sweep(n_trials=5) if took else sweep(max_consecutive_failures=9)
+    winners = run_experiment(edited)
+
+    selected = _experiment_dir(edited) / str(winners["p"].trial_dir)
+    assert selected.parent.name == "q"
+    assert (selected / "best.ckpt").is_file()
+    # The phase trains the values no other trial holds, and c its mode=1.
+    assert count_launches(launches) - before == (2 if took else 1) + 1
 
 
 def test_prune_keeps_a_loser_at_a_value_the_child_holds_while_its_parent_moves_on(

@@ -74,6 +74,7 @@ from phasesweep.engine.optuna import (
     _trial_count_state,
     _trial_run_state,
     study_named,
+    taken_rows,
 )
 from phasesweep.engine.paths import (
     _experiment_dir,
@@ -100,7 +101,12 @@ from phasesweep.engine.read import (
     study_addresses,
 )
 from phasesweep.engine.reread import kept_attempts, next_slot, reusable_studies
-from phasesweep.engine.selection import StudyRanking, rank_study, retries_ended
+from phasesweep.engine.selection import (
+    StudyRanking,
+    _only_taken_is_left,
+    rank_study,
+    retries_ended,
+)
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     GENERATION_ID_ATTR,
@@ -551,6 +557,14 @@ def _read_rows(
                 # Another reading, or the current one under other inherited values.
                 label = "winner under other settings"
             found.keep_selection(ranking, names, label)
+        judged = settled.get_trials(deepcopy=False)
+        if _only_taken_is_left(judged, taken_rows(settled), phase):
+            # Nothing ranks until a trainer of the phase's own finishes, and the taken trial can win then.
+            for trial in judged:
+                if trial.state == optuna.trial.TrialState.COMPLETE:
+                    found.keep(
+                        names.get(trial.number), "taken, and ranks once a trial here finishes"
+                    )
         draws = DrawHistory(trials)
         unmeasured = {trial.number for trial in _scheduled_reruns(draws, None)}
         if study.study_name == addressed:
@@ -891,14 +905,13 @@ def _keep_pending_takes(
         else:
             inherited = address.inherited
             study = study_named(siblings, address.name)
-            if study is not None:
-                if next_slot(study, experiment, phase) is None:
-                    continue
-                _, retired = _standing_abort(
-                    phase, study, _load_phase_policy_state(study, experiment)
-                )
-                if not retired:
-                    continue
+            # A phase without a winner goes on after the edit its error names, even where it is full or stopped now.
+            if (
+                study is not None
+                and next_slot(study, experiment, phase) is None
+                and rank_study(study, experiment, phase).members
+            ):
+                continue
             _, environment = reusable_studies(
                 experiment, phase, inherited, study, siblings, any_shell=True
             )
