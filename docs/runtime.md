@@ -619,7 +619,7 @@ If SIGKILL or the out-of-memory killer stops only the controller, its trainer ca
 A child with settled parent winners keeps its trainer running if the requested target is below the trials already spent. After a search edit, a restored study or carried trials may already fill the target.
 
 - For a trial that still fits, PhaseSweep reports the wait, waits before new launches and reads the result. The trial timeout still runs from the original launch. Reaching it fails the trial. Ctrl-C or the run deadline interrupts the trial for a rerun. The phase budget starts after the wait.
-- PhaseSweep stops a trainer if its phase was removed or renamed, its value left the phase's search, or the lowered target has no room for its trial. Another phase searching that value does not take over the running trainer.
+- PhaseSweep stops a trainer if its phase was removed or renamed, the edited phase no longer draws the trainer input it runs, or the lowered target has no room for its trial. Another phase that draws that input does not take over the running trainer.
 
 After a hard kill, a stale trial stays `RUNNING` until recovery checks its process identity and confirms cleanup. Recovery preserves a recorded rejection or failure, verifies the evidence of a recorded score, or reads an exited trainer's output under its producing config. Restore missing or changed evidence before resuming, or use a [fresh experiment](#storage-and-locks) if it cannot be restored. Recovery does not infer success from a result file alone. When no ending is known, as after some reboots, the trial reruns. Settled measurements and failures appear with `recovered` on their trial lines. [Pending tracker evidence](#trial-execution-and-evidence) is polled once per recovery pass.
 
