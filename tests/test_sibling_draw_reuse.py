@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import logging
 import shlex
+from dataclasses import replace
 from pathlib import Path
 from typing import Literal
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -275,6 +276,38 @@ def test_a_read_stopped_at_the_deadline_leaves_every_trial_to_the_rerun(tmp_path
     assert _launches(launches) == 4
     assert donor.user_attrs[ATTEMPT_ID_ATTR] in [row.user_attrs[ATTEMPT_ID_ATTR] for row in rows]
     assert winner.params["x"] == 1 and winner.metric == 4
+
+
+@pytest.mark.integration
+def test_a_budget_too_short_to_rank_the_kept_trials_is_raised_rather_than_retried(
+    tmp_path: Path,
+) -> None:
+    """Four trials fit a target of two, so all are read before one is saved. A deadline within those reads leaves a rerun at the same point, so the refusal names the budget."""
+    trainer, launches = _trainer(tmp_path)
+    run_experiment(_config(tmp_path, trainer, _phase("tpe", 4)))
+    fewer = _phase("tpe", 2).model_copy(update={"timeout_seconds_per_phase": 60})
+    target = _config(tmp_path, trainer, fewer, "acc")
+    first = Mock(side_effect=reread_ops.read_finished_attempt)
+
+    def read(*args: object, **kwargs: object) -> TrialResult:
+        result = first(*args, **kwargs)
+        assert isinstance(result, TrialResult)
+        if first.call_count == 1:
+            return result
+        return replace(result, metric=None, failure_reason="deadline", deadline_exhausted=True)
+
+    with (
+        patch.object(reread_ops, "read_finished_attempt", read),
+        pytest.raises(PhaseTimeoutError, match="before it finished a trial in this run") as stopped,
+    ):
+        run_experiment(target)
+
+    assert stopped.value.remediation == "Raise `timeout_seconds_per_phase`."
+    assert first.call_count == 2
+    assert not addressed_phase_study(target).trials
+    run_experiment(target)
+    assert len(addressed_phase_study(target).trials) == 2
+    assert _launches(launches) == 4
 
 
 @pytest.mark.integration

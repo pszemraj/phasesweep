@@ -174,7 +174,7 @@ class Deadline(NamedTuple):
     at: float
     #: ``"run"`` or ``"phase"``.
     scope: str | None
-    #: Whether this run already finished or re-read a trial within that budget.
+    #: Whether this run already finished a trial or saved a re-read one within that budget.
     finished: bool = False
 
 
@@ -1048,6 +1048,7 @@ def _evidence_reader(
     producing: dict[str, Experiment | WinnerIntegrityError] = {}
     # The walk ranks attempts by their results before it takes one.
     done: dict[str, optuna.trial.FrozenTrial] = {}
+    before = len(study.get_trials(deepcopy=False))
 
     def read(candidate: _Candidate) -> optuna.trial.FrozenTrial:
         """Read a kept attempt under the current settings when it needs a new verdict.
@@ -1059,6 +1060,9 @@ def _evidence_reader(
         """
         nonlocal deadline
         trial = candidate.owner.trial
+        # A rerun goes on from the rows this run wrote and makes every other read again.
+        if deadline is not None and len(study.get_trials(deepcopy=False)) > before:
+            deadline = deadline._replace(finished=True)
         _require_reread_time(experiment, phase, deadline)
         if not candidate.rereads:
             return candidate.content
@@ -1168,8 +1172,6 @@ def _evidence_reader(
         )
         row.value = verdict.metric
         row.user_attrs = attrs
-        if deadline is not None:
-            deadline = deadline._replace(finished=True)
         done[attempt_id] = row
         return row
 
