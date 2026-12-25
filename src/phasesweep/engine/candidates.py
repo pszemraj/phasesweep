@@ -98,7 +98,7 @@ def _by_fit(candidates: list[_Candidate], *, by_result: bool) -> list[_Candidate
 def _still_fitting(
     phase: Phase, pool: Sequence[_Candidate], history: DrawHistory
 ) -> list[_Candidate]:
-    """Leave out the old failures of draws that a raised ``n_trials`` tries again: it launches the trials that the text of a stopped phase names.
+    """Leave out the old failures of draws that a raised ``n_trials`` tries again: it launches the trials that the text of a stopped phase names. A failure on which this very search spent a trial toward this target, under another reading, has used the raise up and stays.
 
     :param Phase phase: The phase.
     :param Sequence[_Candidate] pool: The kept attempts.
@@ -114,6 +114,7 @@ def _still_fitting(
         for kept in pool
         if kept.content.state == _COMPLETE
         or kept.rereads
+        or (kept.paid and not kept.lent and kept.tried_under >= phase.n_trials)
         or kept.draw not in (read if kept.measured else draws.values())
     ]
 

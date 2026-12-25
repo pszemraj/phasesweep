@@ -539,6 +539,15 @@ _FAMILY = Step([_p(), _c()], 3 + 1)
         ),
         pytest.param(
             [
+                Step([_p()], 3, crash_x=(4,)),
+                Step([_p(n_trials=4)], 1, crash_x=(4,), key="loss2"),
+                Step([_p(n_trials=4)], 0, crash_x=(4,)),
+                Step([_p(n_trials=5)], 1, crash_x=(4,)),
+            ],
+            id="metric-changed-back-after-a-raise-retried-the-crash",
+        ),
+        pytest.param(
+            [
                 Step([_drawn("random", 4.0, 6)], 6),
                 Step([_drawn("random", 4.0, 3)], 0, key="loss2"),
                 Step([_drawn("random", 4.0, 7)], 1, key="loss2"),
