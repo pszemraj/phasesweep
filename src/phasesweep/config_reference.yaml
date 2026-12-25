@@ -633,6 +633,6 @@ WandbTarget:
   poll_seconds: float = 2.0
 
   # Seconds an attempt may spend capturing the finished summary, at least 1, startup included. The phase's longest applies, capped by phase and run deadlines.
-  # Warning: a missing required numeric key costs the full budget.
+  # Warning: a missing required numeric key costs the full budget, counted from when the trainer ended.
   # See: ../../docs/runtime.md#trial-execution-and-evidence for an unsettled summary and the position lookup.
   timeout_seconds: float = 600.0

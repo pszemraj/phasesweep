@@ -86,7 +86,7 @@ class WandbSetupError(RuntimeError):
 
 @dataclass(eq=False)
 class WandbMissingKeysError(RuntimeError):
-    """The finished run's summary still lacked required keys at the deadline."""
+    """The finished run's summary still lacked required keys at the deciding poll."""
 
     run_id: str
     missing: list[str]
@@ -181,6 +181,7 @@ def poll_wandb_summary(
     earlier: Sequence[WandbRunAddress] = (),
     evaluation_axis: str = "_step",
     environment: Mapping[str, str] | None = None,
+    settled_at: float | None = None,
     deadline: float | None = None,
 ) -> JsonObject:
     """Capture an attempt's W&B evidence in a supervised worker process.
@@ -205,12 +206,13 @@ def poll_wandb_summary(
         in the attempt's directory, oldest first; empty for a first attempt.
     :param str evaluation_axis: Trainer progress key shared by the configured cross-attempt reductions.
     :param Mapping[str, str] | None environment: Actual composed trainer environment.
+    :param float | None settled_at: Absolute time from which an answer that the run is missing or finished decides as at the deadline.
     :param float | None deadline: Absolute deadline including worker startup.
     :return JsonObject: Numeric values, present keys, and retrieval time.
     :raises WandbPollTimeout: Startup, SDK work, or visibility exceeded the budget; it was
         reached only when the worker reports that its last poll got a usable answer.
-    :raises WandbRunMissingError: The final lookup at the deadline found no matching run.
-    :raises WandbNothingToScoreError: At the deadline a rerun's run and its trial's earlier
+    :raises WandbRunMissingError: The deciding poll found no matching run.
+    :raises WandbNothingToScoreError: At the deciding poll a rerun's run and its trial's earlier
         runs leave no result to score.
     :raises WandbSetupError: Authentication or setup was denied.
     :raises WandbRunTerminalError: The expected run terminated unsuccessfully.
@@ -240,6 +242,7 @@ def poll_wandb_summary(
             "objective_key": objective_key,
             "earlier": [dict(address) for address in earlier],
             "evaluation_axis": evaluation_axis,
+            "settled_at": settled_at,
             "deadline": deadline,
         },
         Path(__file__).resolve(),
@@ -778,6 +781,7 @@ def _poll_wandb_summary(
     objective_key: str | None = None,
     earlier: Sequence[WandbRunAddress] = (),
     evaluation_axis: str = "_step",
+    settled_at: float | None = None,
     deadline: float | None = None,
 ) -> dict[str, object]:
     """Poll an attempt's run, and its trial's earlier runs, until a capture or the deadline.
@@ -787,7 +791,7 @@ def _poll_wandb_summary(
     trial, taking a key its summary lacks from the newest earlier summary that holds it; a
     rerun that logged nothing is scored from the newest closed earlier run. Verdicts that
     depend on an earlier run are taken at the deadline from the last complete poll and carry
-    ``deadline_verdict``.
+    ``deadline_verdict``. From ``settled_at`` on, the first complete poll decides instead.
 
     :param str base_url: Normalized W&B API endpoint.
     :param str entity: W&B entity that owns the project.
@@ -802,16 +806,17 @@ def _poll_wandb_summary(
         objective, defaults to None.
     :param Sequence[WandbRunAddress] earlier: The trial's earlier runs, oldest first.
     :param str evaluation_axis: Trainer progress key shared by the configured cross-attempt reductions.
+    :param float | None settled_at: Absolute ``time.monotonic()`` time from which an answer that the run is missing or finished decides as at the deadline.
     :param float | None deadline: Absolute ``time.monotonic()`` deadline from the parent.
     :return dict[str, object]: Numeric values, present keys, and retrieval time.
     :raises WandbPollTimeout: The run did not finish with the required keys in time,
         reached when the last poll got a usable answer about the run.
-    :raises WandbRunMissingError: The final lookup at the deadline found no matching run.
-    :raises WandbNothingToScoreError: At the deadline a rerun's run and its trial's earlier
+    :raises WandbRunMissingError: The deciding poll found no matching run.
+    :raises WandbNothingToScoreError: At the deciding poll a rerun's run and its trial's earlier
         runs leave no result to score.
     :raises WandbSetupError: Authentication or setup was denied.
     :raises WandbRunTerminalError: The attempt's run terminated unsuccessfully.
-    :raises WandbMissingKeysError: At the deadline no run's summary held a required key.
+    :raises WandbMissingKeysError: At the deciding poll no run's summary held a required key.
     :raises ValueError: A requested scalar is invalid or a series cannot be placed on the axis.
     """
     from phasesweep.runtime.time import utc_now_iso
@@ -1084,6 +1089,14 @@ def _poll_wandb_summary(
             reached, last_error, verdict = True, poll_error, poll_verdict
             missing, available = poll_missing, poll_available
             previous_answers = answers
+            # W&B's ingest lag is over, so only a run some session still writes can change. The
+            # trial's earlier runs lost their trainers before this one ended.
+            if (
+                settled_at is not None
+                and time.monotonic() >= settled_at
+                and (run is None or run.state == "finished")
+            ):
+                break
         rows_by_run.clear()
         time.sleep(min(poll_seconds, max(0.0, deadline - time.monotonic())))
     waited = time.monotonic() - started

@@ -70,6 +70,7 @@ from phasesweep.runtime.json import (
     strict_json_loads,
     versioned_object,
 )
+from phasesweep.runtime.process import ATTEMPT_LIFECYCLE_FILE
 from phasesweep.runtime.remote_worker import WorkerPreparationError
 from phasesweep.runtime.terminal import PhaseWarning
 from phasesweep.runtime.time import utc_now_iso
@@ -963,6 +964,21 @@ def _earlier_wandb_runs(ctx: TrialContext) -> list[WandbRunAddress]:
     return runs
 
 
+def _seconds_since_trainer(ctx: TrialContext) -> float:
+    """Say how long ago the attempt's trainer ended, at least.
+
+    Its lifecycle record is written as the trainer ends, and again by a tracker reader that takes over the process slot, so it is never older than that.
+
+    :param TrialContext ctx: The attempt.
+    :return float: Seconds, zero for an attempt without the record.
+    """
+    try:
+        ended = (ctx.attempt_dir / ATTEMPT_LIFECYCLE_FILE).stat().st_mtime
+    except OSError:
+        return 0.0
+    return max(0.0, time.time() - ended)
+
+
 def _capture_wandb(
     ctx: TrialContext, *, deadline: float | None
 ) -> tuple[JsonObject, WandbRunAddress]:
@@ -977,7 +993,7 @@ def _capture_wandb(
         a finished summary still being ingested.
     :raises ExtractorError: The run is missing, ended unsuccessfully or never finished, no
         run's summary holds a required key, or evidence is invalid; a
-        :class:`NothingToScoreError` when at the deadline a rerun's run and its trial's earlier
+        :class:`NothingToScoreError` when a rerun's run and its trial's earlier
         runs leave no result to score.
     :raises UnsafeProcessCleanupError: Worker cleanup is uncertain.
     :return tuple[JsonObject, WandbRunAddress]: Accepted capture and the run that scored it.
@@ -993,7 +1009,10 @@ def _capture_wandb(
     source = query.source
     run_id = ctx.attempt_id
     poll_deadline = time.monotonic() + source.timeout_seconds
+    # What the budget waits out is W&B's ingest lag, which began when the trainer ended.
+    settled_at = poll_deadline - _seconds_since_trainer(ctx)
     capped = deadline is not None and deadline <= poll_deadline
+    cut_short = deadline is not None and deadline <= settled_at
     if deadline is not None:
         poll_deadline = min(poll_deadline, deadline)
     stop = (
@@ -1030,12 +1049,13 @@ def _capture_wandb(
                     source.evaluation_axis if isinstance(source, WandbExtractor) else "_step"
                 ),
                 environment=ctx.environment,
+                settled_at=settled_at,
                 deadline=poll_deadline,
             )
-            # The worker's marks are not part of the stored capture. A capture decided at the
-            # poll's deadline, when an execution deadline was the binding limit, was cut short.
+            # The worker's marks are not part of the stored capture. A capture that waited for
+            # the ingest lag was cut short when an execution deadline came first.
             deadline_verdict = capture.pop("deadline_verdict", None) is True
-            if capped and deadline_verdict:
+            if cut_short and deadline_verdict:
                 raise DeadlineExceededError(f"W&B had not served run {target} when {stop}.")
         except (WandbPollTimeout, WandbRunMissingError) as exc:
             unanswered = isinstance(exc, WandbPollTimeout) and not exc.reached
@@ -1043,7 +1063,7 @@ def _capture_wandb(
             # it for a binding execution deadline to have cut the poll short.
             error: type[ExtractorError] = (
                 DeadlineExceededError
-                if capped
+                if (cut_short if isinstance(exc, WandbRunMissingError) else capped)
                 else EvidenceUnreadableError
                 if unanswered
                 else ExtractorError
@@ -1064,16 +1084,16 @@ def _capture_wandb(
             raise ExtractorError(
                 f"W&B run {target} ended in {exc.state!r}; only finished runs can provide evidence."
             ) from exc
-        # A verdict reached only at the deadline, so an execution deadline that was the binding
-        # limit cut the wait short instead.
+        # A verdict that waits for the ingest lag, so an execution deadline that came first cut
+        # the wait short instead.
         except WandbNothingToScoreError as exc:
-            raise (DeadlineExceededError if capped else NothingToScoreError)(
+            raise (DeadlineExceededError if cut_short else NothingToScoreError)(
                 f"W&B run {target} {exc.cause}."
             ) from exc
         except WandbMissingKeysError as exc:
-            raise (DeadlineExceededError if capped else ExtractorError)(
+            raise (DeadlineExceededError if cut_short else ExtractorError)(
                 f"W&B run {target} finished without required summary key(s) {exc.missing!r} "
-                f"after {exc.waited_seconds:.0f} s; available summary keys: {exc.available!r}."
+                f"after waiting {exc.waited_seconds:.0f} s; available summary keys: {exc.available!r}."
             ) from exc
         except ImportError as exc:
             raise EvidenceUnreadableError(WANDB_SDK_MISSING) from exc
