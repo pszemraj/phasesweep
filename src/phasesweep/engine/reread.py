@@ -494,12 +494,13 @@ def kept_attempts(
     ended = []
     for other in others:
         trials = other.get_trials(deepcopy=False)
-        own = [row for row in _finished_trials(trials) if taken_from(row) is None]
+        finished = _finished_trials(trials)
         rerun = {row.user_attrs.get(RERUN_OF_ATTR) for row in trials if row.state.is_finished()}
         running = any(row.state == optuna.trial.TrialState.RUNNING for row in trials)
         # An interrupted study leaves the failures it had not reached to the next one.
-        if own and not running and _released_trials(trials) <= rerun:
-            ended.append((max(map(_launched_at, own)), _accepted_trial_target(other)))
+        if finished and not running and _released_trials(trials) <= rerun:
+            # A taken trial has another number here than in the study that launched it.
+            ended.append((max(map(_launched_at, finished))[0], _accepted_trial_target(other)))
     # The study of this search that holds the most of these attempts says which of them its trials went to, taken ones among them.
     pooled = {each.owner.trial.user_attrs[ATTEMPT_ID_ATTR] for each in pool}
     spent: set[object] = set()
@@ -511,7 +512,7 @@ def kept_attempts(
     tried_under = {}
     for each in pool:
         if each.terminal:
-            since = [target for at, target in ended if at >= _launched_at(each.owner.trial)]
+            since = [target for at, target in ended if at >= _launched_at(each.owner.trial)[0]]
             tried_under[each.draw] = max([_launch_target(phase, each.owner.trial), *since])
     return [
         each._replace(

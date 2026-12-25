@@ -1498,6 +1498,22 @@ def test_two_workers_train_only_the_values_no_trial_holds(tmp_path: Path) -> Non
 
 
 @pytest.mark.integration
+def test_a_raise_that_launched_nothing_is_spent_for_a_taken_result(tmp_path: Path) -> None:
+    """A child holds only the result it took from its parent, and a raise finds nothing to train. A gate that refuses that result then leaves nothing to train either."""
+    _trainer(tmp_path)
+    child: JsonObject = {"name": "c", "inherits": ["p"], "n_trials": 1, "search_space": {}}
+    run_experiment(_experiment(tmp_path, Step([_p(), child], 3)))
+    run_experiment(_experiment(tmp_path, Step([_p(), {**child, "n_trials": 2}], 0)))
+    gate: JsonObject = {"type": "json_scalar_bound", "path": "r.json", "key": "loss", "max": 0.0}
+    gated = _experiment(tmp_path, Step([_p(), {**child, "n_trials": 2, "gates": [gate]}], 0))
+
+    with pytest.raises(NoFeasibleTrialError):
+        run_experiment(gated)
+
+    assert len(_launched(tmp_path)) == 3
+
+
+@pytest.mark.integration
 def test_a_taken_result_is_judged_by_the_phase_that_takes_it(tmp_path: Path) -> None:
     """The best trial of one phase fails another phase's gate, so that phase selects the next one, and neither trains again."""
     _trainer(tmp_path)
