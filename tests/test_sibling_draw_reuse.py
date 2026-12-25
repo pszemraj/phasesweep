@@ -572,6 +572,50 @@ def test_a_raised_target_replaces_an_older_partial_decision(
 
 
 @pytest.mark.integration
+def test_later_results_replace_an_accepted_partial_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The phase deadline cuts trial 1, and the phase accepts trial 0 alone. A narrower range then trains more, so the first range ranks all of them again instead of going back to the partial result."""
+    started = tmp_path / "started"
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        f"""
+        import argparse, json, time
+        from pathlib import Path
+
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--out", type=Path)
+        parser.add_argument("--x", type=float)
+        args = parser.parse_args()
+        with Path(__file__).with_name("launches").open("a") as log:
+            log.write(f"{{args.x}}\\n")
+        if not Path({str(started)!r}).exists() and args.out.parent.name.startswith("trial_00001"):
+            {announce_start(started)}
+            time.sleep(60)
+        args.out.write_text(json.dumps({{"loss": args.x}}))
+        """,
+    )
+    phase = _phase("random", 4).model_copy(
+        update={"allow_incomplete_on_timeout": True, "timeout_seconds_per_phase": 600}
+    )
+    wide = _config(tmp_path, trainer, phase, goal="maximize")
+    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=1, started=started)
+    first = run_experiment(wide)["p"]
+    assert first.completion["finished_trials"] == 1
+    assert killed_while_training(cut)
+    assert isinstance(first.metric, float)
+    space = {"x": FloatParam(type="float", low=first.metric - 0.01, high=3)}
+    narrow = phase.model_copy(update={"search_space": space})
+    best = run_experiment(_config(tmp_path, trainer, narrow, goal="maximize"))["p"]
+    assert best.metric > first.metric
+    launches = (tmp_path / "launches").read_text()
+
+    assert run_experiment(wide)["p"].metric == best.metric
+
+    assert (tmp_path / "launches").read_text() == launches
+
+
+@pytest.mark.integration
 def test_a_finished_sibling_retry_replays_without_the_trainer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:

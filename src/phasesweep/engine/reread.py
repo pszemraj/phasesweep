@@ -1573,8 +1573,7 @@ def _replay_walk(
 ) -> Iterator[Adopt | Launch]:
     """Place an accepted cohort, then fill the slots after it with other kept attempts.
 
-    Kept attempts the cohort does not hold fill the slots after it through the ordinary walk,
-    which the first slot none fills ends.
+    Kept attempts the cohort does not hold fill the slots after it through the ordinary walk.
 
     :param Experiment experiment: Current config.
     :param Phase phase: The phase.
@@ -1582,7 +1581,7 @@ def _replay_walk(
     :param Sequence[_Candidate] pool: Every kept attempt the study is missing.
     :param Reader read: Gives each taken attempt's content under the current settings.
     :param _PartialReplay replay: The accepted cohort and its retry links.
-    :return Iterator[Adopt | Launch]: The adopted slots, then the unfilled slot if one ends it.
+    :return Iterator[Adopt | Launch]: The slots in allocation order.
     """
     rest = list(pool)
     for step in walk(experiment, phase, mirror, list(replay.attempts), read, replay=replay):
@@ -1590,10 +1589,7 @@ def _replay_walk(
         rest.remove(step.candidate)
         yield step
     _retire_partial_decision(mirror)
-    for step in walk(experiment, phase, mirror, rest, read):
-        yield step
-        if isinstance(step, Launch):
-            return
+    yield from walk(experiment, phase, mirror, rest, read)
 
 
 def adopt_kept_attempts(
