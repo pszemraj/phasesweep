@@ -16,6 +16,7 @@ from phasesweep.engine.cleanup import LeftTrials, stale_running_notice
 from phasesweep.engine.errors import (
     LaunchEnvironmentError,
     PhaseTimeoutError,
+    PhaseTrialsFailedError,
     ReplayWithoutFeasibleTrialError,
     ResumeWinnerMissingError,
     StudyFingerprintMismatchError,
@@ -411,6 +412,25 @@ def test_a_phase_that_inherits_nothing_now_does_not_wait_for_an_inherited_value(
     alone = child.model_copy(update={"inherits": []})
     edited = experiment.model_copy(update={"phases": [parent, alone]})
     assert read_trial_tables(edited).unsettled_trials == LeftTrials(running=1, wanted=0)
+
+
+def test_a_changed_reading_keeps_the_trainer_that_retries_a_crash(harness: RerunHarness) -> None:
+    """Every value crashed twice, and a raise retries them. A run killed during the first of those retries has not spent the raise, so the trainer it left is wanted under another metric too."""
+    space = {"optimizer.lr": CategoricalParam(type="categorical", choices=[1e-4, 1e-3])}
+    phase = _PHASE.model_copy(update={"search_space": space, "n_trials": 4})
+    experiment = harness.experiment("killed", phase).model_copy(
+        update={"trial_command": f"python {harness.trainer} {{overrides}} --no-such-option"}
+    )
+    with pytest.raises(PhaseTrialsFailedError):
+        run_experiment(experiment)
+    raised = experiment.model_copy(update={"phases": [phase.model_copy(update={"n_trials": 6})]})
+    harness.interrupt(harness.config(raised), 4, signal.SIGKILL)
+
+    extractor = experiment.metric.extractor.model_copy(update={"objective_name": "eval_acc"})
+    edited = raised.model_copy(
+        update={"metric": experiment.metric.model_copy(update={"extractor": extractor})}
+    )
+    assert read_trial_tables(edited).unsettled_trials == LeftTrials(running=1, wanted=1)
 
 
 def test_a_dry_run_names_the_trainer_a_renamed_phase_leaves_behind(

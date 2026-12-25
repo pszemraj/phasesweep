@@ -496,8 +496,9 @@ def kept_attempts(
         trials = other.get_trials(deepcopy=False)
         own = [row for row in _finished_trials(trials) if taken_from(row) is None]
         rerun = {row.user_attrs.get(RERUN_OF_ATTR) for row in trials if row.state.is_finished()}
+        running = any(row.state == optuna.trial.TrialState.RUNNING for row in trials)
         # An interrupted study leaves the failures it had not reached to the next one.
-        if own and _released_trials(trials) <= rerun:
+        if own and not running and _released_trials(trials) <= rerun:
             ended.append((max(map(_launched_at, own)), _accepted_trial_target(other)))
     # The study of this search that holds the most of these attempts says which of them its trials went to, taken ones among them.
     pooled = {each.owner.trial.user_attrs[ATTEMPT_ID_ATTR] for each in pool}
