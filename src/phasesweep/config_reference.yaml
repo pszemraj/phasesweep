@@ -345,7 +345,8 @@ phases: list[object] (required)
 # Argparse and Hydra tokens are sorted by dotted key. A boolean renders as true or false, a float with Python's str() and a list as [a,b], recursively.
 # trial_command placeholders take no format spec or conversion, and it may not carry another format's placeholder. yaml_file always needs its own.
 # The other formats need theirs once a phase has an inherited, fixed, sampled or repeat key, or trainer_config is nonempty.
-# Under argparse and hydra every flattened leaf must render: no mapping inside a list, no empty mapping, no dotted literal key colliding with a nested mapping.
+# Under argparse and hydra every flattened leaf must render: no mapping inside a list and no empty mapping.
+# Write a key that a phase overrides nested: beside a literal key with dots of the same name, such as "optimizer.lr", it is refused.
 
 # Base trainer input under every override_format, with the phase's overrides applied at their dotted paths. PhaseSweep defines none of its keys.
 # Values are null, booleans, integers, finite floats, strings, lists or string-keyed mappings. Quote YAML dates.

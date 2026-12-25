@@ -150,6 +150,13 @@ def test_file_input_rejects_nonportable_values(override_format, problem, diagnos
     assert "tagged-union" not in message
 
 
+@pytest.mark.parametrize("override_format", ["yaml_file", "json_file", "argparse", "hydra"])
+def test_an_override_beside_its_key_written_with_dots_is_refused(override_format):
+    """The trainer would receive the literal key with one value for every trial beside the nested one that is searched."""
+    with pytest.raises(ValueError, match="gives 'optimizer.lr' twice.*write the key nested"):
+        compose_trainer_input({"optimizer.lr": 5}, {"optimizer.lr": 1}, override_format)
+
+
 @pytest.mark.parametrize("selector", ["hydra", "json_file"])
 @pytest.mark.integration
 def test_restored_input_real_consumer_inherits_and_replays(tmp_path, selector):

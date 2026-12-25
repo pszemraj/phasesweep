@@ -242,7 +242,8 @@ def flatten_trainer_config(mapping: Mapping[str, JsonValue]) -> dict[str, JsonVa
         for path, leaf in leaves.items():
             if path in flat:
                 raise ValueError(
-                    f"trainer_config gives {path!r} twice, as a dotted key and as a nested one."
+                    f"trainer_config gives {path!r} twice, as a dotted key and as a nested one. "
+                    "Overrides set the nested one, so write the key nested."
                 )
             flat[path] = leaf
     return flat
@@ -300,10 +301,13 @@ def compose_trainer_input(
         current[parts[-1]] = deepcopy(value)
     if fmt == "yaml_file":
         _validate_file_config_value(composed, position="trainer_config")
+    # A file that held a key both ways would leave the trainer to read whichever one it looks for.
+    flat = flatten_trainer_config(composed)
+    if fmt == "yaml_file":
         return yaml.safe_dump(composed, sort_keys=True, allow_unicode=True)
     if fmt == "json_file":
         return dump_overrides_json(composed)
-    return flatten_trainer_config(composed)
+    return flat
 
 
 def trial_substitutions(
