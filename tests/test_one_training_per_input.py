@@ -700,6 +700,45 @@ def test_a_changed_reading_keeps_the_best_trial_that_fits(tmp_path: Path, change
 
 
 @pytest.mark.integration
+def test_fewer_trials_of_an_unchanged_search_are_its_best(tmp_path: Path) -> None:
+    """Another metric and a lower target in one edit keep the best draws of a seeded search, not its first ones."""
+    _trainer(tmp_path)
+    before = run_experiment(_experiment(tmp_path, Step([_drawn("random", 4.0, 8)], 8)))["p"]
+    drawn = [json.loads(line)[0] for line in _launched(tmp_path)]
+    assert before.params["x"] not in drawn[:3]
+
+    after = run_experiment(_experiment(tmp_path, Step([_drawn("random", 4.0, 3)], 0, key="loss2")))
+
+    assert after["p"].params == before.params
+    assert len(_launched(tmp_path)) == len(drawn)
+
+
+@pytest.mark.integration
+def test_a_resumed_trial_ranks_by_the_result_of_its_rerun(tmp_path: Path) -> None:
+    """Ctrl-C stops the trial that turns out best. After its rerun, a wider range with room for one trial keeps it."""
+    started = tmp_path / "started"
+    _, log = write_launching_trainer(
+        tmp_path,
+        f"""
+        if launch == 2:
+            {announce_start(started)}
+            time.sleep(60)
+        out.write_text(json.dumps({{"loss": abs(launch - 3)}}))
+        """,
+    )
+    search = _experiment(tmp_path, Step([_drawn("random", 4.0, 3)], 3))
+    with held_run(tmp_path, write_experiment_config(tmp_path / "exp.yaml", search)):
+        pass
+    best = run_experiment(search)["p"]
+    assert best.metric == 0
+
+    widened = run_experiment(_experiment(tmp_path, Step([_drawn("random", 5.0, 1)], 0)))["p"]
+
+    assert widened.attempt_id == best.attempt_id
+    assert len(log.read_text().splitlines()) == 4
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize("edit", ["fewer-groups", "added-repeat-value"])
 def test_repeat_groups_rank_by_the_attempt_that_counts(tmp_path: Path, edit: str) -> None:
     """A corrected metric reads both attempts of a retried member. The retry counts for its group, also when an edit leaves room for one group."""

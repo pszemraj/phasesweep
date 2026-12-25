@@ -135,9 +135,6 @@ def _leave_out(
     :param list[_Candidate] pool: The kept attempts, reduced in place.
     :param Reader read: Gives an attempt's content under the current settings.
     """
-    # A draw with a position of its own has to stay there, or the draws after it would change.
-    if any(kept.position is not None for kept in pool):
-        return
     axis = repeat_axis(phase.repeats, phase.search_space)
     size = 1 if axis is None else len(axis.values)
 
@@ -173,7 +170,9 @@ def _leave_out(
     def rank(group: str) -> tuple[bool, list[int], float]:
         needs, values = [2] * (size - len(groups[group])), []
         for draw in groups[group]:
-            match, content = _read_one(_by_fit(fits[draw], by_result=by_result), read)
+            # A stopped trial counts with the result of the rerun that finished it.
+            ended = [kept for kept in fits[draw] if kept.terminal] or fits[draw]
+            match, content = _read_one(_by_fit(ended, by_result=by_result), read)
             value = _ranked_value(content, experiment)
             needs.append(2 if not match.terminal else 1 if value is None else 0)
             values += [] if value is None else [value]
@@ -185,7 +184,10 @@ def _leave_out(
     for group in sorted(filter(costs.get, groups), key=rank) if room > 0 else ():
         places.update(groups[group][: max(0, room)])
         room -= costs[group]
-    pool[:] = [kept for kept in pool if not kept.unasked or kept.draw in places]
+    # The kept ones fill the target, so no later draw needs one of them at the position that drew it.
+    pool[:] = [
+        kept._replace(position=None) for kept in pool if not kept.unasked or kept.draw in places
+    ]
 
 
 def _next_kept(
