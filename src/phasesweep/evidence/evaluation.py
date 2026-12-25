@@ -1057,25 +1057,17 @@ def _capture_wandb(
             deadline_verdict = capture.pop("deadline_verdict", None) is True
             if cut_short and deadline_verdict:
                 raise DeadlineExceededError(f"W&B had not served run {target} when {stop}.")
-        except (WandbPollTimeout, WandbRunMissingError) as exc:
-            unanswered = isinstance(exc, WandbPollTimeout) and not exc.reached
+        except WandbPollTimeout as exc:
             # The worker stops a reserve before its deadline, so the clock need not have passed
             # it for a binding execution deadline to have cut the poll short.
-            error: type[ExtractorError] = (
-                DeadlineExceededError
-                if (cut_short if isinstance(exc, WandbRunMissingError) else capped)
-                else EvidenceUnreadableError
-                if unanswered
-                else ExtractorError
-            )
-            if isinstance(exc, WandbRunMissingError):
-                message = f"No W&B run {run_id!r} in {destination.entity}/{destination.project}."
-            elif exc.reached:
-                message = f"W&B run {target} was still unfinished when {stop}."
-            else:
-                cause = f": {exc.last_error}" if exc.last_error else ""
-                message = f"W&B had not served run {target} when {stop}{cause}."
-            raise error(message) from exc
+            if exc.reached:
+                raise (DeadlineExceededError if capped else ExtractorError)(
+                    f"W&B run {target} was still unfinished when {stop}."
+                ) from exc
+            cause = f": {exc.last_error}" if exc.last_error else ""
+            raise (DeadlineExceededError if capped else EvidenceUnreadableError)(
+                f"W&B had not served run {target} when {stop}{cause}."
+            ) from exc
         except WandbSetupError as exc:
             raise EvidenceUnreadableError(
                 f"W&B authentication/setup failed for {target}: {exc.cause}."
@@ -1084,8 +1076,12 @@ def _capture_wandb(
             raise ExtractorError(
                 f"W&B run {target} ended in {exc.state!r}; only finished runs can provide evidence."
             ) from exc
-        # A verdict that waits for the ingest lag, so an execution deadline that came first cut
+        # Verdicts that wait for the ingest lag, so an execution deadline that came first cut
         # the wait short instead.
+        except WandbRunMissingError as exc:
+            raise (DeadlineExceededError if cut_short else ExtractorError)(
+                f"No W&B run {run_id!r} in {destination.entity}/{destination.project}."
+            ) from exc
         except WandbNothingToScoreError as exc:
             raise (DeadlineExceededError if cut_short else NothingToScoreError)(
                 f"W&B run {target} {exc.cause}."

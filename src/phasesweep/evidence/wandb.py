@@ -55,7 +55,7 @@ class WandbPollTimeout(TimeoutError):
 
 @dataclass(eq=False)
 class WandbRunMissingError(RuntimeError):
-    """The final run lookup at the visibility deadline found no matching run."""
+    """The deciding poll found no matching run."""
 
     run_id: str
 
@@ -70,7 +70,7 @@ class WandbRunTerminalError(RuntimeError):
 
 @dataclass(eq=False)
 class WandbNothingToScoreError(RuntimeError):
-    """At the deadline a rerun's run and its trial's earlier runs leave no result; ``cause`` says why."""
+    """At the deciding poll a rerun's run and its trial's earlier runs leave no result; ``cause`` says why."""
 
     run_id: str
     cause: str
