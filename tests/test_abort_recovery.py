@@ -12,7 +12,6 @@ from phasesweep.engine import phase as phase_module
 from phasesweep.engine.errors import (
     NoFeasibleTrialError,
     PhaseAbortRefusedError,
-    TrialTargetRefusedError,
 )
 from phasesweep.engine.paths import _last_successful_generation_path
 from tests.conftest import count_launches, make_experiment, phase_trials, write_trainer
@@ -55,7 +54,7 @@ def test_topup_after_abort_runs_new_work_and_clears_durable_abort(tmp_path: Path
 
     with pytest.raises(PhaseAbortRefusedError, match=r"n_trials=7 runs the 4 missing results\.$"):
         run_experiment(_experiment(tmp_path))
-    with pytest.raises(TrialTargetRefusedError, match=r"n_trials=6 runs the 3 missing results\.$"):
+    with pytest.raises(PhaseAbortRefusedError, match=r"n_trials=6 runs the 3 missing results\.$"):
         run_experiment(_experiment(tmp_path, n_trials=4))
     assert count_launches(launches) == 3
     assert not _last_successful_generation_path(_experiment(tmp_path)).exists()
@@ -88,6 +87,26 @@ def test_raised_failure_limit_retires_a_streak_abort_while_trials_remain(tmp_pat
         "COMPLETE",
         "COMPLETE",
     ]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("continued", [False, True], ids=["stopped", "stopped-again"])
+def test_a_raised_failure_limit_continues_toward_a_lowered_target(
+    tmp_path: Path, continued: bool
+) -> None:
+    """A stop holds no target, nor does going on past an earlier one: with a higher failure limit the phase runs what a lowered ``n_trials`` has left."""
+    with pytest.raises(NoFeasibleTrialError, match="stopped after 3 of 9 trials"):
+        run_experiment(_experiment(tmp_path, n_trials=9))
+    finished = 3
+    if continued:
+        with pytest.raises(NoFeasibleTrialError, match="stopped after 6 of 9 trials"):
+            run_experiment(_experiment(tmp_path, n_trials=9, max_consecutive_failures=3))
+        finished = 6
+    (tmp_path / "healthy").touch()
+
+    run_experiment(_experiment(tmp_path, n_trials=finished + 1, max_consecutive_failures=9))
+
+    assert count_launches(tmp_path / "launches") == finished + 1
 
 
 @pytest.mark.integration

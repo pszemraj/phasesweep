@@ -447,7 +447,7 @@ An accepted partial result counts as success. The winner line shows `INCOMPLETE`
 - Leave the target, search and opt-in unchanged to replay that result, including with `--from-phase`. This skips interrupted trials and unused slots. If a bound or gate edit leaves too little evidence to qualify, the phase resumes. Trials it finishes still count if you undo the edit.
 - To finish the phase, raise `n_trials`, change the search or turn off the opt-in. With the same search, the phase keeps finished trials and reruns interrupted ones first. If `--from-phase` would skip a phase that needs to resume, its `fix:` line names where to start.
 
-A persistent phase's `n_trials` can be lowered, after an interruption for example, to any value at or above what its study records: the trials already finished, the target a standing abort stopped at, and the target the phase had when it continued past an abort, whether `n_trials` or `max_consecutive_failures` was raised to do so. A target that was accepted but never reached can still be lowered. A lower value is refused with the record that holds it, such as `Phase 'depth' already has 6 finished trials; the config requests n_trials=4.`
+A persistent phase's `n_trials` can be lowered, after an interruption for example, as far as the trials it already finished. A lower value is refused, as in `Phase 'depth' already has 6 finished trials; the config requests n_trials=4.`
 
 Before it continues a study, PhaseSweep checks the artifact-root and ledger binding, reconciles stale attempts and then verifies the recorded evidence.
 

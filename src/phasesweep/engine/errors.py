@@ -311,7 +311,7 @@ def phase_timeout(
 
 
 class TrialTargetRefusedError(PhaseSweepError):
-    """A phase's ``n_trials`` contradicts its recorded study."""
+    """A phase's ``n_trials`` is below the trials its study finished."""
 
     default_action: ClassVar[OperatorAction] = OperatorAction.FIX_CONFIG
 

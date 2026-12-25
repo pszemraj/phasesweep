@@ -584,58 +584,21 @@ def _accepted_trial_target(study: optuna.Study) -> int:
     return max(stored or 0, finished, 0 if recovery is None else recovery.trial_target)
 
 
-def _trial_target_floor(
-    study: optuna.Study, phase: Phase, experiment: Experiment
-) -> tuple[int, str]:
-    """Return the lowest ``n_trials`` the study's recorded state allows, and the reason.
+def _validate_trial_target(study: optuna.Study, phase: Phase) -> None:
+    """Reject a target below the trials a study finished.
 
-    Finished trials stand, and so do the targets a recorded decision was taken at: the
-    target that resumed the phase past an abort, and the target a standing abort stopped at,
-    which only a higher one retires. A target a launch accepted but never reached records no
-    decision, so a run after an interruption may lower it. Nor does an abort that only ended
-    the retries of a phase whose result stands.
+    A stop is no floor: it refuses a target it does not allow itself, and names the one that continues.
 
-    :param optuna.Study study: Study whose recorded state is read.
-    :param Phase phase: The phase.
-    :param Experiment experiment: Config whose bounds judge whether a recorded streak abort stands.
-    :return tuple[int, str]: The floor and what holds it, worded to follow the phase name.
-    :raises StudySchemaMismatchError: The recovery record or the recorded outcomes are malformed.
-    """
-    from phasesweep.engine.selection import retries_ended
-
-    finished = len(_finished_trials(study.get_trials(deepcopy=False)))
-    floors = [(finished, f"already has {plural(finished, 'finished trial')}")]
-    recovery = _load_recovery_record(study)
-    if recovery is not None:
-        resumed = recovery.trial_target
-        floors.append((resumed, f"continued past a stop at n_trials={resumed}"))
-    abort = _load_phase_policy_state(study, experiment).abort
-    if (
-        abort is not None
-        and isinstance(stopped := abort["trial_target"], int)
-        and not retries_ended(study, experiment, phase)
-    ):
-        floors.append((stopped, f"stopped at n_trials={stopped}"))
-    # On a tie the finished count is the reason given: it is the one that cannot change.
-    return max(floors, key=lambda floor: floor[0])
-
-
-def _validate_trial_target(study: optuna.Study, phase: Phase, experiment: Experiment) -> None:
-    """Reject a target the study's durable state does not allow.
-
-    :param optuna.Study study: Existing study whose recorded target floor is checked.
+    :param optuna.Study study: Existing study whose trials are counted.
     :param Phase phase: Phase config supplying the requested ``n_trials`` target.
-    :param Experiment experiment: Config whose bounds judge the recorded abort.
-    :raises TrialTargetRefusedError: The target is below the recorded floor.
+    :raises TrialTargetRefusedError: The target is below the finished trials.
     """
-    floor, reason = _trial_target_floor(study, phase, experiment)
-    if phase.n_trials < floor:
-        text = f"Phase {phase.name!r} {reason}; the config requests n_trials={phase.n_trials}."
-        abort = _load_phase_policy_state(study, experiment).abort
-        # The target it stopped at is refused as well, so the number that continues is named.
-        if abort is not None and reason.startswith("stopped"):
-            text = with_next_launch(text, experiment, phase, study, abort)
-        raise TrialTargetRefusedError(text)
+    finished = len(_finished_trials(study.get_trials(deepcopy=False)))
+    if phase.n_trials < finished:
+        raise TrialTargetRefusedError(
+            f"Phase {phase.name!r} already has {plural(finished, 'finished trial')}; "
+            f"the config requests n_trials={phase.n_trials}."
+        )
 
 
 def _validate_recorded_adoption_target(
@@ -669,7 +632,7 @@ def _validate_recorded_adoption_target(
         study_name=study.study_name,
         lending=lending,
     )
-    _validate_trial_target(study if plan is None else plan.failed, phase, experiment)
+    _validate_trial_target(study if plan is None else plan.failed, phase)
     if plan is not None:
         validate_adopted_environment(experiment, phase, plan, launching=plan.least_launches > 0)
     return plan
