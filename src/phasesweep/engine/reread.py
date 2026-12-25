@@ -120,6 +120,7 @@ from phasesweep.engine.state import (
 )
 from phasesweep.engine.study_policy import (
     _abort_decision,
+    _accepted_trial_target,
     _AcceptedPartialDecision,
     _at_accepted_partial_target,
     _load_accepted_partial_decision,
@@ -500,18 +501,19 @@ def kept_attempts(
         rerun = {row.user_attrs.get(RERUN_OF_ATTR) for row in trials if row.state.is_finished()}
         # An interrupted study leaves the failures it had not reached to the next one.
         if own and _released_trials(trials) <= rerun:
-            target = max(_launch_target(phase, row) for row in own)
-            ended.append((max(map(_launched_at, own)), target))
-    # The fullest study of this search says which attempts its trials went to, taken ones among them.
+            ended.append((max(map(_launched_at, own)), _accepted_trial_target(other)))
+    # The study of this search that holds the most of these attempts says which of them its trials went to, taken ones among them.
+    pooled = {each.owner.trial.user_attrs[ATTEMPT_ID_ATTR] for each in pool}
     spent: set[object] = set()
     for other in others:
         if same_search[other.study_name]:
             counted = _finished_trials(other.get_trials(deepcopy=False))
-            spent = max({row.user_attrs.get(ATTEMPT_ID_ATTR) for row in counted}, spent, key=len)
+            ids = {row.user_attrs.get(ATTEMPT_ID_ATTR) for row in counted}
+            spent = max(ids & pooled, spent, key=len)
     tried_under = {}
     for each in pool:
         if each.terminal:
-            since = [target for at, target in ended if at > _launched_at(each.owner.trial)]
+            since = [target for at, target in ended if at >= _launched_at(each.owner.trial)]
             tried_under[each.draw] = max([_launch_target(phase, each.owner.trial), *since])
     return [
         each._replace(
@@ -950,7 +952,7 @@ def walk(
             # A retry goes after what it retried, since only the later one counts for the group.
             paid = [kept for kept in fits if id(kept.owner.trial) in spent]
             fits = _allocation_order(paid)[:1]
-        elif not keep_crashes or fits[0].measured or any(kept.lent for kept in fits):
+        elif not replayed or fits[0].measured or any(kept.lent for kept in fits):
             fits = _by_fit(fits, by_result=by_result)
         match, content = _read_one(fits, read)
         if slot.waiting is not None:

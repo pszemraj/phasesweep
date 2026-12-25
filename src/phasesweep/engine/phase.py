@@ -1135,6 +1135,16 @@ def _finish_phase(run: _PhaseExecution, *, phase_fingerprint: str) -> Winner:
     )
 
 
+def _record_target(study: optuna.Study, phase: Phase) -> None:
+    """Record the ``n_trials`` of a run on its study, also when nothing is left to launch: a raise with no use there stays used up in the study a later edit starts.
+
+    :param optuna.Study study: The phase's live study.
+    :param Phase phase: The phase.
+    """
+    if phase.n_trials != study.user_attrs.get(TRIAL_TARGET_ATTR):
+        study.set_user_attr(TRIAL_TARGET_ATTR, phase.n_trials)
+
+
 def _run_phase(
     experiment: Experiment,
     phase: Phase,
@@ -1262,6 +1272,7 @@ def _run_phase(
     log_takes(experiment, phase, study, takes)
 
     if remaining == 0:
+        _record_target(study, phase)
         return _replay_met_target(
             experiment, phase, inherited_winners, study, resume, verify_evidence=True
         )
@@ -1325,8 +1336,7 @@ def _run_phase(
     if resume.recovery_abort is not None:
         _record_recovery_boundary(study, phase)
         run.resume_from(_load_phase_policy_state(study, experiment))
-    if phase.n_trials != study.user_attrs.get(TRIAL_TARGET_ATTR):
-        study.set_user_attr(TRIAL_TARGET_ATTR, phase.n_trials)
+    _record_target(study, phase)
     _retire_partial_decision(study)
     try:
         try:

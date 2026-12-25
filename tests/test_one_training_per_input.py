@@ -128,8 +128,8 @@ def _trainer(tmp_path: Path, *, hold_x: float | None = None) -> Path:
     )
 
 
-def _late_loss_trainer(tmp_path: Path) -> None:
-    """Drop a trainer that at x=4 and seed 0 leaves ``loss`` out of its first result and scores worse in its second; ``loss2`` is always there."""
+def _late_loss_trainer(tmp_path: Path, best_x: float = 4) -> None:
+    """Drop a trainer that scores best at ``best_x``, but there at seed 0 leaves ``loss`` out of its first result and scores worse in its second; ``loss2`` is always there."""
     write_trainer(
         tmp_path / "trainer.py",
         f"""
@@ -145,8 +145,8 @@ def _late_loss_trainer(tmp_path: Path) -> None:
         again = log.exists() and entry in log.read_text()
         with log.open("a") as handle:
             handle.write(entry)
-        late = args.x == 4 and args.seed == 0
-        score = 0 if args.x == 4 else 10
+        late = args.x == {best_x} and args.seed == 0
+        score = 0 if args.x == {best_x} else 10
         result = {{"loss2": 100 if late and again else score}}
         if again or not late:
             result["loss"] = result["loss2"]
@@ -529,6 +529,22 @@ _FAMILY = Step([_p(), _c()], 3 + 1)
             ],
             id="metric-changed-after-part-of-a-search-took-a-result",
         ),
+        pytest.param(
+            [
+                Step([_p()], 3),
+                Step([_p(n_trials=5)], 0),
+                Step([_p(**_REFUSES_4, n_trials=5)], 0),
+            ],
+            id="gate-added-after-a-raise-with-nothing-to-launch",
+        ),
+        pytest.param(
+            [
+                Step([_drawn("random", 4.0, 6)], 6),
+                Step([_drawn("random", 4.0, 3)], 0, key="loss2"),
+                Step([_drawn("random", 4.0, 7)], 1, key="loss2"),
+            ],
+            id="metric-changed-with-fewer-trials-then-raised",
+        ),
     ],
 )
 def test_an_edit_trains_only_what_no_trial_trained(
@@ -763,26 +779,54 @@ def test_repeat_groups_rank_by_the_attempt_that_counts(tmp_path: Path, edit: str
 
 
 @pytest.mark.integration
-def test_a_changed_metric_leaves_a_taken_result_and_its_retry_paid(tmp_path: Path) -> None:
-    """A repeats phase took a result it could not read and retried it. Another metric reads both, and the retry keeps its trial, so no new group starts."""
-    _late_loss_trainer(tmp_path)
-    run_experiment(_experiment(tmp_path, Step([_p(4)], 1, key="loss2")))
+def test_a_widened_search_keeps_the_retries_of_a_crashed_repeat_group(tmp_path: Path) -> None:
+    """The best group crashed and its retries scored. A wider search with room for two groups keeps the retries, not the crashes."""
+    _trainer(tmp_path)
+    pairs = _p(1, 2, **_RANDOM, seeds=[0, 1])
+    (tmp_path / "crash").write_text("[2]", encoding="utf-8")
+    run_experiment(_experiment(tmp_path, Step([pairs], 4)))
+    (tmp_path / "crash").unlink()
+    retried = run_experiment(_experiment(tmp_path, Step([{**pairs, "n_trials": 6}], 2)))["p"]
+    launched = _launched(tmp_path)
+    assert (retried.params["x"], len(launched)) == (2, 6)
 
-    def pairs(n_trials: int, key: str = "loss") -> Experiment:
+    wider = _p(1, 2, 7, **_RANDOM, seeds=[0, 1], n_trials=4)
+    kept = run_experiment(_experiment(tmp_path, Step([wider], 0)))["p"]
+
+    assert kept.params == retried.params
+    assert _launched(tmp_path) == launched
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("earlier", ["other-phase", "other-fixed-value"])
+def test_a_changed_metric_leaves_a_result_and_its_retry_paid(tmp_path: Path, earlier: str) -> None:
+    """A repeats phase could not read a result, one it took or its own, and retried it. Another metric reads both, and the retry keeps its trial, so no new group starts. More trials of the same search under another fixed value change nothing."""
+    _late_loss_trainer(tmp_path)
+    best_x = 4
+
+    def pairs(n_trials: int, key: str = "loss", z: int = 0) -> Experiment:
         search = _grid("q", "x", 1, 2, 4, 5, **_RANDOM, seeds=[0, 1], n_trials=n_trials)
+        search["fixed_overrides"] = {"z": z}
         return _experiment(tmp_path, Step([search], 0, key=key))
 
+    if earlier == "other-phase":
+        run_experiment(_experiment(tmp_path, Step([_p(4)], 1, key="loss2")))
+    else:
+        run_experiment(pairs(6, z=1))
+        best_x = json.loads(_launched(tmp_path)[0])[0]
+        _late_loss_trainer(tmp_path, best_x)
+    before = len(_launched(tmp_path)) - (earlier == "other-phase")
     with pytest.raises(NoFeasibleTrialError):
         run_experiment(pairs(2))
     for n_trials in (3, 4):
         run_experiment(pairs(n_trials))
     launched = _launched(tmp_path)
-    assert [json.loads(line)[0] for line in launched] == [4, 4, 4]
+    assert [json.loads(line)[0] for line in launched[before:]] == [best_x] * 3
 
     after = run_experiment(pairs(4, "loss2"))
 
     assert _launched(tmp_path) == launched
-    assert after["q"].params["x"] == 4
+    assert after["q"].params["x"] == best_x
 
 
 @pytest.mark.integration

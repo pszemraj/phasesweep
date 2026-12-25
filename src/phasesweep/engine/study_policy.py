@@ -567,10 +567,10 @@ def _validate_study_direction(
 
 
 def _accepted_trial_target(study: optuna.Study) -> int:
-    """Return the target a study's last launch ran toward, or more where its records hold more.
+    """Return the target a study's last run went toward, or more where its records hold more.
 
     A failure streak that only the current limit or bounds make an abort stopped at this target,
-    and a config snapshot that covers it supplies a reading's bounds to prune.
+    and a draw that failed up to it has used up the raise when an edit starts another study.
 
     :param optuna.Study study: Study whose accepted trial target is read.
     :return int: The largest of the stored target attr, the recovery target and the finished count.
