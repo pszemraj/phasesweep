@@ -342,6 +342,19 @@ def test_an_endless_search_draws_what_its_sampler_proposes(
     assert [trial.params for trial in study.trials] == [trial.params for trial in alone.trials]
 
 
+@pytest.mark.parametrize("kind", ["random", "tpe", "cmaes"])
+def test_an_endless_search_draws_no_kept_trial_again(
+    kind: Literal["random", "tpe", "cmaes"],
+) -> None:
+    """Trials kept from before an edit fill the first positions, and no later position draws the value it drew before the edit again."""
+    cfg = Sampler(type=kind, seed=5)
+    before, after = (_study(_build_sampler(cfg, _CMA_SPACE)) for _ in range(2))
+    _run(before, _CMA_SPACE, 6)
+    after.add_trials(before.trials[2:])
+    _run(after, _CMA_SPACE, 4)
+    assert len({tuple(trial.params.values()) for trial in after.trials}) == 8
+
+
 class _Converged(optuna.samplers.RandomSampler):
     """Proposes one value, as CMA-ES does once its steps are smaller than a float can hold."""
 
