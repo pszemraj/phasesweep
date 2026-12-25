@@ -13,7 +13,6 @@ from typing import NamedTuple
 import optuna
 
 from phasesweep.config.models import Experiment, Phase
-from phasesweep.config.search import sampler_search_space, space_contains
 from phasesweep.engine.artifacts import _refresh_recovered_trials_csv
 from phasesweep.engine.attempts import (
     _attempt_subject,
@@ -32,7 +31,11 @@ from phasesweep.engine.attempts import (
     _trial_attempt,
 )
 from phasesweep.engine.errors import StudyStorageUnavailableError
-from phasesweep.engine.fingerprints import _recorded_inheritance, phase_study_name
+from phasesweep.engine.fingerprints import (
+    _identity_payload,
+    _recorded_inheritance,
+    phase_study_name,
+)
 from phasesweep.engine.ledger import copy_studies_for_recovery
 from phasesweep.engine.optuna import study_named
 from phasesweep.engine.paths import _experiment_dir, _trial_dir_for
@@ -45,6 +48,7 @@ from phasesweep.engine.state import (
     _recorded_identity,
     _unique_trial_outcomes,
 )
+from phasesweep.engine.trainings import redrawn_params
 from phasesweep.errors import (
     OperatorAction,
     PhaseSweepError,
@@ -469,21 +473,40 @@ def _awaited(
     :param Phase phase: Phase that owns ``study``.
     :param optuna.Study study: Study whose RUNNING trials are inspected.
     :param Sequence[optuna.Study] siblings: All studies of the phase, including the one the edit addresses.
-    :return tuple[list[optuna.trial.FrozenTrial], int, int]: Those on values the phase still searches
-        whose trainers are not known to have ended by themselves, how many did end, and for how many of
-        the first the phase has a trial left.
+    :return tuple[list[optuna.trial.FrozenTrial], int, int]: Those whose result the phase can use and
+        whose trainers are not known to have ended by themselves, how many such did end, and for how
+        many of the first the phase has a trial left.
     """
+    trials = study.get_trials(deepcopy=False, states=(_RUNNING,))
+    record = _recorded_identity(study)
+    remaining = len(trials)
+    if trials and record is not None:
+        # The parents may have yet to select, so the values the study ran under stand in for theirs.
+        inherited = _recorded_inheritance(record) if phase.inherits else {}
+        name = phase_study_name(experiment, phase, inherited)
+        addressed = study_named(siblings, name)
+        remaining = (
+            phase.n_trials if addressed is None else trials_left(addressed, experiment, phase)
+        )
+        if study.study_name != name:
+            # The new study can already be full even if this study was interrupted.
+            # Leave room for every launch that a changed reading might still need.
+            from phasesweep.engine.adoption_plan import plan_adoption
+
+            if remaining:
+                plan = plan_adoption(
+                    experiment, phase, inherited, addressed, siblings, study_name=name
+                )
+                if plan is not None:
+                    remaining = sum(plan.most_launches)
+            # The new study takes a trial by the input it trained, running or finished.
+            payload = _identity_payload(experiment, phase, inherited)
+            drawn = redrawn_params(experiment, study, payload, phase)
+            trials = [trial for trial in trials if trial.number in drawn]
     training = []
     ended = 0
     root = _experiment_dir(experiment)
-    space = sampler_search_space(phase.search_space, phase.repeats)
-    for trial in study.get_trials(deepcopy=False, states=(_RUNNING,)):
-        # The edited search dropped its value, so the phase has no draw for its result.
-        if any(
-            name in space and not space_contains(space[name], value)
-            for name, value in trial.params.items()
-        ):
-            continue
+    for trial in trials:
         # Recovery words the refusal of a record that cannot be used.
         with contextlib.suppress(ValueError, ProcessCleanupUncertainError):
             # Asked first: the slot of a finished trainer can hold the reader of its evidence,
@@ -492,30 +515,7 @@ def _awaited(
                 ended += 1
             else:
                 training.append(trial)
-    slots = len(training)
-    record = _recorded_identity(study)
-    if training and record is not None:
-        inherited = _recorded_inheritance(record)
-        name = phase_study_name(experiment, phase, inherited)
-        if study.study_name == name:
-            slots = max(0, trials_left(study, experiment, phase) - ended)
-        else:
-            # The new study can already be full even if this study was interrupted.
-            # Leave room for every launch that a changed reading might still need.
-            from phasesweep.engine.adoption_plan import plan_adoption
-
-            addressed = study_named(siblings, name)
-            remaining = (
-                phase.n_trials if addressed is None else trials_left(addressed, experiment, phase)
-            )
-            if remaining:
-                plan = plan_adoption(
-                    experiment, phase, inherited, addressed, siblings, study_name=name
-                )
-                if plan is not None:
-                    remaining = sum(plan.most_launches)
-            slots = max(0, remaining - ended)
-    return training, ended, slots
+    return training, ended, max(0, remaining - ended)
 
 
 def _live(

@@ -10,8 +10,8 @@ from pathlib import Path
 import pytest
 
 from phasesweep import run_experiment
-from phasesweep.config.models import ExecutionContext, Phase
-from phasesweep.config.search import FloatParam, Sampler
+from phasesweep.config.models import ExecutionContext, Experiment, Phase
+from phasesweep.config.search import CategoricalParam, FloatParam, Sampler
 from phasesweep.engine.cleanup import LeftTrials, stale_running_notice
 from phasesweep.engine.errors import (
     LaunchEnvironmentError,
@@ -41,6 +41,7 @@ _PHASE = Phase(
     sampler=Sampler(type="random", seed=0),
     search_space={"optimizer.lr": FloatParam(type="float", low=1e-5, high=1e-2, log=True)},
 )
+_PAIR = _PHASE.model_copy(update={"n_trials": 3, "n_jobs": 2, "allow_no_gpu_isolation": True})
 
 
 def _launches(harness: RerunHarness) -> int:
@@ -58,10 +59,30 @@ def _finish_during_the_wait(harness: RerunHarness, config: Path, *, waiting: int
     assert run.wait(timeout=60) == 0, harness.log.read_text()
 
 
+def _kill_beside_two_trainers(
+    harness: RerunHarness, experiment: Experiment, *, ended: bool
+) -> None:
+    """Kill the run of a three-trial phase while its last two launches train, and let trial 2 finish if ``ended``."""
+    holds = [harness.gate / f"hold-{launch}" for launch in (1, 2)]
+    for hold in holds:
+        hold.touch()
+    harness.interrupt_when(
+        harness.config(experiment),
+        lambda: all((harness.gate / f"reached-{launch}").exists() for launch in (1, 2)),
+        signal.SIGKILL,
+        waiting_for="the last two launches",
+    )
+    if ended:
+        holds[1].unlink()
+        attempt = _trial_attempt_dir(phase_trials(experiment)[2], _experiment_dir(experiment))
+        assert attempt is not None
+        while "exited" not in (attempt / ATTEMPT_LIFECYCLE_FILE).read_text():
+            time.sleep(0.05)
+
+
 def test_two_live_trainers_are_waited_for_and_scored(harness: RerunHarness) -> None:
     """Two parallel trainers that outlived their killed run finish under the next one, which names each and trains only what is left."""
-    phase = _PHASE.model_copy(update={"n_trials": 3, "n_jobs": 2, "allow_no_gpu_isolation": True})
-    experiment = harness.experiment("killed", phase)
+    experiment = harness.experiment("killed", _PAIR)
     config = harness.config(experiment)
     reached = [harness.gate / f"reached-{trial}" for trial in (0, 1)]
     for trial in (0, 1):
@@ -313,13 +334,23 @@ def test_a_wider_search_does_not_wait_past_its_lower_target(
     assert _launches(harness) == 2
 
 
-@pytest.mark.parametrize(("high", "kept"), [(1.0, True), (1.1e-5, False)], ids=["wider", "without"])
-def test_an_edited_search_waits_only_for_a_trainer_whose_value_it_still_holds(
-    harness: RerunHarness, caplog: pytest.LogCaptureFixture, high: float, kept: bool
+@pytest.mark.parametrize(
+    ("space", "kept"),
+    [
+        ({"optimizer.lr": FloatParam(type="float", low=1e-5, high=1.0, log=True)}, True),
+        ({"optimizer.lr": FloatParam(type="float", low=1e-5, high=1.1e-5, log=True)}, False),
+        ({"model.dropout": FloatParam(type="float", low=0.0, high=0.5)}, False),
+    ],
+    ids=["wider", "without", "another-key"],
+)
+def test_an_edited_search_waits_only_for_a_trainer_whose_input_it_still_draws(
+    harness: RerunHarness,
+    caplog: pytest.LogCaptureFixture,
+    space: dict[str, FloatParam],
+    kept: bool,
 ) -> None:
-    """A range that still holds the value keeps the result of the trainer the killed run left. One that lost it stops the trainer instead of waiting. The dry run says which."""
+    """A range that still holds the value keeps the result of the trainer the killed run left. A range that lost it, or a search over another key that leaves it unset, stops the trainer instead of waiting. The dry run says which."""
     harness.interrupt(harness.config(harness.experiment("killed", _PHASE)), 0, signal.SIGKILL)
-    space = {"optimizer.lr": FloatParam(type="float", low=1e-5, high=high, log=True)}
     edited = harness.experiment("killed", _PHASE.model_copy(update={"search_space": space}))
     caplog.set_level(logging.INFO)
     run_experiment(edited, dry_run=True)
@@ -334,6 +365,52 @@ def test_an_edited_search_waits_only_for_a_trainer_whose_value_it_still_holds(
         assert run.wait(timeout=60) == 0, harness.log.read_text()
     assert (_WAITING in harness.log.read_text()) == kept
     assert _launches(harness) == (2 if kept else 3)
+
+
+def test_a_search_over_another_key_waits_for_the_trainer_at_the_value_it_fixes(
+    harness: RerunHarness,
+) -> None:
+    """A phase that fixes a value it searched and sweeps another key keeps the trainer running at that value. A finished trial at another value takes none of its slots."""
+    rates = CategoricalParam(type="categorical", choices=[1e-4, 1e-3, 1e-2])
+    searched = _PAIR.model_copy(update={"search_space": {"optimizer.lr": rates}})
+    config = {"trainer_config": {"model": {"dropout": 0.0}}}
+    experiment = harness.experiment("killed", searched).model_copy(update=config)
+    _kill_beside_two_trainers(harness, experiment, ended=True)
+    left, _ = (trial for trial in phase_trials(experiment) if _trial_run_state(trial) == "RUNNING")
+
+    fixed = _PHASE.model_copy(
+        update={
+            "n_trials": 1,
+            "search_space": {"model.dropout": CategoricalParam(type="categorical", choices=[0.0])},
+            "fixed_overrides": dict(left.params),
+        }
+    )
+    edited = harness.experiment("killed", fixed).model_copy(update=config)
+    _finish_during_the_wait(harness, harness.config(edited), waiting=1)
+
+    assert _launches(harness) == 3
+
+
+def test_a_phase_that_inherits_nothing_now_does_not_wait_for_an_inherited_value(
+    harness: RerunHarness,
+) -> None:
+    """A trainer that ran at a parent's value trains nothing of a phase that no longer inherits it."""
+    parent = _PHASE.model_copy(update={"n_trials": 1})
+    child = _PHASE.model_copy(
+        update={
+            "name": "q",
+            "inherits": ["p"],
+            "search_space": {"model.dropout": FloatParam(type="float", low=0.0, high=0.5)},
+        }
+    )
+    experiment = harness.experiment("killed", parent)
+    chain = experiment.model_copy(update={"phases": [parent, child]})
+    harness.interrupt(harness.config(chain), 1, signal.SIGKILL)
+    assert read_trial_tables(chain).unsettled_trials == LeftTrials(running=1, wanted=1)
+
+    alone = child.model_copy(update={"inherits": []})
+    edited = experiment.model_copy(update={"phases": [parent, alone]})
+    assert read_trial_tables(edited).unsettled_trials == LeftTrials(running=1, wanted=0)
 
 
 def test_a_dry_run_names_the_trainer_a_renamed_phase_leaves_behind(
@@ -373,27 +450,12 @@ def test_a_lowered_target_takes_only_the_results_it_has_room_for(
     harness: RerunHarness, ended: bool
 ) -> None:
     """With room for one of two trainers the other is stopped before the wait, so the run ends in a winner instead of exceeding its target."""
-    phase = _PHASE.model_copy(update={"n_trials": 3, "n_jobs": 2, "allow_no_gpu_isolation": True})
-    config = harness.config(harness.experiment("killed", phase))
-    holds = [harness.gate / f"hold-{trial}" for trial in (1, 2)]
-    for hold in holds:
-        hold.touch()
-    harness.interrupt_when(
-        config,
-        lambda: all((harness.gate / f"reached-{trial}").exists() for trial in (1, 2)),
-        signal.SIGKILL,
-        waiting_for="trials 1 and 2 started",
-    )
-    lowered = harness.experiment("killed", phase.model_copy(update={"n_trials": 2}))
+    _kill_beside_two_trainers(harness, harness.experiment("killed", _PAIR), ended=ended)
+    lowered = harness.experiment("killed", _PAIR.model_copy(update={"n_trials": 2}))
     assert read_trial_tables(lowered).unsettled_trials == LeftTrials(running=2, wanted=1)
     config = harness.config(lowered)
 
     if ended:
-        holds[1].unlink()
-        attempt = _trial_attempt_dir(phase_trials(lowered)[2], _experiment_dir(lowered))
-        assert attempt is not None
-        while "exited" not in (attempt / ATTEMPT_LIFECYCLE_FILE).read_text():
-            time.sleep(0.05)
         harness.complete(config)
     else:
         _finish_during_the_wait(harness, config, waiting=1)

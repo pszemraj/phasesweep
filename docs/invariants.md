@@ -318,7 +318,7 @@ The run, guardian and trainer hold the same marker by descriptor inheritance ([i
 
 #### 54. A run waits for a killed run's trainers before recovery
 
-A trainer outlives a killed run under its guardian, and recovery's first act on a live guardian is to stop it, so a run first waits for the trainers of its configured phases, as many as `n_trials` still needs. It stops the others before the wait, in which they could finish and exceed the target.
+A trainer outlives a killed run under its guardian, and recovery's first act on a live guardian is to stop it, so a run first waits for the trainers of its configured phases, as many as `n_trials` still needs. It stops the others before the wait, in which they could finish and exceed the target. Every trial of the study the config still addresses counts. After an edit that opens another study, a trial counts, running or ended, only if the phase draws the input it trained, which is the rule by which that study reuses finished trials.
 
 Before the wait or registry cleanup, the run verifies skipped winners and the training identities it can already resolve, even when an edit dropped the running value or opened a new study. It checks trial targets on those studies, including a child's when its parents can already replay their winners. A settled phase without a winner refuses the run before any trainer is stopped or awaited, even if the later phases are independent.
 
@@ -326,7 +326,7 @@ A settled parent with a winner supplies its actual overrides for the child's lau
 
 The guardian enforces no time limit, so the wait sends it the timeout signal at the trial's timeout, which records a failure as a live run does. At the run's deadline the wait leaves the trainers to recovery, which interrupts them. A shutdown signal during the wait runs the registry scan before it propagates, since no generation is claimed yet and so no pass follows the run.
 
-**Held by** `engine.cleanup.await_left_trainers`, which `engine.run.run_experiment` calls before `engine.guards._preflight_existing_studies`; `engine.cleanup._awaited`, which decides which trials it waits for, also behind the notice of the dry run and `status`; `engine.resume._preflight_resume` and `engine.study_policy._verify_reached_identities`, together with `engine.guards.check_recorded_studies` before waiting or registry cleanup; `engine.study_policy._reached_study_refusals`, which leaves out the RUNNING trials' slots
+**Held by** `engine.cleanup.await_left_trainers`, which `engine.run.run_experiment` calls before `engine.guards._preflight_existing_studies`; `engine.cleanup._awaited`, which decides which trials it waits for with `engine.trainings.redrawn_params`, also behind the notice of the dry run and `status`; `engine.resume._preflight_resume` and `engine.study_policy._verify_reached_identities`, together with `engine.guards.check_recorded_studies` before waiting or registry cleanup; `engine.study_policy._reached_study_refusals`, which leaves out the RUNNING trials' slots
 
 **Tests** `tests/test_left_trainers.py`
 
