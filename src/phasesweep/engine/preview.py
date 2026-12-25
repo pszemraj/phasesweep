@@ -576,7 +576,7 @@ def _preview_adoption(
         out.notes.append(f"{reading}would {reuses}")
     # A trial this run has yet to launch stands in as a row without a value.
     pending = plan.takes_to_come
-    placeholder = plan.adoption.rereads > 0 or plan.adoption.taken_rereads > 0
+    placeholder = plan.unread
     refusals: list[PhaseSweepError] = []
     # The outcomes the run goes on from: the study, its launches and the winner it replays, if any.
     standing: list[tuple[optuna.Study, int, Winner | None]] = []

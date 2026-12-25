@@ -779,6 +779,27 @@ def test_fewer_trials_of_an_unchanged_search_are_its_best(tmp_path: Path) -> Non
 
 
 @pytest.mark.integration
+def test_a_child_is_left_open_while_unread_results_rank_its_parents_trials(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Five trials fit a target of three, so two of them have no saved result under the changed metric. The dry run does not know which three stay once the goal turns, so it leaves open what the child launches."""
+    caplog.set_level(logging.INFO)
+    _trainer(tmp_path)
+    run_experiment(_experiment(tmp_path, Step([_drawn("random", 4.0, 5), _c()], 6)))
+    fewer = _experiment(tmp_path, Step([_drawn("random", 4.0, 3), _c()], 0, key="loss2"))
+    run_experiment(fewer)
+    before = len(_launched(tmp_path))
+    metric = fewer.metric.model_copy(update={"goal": "maximize"})
+    turned = fewer.model_copy(update={"metric": metric})
+
+    least, most = _counted(turned, caplog)
+    run_experiment(turned)
+
+    launched = len(_launched(tmp_path)) - before
+    assert least <= launched <= most and least < most
+
+
+@pytest.mark.integration
 def test_a_resumed_trial_ranks_by_the_result_of_its_rerun(tmp_path: Path) -> None:
     """Ctrl-C stops the trial that turns out best. After its rerun, a wider range with room for one trial keeps it."""
     started = tmp_path / "started"

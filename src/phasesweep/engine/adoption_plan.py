@@ -89,6 +89,8 @@ class AdoptionPlan:
     partial: bool
     #: The phase's other studies, which own the attempts the projections adopt.
     siblings: tuple[optuna.Study, ...]
+    #: Whether the run reads a result again, to place it or to choose which ones stay.
+    unread: bool
 
     @property
     def least_launches(self) -> int:
@@ -233,6 +235,7 @@ def plan_adoption(
         open_draws=open_draws,
         partial=complete.partial,
         siblings=tuple(others),
+        unread=complete.unread,
     )
 
 
@@ -251,6 +254,8 @@ class _Projection(NamedTuple):
     conditional: int
     #: Whether an accepted partial result ends the phase.
     partial: bool
+    #: Whether the walk assumed the outcome of a result the run reads again.
+    unread: bool
     #: Whether a later sampled slot can change with a result the walk does not know.
     open_draws: bool = False
 
@@ -325,7 +330,14 @@ def _project(
     # The last finished row adopted and the interrupted ones after it: the first carries the
     # abort its streak trips if a launch follows them.
     tail: list[Adopt] = []
-    read = assumed_reader(experiment, assumed)
+    assume = assumed_reader(experiment, assumed)
+    unread: list[_Candidate] = []
+
+    def read(candidate: _Candidate) -> optuna.trial.FrozenTrial:
+        if candidate.rereads:
+            unread.append(candidate)
+        return assume(candidate)
+
     if assumed == _COMPLETE and retired:
         replay = _partial_replay(experiment, phase, mirror, others, pool)
     if replay is not None:
@@ -346,7 +358,10 @@ def _project(
             left = _left_for_launch(experiment, phase, mirror, tail, asked)
             launches = 0
         conditional = conditional_retries(phase, target, launches)
-        return _Projection(left, adoption, adoption, (), launches, conditional, partial), replay
+        projection = _Projection(
+            left, adoption, adoption, (), launches, conditional, partial, bool(unread)
+        )
+        return projection, replay
     whole_run = Adoption()
     later: list[optuna.trial.FrozenTrial] = []
     first: optuna.Study | None = None
@@ -414,7 +429,15 @@ def _project(
         conditional = conditional_retries(phase, target, launches)
     return (
         _Projection(
-            first, adoption, whole_run, tuple(later), launches, conditional, False, open_draws
+            first,
+            adoption,
+            whole_run,
+            tuple(later),
+            launches,
+            conditional,
+            partial=False,
+            unread=bool(unread),
+            open_draws=open_draws,
         ),
         replay,
     )
