@@ -34,7 +34,7 @@ from stat import S_ISDIR, S_ISLNK
 import optuna
 from pydantic import ValidationError
 
-from phasesweep.config.composition import effective_inherited, parent_layer
+from phasesweep.config.composition import effective_inherited, parent_layer, winner_overrides
 from phasesweep.config.io import describe_validation_error, load_experiment_bytes
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import SearchParam
@@ -868,15 +868,14 @@ def _keep_pending_takes(
         layer = parent_layer(phase, exports)
         payloads[phase.name] = _identity_payload(experiment, phase, layer)
         if (winner := replayed.winners.get(phase.name)) is not None:
-            open_keys = winner.placeholder_keys
-            selected = {
-                key: f"<{key} selected by {phase.name}>"
-                for key in open_keys & phase.search_space.keys()
-            }
-            marks.update((mark, phase.search_space[key]) for key, mark in selected.items())
-            # A value a phase only passes on keeps the mark of the phase that selects it.
-            passed = {key: layer[key] for key in open_keys - selected.keys()}
-            exports[phase.name] = {**winner.effective_overrides, **passed, **selected}
+            exports[phase.name] = winner.effective_overrides
+            if winner.placeholder_keys:
+                # A value the phase only passes on keeps the mark of the phase that selects it.
+                selected = {key: f"<{key} selected by {phase.name}>" for key in phase.search_space}
+                marks.update((mark, phase.search_space[key]) for key, mark in selected.items())
+                exports[phase.name] = winner_overrides(
+                    phase, layer, phase.fixed_overrides, selected
+                )
         address = replayed.addresses.get(phase.name)
         siblings = studies[phase.name]
         if address is None or phase.name in replayed.unresolved:

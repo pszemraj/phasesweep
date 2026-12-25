@@ -493,10 +493,6 @@ class _PositionRandomSampler(optuna.samplers.RandomSampler):
         return sampler.sample_independent(study, trial, param_name, param_distribution)
 
 
-class _ThreadRandomState(LazyRandomState, threading.local):
-    """Keep each Optuna worker's random stream independent."""
-
-
 class _PositionTPESampler(optuna.samplers.TPESampler):
     """Seeded TPE whose every random choice is a function of the trial's draw position."""
 
@@ -522,13 +518,8 @@ class _PositionTPESampler(optuna.samplers.TPESampler):
             constant_liar=constant_liar,
             constraints_func=constraints_func,
         )
-        self._rng = _ThreadRandomState(seed)
         self._base_seed = seed
         self._random_sampler = _PositionRandomSampler(seed=seed)
-
-    def reseed_rng(self) -> None:
-        """Do nothing: every draw seeds its own stream from its draw position."""
-        return
 
     def sample_independent(
         self,
@@ -559,12 +550,11 @@ class _PositionCmaEsSampler(optuna.samplers.CmaEsSampler):
 
         :param int seed: Base seed supplied by the phase's sampler config.
         """
-        self._draw_space: ContextVar[
+        self._draw_space: (
             tuple[dict[str, optuna.distributions.BaseDistribution], optuna.study.StudyDirection]
             | None
-        ] = ContextVar("cmaes_draw_space", default=None)
+        ) = None
         super().__init__(seed=seed, independent_sampler=_PositionRandomSampler(seed=seed))
-        self._cma_rng = _ThreadRandomState(seed)
         self._base_seed = seed
 
     def sample_relative(
@@ -586,11 +576,11 @@ class _PositionCmaEsSampler(optuna.samplers.CmaEsSampler):
         self._cma_rng.rng.seed(_draw_seed(self._base_seed, study, position, "cmaes"))
         positioned = copy.copy(trial)
         positioned.number = position
-        token = self._draw_space.set((search_space, study.direction))
+        self._draw_space = search_space, study.direction
         try:
             return super().sample_relative(study, positioned, search_space)
         finally:
-            self._draw_space.reset(token)
+            self._draw_space = None
 
     def _restore_optimizer(
         self, completed_trials: list[optuna.trial.FrozenTrial]
@@ -620,11 +610,10 @@ class _PositionCmaEsSampler(optuna.samplers.CmaEsSampler):
                 ),
             )
             optimizer = super()._restore_optimizer([newest])
-        replay = self._draw_space.get()
-        if replay is None:
+        if self._draw_space is None:
             return optimizer
 
-        search_space, direction = replay
+        search_space, direction = self._draw_space
         transform = _SearchSpaceTransform(search_space, transform_step=True, transform_0_1=True)
         if optimizer is None:
             optimizer = self._init_optimizer(transform, direction)
@@ -830,10 +819,6 @@ class _DistinctSampler(optuna.samplers.BaseSampler):
         """
         raise RuntimeError(f"{param_name!r} is not in the search space of {study.study_name!r}.")
 
-    def reseed_rng(self) -> None:
-        """Reseed the phase's sampler, as Optuna asks in each worker thread."""
-        self.sampler.reseed_rng()
-
     def after_trial(
         self,
         study: optuna.Study,
@@ -942,9 +927,9 @@ def _build_sampler(
     """
     if cfg.type == "grid":
         return _GridSampler(search_space, repeats, seed=cfg.seed)
-    if cfg.seed is None and space_size(search_space) is not None:
-        # A finite search can borrow a result at a projected draw. Its mirror and live study
-        # therefore need the same draw seed even when the config leaves it unspecified.
+    if cfg.seed is None:
+        # Every draw derives from a seed. A finite search can also borrow a result at a projected
+        # draw, for which its mirror and live study need the same one.
         cfg = cfg.model_copy(update={"seed": getrandbits(32)})
     sampler = _proposing_sampler(cfg, n_jobs, experiment=experiment)
     return _DistinctSampler(sampler, search_space, repeats)
@@ -968,12 +953,12 @@ def _proposing_sampler(
 ) -> optuna.samplers.BaseSampler:
     """Construct the sampler that proposes configurations, which can repeat one.
 
-    :param Sampler cfg: Parsed sampler config other than a grid's.
+    :param Sampler cfg: Sampler config with a seed, other than a grid's.
     :param int n_jobs: Phase parallelism.
     :param Experiment | None experiment: Config whose bounds TPE's feasibility judges, if any.
-    :return optuna.samplers.BaseSampler: A position-seeded sampler when seeded, Optuna's own
-        when not.
+    :return optuna.samplers.BaseSampler: The position-seeded sampler.
     """
+    assert cfg.seed is not None  # _build_sampler fills in one.
     if cfg.type == "tpe":
         constraints_func = (
             None if experiment is None else functools.partial(_feasibility_constraint, experiment)
@@ -984,12 +969,6 @@ def _proposing_sampler(
                 category=ExperimentalWarning,
                 message=r"Argument ``(constant_liar|constraints_func)`` is an experimental feature",
             )
-            if cfg.seed is None:
-                return optuna.samplers.TPESampler(
-                    n_startup_trials=cfg.n_startup_trials,
-                    constant_liar=(n_jobs > 1),
-                    constraints_func=constraints_func,
-                )
             return _PositionTPESampler(
                 seed=cfg.seed,
                 n_startup_trials=cfg.n_startup_trials,
@@ -997,12 +976,8 @@ def _proposing_sampler(
                 constraints_func=constraints_func,
             )
     if cfg.type == "random":
-        if cfg.seed is None:
-            return optuna.samplers.RandomSampler()
         return _PositionRandomSampler(seed=cfg.seed)
     assert cfg.type == "cmaes"  # A grid orders its cells and proposes nothing.
-    if cfg.seed is None:
-        return optuna.samplers.CmaEsSampler()
     return _PositionCmaEsSampler(seed=cfg.seed)
 
 
