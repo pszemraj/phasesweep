@@ -138,13 +138,7 @@ def lend(
     fits = {_attempt_id(attempt.owner.trial) for attempt, _ in drawn}
     exact, alike = _continued_search(experiment, phase, pool.studies)
     moved = exact & fits or alike & fits
-    took = {
-        row.user_attrs.get(ATTEMPT_ID_ATTR)
-        for study in pool.studies
-        if (ran_by := _study_phase(study.study_name)) is not None and ran_by[1] == phase.name
-        for row in study.get_trials(deepcopy=False)
-        if taken_from(row) is not None
-    }
+    took = _taken_before(phase, pool.studies)
     own = {
         attempt.trained.unnamed or attempt.trained.key: attempt.finished
         for attempt in sorted(pool.attempts, key=lambda attempt: attempt.finished)
@@ -217,10 +211,10 @@ def possible_takes(
     attempts: Iterable[ExperimentAttempt],
     studies: Sequence[optuna.Study],
     marks: Collection[str],
-) -> Iterator[tuple[ExperimentAttempt, JsonObject]]:
+) -> Iterator[tuple[ExperimentAttempt, JsonObject, bool]]:
     """Find what the phase could take from others if the values its parents have yet to select turn out right.
 
-    An endless search takes only the trials of a dropped name, or of another name's earlier search that it continues.
+    An endless search takes only the trials of a dropped name, those of another name's earlier search that it continues and those it took before.
 
     :param Experiment experiment: The config.
     :param Phase phase: The phase.
@@ -228,22 +222,36 @@ def possible_takes(
     :param Iterable[ExperimentAttempt] attempts: The trials to choose from.
     :param Sequence[optuna.Study] studies: Every study of the experiment.
     :param Collection[str] marks: The marks.
-    :return Iterator[tuple[ExperimentAttempt, JsonObject]]: Each finished attempt with the params the phase would draw it under.
+    :return Iterator[tuple[ExperimentAttempt, JsonObject, bool]]: Each finished attempt, the params the phase would draw it under and whether its own search so far holds it.
     """
-    names: set[str] = set()
-    continued: set[object] = set()
-    if distinct_trials(phase) is None:
-        names = {each.name for each in experiment.phases}
-        exact, alike = _continued_search(experiment, phase, studies)
-        continued = exact | alike
+    endless = distinct_trials(phase) is None
+    names = {each.name for each in experiment.phases}
+    exact, alike = _continued_search(experiment, phase, studies)
+    search = exact | alike | _taken_before(phase, studies)
     for attempt in attempts:
         if attempt.phase == phase.name or not attempt.finished:
             continue
-        attempt_id = attempt.owner.trial.user_attrs.get(ATTEMPT_ID_ATTR)
-        if attempt.phase in names and attempt_id not in continued:
+        own = attempt.owner.trial.user_attrs.get(ATTEMPT_ID_ATTR) in search
+        if endless and attempt.phase in names and not own:
             continue
         if (params := may_draw(payload, phase, attempt.trained, marks)) is not None:
-            yield attempt, params
+            yield attempt, params, own
+
+
+def _taken_before(phase: Phase, studies: Sequence[optuna.Study]) -> set[object]:
+    """Collect the attempts any study of the phase took from another phase.
+
+    :param Phase phase: The phase.
+    :param Sequence[optuna.Study] studies: Every study of the experiment.
+    :return set[object]: The attempt IDs.
+    """
+    return {
+        row.user_attrs.get(ATTEMPT_ID_ATTR)
+        for study in studies
+        if (ran_by := _study_phase(study.study_name)) is not None and ran_by[1] == phase.name
+        for row in study.get_trials(deepcopy=False)
+        if taken_from(row) is not None
+    }
 
 
 def _continued_search(

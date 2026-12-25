@@ -135,7 +135,7 @@ class PlannedTrainings:
         settled = open_draws - filled
         unsettled = 0
         others = [*trained, *self.chosen]
-        for attempt, params in possible_takes(
+        for attempt, params, _ in possible_takes(
             experiment, phase, payload, others, self.pool.studies, self.marks
         ):
             if not same_cohort(environment, attempt.owner.trial) or _digest(params) in filled:

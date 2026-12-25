@@ -861,15 +861,15 @@ def _keep_pending_takes(
         address = replayed.addresses.get(phase.name)
         siblings = studies[phase.name]
         if address is None or phase.name in replayed.unresolved:
-            # Of what the phases above it trained it takes only the winner they have yet to select,
-            # which is kept. A trial of any other phase may fit that winner.
+            # Of what the phases above it search it takes only the winner they have yet to select,
+            # which is kept. A trial of its own search or of any other phase may fit that winner.
             payload = _identity_payload(experiment, phase, parent_layer(phase, exports))
             owners = [
                 attempt.owner
-                for attempt, _ in possible_takes(
+                for attempt, _, own in possible_takes(
                     experiment, phase, payload, pool.attempts, pool.studies, open_values
                 )
-                if attempt.phase not in lines[phase.name]
+                if own or attempt.phase not in lines[phase.name]
             ]
         else:
             inherited = address.inherited

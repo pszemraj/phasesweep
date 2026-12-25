@@ -10,6 +10,7 @@ import phasesweep.engine.prune as prune_ops
 from phasesweep import run_experiment
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.engine.errors import PhaseTrialsFailedError
+from phasesweep.engine.optuna import taken_from
 from phasesweep.engine.paths import (
     _experiment_dir,
     _generation_winner_path,
@@ -173,6 +174,67 @@ def test_prune_keeps_what_a_child_may_take_from_outside_its_parents(tmp_path: Pa
     trained = count_launches(launches)
     assert root / str(run_experiment(added)["last"].trial_dir) == kept[1]
     assert count_launches(launches) == trained + shifts.n_trials - 1
+
+
+def test_prune_keeps_the_search_a_phase_moved_from_a_reused_name(tmp_path: Path) -> None:
+    """The first phase's ``y`` search moves below a new ``x`` search that takes over its name, and still takes its trials there."""
+    trainer, launches = write_xy_trainer(tmp_path)
+    draws: JsonObject = {
+        "sampler": {"type": "random", "seed": 0},
+        "search_space": {"y": {"type": "float", "low": 0.0, "high": 1.0}},
+        "n_trials": 3,
+    }
+    before = parent_child_experiment(
+        tmp_path, trainer, parent=draws, trainer_config={"x": 2.5, "y": 0}, parent_only=True
+    )
+    run_experiment(before)
+    kept = [Path(str(row.user_attrs[TRIAL_DIR_ATTR])) for row in phase_trials(before)]
+    after = parent_child_experiment(
+        tmp_path, trainer, parent=_THREE_CELLS, child=draws, trainer_config={"x": 2.5, "y": 0}
+    )
+
+    invoke_cli(["prune", str(write_experiment_config(tmp_path / "exp.yaml", after)), "--confirm"])
+
+    assert all(directory.is_dir() for directory in kept)
+    run_experiment(after)
+    assert count_launches(launches) == 3 + 3
+
+
+def _took(experiment: Experiment, phase: str) -> int:
+    """Count the trials a phase took from others."""
+    return sum(taken_from(row) is not None for row in phase_trials(experiment, phase))
+
+
+def test_prune_keeps_what_a_refined_search_took_before(tmp_path: Path) -> None:
+    """A search is split in two: a new name goes on with it and takes its trials, and the old name searches a narrower range. The new one is then narrowed while its parent has a trial left. Those within its range stay for it."""
+    trainer, _ = write_xy_trainer(tmp_path)
+
+    def search(high: float) -> JsonObject:
+        space: JsonObject = {"y": {"type": "float", "low": 0.0, "high": high}}
+        return {"sampler": {"type": "random", "seed": 0}, "search_space": space, "n_trials": 3}
+
+    parent: JsonObject = {**_THREE_CELLS, "sampler": {"type": "random", "seed": 0}, "n_trials": 2}
+    first = parent_child_experiment(tmp_path, trainer, parent=parent, child=search(1.0))
+    run_experiment(first)
+    fitting = [
+        Path(str(row.user_attrs[TRIAL_DIR_ATTR]))
+        for row in phase_trials(first, "c")
+        if row.params["y"] <= 0.75
+    ]
+    assert 0 < len(fitting) < 3
+
+    def split(n_trials: int, high: float) -> Experiment:
+        rates, narrow = parent_child_phases({**parent, "n_trials": n_trials}, search(0.1))
+        coarse = Phase.model_validate({**narrow.model_dump(), **search(high), "name": "coarse"})
+        return first.model_copy(update={"phases": [rates, coarse, narrow]})
+
+    run_experiment(split(2, 1.0))
+    assert _took(split(2, 1.0), "coarse") == 3
+    grown = write_experiment_config(tmp_path / "exp.yaml", split(3, 0.75))
+
+    invoke_cli(["prune", str(grown), "--confirm"])
+
+    assert all(directory.is_dir() for directory in fitting)
 
 
 def test_prune_keeps_the_directory_a_child_took_after_the_parent_moves_on(
