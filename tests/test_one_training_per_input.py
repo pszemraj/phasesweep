@@ -546,6 +546,14 @@ _FAMILY = Step([_p(), _c()], 3 + 1)
             ],
             id="metric-changed-back-after-a-raise-retried-the-crash",
         ),
+        pytest.param(
+            [
+                Step([_drawn("random", 4.0, 5)], 5),
+                Step([{**_drawn("random", 2.5, 5), "name": "q"}], 1),
+                Step([{**_drawn("random", 4.0, 6), "name": "q"}], 0),
+            ],
+            id="phase-renamed-and-narrowed-then-widened",
+        ),
     ],
 )
 def test_an_edit_trains_only_what_no_trial_trained(

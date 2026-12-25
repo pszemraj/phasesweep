@@ -115,7 +115,7 @@ def lend(
 ) -> Lending:
     """Find what the experiment's other phases trained that this phase draws.
 
-    A draw is certain when ``n_trials`` covers the whole search space, or when an earlier study of the phase took its result. A phase that launched none of its own draws also continues the search of a name the config dropped, or gave another search (:func:`_continued_search`). Any other result waits until the sampler draws its configuration, which happens only in a finite search space: counted before that, it would be a trial the sampler never asked for.
+    A draw is certain when ``n_trials`` covers the whole search space, when an earlier study of the phase took its result, or when a name the config dropped, or gave another search, trained it in this very search (:func:`_continued_search`). A phase that launched none of its own draws also continues such a name's search of the same values under another sampler or, without one, takes what a dropped name trained. Any other result waits until the sampler draws its configuration, which happens only in a finite search space: counted before that, it would be a trial the sampler never asked for.
 
     :param Experiment experiment: The config.
     :param Phase phase: The phase.
@@ -162,7 +162,7 @@ def lend(
         # Of several names the config dropped, a phase continues the one that ran its search.
         attempt_id = _attempt_id(attempt.owner.trial)
         gone = attempt_id in moved if moved else attempt.phase not in names
-        unasked = whole or attempt_id in took or (not own and gone)
+        unasked = whole or attempt_id in took or attempt_id in exact or (not own and gone)
         first_drawn = start is not None and start == inheritance_cell(
             phase.search_space, {key: params[key] for key in start}
         )
