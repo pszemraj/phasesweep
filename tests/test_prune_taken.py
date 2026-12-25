@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from math import prod
 from pathlib import Path
 
 import pytest
@@ -63,8 +64,8 @@ def _parent_reference(experiment: Experiment, x: float) -> str:
     return _trial_dir_reference(Path(str(row.user_attrs[TRIAL_DIR_ATTR])))
 
 
-def test_prune_keeps_checkpoints_for_pending_takes(tmp_path: Path) -> None:
-    """A new gated phase that searches a finished phase's values takes its losers with their files."""
+def _write_saving_trainer(tmp_path: Path) -> tuple[Path, Path]:
+    """Drop a trainer that logs each launch, scores a higher ``x`` better and a higher ``y`` or ``mode`` worse, and saves ``best.ckpt``."""
     launches = tmp_path / "launches.txt"
     trainer = write_trainer(
         tmp_path / "trainer.py",
@@ -75,14 +76,22 @@ def test_prune_keeps_checkpoints_for_pending_takes(tmp_path: Path) -> None:
         parser = argparse.ArgumentParser()
         parser.add_argument("--out", type=Path, required=True)
         parser.add_argument("--x", type=int, required=True)
+        parser.add_argument("--y", type=int, default=0)
         parser.add_argument("--mode", type=int, required=True)
         args = parser.parse_args()
         with Path({str(launches)!r}).open("a", encoding="utf-8") as log:
             log.write(f"{{args.x}}\\n")
-        args.out.write_text(json.dumps({{"loss": 5 - args.x}}), encoding="utf-8")
+        loss = 5 - args.x + args.y / 2 + args.mode / 4
+        args.out.write_text(json.dumps({{"loss": loss}}), encoding="utf-8")
         (args.out.parent / "best.ckpt").write_bytes(bytes([args.x]))
         """,
     )
+    return trainer, launches
+
+
+def test_prune_keeps_checkpoints_for_pending_takes(tmp_path: Path) -> None:
+    """A new gated phase that searches a finished phase's values takes its losers with their files."""
+    trainer, launches = _write_saving_trainer(tmp_path)
     coarse = Phase.model_validate(
         {
             "name": "p",
@@ -130,16 +139,166 @@ def test_prune_keeps_checkpoints_for_pending_takes(tmp_path: Path) -> None:
     assert (two / "best.ckpt").read_bytes() == b"\x02"
 
 
-def test_prune_deletes_the_losers_of_a_parent_with_trials_left(tmp_path: Path) -> None:
-    """A child can take only the trial its parent selects, so a parent with a raised target keeps its winner's directory and not every trial the child's space could hold."""
+def _phase(name: str, space: dict[str, list[int]], **fields: object) -> Phase:
+    """Build a grid phase over the listed values, which draws all of them unless ``n_trials`` says otherwise."""
+    cells = prod(len(values) for values in space.values())
+    return Phase.model_validate(
+        {
+            "name": name,
+            "sampler": {"type": "grid"},
+            "n_trials": cells,
+            "search_space": {
+                key: {"type": "categorical", "choices": values} for key, values in space.items()
+            },
+            "gpu_policy": "none",
+            **fields,
+        }
+    )
+
+
+_CHECKPOINT: list[JsonObject] = [{"type": "required_file", "path": "best.ckpt"}]
+
+
+@pytest.mark.parametrize("case", ["child", "grandchild", "settled beside open"])
+def test_prune_keeps_a_parents_loser_that_a_fixed_value_makes_the_childs_draw(
+    tmp_path: Path, case: str
+) -> None:
+    """A gated phase fixes ``x`` to 1 over the parent's search and inherits its ``y``, which the parent's last trial changes, or another parent has yet to run. The parent's trials it can take stay, its other losers go, and prune costs no training."""
+    trainer, launches = _write_saving_trainer(tmp_path)
+    space = {"x": [1, 2, 3], "y": [0, 1]}
+    settled = case == "settled beside open"
+    parent = _phase("p", space, **({} if settled else {"n_trials": 5, "allow_partial_grid": True}))
+    first = make_experiment(
+        persistent=tmp_path,
+        trainer=trainer,
+        trainer_config={"x": 3, "y": 0, "mode": 0},
+        metric=json_key_metric("loss"),
+        phases=[parent],
+    )
+    selected = (3, 0) if settled else (3, 1)
+    assert tuple(run_experiment(first)["p"].params.values()) == selected
+    rows = {
+        (row.params["x"], row.params["y"]): _trial_dir_reference(
+            Path(str(row.user_attrs[TRIAL_DIR_ATTR]))
+        )
+        for row in phase_trials(first)
+    }
+    below = {
+        "child": [_phase("c", {}, inherits=["p"], fixed_overrides={"x": 1}, gates=_CHECKPOINT)],
+        "grandchild": [
+            _phase("m", {}, inherits=["p"], fixed_overrides={"x": 1}),
+            _phase("c", {}, inherits=["m"], fixed_overrides={"mode": 0}, gates=_CHECKPOINT),
+        ],
+        "settled beside open": [
+            _phase("b", {"mode": [0, 1]}),
+            _phase("c", {}, inherits=["p", "b"], fixed_overrides={"x": 1}, gates=_CHECKPOINT),
+        ],
+    }[case]
+    added = first.model_copy(update={"phases": [_phase("p", space), *below]})
+
+    kept = {cell for cell, reference in rows.items() if _plan(added)[reference] is not None}
+
+    # A settled parent's y is known, and one with a trial left can still select either.
+    assert kept == {selected, (1, 0)} | (set() if settled else {(1, 1)})
+    config = write_experiment_config(tmp_path / "exp.yaml", added)
+    invoke_cli(["prune", str(config), "--confirm"])
+    winners = run_experiment(added)
+    assert winners["p"].params == {"x": 3, "y": 0}
+    assert winners["c"].trial_dir == rows[1, 0]
+    # Phase b trains its mode=1 alone: p's winner is its mode=0.
+    assert count_launches(launches) == 6 + settled
+
+
+def test_prune_keeps_a_loser_at_a_value_the_child_holds_while_its_parent_moves_on(
+    tmp_path: Path,
+) -> None:
+    """The parent inherits a ``mode`` that its own parent can select anew, and a child keeps to the present one. The parent may then select another ``x`` under another ``mode``, so its losers under this one can be the child's draw."""
+    trainer, _ = _write_saving_trainer(tmp_path)
+
+    def sweep(n_modes: int) -> list[Phase]:
+        modes = _phase("m", {"mode": [0, 1, 2]}, n_trials=n_modes, allow_partial_grid=n_modes < 3)
+        return [modes, _phase("p", {"x": [1, 2, 3]}, inherits=["m"])]
+
+    first = make_experiment(
+        persistent=tmp_path,
+        trainer=trainer,
+        trainer_config={"x": 4},
+        metric=json_key_metric("loss"),
+        phases=sweep(2),
+    )
+    mode = run_experiment(first)["m"].params["mode"]
+    child = _phase("c", {}, inherits=["p"], fixed_overrides={"mode": mode}, gates=_CHECKPOINT)
+
+    plan = _plan(first.model_copy(update={"phases": [*sweep(3), child]}))
+
+    assert sum(name.startswith("p/") for name in plan) == 3
+    assert not [name for name, reason in plan.items() if name.startswith("p/") and reason is None]
+
+
+def test_prune_keeps_what_a_child_draws_from_a_search_its_parent_left(tmp_path: Path) -> None:
+    """The parent searches ``x`` again under another ``mode``, over fewer values, and a new child goes back to the first ``mode``. It may take any earlier trial at an ``x`` the parent can still select, and no other."""
+    trainer, launches = _write_saving_trainer(tmp_path)
+    first = make_experiment(
+        persistent=tmp_path,
+        trainer=trainer,
+        trainer_config={"mode": 0},
+        metric=json_key_metric("loss"),
+        phases=[_phase("p", {"x": [1, 2, 3, 4]})],
+    )
+    winner = run_experiment(first)["p"]
+    earlier = {x: _parent_reference(first, x) for x in (1, 2, 3, 4)}
+    assert winner.trial_dir == earlier[4]
+    changed = first.model_copy(
+        update={
+            "phases": [
+                _phase("p", {"x": [1, 2]}, fixed_overrides={"mode": 1}),
+                _phase("c", {}, inherits=["p"], fixed_overrides={"mode": 0}, gates=_CHECKPOINT),
+            ]
+        }
+    )
+
+    plan = _plan(changed)
+
+    assert plan[earlier[4]] == "winner under other settings"
+    assert {x for x, reference in earlier.items() if plan[reference] is not None} == {1, 2, 4}
+    config = write_experiment_config(tmp_path / "exp.yaml", changed)
+    invoke_cli(["prune", str(config), "--confirm"])
+    assert run_experiment(changed)["c"].trial_dir == earlier[2]
+    assert count_launches(launches) == 4 + 2
+
+
+@pytest.mark.parametrize(
+    "child",
+    [
+        pytest.param({}, id="searches"),
+        pytest.param(
+            {"search_space": {}, "repeats": {"key": "seed", "values": [0, 1, 2]}, "n_trials": 3},
+            id="adds-seeds",
+        ),
+    ],
+)
+def test_prune_deletes_the_losers_of_a_parent_with_trials_left(
+    tmp_path: Path, child: JsonObject
+) -> None:
+    """A child that inherits all its parent searches can take only the trial that parent selects, so a parent with a raised target keeps its winner's directory and not every trial the child's space could hold."""
     trainer, _ = write_xy_trainer(tmp_path)
     parent: JsonObject = {
         "n_trials": 3,
         "sampler": {"type": "random", "seed": 0},
         "search_space": {"x": {"type": "float", "low": 0.0, "high": 4.0}},
     }
-    winners = run_experiment(parent_child_experiment(tmp_path, trainer, parent=parent))
-    raised = parent_child_experiment(tmp_path, trainer, parent={**parent, "n_trials": 4})
+
+    def sweep(n_trials: int) -> Experiment:
+        return parent_child_experiment(
+            tmp_path,
+            trainer,
+            parent={**parent, "n_trials": n_trials},
+            child=child,
+            trainer_config={"y": 0, "seed": 0},
+        )
+
+    winners = run_experiment(sweep(3))
+    raised = sweep(4)
 
     plan = _plan(raised)
 

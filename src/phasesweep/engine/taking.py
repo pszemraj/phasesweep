@@ -17,7 +17,12 @@ import optuna
 
 from phasesweep.config.composition import inherited_baselines
 from phasesweep.config.models import Experiment, Phase
-from phasesweep.config.search import distinct_trials, inheritance_cell, inherited_start
+from phasesweep.config.search import (
+    SearchParam,
+    distinct_trials,
+    inheritance_cell,
+    inherited_start,
+)
 from phasesweep.engine.attempts import (
     GateMeasurement,
     _trial_attempt,
@@ -210,8 +215,8 @@ def possible_takes(
     payload: JsonObject,
     attempts: Iterable[ExperimentAttempt],
     studies: Sequence[optuna.Study],
-    marks: Collection[str],
-) -> Iterator[tuple[ExperimentAttempt, JsonObject, bool]]:
+    marks: Mapping[str, SearchParam],
+) -> Iterator[tuple[ExperimentAttempt, JsonObject]]:
     """Find what the phase could take from others if the values its parents have yet to select turn out right.
 
     An endless search takes only the trials of a dropped name, those of another name's earlier search that it continues and those it took before.
@@ -221,8 +226,8 @@ def possible_takes(
     :param JsonObject payload: Its identity payload, a mark in place of each inherited value that no phase has selected yet.
     :param Iterable[ExperimentAttempt] attempts: The trials to choose from.
     :param Sequence[optuna.Study] studies: Every study of the experiment.
-    :param Collection[str] marks: The marks.
-    :return Iterator[tuple[ExperimentAttempt, JsonObject, bool]]: Each finished attempt, the params the phase would draw it under and whether its own search so far holds it.
+    :param Mapping[str, SearchParam] marks: The searched parameter each mark stands for a value of.
+    :return Iterator[tuple[ExperimentAttempt, JsonObject]]: Each finished attempt and the params the phase would draw it under.
     """
     endless = distinct_trials(phase) is None
     names = {each.name for each in experiment.phases}
@@ -235,7 +240,7 @@ def possible_takes(
         if endless and attempt.phase in names and not own:
             continue
         if (params := may_draw(payload, phase, attempt.trained, marks)) is not None:
-            yield attempt, params, own
+            yield attempt, params
 
 
 def _taken_before(phase: Phase, studies: Sequence[optuna.Study]) -> set[object]:

@@ -14,6 +14,7 @@ import optuna
 from phasesweep.config.composition import inherited_baselines, parent_layer, winner_overrides
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import (
+    SearchParam,
     configuration_id,
     distinct_trials,
     draws_adaptively,
@@ -76,7 +77,8 @@ class PlannedTrainings:
     chosen: list[ExperimentAttempt] = field(default_factory=list)
     #: The values each previewed phase without a winner hands its children, a mark for each open one.
     exports: dict[str, JsonObject] = field(default_factory=dict)
-    marks: set[str] = field(default_factory=set)
+    #: The searched parameter each mark stands for a value of.
+    marks: dict[str, SearchParam] = field(default_factory=dict)
 
     def lend_to(
         self,
@@ -135,7 +137,7 @@ class PlannedTrainings:
         settled = open_draws - filled
         unsettled = 0
         others = [*trained, *self.chosen]
-        for attempt, params, _ in possible_takes(
+        for attempt, params in possible_takes(
             experiment, phase, payload, others, self.pool.studies, self.marks
         ):
             if not same_cohort(environment, attempt.owner.trial) or _digest(params) in filled:
@@ -326,7 +328,7 @@ class PlannedTrainings:
         :return JsonObject: A mark of its own for each searched key.
         """
         marked = {key: f"<{key} {how} by {phase.name}>" for key in phase.search_space}
-        self.marks.update(marked.values())
+        self.marks.update((marked[key], param) for key, param in phase.search_space.items())
         return dict(marked)
 
 

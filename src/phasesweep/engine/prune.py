@@ -34,9 +34,10 @@ from stat import S_ISDIR, S_ISLNK
 import optuna
 from pydantic import ValidationError
 
-from phasesweep.config.composition import parent_layer
+from phasesweep.config.composition import effective_inherited, parent_layer
 from phasesweep.config.io import describe_validation_error, load_experiment_bytes
 from phasesweep.config.models import Experiment, Phase
+from phasesweep.config.search import SearchParam
 from phasesweep.engine.adoption_plan import addressed_adoption
 from phasesweep.engine.artifact_roots import refuse_copy_sharing_original
 from phasesweep.engine.artifacts import read_yaml_or_none
@@ -118,7 +119,7 @@ from phasesweep.engine.study_policy import (
     _tripped_streak,
 )
 from phasesweep.engine.taking import lend, possible_takes
-from phasesweep.engine.trainings import training_pool
+from phasesweep.engine.trainings import may_draw, training_pool
 from phasesweep.engine.trial_dirs import (
     ProducingAttempt,
     _rerun_directory_sources,
@@ -132,7 +133,7 @@ from phasesweep.evidence.baseline import (
     walk_directory,
 )
 from phasesweep.runtime.files import entry_exists, fsync_directory
-from phasesweep.runtime.json import json_text
+from phasesweep.runtime.json import JsonObject, json_text
 from phasesweep.runtime.terminal import plural
 
 #: Where a confirmed prune moves a trial directory before removing it, inside its phase directory.
@@ -846,30 +847,47 @@ def _keep_pending_takes(
     :param Mapping[str, _PhaseRows] rows: The evidence each phase protects.
     """
     pool = training_pool(experiment, [study for every in studies.values() for study in every])
-    marks = {
-        name: {key: f"<{key} selected by {name}>" for key in winner.placeholder_keys}
-        for name, winner in replayed.winners.items()
-    }
-    exports = {
-        name: {**winner.effective_overrides, **marks[name]}
-        for name, winner in replayed.winners.items()
-    }
-    open_values = {value for each in marks.values() for value in each.values()}
-    lines: dict[str, set[str]] = {}
+    payloads: dict[str, JsonObject] = {}
+    exports: dict[str, JsonObject] = {}
+    # The searched parameter each mark stands for a value of.
+    marks: dict[str, SearchParam] = {}
+    above: dict[str, set[str]] = {}
     for phase in experiment.phases:
-        lines[phase.name] = {phase.name}.union(*(lines[name] for name in phase.inherits))
+        above[phase.name] = set(phase.inherits).union(*(above[name] for name in phase.inherits))
+        layer = parent_layer(phase, exports)
+        payloads[phase.name] = _identity_payload(experiment, phase, layer)
+        if (winner := replayed.winners.get(phase.name)) is not None:
+            open_keys = winner.placeholder_keys
+            selected = {
+                key: f"<{key} selected by {phase.name}>"
+                for key in open_keys & phase.search_space.keys()
+            }
+            marks.update((mark, phase.search_space[key]) for key, mark in selected.items())
+            # A value a phase only passes on keeps the mark of the phase that selects it.
+            passed = {key: layer[key] for key in open_keys - selected.keys()}
+            exports[phase.name] = {**winner.effective_overrides, **passed, **selected}
         address = replayed.addresses.get(phase.name)
         siblings = studies[phase.name]
         if address is None or phase.name in replayed.unresolved:
-            # Of what the phases above it search it takes only the winner they have yet to select,
-            # which is kept. A trial of its own search or of any other phase may fit that winner.
-            payload = _identity_payload(experiment, phase, parent_layer(phase, exports))
+            # Where every value a phase above leaves open reaches this phase, a trial that phase
+            # draws too fits only as its next winner, which is kept. Where this phase or one
+            # between them sets such a value, a trial that loses there may be the one drawn here.
+            reaching = effective_inherited(phase, layer)
+            deciding = [
+                name
+                for name in above[phase.name]
+                if (open_keys := replayed.winners[name].placeholder_keys)
+                and all(reaching.get(key) == exports[name][key] for key in open_keys)
+            ]
             owners = [
                 attempt.owner
-                for attempt, _, own in possible_takes(
-                    experiment, phase, payload, pool.attempts, pool.studies, open_values
+                for attempt, _ in possible_takes(
+                    experiment, phase, payloads[phase.name], pool.attempts, pool.studies, marks
                 )
-                if own or attempt.phase not in lines[phase.name]
+                if all(
+                    may_draw(payloads[name], experiment.phase(name), attempt.trained, marks) is None
+                    for name in deciding
+                )
             ]
         else:
             inherited = address.inherited

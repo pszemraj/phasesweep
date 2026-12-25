@@ -185,14 +185,14 @@ def drawn_params(
 
 
 def may_draw(
-    payload: JsonObject, phase: Phase, trained: TrainedInput, marks: Collection[str]
+    payload: JsonObject, phase: Phase, trained: TrainedInput, marks: Mapping[str, SearchParam]
 ) -> JsonObject | None:
     """Find what a phase would draw to train an attempt's input, if values yet to be selected turn out right.
 
     :param JsonObject payload: The phase's identity payload, a mark in place of each inherited value that no phase has selected yet.
     :param Phase phase: The phase.
     :param TrainedInput trained: What the attempt's trainer received or will receive, under the same marks.
-    :param Collection[str] marks: The marks.
+    :param Mapping[str, SearchParam] marks: The searched parameter each mark stands for a value of.
     :return JsonObject | None: The params, a mark for each that depends on a selection, or ``None`` when no selection makes the two one input.
     """
     params = _read_draw(payload, phase, trained, marks)
@@ -202,8 +202,18 @@ def may_draw(
     mine, theirs = (flatten_trainer_config(each.values) for each in (own, trained))
     if mine.keys() != theirs.keys():
         return None
+
+    def selectable(value: JsonValue, other: JsonValue) -> bool:
+        """Say whether a value is a mark whose parameter can turn out as the other value."""
+        if not isinstance(value, str) or value not in marks:
+            return False
+        return (isinstance(other, str) and other in marks) or (
+            _as_drawn(marks[value], other) is not None
+        )
+
     same = all(
-        any(isinstance(value, str) and value in marks for value in (mine[key], theirs[key]))
+        selectable(mine[key], theirs[key])
+        or selectable(theirs[key], mine[key])
         or canonical_json_sha256(_comparable(mine[key]))
         == canonical_json_sha256(_comparable(theirs[key]))
         for key in mine
