@@ -38,6 +38,7 @@ from phasesweep.config.search import (
     phase_draws,
     retry_target_ceiling,
     sampler_search_space,
+    space_contains,
     space_size,
 )
 from phasesweep.engine.bounds import bound_violations, recorded_constraints, trial_bound_violations
@@ -648,13 +649,14 @@ _PROPOSALS = 10
 
 
 class _DistinctSampler(optuna.samplers.BaseSampler):
-    """Sampler of a finite search space, or one with repeats, whose draws never repeat a trial.
+    """Sampler of every phase that draws, whose draws do not repeat a trial.
 
     A draw first completes the repeat values of the configurations drawn so far, kept trials
-    included. A new configuration is the one the phase inherits, else the first proposal of the
-    phase's own sampler unless another draw holds it. Then the sampler proposes again from another
-    seed, and when it keeps to drawn configurations, as TPE does around its best value or any
-    sampler when few are left, the draw takes the nearest one no draw holds.
+    included. A new configuration is the one a finite search inherits, else the first proposal of
+    the phase's own sampler unless another draw holds it, as a kept trial does that an earlier
+    search drew at this position. Then the sampler proposes again from another seed, and when it
+    keeps to drawn configurations of a finite search space, as TPE does around its best value or
+    any sampler when few are left, the draw takes the nearest one no draw holds.
     """
 
     def __init__(
@@ -783,6 +785,9 @@ class _DistinctSampler(optuna.samplers.BaseSampler):
                 _PROPOSAL.reset(token)
             if configuration_id(self._search_space, params) not in tried:
                 return params
+        if space_size(self._search_space) is None:
+            # After hundreds of trials CMA-ES can converge until every proposal is the same float.
+            return params
         return nearest_untried(self._search_space, params, tried)
 
     def _propose(self, study: optuna.Study, trial: optuna.trial.FrozenTrial) -> JsonObject:
@@ -799,7 +804,8 @@ class _DistinctSampler(optuna.samplers.BaseSampler):
         for name, param in self._search_space.items():
             if param.size() == 1:
                 params[name] = param.value_at(0)
-            elif name in together:
+            # CMA-ES can miss a log range's bound by a rounding error. Optuna then draws the key alone.
+            elif name in together and space_contains(param, together[name]):
                 params[name] = together[name]
             else:
                 params[name] = self.sampler.sample_independent(
@@ -922,7 +928,7 @@ def _build_sampler(
     *,
     repeats: Repeats | None = None,
     experiment: Experiment | None = None,
-) -> optuna.samplers.BaseSampler:
+) -> _DistinctSampler:
     """Construct the Optuna sampler for a phase that draws, from its YAML ``sampler`` block.
 
     :param Sampler cfg: Parsed sampler config (type, seed, startup-trials, etc.).
@@ -932,19 +938,15 @@ def _build_sampler(
     :param Repeats | None repeats: The phase's repeats block.
     :param Experiment | None experiment: Config whose bounds TPE's feasibility judges, so TPE
         ranks a trial outside them behind every one inside; ``None`` leaves TPE unconstrained.
-    :return optuna.samplers.BaseSampler: The sampler, which repeats no configuration of a finite
-        search space.
+    :return _DistinctSampler: The sampler.
     """
     if cfg.type == "grid":
         return _GridSampler(search_space, repeats, seed=cfg.seed)
-    finite = space_size(search_space) is not None
-    if cfg.seed is None and finite:
+    if cfg.seed is None and space_size(search_space) is not None:
         # A finite search can borrow a result at a projected draw. Its mirror and live study
         # therefore need the same draw seed even when the config leaves it unspecified.
         cfg = cfg.model_copy(update={"seed": getrandbits(32)})
     sampler = _proposing_sampler(cfg, n_jobs, experiment=experiment)
-    if repeats is None and not finite:
-        return sampler
     return _DistinctSampler(sampler, search_space, repeats)
 
 

@@ -1761,14 +1761,11 @@ def launch_batch(
             launches += 1
         else:
             return min(max(1, launches), remaining)
-    sampler = study.sampler
-    if (
-        not draws_adaptively(phase)
-        # Only a finite search can draw what another phase trained.
-        or not isinstance(sampler, _DistinctSampler)
-        or all(kept.unasked for kept in pool)
-    ):
+    # Only a finite search has attempts that wait for its sampler (:func:`phasesweep.engine.taking.lend`).
+    if not draws_adaptively(phase) or all(kept.unasked for kept in pool):
         return remaining
+    sampler = study.sampler
+    assert isinstance(sampler, _DistinctSampler)  # The sampler of every phase that draws.
     # The draws that start together see each other running, and which ones follow depends on their
     # results. One that a kept attempt or another phase's result fills waits for the next batch.
     mirror = mirror_study(experiment, phase, study, study_name=study.study_name)

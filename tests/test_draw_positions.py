@@ -21,8 +21,10 @@ from phasesweep.config.search import (
 from phasesweep.engine.attempts import _record_stale_trial_outcome
 from phasesweep.engine.optuna import (
     _build_sampler,
+    _DistinctSampler,
     _draw_positions,
     _PositionRandomSampler,
+    _proposing_sampler,
     _suggest,
 )
 from phasesweep.engine.state import RERUN_OF_ATTR, TRIAL_OUTCOME_ATTR
@@ -312,6 +314,53 @@ def test_a_finite_search_replaces_only_a_repeated_draw() -> None:
     kept = [place for place in range(12) if proposed[place] not in drawn[:place]]
     assert 0 < len(kept) < 12
     assert all(drawn[place] == proposed[place] for place in kept)
+
+
+@pytest.mark.parametrize(
+    ("cfg", "space", "count"),
+    [
+        pytest.param(Sampler(type="random", seed=5), _MODEL_SPACE, 12, id="random"),
+        pytest.param(_TPE, _MODEL_SPACE, 12, id="tpe"),
+        # Trial 146 reaches the lower bound of ``a``, where exp(log(5)) is just below 5.
+        pytest.param(
+            Sampler(type="cmaes", seed=13),
+            {name: FloatParam(type="float", low=5.0, high=50.0, log=True) for name in ("a", "b")},
+            150,
+            id="cmaes",
+        ),
+    ],
+)
+def test_an_endless_search_draws_what_its_sampler_proposes(
+    cfg: Sampler, space: dict[str, SearchParam], count: int
+) -> None:
+    """While no draw repeats, every one is what the phase's sampler gives an Optuna study by itself."""
+    alone = _study(_proposing_sampler(cfg, 1, experiment=None))
+    study = _study(_build_sampler(cfg, space))
+    for each in (alone, study):
+        _run(each, space, count)
+
+    assert [trial.params for trial in study.trials] == [trial.params for trial in alone.trials]
+
+
+class _Converged(optuna.samplers.RandomSampler):
+    """Proposes one value, as CMA-ES does once its steps are smaller than a float can hold."""
+
+    def sample_independent(
+        self,
+        study: optuna.Study,
+        trial: optuna.trial.FrozenTrial,
+        param_name: str,
+        param_distribution: optuna.distributions.BaseDistribution,
+    ) -> float:
+        return 0.5
+
+
+def test_an_endless_search_goes_on_after_its_sampler_converged() -> None:
+    """A sampler with nothing new to propose repeats its value instead of stopping the phase."""
+    space: dict[str, SearchParam] = {"a": _MODEL_SPACE["a"]}
+    study = _study(_DistinctSampler(_Converged(), space, None))
+    _run(study, space, 3)
+    assert [trial.params["a"] for trial in study.trials] == [0.5] * 3
 
 
 def test_a_huge_int_range_is_searched_without_listing_it() -> None:

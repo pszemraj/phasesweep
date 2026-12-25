@@ -569,6 +569,34 @@ def test_an_edit_trains_only_what_no_trial_trained(
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize(
+    ("sampler", "before", "after"),
+    [
+        pytest.param("random", {"y": {"type": "categorical", "choices": [0, 1]}}, {}, id="random"),
+        pytest.param("tpe", {"y": {"type": "categorical", "choices": [0, 1]}}, {}, id="tpe"),
+        pytest.param(
+            "cmaes",
+            {"y": {"type": "int", "low": 0, "high": 2}},
+            {"y": {"type": "int", "low": 0, "high": 1}},
+            id="cmaes",
+        ),
+    ],
+)
+def test_a_key_dropped_or_narrowed_beside_a_continuous_one_trains_only_new_values(
+    tmp_path: Path, sampler: str, before: JsonObject, after: JsonObject
+) -> None:
+    """The trials that still fit fill the first draw positions, and no later position trains the value it drew before the edit again."""
+    _trainer(tmp_path)
+    search = _drawn(sampler, 3.0, 8)
+    for beside in (before, after):
+        space = {**json_object(search["search_space"]), **beside}
+        run_experiment(_experiment(tmp_path, Step([{**search, "search_space": space}], 0)))
+
+    launched = _launched(tmp_path)
+    assert len(set(launched)) == len(launched) > 8
+
+
+@pytest.mark.integration
 def test_two_phases_renamed_at_once_each_keep_their_own_trials(tmp_path: Path) -> None:
     """The second phase could draw the first one's winner, but it continues its own search alone."""
     _trainer(tmp_path)
