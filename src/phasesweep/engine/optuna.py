@@ -56,6 +56,7 @@ from phasesweep.engine.state import (
     _finished_trials,
     _parsed_trial_outcome,
     _recorded_identity,
+    _released_trials,
     _stands_under_winner,
     _trainer_seconds,
     _trial_interrupted,
@@ -121,7 +122,7 @@ def _trial_run_state(trial: optuna.trial.FrozenTrial) -> TrialStateName:
 
 
 def _trial_count_state(trial: optuna.trial.FrozenTrial, experiment: Experiment) -> TrialStateName:
-    """Return the state every count, run log line and trial table reports a trial under.
+    """Return the state every run log line and trial table reports a trial under.
 
     :param optuna.trial.FrozenTrial trial: Trial to classify.
     :param Experiment experiment: Config supplying the current metric and constraint bounds.
@@ -132,6 +133,30 @@ def _trial_count_state(trial: optuna.trial.FrozenTrial, experiment: Experiment) 
     if state == "COMPLETE" and trial_bound_violations(trial, experiment):
         return "INFEASIBLE"
     return state
+
+
+def _count_states(
+    trials: Iterable[optuna.trial.FrozenTrial], experiment: Experiment
+) -> dict[int, TrialStateName]:
+    """Return the state every count reports each trial of a study under.
+
+    A failure that a measurement released reruns as an interrupted trial does and counts as one,
+    so the trials in a state of ``FINISHED_TRIAL_STATES`` are those of :func:`_finished_trials`.
+
+    :param Iterable[optuna.trial.FrozenTrial] trials: Every trial of one study.
+    :param Experiment experiment: Config supplying the current metric and constraint bounds.
+    :return dict[int, TrialStateName]: ``INTERRUPTED`` for each of the
+        :func:`phasesweep.engine.state._released_trials`, otherwise :func:`_trial_count_state`,
+        by trial number.
+    """
+    trials = list(trials)
+    released = _released_trials(trials)
+    return {
+        trial.number: (
+            "INTERRUPTED" if trial.number in released else _trial_count_state(trial, experiment)
+        )
+        for trial in trials
+    }
 
 
 def _counted_outcome(

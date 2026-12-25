@@ -92,16 +92,13 @@ from phasesweep.engine.optuna import (
 )
 from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.provenance import _load_generation_experiment
-from phasesweep.engine.repeats import (
-    standing_repeat_attempts,
-)
+from phasesweep.engine.repeats import standing_repeat_attempts
 from phasesweep.engine.selection import accepted_partial, has_partial_result
 from phasesweep.engine.state import (
     _REREAD_OUTCOMES,
     ATTEMPT_ID_ATTR,
     CONSTRAINT_PREFIX,
     FAILURE_REASON_ATTR,
-    FINISHED_TRIAL_STATES,
     OVERRIDES_ATTR,
     RERUN_OF_ATTR,
     TRIAL_OUTCOME_ABORT_KEY,
@@ -1469,9 +1466,7 @@ def _partial_replay(
             and outcome.sequence <= decision.outcome_sequence
         }
         counted = {
-            attempt_id
-            for attempt_id, trial in admitted.items()
-            if _trial_run_state(trial) in FINISHED_TRIAL_STATES
+            str(trial.user_attrs[ATTEMPT_ID_ATTR]) for trial in _finished_trials(admitted.values())
         }
         roots = {
             attempt_id

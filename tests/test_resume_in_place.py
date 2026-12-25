@@ -19,6 +19,7 @@ from phasesweep.config.models import CategoricalParam, Constraint, Experiment, M
 from phasesweep.config.search import FloatParam
 from phasesweep.engine.errors import NoFeasibleTrialError
 from phasesweep.engine.paths import _attempt_dir, _experiment_dir
+from phasesweep.engine.read import read_result
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     EARLIER_ATTEMPT_RESULT_ATTR,
@@ -55,9 +56,12 @@ from phasesweep.runtime.process import (
 )
 from tests.conftest import (
     addressed_phase_study,
+    announce_start,
     await_later_tick,
     count_launches,
+    cut_trial_at_phase_deadline,
     invoke_cli,
+    killed_while_training,
     make_experiment,
     make_trial_context,
     phase_trials,
@@ -339,13 +343,13 @@ def test_a_rerun_that_leaves_nothing_to_score_reruns_once_in_a_fresh_directory(
 
 @pytest.mark.integration
 def test_a_failure_before_the_first_measurement_reruns_after_it(tmp_path: Path) -> None:
-    """The first trial's rerun that exits 0 without a result fails while nothing was measured; the next trial's score shows that the settings work, so the failure gives its slot back and its configuration trains from step 0."""
+    """The first trial's rerun that exits 0 without a result fails while nothing was measured; the next trial's score shows that the settings work, so the failure gives its slot back and its configuration trains from step 0. The run summary and the counts by state, from which the MCP status takes its totals, then hold two finished trials and count the failure as interrupted."""
     body = _MEASURED_FIRST.replace('== "0"', '== "2"') + _trainer(
         tmp_path, _CHECKPOINTING, _SKIPS_WHEN_DONE
     )
     experiment = _interrupt_first_attempt(tmp_path, body, _JSON_METRIC, n_trials=2)
 
-    winner = run_experiment(experiment)["p"]
+    ran = invoke_cli(["run", str(tmp_path / "experiment.yaml")]).output
 
     trials = phase_trials(experiment)
     outcomes = [_parsed_trial_outcome(trial.user_attrs[TRIAL_OUTCOME_ATTR]) for trial in trials]
@@ -356,9 +360,45 @@ def test_a_failure_before_the_first_measurement_reruns_after_it(tmp_path: Path) 
         "success",
     ]
     assert trials[3].user_attrs[RERUN_OF_ATTR] == 1
+    assert "1 phase, 2 trials, 0 from a previous run\n\n  p  2 complete\n" in ran
+    (status,) = read_result(experiment)[0].phases
+    assert status.stats.counts == {"INTERRUPTED": 2, "COMPLETE": 2}
+    assert status.generation_trials == {"INTERRUPTED": 1, "COMPLETE": 2}
+    winner = run_experiment(experiment)["p"]
     assert (winner.trial_number, winner.metric) == (3, 0.5)
-    run_experiment(experiment)
     assert len(phase_trials(experiment)) == 4
+
+
+@pytest.mark.integration
+def test_an_accepted_partial_result_carries_past_a_failure_its_measurement_released(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A rerun left nothing to score, another trial was measured and the phase deadline cut the first one's fresh rerun. A changed goal keeps the partial result of one finished trial and launches nothing."""
+    started = tmp_path / "started"
+    rerun_body = f"""
+if (trial / "ckpt.txt").exists():
+    sys.exit(0)
+{announce_start(started)}
+time.sleep(60)
+"""
+    body = _MEASURED_FIRST.replace('== "0"', '== "2"')
+    experiment = _interrupt_first_attempt(
+        tmp_path,
+        body + _trainer(tmp_path, _CHECKPOINTING, rerun_body),
+        _JSON_METRIC,
+        n_trials=2,
+        allow_incomplete_on_timeout=True,
+        timeout_seconds_per_phase=600,
+    )
+    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=3, started=started)
+    assert run_experiment(experiment)["p"].completion["finished_trials"] == 1
+    assert killed_while_training(cut)
+
+    maximize = _JSON_METRIC.model_copy(update={"goal": "maximize"})
+    edited = experiment.model_copy(update={"metric": maximize})
+    started.unlink()
+    assert run_experiment(edited)["p"].completion["finished_trials"] == 1
+    assert not started.exists()
 
 
 @pytest.mark.integration

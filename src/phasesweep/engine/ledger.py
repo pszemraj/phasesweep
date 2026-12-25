@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import time
+from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -45,10 +46,10 @@ from phasesweep.engine.fingerprints import (
 )
 from phasesweep.engine.optuna import (
     _build_sampler,
+    _count_states,
     _phase_namespace,
     _PhaseTrialStats,
     _study_phase,
-    _trial_count_state,
     _TrialRef,
     holds_published_history,
     taken_rows,
@@ -761,13 +762,15 @@ def phase_trial_stats(
     trials = [] if study is None else study.get_trials(deepcopy=False)
     taken = {} if study is None else taken_rows(study)
     root = _experiment_dir(experiment)
-    counts: dict[str, int] = {}
+    states = {
+        each.study_name: _count_states(each.get_trials(deepcopy=False), experiment)
+        for each in studies
+    }
+    current = {} if study is None else states[study.study_name]
     generation_counts: dict[str, dict[str, int]] = {}
     running_attempts: list[_TrialRef] = []
     outcomes = {} if study is None else _unique_trial_outcomes(study.study_name, trials)
     for trial in trials:
-        state = _trial_count_state(trial, experiment)
-        counts[state] = counts.get(state, 0) + 1
         if trial.state.name != "RUNNING":
             continue
         generation_id = trial.user_attrs.get(GENERATION_ID_ATTR)
@@ -786,17 +789,23 @@ def phase_trial_stats(
             )
         )
     producers = producing_attempts(studies, root=root)
-    owned = [owner.trial for owner in producers.values()]
+    owned = [
+        (owner.trial, states[owner.study.study_name][owner.trial.number])
+        for owner in producers.values()
+    ]
     # A live allocation stamps its generation before its attempt ID.
-    owned.extend(trial for trial in trials if ATTEMPT_ID_ATTR not in trial.user_attrs)
-    for trial in owned:
+    owned.extend(
+        (trial, current[trial.number])
+        for trial in trials
+        if ATTEMPT_ID_ATTR not in trial.user_attrs
+    )
+    for trial, state in owned:
         generation_id = trial.user_attrs.get(GENERATION_ID_ATTR)
         if isinstance(generation_id, str):
-            state = _trial_count_state(trial, experiment)
-            states = generation_counts.setdefault(generation_id, {})
-            states[state] = states.get(state, 0) + 1
+            launched = generation_counts.setdefault(generation_id, {})
+            launched[state] = launched.get(state, 0) + 1
     return _PhaseTrialStats(
-        counts,
+        dict(Counter(current.values())),
         True,
         generation_counts,
         running_attempts,
@@ -808,7 +817,7 @@ def phase_trial_stats(
             ),
             root=root,
         ),
-        taken=len(_finished_trials(trial for trial in trials if trial.number in taken)),
+        taken=sum(trial.number in taken for trial in _finished_trials(trials)),
     )
 
 

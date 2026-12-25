@@ -31,7 +31,7 @@ from phasesweep.engine.locking import (
     experiment_is_busy,
     unreachable_launch_path,
 )
-from phasesweep.engine.optuna import _trial_count_state
+from phasesweep.engine.optuna import _count_states
 from phasesweep.engine.paths import _artifact_root_identity, _experiment_dir
 from phasesweep.engine.publication import _resolve_publication_pointer
 from phasesweep.engine.state import (
@@ -906,9 +906,8 @@ def _recover_trial_evidence(
                     if location != (phase_name, trial.number, generation):
                         continue
                     if attempt_id in pending_ids:
-                        evidence.reaped_attempt_states[attempt_id] = _trial_count_state(
-                            trial, config
-                        )
+                        states = _count_states(owner.rows.values(), config)
+                        evidence.reaped_attempt_states[attempt_id] = states[trial.number]
                     evidence.reaped_attempt_reruns[attempt_id] = _interrupted_reruns(
                         owner.rows.values(),
                         producers=producers,
