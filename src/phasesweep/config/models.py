@@ -221,27 +221,13 @@ _TRAINER_CONFIG_PLACEHOLDERS = tuple(trial_substitutions(Path(), 0, "", ""))
 _ConfiguredValue = tuple[str, str, str, object]
 
 
-def _flat_trainer_config(experiment: Experiment) -> JsonObject:
-    """Flatten ``trainer_config`` to dotted keys for the warnings, or return nothing.
-
-    :param Experiment experiment: Loaded experiment.
-    :return JsonObject: Dotted key to leaf value; empty when the config cannot flatten.
-    """
-    try:
-        return flatten_trainer_config(experiment.trainer_config)
-    except (TypeError, ValueError):
-        # A file format may nest a mapping beside a literal dotted key; only a command-line
-        # format refuses that, in validation.
-        return {}
-
-
 def _configured_values(experiment: Experiment) -> Iterator[_ConfiguredValue]:
     """Yield every value the trainer receives as written, with where it was configured.
 
     :param Experiment experiment: Loaded experiment.
     :return Iterator[_ConfiguredValue]: ``(kind, where, key, value)`` for each flattened ``trainer_config`` value, each ``fixed_overrides`` value and each categorical choice, repeat axis included; ``kind`` is ``trainer_config``, ``fixed_overrides`` or ``choice``, and ``where`` names the phase for the last two.
     """
-    for key, value in _flat_trainer_config(experiment).items():
+    for key, value in flatten_trainer_config(experiment.trainer_config).items():
         yield "trainer_config", "trainer_config", key, value
     for phase in experiment.phases:
         for key, value in phase.fixed_overrides.items():

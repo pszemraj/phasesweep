@@ -242,8 +242,8 @@ def flatten_trainer_config(mapping: Mapping[str, JsonValue]) -> dict[str, JsonVa
         for path, leaf in leaves.items():
             if path in flat:
                 raise ValueError(
-                    f"trainer_config gives {path!r} twice, as a dotted key and as a nested one. "
-                    "Overrides set the nested one, so write the key nested."
+                    f"trainer_config has {path!r} as a literal key with dots beside the nested one, "
+                    "which overrides set. Write it nested only."
                 )
             flat[path] = leaf
     return flat

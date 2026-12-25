@@ -1175,7 +1175,7 @@ def status(config_path: Path, show_trials: bool, settings: tuple[str, ...]) -> N
 @cli.command(
     context_settings=CONTEXT_SETTINGS,
     help=(
-        "List the trial directories that no winner and no rerun uses, with their sizes; "
+        "List the trial directories that no winner and no later run needs, with their sizes; "
         "--confirm deletes them. Each deleted trial keeps its value and rank.\n\n"
         f"{_RETRY_HELP}, such as by a run of this experiment."
     ),

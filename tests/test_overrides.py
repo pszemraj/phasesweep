@@ -153,7 +153,7 @@ def test_file_input_rejects_nonportable_values(override_format, problem, diagnos
 @pytest.mark.parametrize("override_format", ["yaml_file", "json_file", "argparse", "hydra"])
 def test_an_override_beside_its_key_written_with_dots_is_refused(override_format):
     """The trainer would receive the literal key with one value for every trial beside the nested one that is searched."""
-    with pytest.raises(ValueError, match="gives 'optimizer.lr' twice.*write the key nested"):
+    with pytest.raises(ValueError, match="'optimizer.lr' as a literal key .* Write it nested only"):
         compose_trainer_input({"optimizer.lr": 5}, {"optimizer.lr": 1}, override_format)
 
 

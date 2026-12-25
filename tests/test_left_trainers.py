@@ -33,7 +33,7 @@ from tests.recovery_helpers import RerunHarness
 pytestmark = pytest.mark.integration
 
 _WAITING = "left by an earlier run; waiting for its result; Ctrl-C stops it"
-_STOPS = "the config has no trial left for it; the next run stops its trainer if still running."
+_STOPS = "the config cannot use its result; the next run stops its trainer if still running."
 _PHASE = Phase(
     name="p",
     n_trials=2,

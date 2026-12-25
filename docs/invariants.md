@@ -318,7 +318,7 @@ The run, guardian and trainer hold the same marker by descriptor inheritance ([i
 
 #### 54. A run waits for a killed run's trainers before recovery
 
-A trainer outlives a killed run under its guardian, and recovery's first act on a live guardian is to stop it, so a run first waits for the trainers of its configured phases, as many as `n_trials` still needs. It stops the others before the wait, in which they could finish and exceed the target. Every trial of the study the config still addresses counts. After an edit that opens another study, a trial counts, running or ended, only if the phase draws the input it trained, which is the rule by which that study reuses finished trials.
+A trainer outlives a killed run under its guardian, and recovery's first act on a live guardian is to stop it, so a run first waits for the trainers of its configured phases, as many as `n_trials` still needs. It stops surplus ones before the wait, in which they could finish and exceed the target, and after it those whose input the phase does not draw. Every trial of the study the config still addresses counts. After an edit that opens another study, a trial counts, running or ended, only if the phase draws the input it trained, which is the rule by which that study reuses finished trials.
 
 Before the wait or registry cleanup, the run verifies skipped winners and the training identities it can already resolve, even when an edit dropped the running value or opened a new study. It checks trial targets on those studies, including a child's when its parents can already replay their winners. A settled phase without a winner refuses the run before any trainer is stopped or awaited, even if the later phases are independent.
 

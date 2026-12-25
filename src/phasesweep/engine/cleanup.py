@@ -129,14 +129,16 @@ def stale_running_notice(left: LeftTrials) -> str:
     one = left.running == 1
     recorded = f"{plural(left.running, 'trial')} {'is' if one else 'are'} recorded RUNNING"
     if not left.wanted:
-        them, trainer = ("it", "its trainer") if one else ("them", "their trainers")
+        result, trainer = (
+            ("its result", "its trainer") if one else ("their results", "their trainers")
+        )
         return (
-            f"{recorded}, but the config has no trial left for {them}; the next run stops "
+            f"{recorded}, but the config cannot use {result}; the next run stops "
             f"{trainer} if still running."
         )
     if left.wanted < left.running:
         return (
-            f"{recorded}, but the config has trials left for only {left.wanted} of them; the next "
+            f"{recorded}, but the config can use only {left.wanted} of their results; the next "
             "run waits for as many trainers if still running and stops the others."
         )
     trainer, its = ("trainer", "its") if one else ("trainers", "their")

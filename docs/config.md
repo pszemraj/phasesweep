@@ -78,7 +78,7 @@ A local fixed, sampled or repeat value replaces the inherited value and removes 
 
 To compare a child's search with its parent, include the parent's value from `fixed_overrides` or `trainer_config`. Keep the number type for nonzero values. A draw of `1.0` cannot reuse a measurement made with `1`. When the [finite search space](#search-spaces-and-samplers) includes the parent's configuration, the child draws it first. [Reuse and comparison](runtime.md#reuse-the-parents-result) depend on the full trainer input.
 
-The plan warns about excluded values and mismatched number types in `choices` or a finite space. It skips repeat axes and values that need runtime substitution. If unknown trainer defaults alone prevent reuse, the plan lists the missing keys. Set those defaults explicitly. For file inputs, nest `lr` under `optimizer` in `trainer_config`. A literal `optimizer.lr` key cannot supply the nested default.
+The plan warns about excluded values and mismatched number types in `choices` or a finite space. It skips repeat axes and values that need runtime substitution. If unknown trainer defaults alone prevent reuse, the plan lists the missing keys. Set those defaults explicitly. Nest `lr` under `optimizer` in `trainer_config`. A literal `optimizer.lr` key that a phase also sets is refused.
 
 `phasesweep explain phases` prints the load-time rules on which keys a phase may fix, search or inherit, such as that `optimizer` and `optimizer.lr` cannot coexist, and `phasesweep explain 'phases[].name'` the naming rules.
 

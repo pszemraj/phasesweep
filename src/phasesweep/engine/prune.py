@@ -562,9 +562,7 @@ def _read_rows(
             # Nothing ranks until a trainer of the phase's own finishes, and the taken trial can win then.
             for trial in judged:
                 if trial.state == optuna.trial.TrialState.COMPLETE:
-                    found.keep(
-                        names.get(trial.number), "taken, and ranks once a trial here finishes"
-                    )
+                    found.keep(names.get(trial.number), "taken; ranks once its own trial finishes")
         draws = DrawHistory(trials)
         unmeasured = {trial.number for trial in _scheduled_reruns(draws, None)}
         if study.study_name == addressed:
@@ -926,9 +924,7 @@ def _keep_pending_takes(
             )
         for owner in owners:
             if (directory := _recorded_trial_dir(owner.trial)) is not None:
-                rows[phase.name].keep(
-                    _trial_dir_reference(directory), "can take this trial on the next run"
-                )
+                rows[phase.name].keep(_trial_dir_reference(directory), "can still take this trial")
 
 
 def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
