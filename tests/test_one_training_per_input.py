@@ -763,6 +763,30 @@ def test_a_bound_that_refuses_every_trial_keeps_the_best_for_its_correction(tmp_
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("without", ["crash", "metric"])
+def test_a_bound_that_refuses_every_result_keeps_none_of_the_trials_without_one(
+    tmp_path: Path, without: str
+) -> None:
+    """Half of a grid's trials have no result under the edited metric. A search with room for the other half keeps those, also while its bound refuses them, so the corrected bound finds the best."""
+    trainer = _trainer(tmp_path)
+    if without == "crash":
+        (tmp_path / "crash").write_text("[1, 4]", encoding="utf-8")
+    else:
+        script = trainer.read_text(encoding="utf-8")
+        named = script.replace('"loss2": 2', '("loss2" if args.x in (2, 3) else "other"): 2')
+        trainer.write_text(named, encoding="utf-8")
+    run_experiment(_experiment(tmp_path, Step([_p(1, 2, 3, 4)], 4)))
+    search = _p(1, 2, 3, 4, **_RANDOM, n_trials=2)
+    edited = _experiment(tmp_path, Step([search], 0, key="loss" if without == "crash" else "loss2"))
+    metric = edited.metric.model_copy(update={"max": 0.01})
+    with pytest.raises(NoFeasibleTrialError, match="outside the metric bounds"):
+        run_experiment(edited.model_copy(update={"metric": metric}))
+
+    assert run_experiment(edited)["p"].params == {"x": 2}
+    assert len(_launched(tmp_path)) == 4
+
+
+@pytest.mark.integration
 def test_fewer_trials_of_an_unchanged_search_are_its_best(tmp_path: Path) -> None:
     """Another metric and a lower target in one edit keep the best draws of a seeded search, not its first ones. A higher target then trains only what no trial trained."""
     _trainer(tmp_path)

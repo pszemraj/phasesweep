@@ -128,7 +128,7 @@ def _leave_out(
 ) -> None:
     """Drop what an edited search has no trial for when more of its search so far fits than its target holds, so that it keeps the best.
 
-    A draw is judged by the attempt that would fill it, read under the current settings. A result that ranks goes before one that does not, the best first within either, since a corrected bound judges both again. An interrupted trial or a missing repeat goes last, since only those train.
+    A draw is judged by the attempt that would fill it, read under the current settings. A result that ranks goes before one outside the bounds, the best first within either, since a corrected bound judges both again. Then come a finished trainer without a score, which other settings may read, and a crash. An interrupted trial or a missing repeat goes last, since only those train.
 
     :param Experiment experiment: Current config, whose goal and bounds rank the attempts.
     :param Phase phase: The phase.
@@ -169,14 +169,16 @@ def _leave_out(
     by_result = retries_failures(phase)
 
     def rank(group: str) -> tuple[bool, list[int], float]:
-        needs, values = [2] * (size - len(groups[group])), []
+        needs, values = [4] * (size - len(groups[group])), []
         for draw in groups[group]:
             # A stopped trial counts with the result of the rerun that finished it.
             ended = [kept for kept in fits[draw] if kept.terminal] or fits[draw]
             match, content = _read_one(_by_fit(ended, by_result=by_result), read)
-            ranks = _ranked_value(content, experiment) is not None
-            needs.append(2 if not match.terminal else 0 if ranks else 1)
-            values += [] if content.value is None else [content.value]
+            if content.value is not None:
+                values.append(content.value)
+                needs.append(0 if _ranked_value(content, experiment) is not None else 1)
+            else:
+                needs.append(2 if match.measured else 3 if match.terminal else 4)
         score = reduce_values(values, "mean" if axis is None else axis.reduce) if values else 0.0
         return group not in opened, sorted(needs, reverse=True), sign * score
 
