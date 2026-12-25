@@ -794,8 +794,8 @@ def test_pruned_trial_keeps_a_gate_pass_from_a_later_reading(
     maximize = rekeyed.model_copy(
         update={"metric": rekeyed.metric.model_copy(update={"goal": "maximize"})}
     )
-    best = max(losers, key=lambda row: row.params["x"])
-    assert run_experiment(maximize)["p"].attempt_id == best.user_attrs[ATTEMPT_ID_ATTR]
+    (passed,) = [row for row in losers if row.number != unchecked.number]
+    assert run_experiment(maximize)["p"].attempt_id == passed.user_attrs[ATTEMPT_ID_ATTR]
     stricter = checkpoint.model_copy(update={"min_bytes": 2})
     changed = _experiment(tmp_path, key="aux.double", gates=[stricter], **grid)
     run_experiment(changed)

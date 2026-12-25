@@ -128,6 +128,33 @@ def _trainer(tmp_path: Path, *, hold_x: float | None = None) -> Path:
     )
 
 
+def _late_loss_trainer(tmp_path: Path) -> None:
+    """Drop a trainer that at x=4 and seed 0 leaves ``loss`` out of its first result and scores worse in its second; ``loss2`` is always there."""
+    write_trainer(
+        tmp_path / "trainer.py",
+        f"""
+        import argparse, json
+        from pathlib import Path
+        ap = argparse.ArgumentParser()
+        ap.add_argument("--out", required=True)
+        for name in ("x", "y", "z", "seed"):
+            ap.add_argument("--" + name, type=float)
+        args = ap.parse_args()
+        log = Path({str(tmp_path / "launches")!r})
+        entry = json.dumps([args.x, args.y, args.z, args.seed]) + "\\n"
+        again = log.exists() and entry in log.read_text()
+        with log.open("a") as handle:
+            handle.write(entry)
+        late = args.x == 4 and args.seed == 0
+        score = 0 if args.x == 4 else 10
+        result = {{"loss2": 100 if late and again else score}}
+        if again or not late:
+            result["loss"] = result["loss2"]
+        Path(args.out).write_text(json.dumps(result))
+        """,
+    )
+
+
 def _launched(tmp_path: Path) -> list[str]:
     """Return the input of every launch so far, in order."""
     log = tmp_path / "launches"
@@ -644,6 +671,56 @@ def test_a_widened_search_keeps_the_best_trial_that_fits(
 
     assert seen[2] == min(seen[:2])
     assert _launched(tmp_path) == launched
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("change", ["metric", "gate"])
+def test_a_changed_reading_keeps_the_best_trial_that_fits(tmp_path: Path, change: str) -> None:
+    """More trials fit the search than its target holds. They are read under the new settings before the best of them stay."""
+    _trainer(tmp_path)
+    for low, high in ((4, 10), (1, 6), (1, 10)):
+        space: JsonObject = {"x": {"type": "int", "low": low, "high": high}}
+        search = {**_part(10, 3), **_RANDOM, "search_space": space}
+        launched = _launched(tmp_path)
+        best = run_experiment(_experiment(tmp_path, Step([search], 0)))["q"]
+    assert _launched(tmp_path) == launched
+
+    gate: JsonObject = {
+        "type": "json_scalar_bound",
+        "path": "r.json",
+        "key": "loss",
+        "max": best.metric,
+    }
+    gated: JsonObject = {**search, "gates": [gate]}
+    step = Step([gated], 0) if change == "gate" else Step([search], 0, key="loss2")
+    reread = run_experiment(_experiment(tmp_path, step))["q"]
+
+    assert reread.attempt_id == best.attempt_id
+    assert _launched(tmp_path) == launched
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("edit", ["fewer-groups", "added-repeat-value"])
+def test_repeat_groups_rank_by_the_attempt_that_counts(tmp_path: Path, edit: str) -> None:
+    """A corrected metric reads both attempts of a retried member. The retry counts for its group, also when an edit leaves room for one group."""
+    _late_loss_trainer(tmp_path)
+    pairs = _p(4, 1, **_RANDOM, seeds=[0, 1])
+    run_experiment(_experiment(tmp_path, Step([pairs], 4)))
+    raised = {**pairs, "n_trials": 5}
+    run_experiment(_experiment(tmp_path, Step([raised], 1)))
+    assert len(_launched(tmp_path)) == 5
+    corrected = run_experiment(_experiment(tmp_path, Step([raised], 0, key="loss2")))
+    assert corrected["p"].params["x"] == 1
+
+    edited = _p(4, 1, 7, **_RANDOM, seeds=[0, 1], n_trials=2)
+    if edit == "added-repeat-value":
+        edited = _p(4, 1, **_RANDOM, seeds=[0, 1, 2], n_trials=4)
+    after = run_experiment(_experiment(tmp_path, Step([edited], 0, key="loss2")))
+
+    assert after["p"].params["x"] == 1
+    assert [json.loads(line)[0] for line in _launched(tmp_path)[5:]] == (
+        [1] if edit == "added-repeat-value" else []
+    )
 
 
 @pytest.mark.integration

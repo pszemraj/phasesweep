@@ -398,11 +398,7 @@ def _allocation_order(pool: Sequence[_Candidate]) -> list[_Candidate]:
     return list(
         heapq.merge(
             *rows,
-            key=lambda candidate: (
-                0.0
-                if (start := candidate.owner.trial.datetime_start) is None
-                else start.timestamp()
-            ),
+            key=lambda candidate: _launched_at(candidate.owner.trial),
         )
     )
 
@@ -889,15 +885,17 @@ def _leave_out(
     phase: Phase,
     rows: Sequence[optuna.trial.FrozenTrial],
     pool: list[_Candidate],
+    read: Reader,
 ) -> None:
     """Drop what an edited search has no trial for when more of its search so far fits than its target holds, so that it keeps the best.
 
-    A complete result goes before one to read again, that before a failure, and an interrupted trial or a missing repeat last, since only those train.
+    A draw is judged by the attempt that would fill it, read under the current settings. A result that ranks goes before one that does not, and an interrupted trial or a missing repeat last, since only those train.
 
     :param Experiment experiment: Current config, whose goal and bounds rank the attempts.
     :param Phase phase: The phase.
     :param Sequence[optuna.trial.FrozenTrial] rows: The rows the study holds.
     :param list[_Candidate] pool: The kept attempts, reduced in place.
+    :param Reader read: Gives an attempt's content under the current settings.
     """
     # A draw with a position of its own has to stay there, or the draws after it would change.
     if any(kept.position is not None for kept in pool):
@@ -911,15 +909,13 @@ def _leave_out(
         return configuration_id(phase.search_space, json_object(params))
 
     held = {configuration_id(phase.search_space, row.params) for row in rows}
-    # Each draw's place in that order, from 0, and its score.
-    groups: dict[str, dict[str, tuple[int, float | None]]] = {}
+    fits: dict[str, list[_Candidate]] = {}
     for kept in pool:
-        if kept.unasked and kept.draw not in held:
-            draws = groups.setdefault(group_of(kept.owner.trial.params), {})
-            value = None if kept.rereads else _ranked_value(kept.content, experiment)
-            need = 3 if not kept.terminal else 1 if kept.rereads else 0 if value is not None else 2
-            if kept.draw not in draws or need < draws[kept.draw][0]:
-                draws[kept.draw] = need, value
+        fits.setdefault(kept.draw, []).append(kept)
+    groups: dict[str, list[str]] = {}
+    for draw, each in fits.items():
+        if draw not in held and any(kept.unasked for kept in each):
+            groups.setdefault(group_of(each[0].owner.trial.params), []).append(draw)
     opened = {group_of(row.params) for row in rows}
     history = DrawHistory(rows)
     whole = draws_whole_groups(phase)
@@ -934,19 +930,22 @@ def _leave_out(
     if sum(costs.values()) <= room:
         return
     sign = 1.0 if experiment.metric.goal == "minimize" else -1.0
+    by_result = retries_failures(phase)
 
     def rank(group: str) -> tuple[bool, list[int], float]:
-        needs = [need for need, _ in groups[group].values()]
-        values = [value for _, value in groups[group].values() if value is not None]
+        needs, values = [2] * (size - len(groups[group])), []
+        for draw in groups[group]:
+            match, content = _read_one(_by_fit(fits[draw], by_result=by_result), read)
+            value = _ranked_value(content, experiment)
+            needs.append(2 if not match.terminal else 1 if value is None else 0)
+            values += [] if value is None else [value]
         score = reduce_values(values, "mean" if axis is None else axis.reduce) if values else 0.0
-        needs += [3] * (size - len(needs))
         return group not in opened, sorted(needs, reverse=True), sign * score
 
-    places = set(held)
-    for group in sorted(groups, key=rank):
-        if whole and costs[group] > room:
-            continue
-        places.update(list(groups[group])[: None if whole else max(0, room)])
+    places = held.union(*(draws for group, draws in groups.items() if not costs[group]))
+    # A full study reads nothing. Whole groups fit exactly, since the target holds a multiple of them.
+    for group in sorted(filter(costs.get, groups), key=rank) if room > 0 else ():
+        places.update(groups[group][: max(0, room)])
         room -= costs[group]
     pool[:] = [kept for kept in pool if not kept.unasked or kept.draw in places]
 
@@ -1039,7 +1038,7 @@ def walk(
     cells = distinct_trials(phase)
     rows = mirror.get_trials(deepcopy=False)
     if replay is None:
-        _leave_out(experiment, phase, rows, pool)
+        _leave_out(experiment, phase, rows, pool, read)
     held = {configuration_id(phase.search_space, row.params) for row in rows}
     # While the target holds every finished attempt, one for each other configuration and each
     # interrupted retry, they fill it in the order they ran. A failure its retry made good then
@@ -1252,6 +1251,8 @@ def _evidence_reader(
     )
     launches = directory_launches(attempts, root)
     producing: dict[str, Experiment | WinnerIntegrityError] = {}
+    # The walk ranks attempts by their results before it takes one.
+    done: dict[str, optuna.trial.FrozenTrial] = {}
 
     def read(candidate: _Candidate) -> optuna.trial.FrozenTrial:
         """Read a kept attempt under the current settings when it needs a new verdict.
@@ -1266,14 +1267,16 @@ def _evidence_reader(
         _require_reread_time(experiment, phase, deadline)
         if not candidate.rereads:
             return candidate.content
+        attempt_id = trial.user_attrs[ATTEMPT_ID_ATTR]
+        if attempt_id in done:
+            return done[attempt_id]
         log.info(
             "Phase %s re-reading trial %d of study %s.",
             phase.name,
             trial.number,
             candidate.owner.study.study_name,
         )
-        attempt_id = trial.user_attrs.get(ATTEMPT_ID_ATTR)
-        owner = attempts.get(attempt_id) if isinstance(attempt_id, str) else None
+        owner = attempts.get(attempt_id)
         physical = trial if owner is None else owner.trial
         seconds = _trainer_seconds(physical)
         outcome = _parsed_trial_outcome(trial.user_attrs.get(TRIAL_OUTCOME_ATTR))
@@ -1371,8 +1374,8 @@ def _evidence_reader(
         row.value = verdict.metric
         row.user_attrs = attrs
         if deadline is not None:
-            # The row is written before the next read, so a rerun does not read it again.
             deadline = deadline._replace(finished=True)
+        done[attempt_id] = row
         return row
 
     return read
