@@ -1,7 +1,7 @@
 """Re-read a phase's kept attempts into the study its current reading settings address.
 
 :func:`walk` gives each of the study's next slots, in the order a run fills them, the best
-compatible attempt that trained it (:func:`_by_fit`, :func:`_read_one`); an interrupted attempt is copied as interrupted so the
+compatible attempt that trained it (:mod:`phasesweep.engine.candidates`); an interrupted attempt is copied as interrupted so the
 ordinary rerun continues it. Each adopted row is one storage write, so an interruption keeps
 every row written.
 """
@@ -13,7 +13,7 @@ import copy
 import heapq
 import logging
 import time
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import NamedTuple
 
@@ -23,7 +23,6 @@ from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import (
     configuration_id,
     distinct_trials,
-    drawn_cells,
     draws_adaptively,
     draws_whole_groups,
     retries_failures,
@@ -40,6 +39,15 @@ from phasesweep.engine.attempts import (
     uncopied_value_files,
 )
 from phasesweep.engine.bounds import recorded_constraints
+from phasesweep.engine.candidates import (
+    Reader,
+    _by_fit,
+    _Candidate,
+    _leave_out,
+    _next_kept,
+    _read_one,
+    _still_fitting,
+)
 from phasesweep.engine.errors import (
     StudyFingerprintMismatchError,
     StudySchemaMismatchError,
@@ -85,19 +93,15 @@ from phasesweep.engine.optuna import (
 from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.provenance import _load_generation_experiment
 from phasesweep.engine.repeats import (
-    group_key,
-    reduce_values,
-    repeat_axis,
     standing_repeat_attempts,
 )
-from phasesweep.engine.selection import _ranked_value, accepted_partial, has_partial_result
+from phasesweep.engine.selection import accepted_partial, has_partial_result
 from phasesweep.engine.state import (
     _REREAD_OUTCOMES,
     ATTEMPT_ID_ATTR,
     CONSTRAINT_PREFIX,
     FAILURE_REASON_ATTR,
     FINISHED_TRIAL_STATES,
-    OBJECTIVE_PROVENANCE_ATTR,
     OVERRIDES_ATTR,
     RERUN_OF_ATTR,
     TRIAL_OUTCOME_ABORT_KEY,
@@ -193,54 +197,6 @@ def _require_reread_time(
             phase=phase,
             finished=deadline.finished,
         )
-
-
-class _Candidate(NamedTuple):
-    """A kept attempt another study holds, under the params with which this study draws its input."""
-
-    owner: ProducingAttempt
-    #: Whether it finished with a success or failure; otherwise it was interrupted.
-    terminal: bool
-    #: The digest of its params (:func:`phasesweep.config.search.configuration_id`), which its reruns share.
-    draw: str
-    #: The study and row recording its result under the current extraction, or ``None``.
-    recorded: tuple[optuna.Study, optuna.trial.FrozenTrial] | None
-    #: Gate verdicts from the studies that measured this physical attempt.
-    measurements: Sequence[GateMeasurement]
-    #: The draw position at which this study's sampler repeats it: that of a seeded random draw from an endless search space. An attempt without one is never drawn again.
-    position: int | None = None
-    #: Whether another phase trained it.
-    lent: bool = False
-    #: What its row records as :data:`phasesweep.engine.state.TRIED_UNDER_ATTR`, the same for all of a draw's attempts.
-    tried_under: int = 0
-    #: Whether a study of this very search already spent one of its trials on it.
-    paid: bool = False
-    #: Whether it fills the next draw as part of the phase's search so far. Another attempt waits until the sampler draws its params, since the search may never go there.
-    unasked: bool = True
-    #: Reading settings of the studies that read its result: of those with the current extraction,
-    #: else of all, the launching study's among them.
-    readings: Sequence[JsonObject] = ()
-
-    @property
-    def content(self) -> optuna.trial.FrozenTrial:
-        """Return the row whose result a slot takes when the attempt is not read again."""
-        return self.owner.trial if self.recorded is None else self.recorded[1]
-
-    @property
-    def measured(self) -> bool:
-        """Say whether the attempt holds a finished trainer's result."""
-        return self.terminal and _trainer_seconds(self.owner.trial) is not None
-
-    @property
-    def scored(self) -> bool:
-        """Say whether the attempt's objective was read, whatever its bounds and gates then said."""
-        content = self.content
-        return content.state == _COMPLETE or OBJECTIVE_PROVENANCE_ATTR in content.user_attrs
-
-    @property
-    def rereads(self) -> bool:
-        """Say whether taking the attempt reads its evidence again under the current settings."""
-        return self.measured and self.recorded is None
 
 
 def _same_search(study: optuna.Study, other: optuna.Study) -> bool:
@@ -682,10 +638,6 @@ class Launch(NamedTuple):
     asked: int | None
 
 
-#: Gives the row content an attempt reads as under the current settings.
-Reader = Callable[[_Candidate], optuna.trial.FrozenTrial]
-
-
 def mirror_study(
     experiment: Experiment,
     phase: Phase,
@@ -853,172 +805,6 @@ def _assumed_verdict(
     }
     attrs[TRIAL_OUTCOME_ATTR] = _trial_outcome_payload(sequence, "success", metric=value)
     return value, attrs
-
-
-def _by_fit(candidates: list[_Candidate], *, by_result: bool) -> list[_Candidate]:
-    """Order the attempts that trained one draw, the one that fits best first.
-
-    Rank finished measurements by score availability, then prefer the phase's own, newest first.
-    Keep the lender's order and the allocation order of attempts that never finished training.
-
-    :param list[_Candidate] candidates: Lent attempts followed by the phase's own in allocation order.
-    :param bool by_result: Whether an attempt whose trainer finished goes first.
-    :return list[_Candidate]: The attempts.
-    """
-    if not by_result:
-        return sorted(candidates, key=lambda candidate: candidate.lent)
-    own = [kept for kept in reversed(candidates) if kept.measured and not kept.lent]
-    lent = [kept for kept in candidates if kept.measured and kept.lent]
-    finished = sorted([*own, *lent], key=lambda kept: not kept.scored)
-    return finished + [kept for kept in candidates if not kept.measured]
-
-
-def _still_fitting(
-    phase: Phase, pool: Sequence[_Candidate], history: DrawHistory
-) -> list[_Candidate]:
-    """Leave out the old failures of draws that a raised ``n_trials`` tries again: it launches the trials that the text of a stopped phase names.
-
-    :param Phase phase: The phase.
-    :param Sequence[_Candidate] pool: The kept attempts.
-    :param DrawHistory history: The study's rows.
-    :return list[_Candidate]: The others, with each finished trainer's result that the current settings have yet to read or whose draw holds none.
-    """
-    reopened = history.reopened(phase)
-    rows = [row for row in history.finished if history.positions[row.number] in reopened]
-    draws = {row.number: configuration_id(phase.search_space, row.params) for row in rows}
-    read = {draws[row.number] for row in rows if _trainer_seconds(row) is not None}
-    return [
-        kept
-        for kept in pool
-        if kept.content.state == _COMPLETE
-        or kept.rereads
-        or kept.draw not in (read if kept.measured else draws.values())
-    ]
-
-
-def _leave_out(
-    experiment: Experiment,
-    phase: Phase,
-    rows: Sequence[optuna.trial.FrozenTrial],
-    pool: list[_Candidate],
-    read: Reader,
-) -> None:
-    """Drop what an edited search has no trial for when more of its search so far fits than its target holds, so that it keeps the best.
-
-    A draw is judged by the attempt that would fill it, read under the current settings. A result that ranks goes before one that does not, and an interrupted trial or a missing repeat last, since only those train.
-
-    :param Experiment experiment: Current config, whose goal and bounds rank the attempts.
-    :param Phase phase: The phase.
-    :param Sequence[optuna.trial.FrozenTrial] rows: The rows the study holds.
-    :param list[_Candidate] pool: The kept attempts, reduced in place.
-    :param Reader read: Gives an attempt's content under the current settings.
-    """
-    # A draw with a position of its own has to stay there, or the draws after it would change.
-    if any(kept.position is not None for kept in pool):
-        return
-    axis = repeat_axis(phase.repeats, phase.search_space)
-    size = 1 if axis is None else len(axis.values)
-
-    def group_of(params: Mapping[str, object]) -> str:
-        if axis is not None:
-            return group_key(params, axis)
-        return configuration_id(phase.search_space, json_object(params))
-
-    held = {configuration_id(phase.search_space, row.params) for row in rows}
-    fits: dict[str, list[_Candidate]] = {}
-    for kept in pool:
-        fits.setdefault(kept.draw, []).append(kept)
-    groups: dict[str, list[str]] = {}
-    for draw, each in fits.items():
-        if draw not in held and any(kept.unasked for kept in each):
-            groups.setdefault(group_of(each[0].owner.trial.params), []).append(draw)
-    opened = {group_of(row.params) for row in rows}
-    history = DrawHistory(rows)
-    whole = draws_whole_groups(phase)
-    if whole:
-        room = (drawn_cells(phase, retried=history.retried) or 0) - size * len(opened)
-    else:
-        room = phase.n_trials - len(history.finished) - history.owed
-    costs = {
-        group: len(draws) if not whole else 0 if group in opened else size
-        for group, draws in groups.items()
-    }
-    if sum(costs.values()) <= room:
-        return
-    sign = 1.0 if experiment.metric.goal == "minimize" else -1.0
-    by_result = retries_failures(phase)
-
-    def rank(group: str) -> tuple[bool, list[int], float]:
-        needs, values = [2] * (size - len(groups[group])), []
-        for draw in groups[group]:
-            match, content = _read_one(_by_fit(fits[draw], by_result=by_result), read)
-            value = _ranked_value(content, experiment)
-            needs.append(2 if not match.terminal else 1 if value is None else 0)
-            values += [] if value is None else [value]
-        score = reduce_values(values, "mean" if axis is None else axis.reduce) if values else 0.0
-        return group not in opened, sorted(needs, reverse=True), sign * score
-
-    places = held.union(*(draws for group, draws in groups.items() if not costs[group]))
-    # A full study reads nothing. Whole groups fit exactly, since the target holds a multiple of them.
-    for group in sorted(filter(costs.get, groups), key=rank) if room > 0 else ():
-        places.update(groups[group][: max(0, room)])
-        room -= costs[group]
-    pool[:] = [kept for kept in pool if not kept.unasked or kept.draw in places]
-
-
-def _next_kept(
-    phase: Phase,
-    candidates: Sequence[_Candidate],
-    history: DrawHistory,
-    held: Collection[str],
-    at: int,
-) -> list[_Candidate]:
-    """Find the attempts that fill the next draw before its sampler is asked: the phase's search so far, oldest first.
-
-    A seeded random draw from an endless search space goes to its own position, so that the draws after it come out as they did. Under seeded random with ``repeats`` they open no more groups than the target holds.
-
-    :param Phase phase: The phase.
-    :param Sequence[_Candidate] candidates: The kept attempts.
-    :param DrawHistory history: The study's rows.
-    :param Collection[str] held: The draws the study holds.
-    :param int at: The draw's position.
-    :return list[_Candidate]: The attempts of one draw, empty when the sampler has to be asked.
-    """
-    fresh = [
-        kept
-        for kept in candidates
-        if kept.unasked and kept.draw not in held and (kept.position is None or kept.position <= at)
-    ]
-    axis = repeat_axis(phase.repeats, phase.search_space)
-    if fresh and axis is not None and draws_whole_groups(phase):
-        opened = {group_key(row.params, axis) for row in history.trials if axis.key in row.params}
-        cells = drawn_cells(phase, retried=history.retried) or 0
-        if len(opened) * len(axis.values) >= cells:
-            fresh = [kept for kept in fresh if group_key(kept.owner.trial.params, axis) in opened]
-    if not fresh:
-        return []
-    first = next((kept for kept in fresh if kept.position == at), fresh[0])
-    # A loan may fill a draw the phase made even when it cannot choose the next draw.
-    return [kept for kept in candidates if kept.draw == first.draw]
-
-
-def _read_one(
-    fits: Sequence[_Candidate], read: Reader
-) -> tuple[_Candidate, optuna.trial.FrozenTrial]:
-    """Read the attempt that takes a slot: the first finished one that scores now, else the best fit.
-
-    One attempt speaks for the draw whatever the others read as, so no reading can change how many
-    trials the study holds or launches.
-
-    :param Sequence[_Candidate] fits: The attempts that can fill the slot, in order.
-    :param Reader read: Gives an attempt's content under the current settings.
-    :return tuple[_Candidate, optuna.trial.FrozenTrial]: The attempt and its content.
-    """
-    best = (fits[0], read(fits[0]))
-    if fits[0].measured and best[1].state != _COMPLETE:
-        others = ((other, read(other)) for other in fits[1:] if other.measured)
-        return next((pair for pair in others if pair[1].state == _COMPLETE), best)
-    return best
 
 
 def walk(

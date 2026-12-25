@@ -14,6 +14,7 @@ import optuna
 
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import conditional_retries, draws_adaptively, retries_failures
+from phasesweep.engine.candidates import _Candidate
 from phasesweep.engine.errors import TrialEvidenceMissingError
 from phasesweep.engine.evidence import _selection_evidence
 from phasesweep.engine.fingerprints import (
@@ -30,7 +31,6 @@ from phasesweep.engine.reread import (
     Adoption,
     Launch,
     ReadingChanges,
-    _Candidate,
     _partial_replay,
     _PartialReplay,
     _replay_walk,
