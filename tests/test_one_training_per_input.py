@@ -724,6 +724,29 @@ def test_repeat_groups_rank_by_the_attempt_that_counts(tmp_path: Path, edit: str
 
 
 @pytest.mark.integration
+def test_a_changed_metric_leaves_a_taken_result_and_its_retry_paid(tmp_path: Path) -> None:
+    """A repeats phase took a result it could not read and retried it. Another metric reads both, and the retry keeps its trial, so no new group starts."""
+    _late_loss_trainer(tmp_path)
+    run_experiment(_experiment(tmp_path, Step([_p(4)], 1, key="loss2")))
+
+    def pairs(n_trials: int, key: str = "loss") -> Experiment:
+        search = _grid("q", "x", 1, 2, 4, 5, **_RANDOM, seeds=[0, 1], n_trials=n_trials)
+        return _experiment(tmp_path, Step([search], 0, key=key))
+
+    with pytest.raises(NoFeasibleTrialError):
+        run_experiment(pairs(2))
+    for n_trials in (3, 4):
+        run_experiment(pairs(n_trials))
+    launched = _launched(tmp_path)
+    assert [json.loads(line)[0] for line in launched] == [4, 4, 4]
+
+    after = run_experiment(pairs(4, "loss2"))
+
+    assert _launched(tmp_path) == launched
+    assert after["q"].params["x"] == 4
+
+
+@pytest.mark.integration
 def test_an_added_repeat_value_goes_to_the_best_configurations(tmp_path: Path) -> None:
     """The target pays for the third seed of two configurations, not of the two drawn first."""
     _trainer(tmp_path)

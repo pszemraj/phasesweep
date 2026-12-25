@@ -213,6 +213,8 @@ class _Candidate(NamedTuple):
     lent: bool = False
     #: What its row records as :data:`phasesweep.engine.state.TRIED_UNDER_ATTR`, the same for all of a draw's attempts.
     tried_under: int = 0
+    #: Whether a study of this very search already spent one of its trials on it.
+    paid: bool = False
     #: Whether it fills the next draw as part of the phase's search so far. Another attempt waits until the sampler draws its params, since the search may never go there.
     unasked: bool = True
     #: Reading settings of the studies that read its result: of those with the current extraction,
@@ -450,6 +452,8 @@ def kept_attempts(
             recorded=recorded,
             measurements=measurements,
             lent=True,
+            # A renamed phase goes on with the trials its search spent under the other name.
+            paid=_same_search(study, owner.study),
             unasked=unasked,
         )
         for owner, recorded, unasked, measurements in lending.attempts
@@ -542,12 +546,24 @@ def kept_attempts(
         if own and _released_trials(trials) <= rerun:
             target = max(_launch_target(phase, row) for row in own)
             ended.append((max(map(_launched_at, own)), target))
+    # The fullest study of this search says which attempts its trials went to, taken ones among them.
+    spent: set[object] = set()
+    for other in others:
+        if same_search[other.study_name]:
+            counted = _finished_trials(other.get_trials(deepcopy=False))
+            spent = max({row.user_attrs.get(ATTEMPT_ID_ATTR) for row in counted}, spent, key=len)
     tried_under = {}
     for each in pool:
         if each.terminal:
             since = [target for at, target in ended if at > _launched_at(each.owner.trial)]
             tried_under[each.draw] = max([_launch_target(phase, each.owner.trial), *since])
-    return [each._replace(tried_under=tried_under.get(each.draw, 0)) for each in pool]
+    return [
+        each._replace(
+            tried_under=tried_under.get(each.draw, 0),
+            paid=each.paid or each.owner.trial.user_attrs[ATTEMPT_ID_ATTR] in spent,
+        )
+        for each in pool
+    ]
 
 
 class Slot(NamedTuple):
@@ -1049,13 +1065,8 @@ def walk(
     retrying = {draw for draw, kept in newest.items() if not kept.terminal}
     replayed = cells is not None and len(ran) + cells - len(set(ran) - retrying) <= phase.n_trials
     keep_crashes = replayed or draws_whole_groups(phase)
-    # Whole groups are sized by the retries already spent, so the same search's keep their slots,
-    # under a new name as well.
-    spent = {
-        id(kept.owner.trial)
-        for kept in pool
-        if kept.terminal and kept.unasked and _same_search(mirror, kept.owner.study)
-    }
+    # Whole groups are sized by the retries already spent, so the same search's keep their slots.
+    spent = {id(kept.owner.trial) for kept in pool if kept.terminal and kept.unasked and kept.paid}
     if not draws_whole_groups(phase) or len(_finished_trials(rows)) + len(spent) > phase.n_trials:
         spent = set()
     by_result = retries_failures(phase)
@@ -1080,9 +1091,7 @@ def walk(
                 source = standing.get(kept.draw)
                 if source is None or not kept.terminal:
                     continue
-                owed = _trial_run_state(source) == "FAIL" and (
-                    left > undrawn or _same_search(mirror, kept.owner.study)
-                )
+                owed = _trial_run_state(source) == "FAIL" and (left > undrawn or kept.paid)
                 if owed or id(kept.owner.trial) in spent:
                     retry = Slot(source)
                     break
