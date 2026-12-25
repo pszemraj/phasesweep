@@ -128,7 +128,7 @@ def _leave_out(
 ) -> None:
     """Drop what an edited search has no trial for when more of its search so far fits than its target holds, so that it keeps the best.
 
-    A draw is judged by the attempt that would fill it, read under the current settings. A result that ranks goes before one that does not, and an interrupted trial or a missing repeat last, since only those train.
+    A draw is judged by the attempt that would fill it, read under the current settings. A result that ranks goes before one that does not, the best first within either, since a corrected bound judges both again. An interrupted trial or a missing repeat goes last, since only those train.
 
     :param Experiment experiment: Current config, whose goal and bounds rank the attempts.
     :param Phase phase: The phase.
@@ -174,9 +174,9 @@ def _leave_out(
             # A stopped trial counts with the result of the rerun that finished it.
             ended = [kept for kept in fits[draw] if kept.terminal] or fits[draw]
             match, content = _read_one(_by_fit(ended, by_result=by_result), read)
-            value = _ranked_value(content, experiment)
-            needs.append(2 if not match.terminal else 1 if value is None else 0)
-            values += [] if value is None else [value]
+            ranks = _ranked_value(content, experiment) is not None
+            needs.append(2 if not match.terminal else 0 if ranks else 1)
+            values += [] if content.value is None else [content.value]
         score = reduce_values(values, "mean" if axis is None else axis.reduce) if values else 0.0
         return group not in opened, sorted(needs, reverse=True), sign * score
 

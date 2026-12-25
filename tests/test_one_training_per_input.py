@@ -753,6 +753,30 @@ def test_a_changed_reading_keeps_the_best_trial_that_fits(tmp_path: Path, change
 
 
 @pytest.mark.integration
+def test_a_bound_that_refuses_every_trial_keeps_the_best_for_its_correction(tmp_path: Path) -> None:
+    """More trials fit a widened search than its target holds, and its new bound refuses them all. The corrected bound finds the best one."""
+    _trainer(tmp_path)
+
+    def search(low: int, high: int) -> Experiment:
+        space: JsonObject = {"x": {"type": "int", "low": low, "high": high}}
+        phase = {**_part(10, 3), **_RANDOM, "search_space": space}
+        return _experiment(tmp_path, Step([phase], 0))
+
+    best = min(
+        (run_experiment(search(*each))["q"] for each in ((4, 10), (1, 6))),
+        key=lambda winner: winner.metric,
+    )
+    launched = _launched(tmp_path)
+    wide = search(1, 10)
+    metric = wide.metric.model_copy(update={"max": best.metric - 1})
+    with pytest.raises(NoFeasibleTrialError, match="outside the metric bounds"):
+        run_experiment(wide.model_copy(update={"metric": metric}))
+
+    assert run_experiment(wide)["q"].attempt_id == best.attempt_id
+    assert _launched(tmp_path) == launched
+
+
+@pytest.mark.integration
 def test_fewer_trials_of_an_unchanged_search_are_its_best(tmp_path: Path) -> None:
     """Another metric and a lower target in one edit keep the best draws of a seeded search, not its first ones."""
     _trainer(tmp_path)
