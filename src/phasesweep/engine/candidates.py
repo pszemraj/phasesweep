@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 from collections.abc import Callable, Collection, Mapping, Sequence
 from typing import NamedTuple
 
@@ -62,12 +63,6 @@ class _Candidate(NamedTuple):
         return self.terminal and _trainer_seconds(self.owner.trial) is not None
 
     @property
-    def scored(self) -> bool:
-        """Say whether the attempt's objective was read, whatever its bounds and gates then said."""
-        content = self.content
-        return content.state == _COMPLETE or OBJECTIVE_PROVENANCE_ATTR in content.user_attrs
-
-    @property
     def rereads(self) -> bool:
         """Say whether taking the attempt reads its evidence again under the current settings."""
         return self.measured and self.recorded is None
@@ -78,10 +73,11 @@ Reader = Callable[[_Candidate], optuna.trial.FrozenTrial]
 
 
 def _by_fit(candidates: list[_Candidate], *, by_result: bool) -> list[_Candidate]:
-    """Order the attempts that trained one draw, the one that fits best first.
+    """Order the attempts that trained one draw, the first to read first.
 
-    Rank finished measurements by score availability, then prefer the phase's own, newest first.
-    Keep the lender's order and the allocation order of attempts that never finished training.
+    Finished ones go first, the phase's own before lent ones and the newest of them before those
+    it replaced, whatever each scored under earlier settings: :func:`_read_one` finds what it
+    scores now. Keep the lender's order and the allocation order of attempts that never finished.
 
     :param list[_Candidate] candidates: Lent attempts followed by the phase's own in allocation order.
     :param bool by_result: Whether an attempt whose trainer finished goes first.
@@ -91,8 +87,7 @@ def _by_fit(candidates: list[_Candidate], *, by_result: bool) -> list[_Candidate
         return sorted(candidates, key=lambda candidate: candidate.lent)
     own = [kept for kept in reversed(candidates) if kept.measured and not kept.lent]
     lent = [kept for kept in candidates if kept.measured and kept.lent]
-    finished = sorted([*own, *lent], key=lambda kept: not kept.scored)
-    return finished + [kept for kept in candidates if not kept.measured]
+    return [*own, *lent, *(kept for kept in candidates if not kept.measured)]
 
 
 def _still_fitting(
@@ -232,7 +227,7 @@ def _next_kept(
 def _read_one(
     fits: Sequence[_Candidate], read: Reader
 ) -> tuple[_Candidate, optuna.trial.FrozenTrial]:
-    """Read the attempt that takes a slot: the first finished one that scores now, else the best fit.
+    """Read the attempt that takes a slot: the first finished one that scores now, else the first whose objective only a gate refuses, else the best fit.
 
     One attempt speaks for the draw whatever the others read as, so no reading can change how many
     trials the study holds or launches.
@@ -241,8 +236,13 @@ def _read_one(
     :param Reader read: Gives an attempt's content under the current settings.
     :return tuple[_Candidate, optuna.trial.FrozenTrial]: The attempt and its content.
     """
+    refused = None
     best = (fits[0], read(fits[0]))
-    if fits[0].measured and best[1].state != _COMPLETE:
-        others = ((other, read(other)) for other in fits[1:] if other.measured)
-        return next((pair for pair in others if pair[1].state == _COMPLETE), best)
-    return best
+    if not fits[0].measured:
+        return best
+    for pair in itertools.chain([best], ((kept, read(kept)) for kept in fits[1:] if kept.measured)):
+        if pair[1].state == _COMPLETE:
+            return pair
+        if refused is None and OBJECTIVE_PROVENANCE_ATTR in pair[1].user_attrs:
+            refused = pair
+    return refused or best

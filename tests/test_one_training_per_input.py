@@ -873,6 +873,39 @@ def test_repeat_groups_rank_by_the_attempt_that_counts(tmp_path: Path, edit: str
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("repeated", [False, True])
+@pytest.mark.parametrize("at_once", [False, True])
+def test_a_corrected_reading_ranks_the_retry_whatever_the_first_attempt_scored(
+    tmp_path: Path, repeated: bool, at_once: bool
+) -> None:
+    """A gate refused the best score, and its retry wrote none under that key. Without the gate another key reads both, and the retry counts, whether the range is widened in the same edit or in the next one."""
+    _late_loss_trainer(tmp_path)
+    trainer = tmp_path / "trainer.py"
+    script = trainer.read_text(encoding="utf-8")
+    trainer.write_text(script.replace("if again or not late:", "if not again:"), encoding="utf-8")
+    refuses_0: JsonObject = {
+        "gates": [{"type": "json_scalar_bound", "path": "r.json", "key": "loss2", "min": 1}]
+    }
+    seeds: JsonObject = {**_RANDOM, "seeds": [0, 1]} if repeated else _RANDOM
+    total = 4 if repeated else 2
+    run_experiment(_experiment(tmp_path, Step([_p(4, 1, **seeds, **refuses_0)], total)))
+    retried = _p(4, 1, **seeds, **refuses_0, n_trials=total + 1)
+    run_experiment(_experiment(tmp_path, Step([retried], 1)))
+    launched = _launched(tmp_path)
+    assert len(launched) == total + 1
+
+    # The wider range has no trial left for its new value.
+    searches = [_p(4, 1, 7, **seeds, n_trials=total)]
+    if not at_once:
+        searches.insert(0, _p(4, 1, **seeds, n_trials=total + 1))
+    for search in searches:
+        winner = run_experiment(_experiment(tmp_path, Step([search], 0, key="loss2")))["p"]
+        assert (winner.params["x"], winner.metric) == (1, 10)
+
+    assert _launched(tmp_path) == launched
+
+
+@pytest.mark.integration
 def test_a_widened_search_keeps_the_retries_of_a_crashed_repeat_group(tmp_path: Path) -> None:
     """The best group crashed and its retries scored. A wider search with room for two groups keeps the retries, not the crashes."""
     _trainer(tmp_path)
