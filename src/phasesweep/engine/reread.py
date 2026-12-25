@@ -892,14 +892,18 @@ def _leave_out(
 ) -> None:
     """Drop what an edited search has no trial for when more of its search so far fits than its target holds, so that it keeps the best.
 
-    Attempts to read again have no score yet and go after the others, oldest first.
+    A complete result goes before one to read again, that before a failure, and an interrupted trial or a missing repeat last, since only those train.
 
     :param Experiment experiment: Current config, whose goal and bounds rank the attempts.
     :param Phase phase: The phase.
     :param Sequence[optuna.trial.FrozenTrial] rows: The rows the study holds.
     :param list[_Candidate] pool: The kept attempts, reduced in place.
     """
+    # A draw with a position of its own has to stay there, or the draws after it would change.
+    if any(kept.position is not None for kept in pool):
+        return
     axis = repeat_axis(phase.repeats, phase.search_space)
+    size = 1 if axis is None else len(axis.values)
 
     def group_of(params: Mapping[str, object]) -> str:
         if axis is not None:
@@ -907,33 +911,43 @@ def _leave_out(
         return configuration_id(phase.search_space, json_object(params))
 
     held = {configuration_id(phase.search_space, row.params) for row in rows}
-    groups: dict[str, dict[str, float | None]] = {}
+    # Each draw's place in that order, from 0, and its score.
+    groups: dict[str, dict[str, tuple[int, float | None]]] = {}
     for kept in pool:
         if kept.unasked and kept.draw not in held:
-            scores = groups.setdefault(group_of(kept.owner.trial.params), {})
+            draws = groups.setdefault(group_of(kept.owner.trial.params), {})
             value = None if kept.rereads else _ranked_value(kept.content, experiment)
-            if value is not None or kept.draw not in scores:
-                scores[kept.draw] = value
-    room = max(0, phase.n_trials - len(_finished_trials(rows)))
-    # A draw with a position of its own has to stay there, or the draws after it would change.
-    if sum(map(len, groups.values())) <= room or any(kept.position is not None for kept in pool):
-        return
+            need = 3 if not kept.terminal else 1 if kept.rereads else 0 if value is not None else 2
+            if kept.draw not in draws or need < draws[kept.draw][0]:
+                draws[kept.draw] = need, value
     opened = {group_of(row.params) for row in rows}
+    history = DrawHistory(rows)
+    whole = draws_whole_groups(phase)
+    if whole:
+        room = (drawn_cells(phase, retried=history.retried) or 0) - size * len(opened)
+    else:
+        room = phase.n_trials - len(history.finished) - history.owed
+    costs = {
+        group: len(draws) if not whole else 0 if group in opened else size
+        for group, draws in groups.items()
+    }
+    if sum(costs.values()) <= room:
+        return
     sign = 1.0 if experiment.metric.goal == "minimize" else -1.0
 
-    def rank(group: str) -> tuple[bool, bool, float]:
-        values = [value for value in groups[group].values() if value is not None]
-        if len(values) < (1 if axis is None else len(axis.values)):
-            return group not in opened, True, 0.0
-        score = reduce_values(values, "mean" if axis is None else axis.reduce)
-        return group not in opened, False, sign * score
+    def rank(group: str) -> tuple[bool, list[int], float]:
+        needs = [need for need, _ in groups[group].values()]
+        values = [value for _, value in groups[group].values() if value is not None]
+        score = reduce_values(values, "mean" if axis is None else axis.reduce) if values else 0.0
+        needs += [3] * (size - len(needs))
+        return group not in opened, sorted(needs, reverse=True), sign * score
 
-    places: set[str] = set()
+    places = set(held)
     for group in sorted(groups, key=rank):
-        draws = list(groups[group])[: room - len(places)]
-        if len(draws) == len(groups[group]) or not draws_whole_groups(phase):
-            places.update(draws)
-    places |= held
+        if whole and costs[group] > room:
+            continue
+        places.update(list(groups[group])[: None if whole else max(0, room)])
+        room -= costs[group]
     pool[:] = [kept for kept in pool if not kept.unasked or kept.draw in places]
 
 

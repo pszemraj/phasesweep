@@ -241,7 +241,8 @@ class DrawHistory:
                 and self.positions[row.number] not in self.measured
             )
         ]
-        self.retried = len(self.finished) + len(pending) - len(self.tries.keys() | set(pending))
+        self.owed = len(pending)
+        self.retried = len(self.finished) + self.owed - len(self.tries.keys() | set(pending))
 
     def undrawn(self, phase: Phase) -> int:
         """Count the draws the target owes that hold no position yet.

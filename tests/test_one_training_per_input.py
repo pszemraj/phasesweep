@@ -647,6 +647,45 @@ def test_a_widened_search_keeps_the_best_trial_that_fits(
 
 
 @pytest.mark.integration
+def test_an_added_repeat_value_goes_to_the_best_configurations(tmp_path: Path) -> None:
+    """The target pays for the third seed of two configurations, not of the two drawn first."""
+    _trainer(tmp_path)
+    search = {**_part(10, 6), **_RANDOM}
+    pairs, triples = (
+        {**search, "repeats": {"key": "seed", "values": values}} for values in ([0, 1], [0, 1, 2])
+    )
+    before = run_experiment(_experiment(tmp_path, Step([pairs], 6)))
+    drawn = [json.loads(line)[0] for line in _launched(tmp_path)]
+    assert before["q"].params["x"] == drawn[-1]
+
+    after = run_experiment(_experiment(tmp_path, Step([triples], 2)))
+
+    assert after["q"].params == before["q"].params
+    assert len(_launched(tmp_path)) == 6 + 2
+
+
+@pytest.mark.integration
+def test_finished_repeat_groups_go_before_an_interrupted_one(tmp_path: Path) -> None:
+    """The target holds two pairs and a remainder. The pair that Ctrl-C stopped waits, since the two finished ones fill it."""
+    _trainer(tmp_path, hold_x=7)
+    search = {**_part(10, 5), **_RANDOM, "repeats": {"key": "seed", "values": [0, 1]}}
+
+    def within(high: int) -> Experiment:
+        space: JsonObject = {"x": {"type": "int", "low": 1, "high": high}}
+        return _experiment(tmp_path, Step([{**search, "search_space": space}], 0))
+
+    with held_run(tmp_path, write_experiment_config(tmp_path / "exp.yaml", within(10))):
+        pass
+    narrow = run_experiment(within(6))
+    launched = _launched(tmp_path)
+
+    widened = run_experiment(within(12))
+
+    assert widened["q"].params == narrow["q"].params
+    assert _launched(tmp_path) == launched
+
+
+@pytest.mark.integration
 def test_a_retained_crash_does_not_supply_a_result_to_a_later_phase(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
