@@ -554,6 +554,15 @@ _FAMILY = Step([_p(), _c()], 3 + 1)
             ],
             id="phase-renamed-and-narrowed-then-widened",
         ),
+        pytest.param(
+            [
+                Step([_p(1, 2, **_TPE)], 2, crash_x=(1,)),
+                Step([_p(1, 2, **_TPE, n_trials=3)], 1, crash_x=(1,)),
+                Step([_p(1, 2, **_TPE, n_trials=4)], 1, crash_x=(1,)),
+                Step([_p(1, 2, 4, **_TPE, n_trials=4)], 1, crash_x=(1,)),
+            ],
+            id="tpe-value-added-beside-one-that-crashed-three-times",
+        ),
     ],
 )
 def test_an_edit_trains_only_what_no_trial_trained(

@@ -924,8 +924,8 @@ def walk(
                 continue
             if (
                 not through_launches
-                # The next draw depends on the result this launch will have.
-                or (slot.rerun is None and draws_adaptively(phase))
+                # The next draw depends on the result this launch will have, unless this is the last.
+                or (slot.rerun is None and draws_adaptively(phase) and draws.undrawn(phase) != 1)
                 or (
                     not through_target and cells is None and all(kept.draw in held for kept in pool)
                 )
@@ -938,7 +938,7 @@ def walk(
             if asked is not None:
                 _finish_asked(mirror, asked._trial_id, _COMPLETE, value, attrs)
             else:
-                assert source is not None  # An adaptive new draw ended the walk above.
+                assert source is not None  # An endless adaptive draw ended the walk above.
                 mirror.add_trial(
                     optuna.trial.create_trial(
                         state=_COMPLETE,
