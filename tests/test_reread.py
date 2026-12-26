@@ -423,6 +423,7 @@ def test_a_child_follows_its_re_read_parent_from_its_own_study(
     # The child's re-read holds only if the parent keeps x.
     child = inspect_status(changed, validate_ledger(changed)).refusals["c"]
     assert isinstance(child, PendingRereadNotice) and child.finished_trials == 2
+    assert "if 'p' keeps its winner" in child.message
 
     winners = run_experiment(changed)
 

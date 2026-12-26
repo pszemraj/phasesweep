@@ -58,7 +58,7 @@ from phasesweep.engine.study_policy import (
 )
 from phasesweep.engine.taking import NOTHING_LENT, Lending, draws_whole_space
 from phasesweep.runtime.json import JsonValue
-from phasesweep.runtime.terminal import plural
+from phasesweep.runtime.terminal import and_list, plural
 
 
 @dataclass(frozen=True)
@@ -467,15 +467,22 @@ class PendingRereadNotice(PendingNotice):
     finished_trials: int
 
 
-def _pending_notice(rereads: int, changes: ReadingChanges, phase: str) -> PendingRereadNotice:
+def _pending_notice(
+    rereads: int, changes: ReadingChanges, phase: str, unsettled: Sequence[str]
+) -> PendingRereadNotice:
     """Build both texts of a :class:`PendingRereadNotice` from one description of the re-read.
 
     :param int rereads: Finished trials the next run re-reads or keeps as recorded.
     :param ReadingChanges changes: The reading settings that changed since those trials were read.
     :param str phase: The phase's name.
+    :param Sequence[str] unsettled: Parents whose next winner decides which trials those are.
     :return PendingRereadNotice: The notice, with its :attr:`PendingRereadNotice.statement`.
     """
-    reuses = f"the next run reuses up to {plural(rereads, 'finished trial')}."
+    condition = ""
+    if unsettled:
+        keep = "keeps its winner" if len(unsettled) == 1 else "keep their winners"
+        condition = f" if {and_list([repr(parent) for parent in unsettled])} {keep}"
+    reuses = f"the next run reuses up to {plural(rereads, 'finished trial')}{condition}."
     if not changes.keys:
         text = (
             f"Phase {phase!r} has not run since its search or a phase before it changed; {reuses}"
@@ -536,7 +543,7 @@ def pending_reread(
             )
         except TrialEvidenceMissingError as exc:
             return exc
-    return _pending_notice(finished, projected.changes, phase.name)
+    return _pending_notice(finished, projected.changes, phase.name, unsettled)
 
 
 class AddressedAdoption(NamedTuple):
