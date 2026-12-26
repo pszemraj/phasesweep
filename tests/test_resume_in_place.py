@@ -552,6 +552,35 @@ def test_a_failure_its_retry_made_good_does_not_stop_the_phase(tmp_path: Path, f
 
 
 @pytest.mark.integration
+def test_a_value_in_a_carried_partial_result_counts_with_its_last_score(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first value fails, its retry scores, and the phase deadline cuts the next retry, so the result is partial. Under a corrected metric both attempts at the first value have a score, and only the retry's counts, as without a deadline."""
+    started = tmp_path / "started"
+    trainer, launches = write_launching_trainer(
+        tmp_path,
+        f"""
+        scores = [{{"loss2": 0.1}}, {{}}, {{"loss": 4, "loss2": 4}}, {{"loss": 3, "loss2": 9}}]
+        if launch == 5:
+            Path({str(started)!r}).touch()
+            time.sleep(60)
+        out.write_text(json.dumps(scores[launch - 1]))
+        """,
+    )
+    deadline = {"timeout_seconds_per_phase": 600, "allow_incomplete_on_timeout": True}
+    run_experiment(_grid_run(tmp_path, trainer, 3, 3, "loss", **deadline))
+    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=4, started=started)
+    partial = run_experiment(_grid_run(tmp_path, trainer, 3, 5, "loss", **deadline))["p"]
+    assert killed_while_training(cut)
+    assert partial.completion["finished_trials"] == 4
+
+    corrected = run_experiment(_grid_run(tmp_path, trainer, 3, 5, "loss2", **deadline))["p"]
+    assert corrected.metric == 4
+    assert corrected.completion["finished_trials"] == 4
+    assert count_launches(launches) == 5
+
+
+@pytest.mark.integration
 def test_a_failure_before_the_first_measurement_reruns_after_it(tmp_path: Path) -> None:
     """The first trial's rerun that exits 0 without a result fails while nothing was measured; the next trial's score shows that the settings work, so the failure gives its slot back and its configuration trains from step 0. The run summary and the counts by state, from which the MCP status takes its totals, then hold two finished trials and count the failure as interrupted."""
     body = _MEASURED_FIRST.replace('== "0"', '== "2"') + _trainer(

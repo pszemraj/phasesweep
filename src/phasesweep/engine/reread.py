@@ -986,7 +986,7 @@ def walk(
         match, content = _read_one(fits, read)
         finished, spends = match.measured, False
         scorer = match if content.state == _COMPLETE else None
-        if finished and replayed:
+        if finished and replayed and replay is None:
             # The input keeps as many trials as the phase spent on it, whichever attempt counts. They
             # go in the order they ran, since the next retry follows the last. A score goes last,
             # in place of the newest if it spent none of them.
@@ -1004,6 +1004,14 @@ def walk(
                 match = before[0]
                 spends = scorer is not None and match.measured
                 content = _spent_only(match) if spends else read(match)
+        elif finished and replay is not None:
+            # The boundary keeps its order, so a later attempt at this input takes the score there.
+            spends = any(
+                kept.draw == match.draw and kept.measured and read(kept).state == _COMPLETE
+                for kept in pool[1:]
+            )
+            if spends:
+                content = _spent_only(match)
         if slot.waiting is not None:
             _settle_waiting(mirror, slot.waiting.number, _FILLED)
         state = _load_phase_policy_state(mirror, experiment)
