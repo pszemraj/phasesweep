@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import copy
 import json
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from typing import NamedTuple
 
@@ -39,7 +39,13 @@ from phasesweep.engine.fingerprints import (
     same_extraction,
 )
 from phasesweep.engine.launch_environment import environment_changes, same_cohort
-from phasesweep.engine.optuna import DrawHistory, TakenFrom, _study_phase, taken_from
+from phasesweep.engine.optuna import (
+    DrawHistory,
+    TakenFrom,
+    _study_phase,
+    taken_from,
+    taken_rows,
+)
 from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.progress import log_trial_line
 from phasesweep.engine.state import (
@@ -102,6 +108,17 @@ def draws_whole_space(phase: Phase) -> bool:
     """
     cells = distinct_trials(phase)
     return cells is not None and phase.n_trials >= cells
+
+
+def counted_takes(study: optuna.Study) -> Counter[str]:
+    """Count the rows a study took that fill a slot, which one waiting for its rerun does not, by the phase that trained them.
+
+    :param optuna.Study study: The study.
+    :return Counter[str]: The counts by phase name.
+    """
+    taken = taken_rows(study)
+    finished = _finished_trials(study.get_trials(deepcopy=False))
+    return Counter(taken[row.number].phase for row in finished if row.number in taken)
 
 
 def lend(

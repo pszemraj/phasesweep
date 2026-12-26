@@ -66,7 +66,7 @@ from phasesweep.runtime.terminal import and_list, plural
 class AdoptionPlan:
     """What adoption would do to a study, projected without reading evidence or writing."""
 
-    #: Rows taken from other phases anywhere in the run, by the phase that trained them.
+    #: Rows taken from other phases anywhere in the run that fill a slot, by the phase that trained them.
     taken: Mapping[str, int]
     #: Rows adopted before the first launch, by kind.
     adoption: Adoption
@@ -225,8 +225,11 @@ def plan_adoption(
         most_launches = (max(0, phase.n_trials - spent), 0)
     else:
         most_launches = _most_launches(phase, complete, failed)
+    # The phase runs a taken trial that waits for its rerun itself.
+    waiting = _released_trials([*complete.study.get_trials(deepcopy=False), *complete.later])
+    taken = complete.whole_run.taken
     return AdoptionPlan(
-        taken=Counter(source.phase for source in complete.whole_run.taken.values()),
+        taken=Counter(taken[number].phase for number in taken.keys() - waiting),
         adoption=complete.adoption,
         # A re-read in either projection is pending.
         whole_run=max(complete.whole_run, failed.whole_run, key=lambda run: run.rereads),

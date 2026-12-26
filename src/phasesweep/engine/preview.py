@@ -77,7 +77,6 @@ from phasesweep.engine.optuna import (
     _study_phase,
     _suggest_all,
     study_named,
-    taken_rows,
 )
 from phasesweep.engine.paths import _experiment_dir, _phase_dir
 from phasesweep.engine.planned import PlannedTrainings
@@ -110,7 +109,7 @@ from phasesweep.engine.study_policy import (
     _validate_study_direction,
     validate_adopted_environment,
 )
-from phasesweep.engine.taking import NOTHING_LENT, Lending, draws_whole_space
+from phasesweep.engine.taking import NOTHING_LENT, Lending, counted_takes, draws_whole_space
 from phasesweep.engine.trainings import NO_PARENT, ParentLayer, training_pool
 from phasesweep.engine.trial import EnvironmentIdentity, _environment_identity
 from phasesweep.errors import PhaseSweepError
@@ -345,7 +344,11 @@ def _addressed_study(
     if not trials and not adopts:
         earlier = [other for other in siblings if other.study_name != name]
         note = study_start_note(experiment, phase, inherited, earlier)
-    if plan is not None and not (adopts or plan.taken) and plan.launches == (remaining, remaining):
+    if (
+        plan is not None
+        and not (adopts or plan.whole_run.taken)
+        and plan.launches == (remaining, remaining)
+    ):
         plan = None
     return _AddressedStudy(
         name,
@@ -567,7 +570,7 @@ def _nothing_to_run(
     if partial:
         accepted = f"accepted a partial result at {finished} of {phase.n_trials} trials"
         return f"nothing to run{condition}, {accepted}"
-    taken = Counter(() if study is None else (row.phase for row in taken_rows(study).values()))
+    taken: Counter[str] = Counter() if study is None else counted_takes(study)
     return ", ".join(nothing_to_run_clauses(finished - sum(taken.values()), taken, condition))
 
 
@@ -661,8 +664,9 @@ def _preview_adoption(
     launching = 0 if plan.open_draws else min(launches for _, launches, _ in standing)
     most, retries = plan.most_launches
     trials = study.get_trials(deepcopy=False)
-    finished = len(_finished_trials(trials))
-    own = finished - len(plan.adoption.taken)
+    counted = _finished_trials(trials)
+    finished = len(counted)
+    own = sum(row.number not in plan.adoption.taken for row in counted)
     if plan.adoption.carried or plan.taken:
         try:
             _validate_selection_evidence(

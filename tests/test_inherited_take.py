@@ -635,6 +635,36 @@ def test_a_value_without_a_result_waits_for_the_search_of_an_earlier_phase(
     assert count_launches(launches) == (1 + 1 if retried else 1 + 2)
 
 
+def test_a_taken_trial_that_runs_again_is_counted_once(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An interrupted trial's rerun left nothing to score, and the search that ran it moves on to another value. A later phase takes both values, and the measurement of one makes it run the other again. The dry run and the run's own line count that trial as the launch, not as a take too."""
+    _trainer(tmp_path, hold_y=1)
+    trainer = tmp_path / "trainer.py"
+
+    def both(cell: int) -> Experiment:
+        experiment = _experiment(tmp_path, trainer, child={"inherits": [], **_grid(1, 2)})
+        search = {**_grid(cell, sampler={"type": "grid"}), "name": "a", "gpu_policy": "none"}
+        phases = [Phase.model_validate(search), experiment.phase("c")]
+        return experiment.model_copy(update={"phases": phases})
+
+    with held_run(tmp_path, write_experiment_config(tmp_path / "exp.yaml", both(1))):
+        pass
+    trainer.write_text(trainer.read_text().replace("Path(args.out).write_text", "str"))
+    with pytest.raises(PhaseSweepError, match="'a' has no winner"):
+        run_experiment(both(1))
+    _trainer(tmp_path)
+    caplog.set_level(logging.INFO)
+
+    run_experiment(both(2), dry_run=True)
+    assert "c  would launch 1 trial, 1 of them a rerun, and take 1 from a" in plan_lines(caplog)
+    caplog.clear()
+    run_experiment(both(2))
+
+    assert "1 trial to run, 1 of them a rerun, 1 at a time, 1 taken from a" in caplog.text
+    assert "already finished" not in caplog.text
+
+
 def test_a_parents_retry_leaves_the_directory_its_child_took_alone(tmp_path: Path) -> None:
     """When a new parent gate retries the parent's trial, the child keeps the result it took and the retry writes its checkpoint elsewhere. After a metric change the child takes the parent's current winner, and nothing trains again."""
     trainer, launches = write_counting_trainer(tmp_path)

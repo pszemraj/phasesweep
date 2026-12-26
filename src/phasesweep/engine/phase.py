@@ -8,7 +8,6 @@ import json
 import logging
 import threading
 import time
-from collections import Counter
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -136,7 +135,13 @@ from phasesweep.engine.study_policy import (
     raised_after_crashes,
     with_next_launch,
 )
-from phasesweep.engine.taking import NOTHING_LENT, lend, log_takes, winning_attempts
+from phasesweep.engine.taking import (
+    NOTHING_LENT,
+    counted_takes,
+    lend,
+    log_takes,
+    winning_attempts,
+)
 from phasesweep.engine.trainings import training_pool
 from phasesweep.engine.trial import (
     _STOPPED_BY_PHASESWEEP,
@@ -1259,7 +1264,7 @@ def _run_phase(
     remaining = trials_left(study, experiment, phase)
     later = () if plan is None else plan.later
     reruns = len(_pending_reruns(study, phase, _experiment_dir(experiment), later))
-    taken = Counter(source.phase for source in taken_rows(study).values())
+    taken = counted_takes(study)
     report.info(
         phase_start(
             experiment,
