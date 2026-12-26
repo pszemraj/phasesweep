@@ -9,7 +9,7 @@ import optuna
 
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.engine.adoption_plan import PendingNotice, pending_reread
-from phasesweep.engine.cleanup import project_stale_trials
+from phasesweep.engine.cleanup import left_trials, project_stale_trials
 from phasesweep.engine.errors import (
     NoFeasibleTrialError,
     PhaseAbortRefusedError,
@@ -39,6 +39,7 @@ from phasesweep.engine.study_policy import (
     _validate_recorded_adoption_target,
 )
 from phasesweep.engine.taking import NOTHING_LENT
+from phasesweep.engine.trainings import ParentLayer
 from phasesweep.errors import ProcessCleanupUncertainError
 from phasesweep.runtime.terminal import and_list
 
@@ -66,7 +67,8 @@ def _study_diagnostics(
     """
     try:
         _verify_recorded_identity(study, experiment, phase)
-        recovery = project_stale_trials(experiment, phase.name, phase_studies_for(study))
+        studies = phase_studies_for(study)
+        recovery = project_stale_trials(experiment, phase.name, studies)
         if recovery.evidence_pending:
             return None
         projected = study_named(recovery.studies, study.study_name)
@@ -74,9 +76,10 @@ def _study_diagnostics(
         recorded, study = study, projected
         record = _recorded_identity(study)
         inherited = {} if record is None else _recorded_inheritance(record)
+        left = left_trials(experiment, phase, studies, ParentLayer(inherited))
         # What other phases trained only fills open slots, so no refusal follows from it.
         _validate_recorded_adoption_target(
-            experiment, phase, inherited, study, recovery.studies, NOTHING_LENT
+            experiment, phase, inherited, study, recovery.studies, NOTHING_LENT, left.wanted
         )
         policy = _load_phase_policy_state(study, experiment)
         if accepted_partial(study, experiment, phase) is None:

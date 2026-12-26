@@ -22,9 +22,10 @@ from phasesweep.engine.errors import (
     StudyFingerprintMismatchError,
     TrialTargetRefusedError,
 )
+from phasesweep.engine.ledger import validate_ledger
 from phasesweep.engine.optuna import _trial_run_state
 from phasesweep.engine.paths import _experiment_dir
-from phasesweep.engine.read import read_trial_tables
+from phasesweep.engine.read import inspect_status, read_trial_tables
 from phasesweep.engine.state import ATTEMPT_ID_ATTR, FAILURE_REASON_ATTR, _trial_attempt_dir
 from phasesweep.runtime.supervisor import ATTEMPT_LIFECYCLE_FILE
 from tests.conftest import (
@@ -584,6 +585,28 @@ def test_a_dry_run_names_the_trainer_a_renamed_phase_leaves_behind(
     if ended:
         run_experiment(renamed)
         assert _launches(harness) == 2
+
+
+def test_status_does_not_refuse_another_shell_that_only_waits(
+    harness: RerunHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A raise under a corrected metric is killed during its one launch, and the metric is changed back. The trainer that is left fills the raise under the old metric too, so ``status`` from another shell names no refusal, since the run makes none."""
+    monkeypatch.setenv("MODE", "a")
+    execution = ExecutionContext(inherit_env=["MODE"])
+    first = harness.experiment("killed", _PHASE).model_copy(update={"execution": execution})
+    run_experiment(first)
+    extractor = first.metric.extractor.model_copy(update={"objective_name": "eval_acc"})
+    raised = first.model_copy(update={"phases": [_PHASE.model_copy(update={"n_trials": 3})]})
+    corrected = raised.model_copy(
+        update={"metric": first.metric.model_copy(update={"extractor": extractor})}
+    )
+    harness.interrupt(harness.config(corrected), 2, signal.SIGKILL)
+
+    monkeypatch.setenv("MODE", "b")
+
+    assert inspect_status(raised, validate_ledger(raised)).refusals == {}
+    _finish_during_the_wait(harness, harness.config(raised), waiting=1)
+    assert _launches(harness) == 3
 
 
 def test_a_dry_run_counts_which_results_of_a_renamed_phase_can_be_used(
