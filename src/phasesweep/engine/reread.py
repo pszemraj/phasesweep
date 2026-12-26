@@ -1042,9 +1042,7 @@ def walk(
             abort_recorded=state.abort is not None,
         )
         continued = False
-        if spends and abort is not None:
-            abort, continued = None, True
-        elif abort is not None and not match.rereads:
+        if abort is not None and not match.rereads:
             # The outcome is the source study's, so it stops this one only while it stops that one
             # and the search is the same: a changed one asks for new trials.
             origin = match.owner.study if match.recorded is None else match.recorded[0]
@@ -1767,9 +1765,11 @@ def adopt_kept_attempts(
             if replay is None
             else _replay_walk(experiment, phase, mirror, pool, read_after_flush, replay=replay)
         )
+        launches = False
         for step in steps:
             if isinstance(step, Launch):
-                flush(continues())
+                # Kept attempts that follow go in before it starts, and one of them can score.
+                launches = True
             else:
                 if launched_under is not None:
                     _validate_environment_cohort(
@@ -1781,7 +1781,8 @@ def adopt_kept_attempts(
                     )
                 held.append(step)
         # The kept attempts ran out, so any slot left launches.
-        flush(continues() and next_slot(mirror, experiment, phase) is not None)
+        launches = launches or next_slot(mirror, experiment, phase) is not None
+        flush(launches and continues())
     if replay is not None:
         carry_partial_decision(study, experiment, phase, replay)
     if rows := adoption.describe(planned=False):

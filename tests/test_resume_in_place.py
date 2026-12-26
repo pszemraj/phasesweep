@@ -503,6 +503,54 @@ def test_an_edit_goes_on_from_the_newest_interrupted_attempt(
     assert len(starts) == (2 if edit == "value-added" else 1)
 
 
+def _grid_run(
+    tmp_path: Path, trainer: Path, values: int, n_trials: int, key: str, **phase: object
+) -> Experiment:
+    """Return a persistent grid over ``x`` in 1..``values`` that reads ``key`` of the result file."""
+    choices: list[JsonValue] = list(range(1, values + 1))
+    return make_experiment(
+        persistent=tmp_path,
+        trainer=trainer,
+        metric=Metric(extractor=_EXTRACTOR.model_copy(update={"key": key})),
+        n_trials=n_trials,
+        sampler=Sampler(type="grid", seed=0),
+        search_space={"x": CategoricalParam(type="categorical", choices=choices)},
+        **phase,
+    )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("first", ["raise SystemExit(1)", "scores = {}"], ids=["crash", "no-score"])
+def test_a_failure_its_retry_made_good_does_not_stop_the_phase(tmp_path: Path, first: str) -> None:
+    """The second value fails and its retry scores. The limit is two failures in a row, and Ctrl-C stopped an added value. A corrected metric that only the third value lacks leaves one value without a score, so the run goes on with the stopped one, as the dry run says."""
+    trainer, launches = write_launching_trainer(
+        tmp_path,
+        f"""
+        scores = {{"loss": launch, "loss2": launch}}
+        if launch == 2:
+            {first}
+        elif launch == 3:
+            scores = {{"loss": launch}}
+        elif launch == 5:
+            Path({str(tmp_path / "started")!r}).touch()
+            time.sleep(60)
+        out.write_text(json.dumps(scores))
+        """,
+    )
+    limit = {"max_consecutive_failures": 2}
+    for n_trials in (3, 4):
+        run_experiment(_grid_run(tmp_path, trainer, 3, n_trials, "loss", **limit))
+    widened = _grid_run(tmp_path, trainer, 4, 5, "loss", **limit)
+    with held_run(tmp_path, write_experiment_config(tmp_path / "held.yaml", widened)):
+        assert count_launches(launches) == 5
+
+    corrected = _grid_run(tmp_path, trainer, 4, 5, "loss2", **limit)
+    config = write_experiment_config(tmp_path / "corrected.yaml", corrected)
+    assert "would launch 0 to 1 trial" in invoke_cli(["run", "--dry-run", str(config)]).output
+    assert run_experiment(corrected)["p"].metric == 1
+    assert count_launches(launches) == 6
+
+
 @pytest.mark.integration
 def test_a_failure_before_the_first_measurement_reruns_after_it(tmp_path: Path) -> None:
     """The first trial's rerun that exits 0 without a result fails while nothing was measured; the next trial's score shows that the settings work, so the failure gives its slot back and its configuration trains from step 0. The run summary and the counts by state, from which the MCP status takes its totals, then hold two finished trials and count the failure as interrupted."""

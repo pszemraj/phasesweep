@@ -396,14 +396,14 @@ def _project(
             first is None
             and step.slot.rerun is not None
             and step.slot.rerun.number in _released_trials(mirror.get_trials(deepcopy=False))
-            and not _tripped(tail)
         ):
             # The run adopts past an interrupted trial's rerun and launches it with the
-            # first batch (:func:`walk`).
+            # first batch (:func:`walk`), if the rows adopted by then trip no abort.
             launches += 1
             continue
         if first is None:
             first = _left_for_launch(experiment, phase, mirror, tail, step.asked)
+            launches = 0 if _tripped(tail) else launches
         if _tripped(tail):
             stopped = True
             break
@@ -415,6 +415,7 @@ def _project(
     launch_follows = next_slot(mirror, experiment, phase, draws=draws) is not None
     stopped = stopped or (launch_follows and _tripped(tail))
     if first is None:
+        launches = 0
         first = (
             _left_for_launch(experiment, phase, mirror, tail, None)
             if launch_follows
