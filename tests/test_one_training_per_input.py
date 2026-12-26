@@ -229,6 +229,9 @@ _RANDOM: JsonObject = {"sampler": {"type": "random", "seed": 0}}
 _REFUSES_4: JsonObject = {
     "gates": [{"type": "json_scalar_bound", "path": "r.json", "key": "loss", "max": 3.0}]
 }
+_KEEPS_2: JsonObject = {
+    "gates": [{"type": "json_scalar_bound", "path": "r.json", "key": "loss", "max": 1.0}]
+}
 _FAMILY = Step([_p(), _c()], 3 + 1)
 
 
@@ -404,6 +407,14 @@ _FAMILY = Step([_p(), _c()], 3 + 1)
                 Step([_grid("q", "x", 1, 2, 4, n_trials=5, **_REFUSES_4)], 1),
             ],
             id="result-refused-twice-retried-by-a-raise-after-a-rename",
+        ),
+        pytest.param(
+            [
+                Step([_p(1, 2, 4, **_KEEPS_2)], 3),
+                Step([_p(1, 2, 4, n_trials=5, **_KEEPS_2)], 2),
+                Step([_p(1, 2, 4, n_trials=6, **_KEEPS_2)], 1, open=True, key="loss2"),
+            ],
+            id="one-of-two-results-refused-twice-retried-by-a-raise-with-another-metric",
         ),
         pytest.param(
             [
@@ -1042,6 +1053,40 @@ def test_an_edit_continues_the_interrupted_retry_of_an_unscored_result(
 
     assert (winner.params["y"], winner.metric) == (2, 0)
     assert count_launches(launches) == 4 + edited.needed
+
+
+@pytest.mark.integration
+def test_a_raise_does_not_train_in_a_directory_that_holds_a_result(tmp_path: Path) -> None:
+    """Ctrl-C stopped one trial twice before it finished. A corrected metric cannot read its result, so a raise trains the value again, in a directory of its own: under the first metric the result still wins."""
+    _, launches = write_launching_trainer(
+        tmp_path,
+        f"""
+        tries = Path({str(tmp_path)!r}) / f"tries-{{args.y}}"
+        with tries.open("a+") as handle:
+            handle.write("x")
+        nth = len(tries.read_text())
+        (out.parent / "checkpoint").touch()
+        if args.y == 2 and nth < 3:
+            Path({str(tmp_path / "started")!r}).touch()
+            time.sleep(60)
+        first = args.y == 2 and nth == 3
+        out.write_text(json.dumps({{"loss": 0}} if first else {{"loss": args.y, "loss2": args.y}}))
+        """,
+    )
+    grid = _experiment(tmp_path, Step([_grid("p", "y", 2, 3)], 2))
+    config = write_experiment_config(tmp_path / "held.yaml", grid)
+    for _ in range(2):
+        with held_run(tmp_path, config):
+            pass
+        (tmp_path / "started").unlink()
+    assert run_experiment(grid)["p"].metric == 0
+
+    assert run_experiment(_experiment(tmp_path, Step([_grid("p", "y", 2, 3)], 0, key="loss2")))
+    raised = Step([_grid("p", "y", 2, 3, n_trials=3)], 1, key="loss2")
+    assert run_experiment(_experiment(tmp_path, raised))["p"].metric == 2
+    assert count_launches(launches) == 5
+
+    assert run_experiment(grid)["p"].metric == 0
 
 
 @pytest.mark.integration

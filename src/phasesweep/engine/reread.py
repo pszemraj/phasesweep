@@ -855,8 +855,19 @@ def walk(
     # spends its trial again, so a changed reading launches nothing.
     ran = [configuration_id(phase.search_space, row.params) for row in _finished_trials(rows)]
     ran += [kept.draw for kept in pool if kept.terminal and not kept.lent]
+    # An interrupted attempt that a later one followed was continued already, and its directory
+    # holds what that one left.
     newest = {kept.draw: kept for kept in pool}
-    retrying = {draw: kept for draw, kept in newest.items() if not kept.terminal}
+    retrying = {
+        draw: kept
+        for draw, kept in newest.items()
+        if not kept.terminal
+        and all(
+            _launched_at(row) < _launched_at(kept.owner.trial)
+            for row in rows
+            if configuration_id(phase.search_space, row.params) == draw
+        )
+    }
     replayed = (
         cells is not None and len(ran) + cells - len(set(ran) - retrying.keys()) <= phase.n_trials
     )
@@ -975,10 +986,19 @@ def walk(
         assert measured is not None  # kept_attempts takes only attempts with an outcome.
         row = _adopted_row(phase, mirror, slot, content, asked, measured)
         row.user_attrs[TRIED_UNDER_ATTR] = min(phase.n_trials, match.tried_under)
-        # The others at this input are settled too, except an interrupted retry of a draw that still has no score, which the slot of its next one continues.
-        goes_on = None if row.state == _COMPLETE else retrying.get(match.draw)
+        # A score settles the others at this input too. Without one, those of the phase itself fill
+        # the slots they spent while the target holds them all, and else only an interrupted
+        # retry is left, which the slot of the next one continues.
         settled = [
-            kept for kept in fits if match.measured and kept is not match and kept is not goes_on
+            kept
+            for kept in fits
+            if match.measured
+            and kept is not match
+            and (
+                row.state == _COMPLETE
+                or kept.lent
+                or not (replayed or kept is retrying.get(match.draw))
+            )
         ]
         if settled:
             row.user_attrs[PASSED_OVER_ATTR] = [
