@@ -625,27 +625,18 @@ def _kept_directories(rows: Mapping[str, _PhaseRows], winners: Mapping[str, str]
     return kept
 
 
-def _keep_same_inputs(
-    kept: dict[str, str], rows: Mapping[str, _PhaseRows], attempts: Sequence[ExperimentAttempt]
-) -> None:
+def _keep_same_inputs(kept: dict[str, str], attempts: Sequence[ExperimentAttempt]) -> None:
     """Keep every finished attempt at an input for which another attempt's directory is kept.
 
     A phase that draws the input takes whichever attempt passes the phase's own gates, and each may have saved other files. So a kept retry does not stand for the attempt it replaced, neither for a phase in the config nor for one added later.
 
     :param dict[str, str] kept: Why each directory is kept, by reference, extended in place.
-    :param Mapping[str, _PhaseRows] rows: The rows naming each directory, by phase name, those of phases omitted from the config included.
     :param Sequence[ExperimentAttempt] attempts: Every settled attempt of the experiment.
     """
-    directories = {
-        trial.user_attrs.get(ATTEMPT_ID_ATTR): reference
-        for found in rows.values()
-        for reference, trials in found.rows.items()
-        for trial in trials
-    }
     trained = [
-        (attempt, reference)
+        (attempt, _trial_dir_reference(directory))
         for attempt in attempts
-        if (reference := directories.get(attempt.owner.trial.user_attrs[ATTEMPT_ID_ATTR]))
+        if (directory := _recorded_trial_dir(attempt.owner.trial)) is not None
     ]
     inputs = {attempt.trained.key: reference for attempt, reference in trained if reference in kept}
     for attempt, reference in trained:
@@ -1059,7 +1050,7 @@ def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
     )
     kept_links: set[Path] = set()
     kept_for = _kept_directories(rows, winners)
-    _keep_same_inputs(kept_for, rows, pool.attempts)
+    _keep_same_inputs(kept_for, pool.attempts)
     phases = tuple(
         _phase_plan(
             experiment,
