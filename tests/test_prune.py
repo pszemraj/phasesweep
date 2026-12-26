@@ -362,7 +362,7 @@ def _plan_with_sibling(
     found = {phase.name: rows}
     kept = prune_ops._kept_directories(found, winners)
     listed = prune_ops._list_directories(experiment, found, kept)
-    sizes = prune_ops._keep_reached(experiment, kept, found, listed, {}, [], {})
+    sizes = prune_ops._keep_reached(experiment, kept, found, listed, {}, [], [])
     measurements = prune_ops._shared_measurements(both)
     return prune_ops._phase_plan(
         experiment, phase, measurements, rows, listed[phase.name], kept, sizes, (), []
@@ -1712,21 +1712,26 @@ def test_prune_keeps_the_directories_a_winners_checkpoint_link_reaches(
     assert (_directory(winner) / "ckpt.bin").read_bytes() == b"w" * 8192
 
 
-@pytest.mark.parametrize("partial", [False, True], ids=["published", "downstream-failed"])
+@pytest.mark.parametrize("case", ["published", "downstream-failed", "taken"])
 def test_prune_keeps_files_measured_through_a_symlinked_gate_directory(
-    tmp_path: Path, partial: bool
+    tmp_path: Path, case: str
 ) -> None:
-    """A winner's gate protects linked files even when a downstream failure stops publication."""
+    """A winner's gate protects linked files even when a downstream failure stops publication, or when only a phase that took the trial has the gate."""
     trainer = write_linked_checkpoint_trainer(tmp_path)
     gate = ArtifactSizeGate(
         type="artifact_size", path="checkpoint", source="directory", min_bytes=5
     )
     experiment = make_experiment(
-        persistent=tmp_path, trainer=trainer, gates=[] if partial else [gate]
+        persistent=tmp_path, trainer=trainer, gates=[gate] if case == "published" else []
     )
     assert run_experiment(experiment)["p"].trial_number == 1
     loser, winner = [_directory(row) for row in _rows(experiment)]
-    if partial:
+    if case == "taken":
+        takes = {"name": "c", "inherits": ["p"], "n_trials": 1, "search_space": {}, "gates": [gate]}
+        c = experiment.phases[0].model_copy(update=takes)
+        experiment = experiment.model_copy(update={"phases": [*experiment.phases, c]})
+        assert run_experiment(experiment)["c"].trial_dir == f"p/{winner.name}"
+    if case == "downstream-failed":
         p = experiment.phases[0].model_copy(update={"gates": [gate]})
         q = experiment.phases[0].model_copy(update={"name": "q", "max_consecutive_failures": 1})
         checked = experiment.model_copy(update={"phases": [p, q]})

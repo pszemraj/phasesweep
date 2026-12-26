@@ -1004,14 +1004,12 @@ def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
     configs = [experiment]
     selection = _read_generation_selection(experiment)
     winners = _recorded_winner_directories(experiment, configs, selection.publication.validated)
-    artifact_paths: dict[str, set[ReadPath]] = {}
+    gate_paths: set[ReadPath] = set()
     by_phase: dict[str, list[Experiment]] = {}
     for config in configs:
         for phase in config.phases:
             by_phase.setdefault(phase.name, []).append(config)
-            artifact_paths.setdefault(phase.name, set()).update(
-                path for path in read_paths(config, phase) if path.kind in {"artifact", "tree"}
-            )
+            gate_paths |= read_paths(config, phase)
     # A take or re-read can commit before the run saves a generation's config.
     studies = read_every_phase_study(ledger, by_phase, include_unlisted=True)
     moved_tree_roots(ledger, studies)
@@ -1029,12 +1027,9 @@ def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
             raise
         # The run in progress may be the one that re-reads or selects first.
         raise PruneRefusedError(str(exc), action=OperatorAction.RETRY) from exc
-    for phase_name, readings in studies.items():
+    for readings in studies.values():
         for study in readings:
-            paths = trial_read_paths(recorded_gates(recorded_reading(study)))
-            artifact_paths.setdefault(phase_name, set()).update(
-                path for path in paths if path.kind in {"artifact", "tree"}
-            )
+            gate_paths |= trial_read_paths(recorded_gates(recorded_reading(study)))
     # A child's study can select a row whose directory is under its parent, so every phase's
     # reasons are read before any phase's directories are judged.
     rows = {
@@ -1072,9 +1067,7 @@ def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
         phase.name: _stopped_prune(_phase_dir(experiment, phase.name), rows[phase.name])
         for phase in experiment.phases
     }
-    kept_sizes = _keep_reached(
-        experiment, kept, rows, listed, leftovers, pool.attempts, artifact_paths
-    )
+    kept_sizes = _keep_reached(experiment, kept, rows, listed, leftovers, pool.attempts, gate_paths)
     plan = PrunePlan(
         tuple(
             _phase_plan(
@@ -1105,7 +1098,7 @@ def _gate_links(
     """Collect the paths a kept directory's artifact gates test, and the file links of a gate tree it reaches elsewhere.
 
     :param Path directory: A kept trial directory.
-    :param Iterable[ReadPath] readers: The ``artifact`` and ``tree`` gates of every phase reading this directory.
+    :param Iterable[ReadPath] readers: The ``artifact`` and ``tree`` gates of every phase, since any phase can have taken the directory's trial.
     :param set[Path] links: Collects the gate paths and the file links found.
     :param set[Path] inspected_trees: Gate trees already walked, shared across directories.
     """
@@ -1154,7 +1147,7 @@ def _keep_reached(
     listed: Mapping[str, Sequence[tuple[Path, int]]],
     leftovers: Mapping[str, Sequence[tuple[Path, int]]],
     attempts: Sequence[ExperimentAttempt],
-    artifact_paths: Mapping[str, set[ReadPath]],
+    gate_paths: Iterable[ReadPath],
 ) -> dict[str, int]:
     """Keep every directory a kept one needs, whatever keeps that one, until none adds another.
 
@@ -1166,7 +1159,7 @@ def _keep_reached(
     :param Mapping[str, Sequence[tuple[Path, int]]] listed: Every configured phase's trial directories.
     :param Mapping[str, Sequence[tuple[Path, int]]] leftovers: What a stopped prune left, by phase name, which cannot be kept.
     :param Sequence[ExperimentAttempt] attempts: Every settled attempt of the experiment.
-    :param Mapping[str, set[ReadPath]] artifact_paths: Gate paths by phase, including removed phases.
+    :param Iterable[ReadPath] gate_paths: What the readers and gates of every phase read.
     :raises PruneRefusedError: A kept link depends on a leftover, or a directory could not be listed.
     :return dict[str, int]: The size of each kept directory, measured by the walk that finds its links.
     """
@@ -1184,6 +1177,7 @@ def _keep_reached(
     }
     removed = {path.resolve() for paths in leftovers.values() for path, _ in paths}
     named = {reference for found in rows.values() for reference in found.rows}
+    gates = [path for path in gate_paths if path.kind in {"artifact", "tree"}]
     sizes: dict[str, int] = {}
     inspected_trees: set[Path] = set()
     followed: set[Path] = set()
@@ -1203,7 +1197,6 @@ def _keep_reached(
                 keep(same, f"same input as {reference.partition('__')[0]}, which is kept")
         links: set[Path] = set()
         sizes[reference] = _tree_size(root / reference, links, trial_root=reference in named)
-        gates = artifact_paths.get(reference.partition("/")[0], ())
         _gate_links(root / reference, gates, links, inspected_trees)
         for link in sorted(links):
             shown = link.relative_to(root) if link.is_relative_to(root) else link
