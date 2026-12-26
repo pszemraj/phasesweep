@@ -29,7 +29,7 @@ from phasesweep.config.search import (
 )
 from phasesweep.engine.adoption_plan import AdoptionPlan
 from phasesweep.engine.fingerprints import _identity_payload, _judge_record
-from phasesweep.engine.launch_environment import _trainer_finished, same_cohort
+from phasesweep.engine.launch_environment import same_cohort
 from phasesweep.engine.optuna import _phase_namespace
 from phasesweep.engine.reread import (
     Launch,
@@ -266,7 +266,7 @@ class PlannedTrainings:
                 launches is None or launches > len(fresh)
             ):
                 for row in finished.values():
-                    if not _trainer_finished(row):
+                    if row.state != _COMPLETE:
                         self.chosen.extend(attempts(json_object(row.params)))
         elif (
             launches is None
@@ -306,16 +306,17 @@ class PlannedTrainings:
                 self.certain.extend(attempts(json_object(trial.params)))
 
     def _hoped(self, phase: Phase) -> list[ExperimentAttempt]:
-        """Let the draws yet to come train what the phase lost to a crash, as many as they can.
+        """Let the draws yet to come train what the phase trained without a measurement, as many as they can.
 
         :param Phase phase: The phase.
-        :return list[ExperimentAttempt]: The draws, each at the input of a crash.
+        :return list[ExperimentAttempt]: The draws, each at such an input.
         """
-        finished = {attempt.trained.key for attempt in self.pool.attempts if attempt.finished}
+        attempts = self.pool.attempts
+        measured = {each.trained.key for each in attempts if each.owner.trial.state == _COMPLETE}
         lost = {
-            attempt.trained.key: attempt.trained
-            for attempt in self.pool.attempts
-            if attempt.phase == phase.name and attempt.trained.key not in finished
+            each.trained.key: each.trained
+            for each in attempts
+            if each.phase == phase.name and each.trained.key not in measured
         }
         hoped = []
         for attempt in self.chosen:

@@ -592,32 +592,38 @@ def test_a_phase_of_one_value_wins_with_the_result_it_took(tmp_path: Path) -> No
     assert count_launches(launches) == 1 + 1
 
 
-@pytest.mark.parametrize("drawn", [True, False], ids=["can-draw-it", "cannot"])
-def test_a_crashed_value_waits_for_the_search_of_an_earlier_phase(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, drawn: bool
+@pytest.mark.parametrize("case", ["may-draw-it", "tries-it-again", "cannot"])
+def test_a_value_without_a_result_waits_for_the_search_of_an_earlier_phase(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, case: str
 ) -> None:
-    """The one value a phase trained crashed, and an earlier phase that is added may draw it. The dry run cannot know whether it will, so it names no refusal, and the run ends as the draw decides. If that phase searches other values only, the crash is final."""
-    _, launches = _trainer(tmp_path, fail_y=1)
-    trainer = tmp_path / "trainer.py"
+    """The one value a phase trained crashed, and an earlier phase that is added may draw it. Or the earlier phase trained it for both without writing the metric, and a raise tries it again there. The dry run cannot know the result, so it names no refusal, and the run ends with a winner. If the earlier phase searches other values only, the crash is final."""
+    retried = case == "tries-it-again"
+
+    def earlier(*cells: int, n_trials: int) -> Phase:
+        sampler: JsonObject = {"type": "grid"} if retried else {"type": "tpe", "seed": 0}
+        search = _grid(*cells, n_trials=n_trials, sampler=sampler)
+        return Phase.model_validate({**search, "name": "a", "gpu_policy": "none"})
+
+    trainer, launches = _trainer(tmp_path, fail_y=None if retried else 1)
+    if retried:
+        trainer.write_text(trainer.read_text().replace('"loss"', '"lost"'))
     alone = _experiment(tmp_path, trainer, child={"inherits": [], **_grid(1)})
     child = alone.phase("c")
+    before = [earlier(1, n_trials=1), child] if retried else [child]
     with pytest.raises(PhaseSweepError):
-        run_experiment(alone.model_copy(update={"phases": [child]}))
+        run_experiment(alone.model_copy(update={"phases": before}))
     _trainer(tmp_path)
-    sampler: JsonObject = {"type": "tpe", "seed": 0}
-    earlier = Phase.model_validate(
-        {
-            **_grid(*((1, 2, 3) if drawn else (2, 4)), n_trials=2 if drawn else 1, sampler=sampler),
-            "name": "a",
-            "gpu_policy": "none",
-        }
-    )
     space = Phase.model_validate({**_grid(1, 2, 3), "name": "c"}).search_space
     wider = child.model_copy(update={"search_space": space, "allow_partial_grid": True})
-    both = alone.model_copy(update={"phases": [earlier, wider]})
+    phases = {
+        "may-draw-it": [earlier(1, 2, 3, n_trials=2), wider],
+        "tries-it-again": [earlier(1, n_trials=2), child],
+        "cannot": [earlier(2, 4, n_trials=1), wider],
+    }[case]
+    both = alone.model_copy(update={"phases": phases})
     caplog.set_level(logging.INFO)
 
-    if not drawn:
+    if case == "cannot":
         with pytest.raises(ReplayWithoutFeasibleTrialError):
             run_experiment(both, dry_run=True)
         return
@@ -626,7 +632,7 @@ def test_a_crashed_value_waits_for_the_search_of_an_earlier_phase(
 
     assert "c  launch count unresolved until the results it waits for are in" in plan_lines(caplog)
     assert winners["c"].params == {"y": 1}
-    assert count_launches(launches) == 1 + 2
+    assert count_launches(launches) == (1 + 1 if retried else 1 + 2)
 
 
 def test_a_parents_retry_leaves_the_directory_its_child_took_alone(tmp_path: Path) -> None:
