@@ -334,7 +334,7 @@ def study_start_note(
     changes = _changed_payload_keys(
         _recorded_inheritance(latest), _inherited_values(phase, inherited)
     )
-    why = f"inherits {format_changed_keys(changes)}" if changes else "searches something else"
+    why = f"inherits {format_changed_keys(changes)}" if changes else "has other settings"
     kept = (
         f"the earlier study keeps its {plural(count, 'trial')}"
         if len(populated) == 1
@@ -1037,8 +1037,8 @@ def walk(
         assert measured is not None  # kept_attempts takes only attempts with an outcome.
         row = _adopted_row(phase, mirror, slot, content, asked, measured)
         row.user_attrs[TRIED_UNDER_ATTR] = min(phase.n_trials, match.tried_under)
-        # A score settles the others at this input too. Without one, those of the phase itself fill
-        # the slots they spent while the target holds them all, and else only an interrupted
+        # While the target holds every attempt, the phase's own fill the slots they spent before
+        # the score does. Otherwise a score settles them, and without one only an interrupted
         # retry is left, which the slot of the next one continues.
         settled = [
             kept
