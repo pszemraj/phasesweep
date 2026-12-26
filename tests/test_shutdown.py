@@ -184,7 +184,7 @@ class _InterruptedWrite(io.RawIOBase):
 
 @pytest.mark.signals_own_pid
 def test_a_signal_inside_a_console_write_still_stops_the_run(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Ctrl-C lands while a progress line is being written, so stderr refuses the handler's own lines. The trainers are stopped and the run ends all the same, without a traceback."""
     guardian = subprocess.Popen([sys.executable, "-c", "pass"])
@@ -209,7 +209,7 @@ def test_a_signal_inside_a_console_write_still_stops_the_run(
     )
     console, report = ConsoleHandler(), logging.getLogger(REPORT_LOGGER)
     monkeypatch.setattr(logging.getLogger(), "handlers", [console])
-    monkeypatch.setattr(report, "level", logging.INFO)
+    caplog.set_level(logging.INFO, REPORT_LOGGER)
 
     with signal_handler_scope(), pytest.raises(PhaseSweepShutdown):
         report.info("trial 1 COMPLETE")
