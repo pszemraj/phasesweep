@@ -66,7 +66,7 @@ def _accepted_projection(
         for key in sorted(trial.user_attrs)
         if key.startswith(CONSTRAINT_PREFIX) and trial.user_attrs[key] is not None
     }
-    observed = _observed_values(trial, subject=f"Trial {trial.number}")
+    observed = _observed_values(trial)
     return _projection(
         metrics={
             "phasesweep.objective": float(trial.value),

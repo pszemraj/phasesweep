@@ -31,8 +31,7 @@ def derive_experiment_id(config: Path) -> str:
     derived = _UNSAFE_ID_CHARS.sub("-", config.stem).strip("-")
     if not derived:
         raise CatalogError(
-            f"cannot derive an experiment id from {config.name!r}",
-            suggestion="rename the config file to letters, digits, '-' or '_'",
+            f"{config.name!r} gives no experiment id, which holds only letters, digits, '-' and '_'"
         )
     return derived
 
@@ -64,36 +63,34 @@ def scaffold_catalog_text(output: Path, configs: Sequence[Path]) -> str:
         experiment_id = derive_experiment_id(config)
         if experiment_id in seen:
             raise CatalogError(
-                f"configs {seen[experiment_id]} and {config} both derive the "
-                f"experiment id {experiment_id!r}",
-                # Nothing is written on this refusal, so there is no generated id to edit.
-                suggestion="rename one of the config files; each entry's id comes from its file name",
+                f"configs {seen[experiment_id]} and {config} both give the experiment id "
+                f"{experiment_id!r}, which comes from the file name"
             )
         seen[experiment_id] = config
         experiment_id_scalar = _yaml_string_scalar(experiment_id)
         if not config.resolve().is_relative_to(catalog_dir):
             # A project outside the catalog's directory keeps the registry's default, its own directory.
             config_ref = str(config.resolve())
-            config_note = "absolute; a relative path resolves against this catalog file"
+            config_note = "absolute"
             cwd_line = (
-                "# cwd unset: the detached runner starts in the config's directory "
-                "(the trainer too, unless execution.cwd is set)"
+                "# cwd unset: the config's directory, where the trainer starts unless "
+                "execution.cwd is set"
             )
         else:
             config_ref = f"./{config.resolve().relative_to(catalog_dir)}"
-            config_note = "resolved relative to this catalog file"
+            config_note = "relative to this catalog file"
             cwd_line = (
-                'cwd: "."                     # detached runner cwd, relative to this catalog; '
-                "the trainer's only when execution.cwd is unset"
+                'cwd: "."                     # relative to this catalog; where the trainer starts '
+                "unless execution.cwd is set"
             )
         config_path = _yaml_string_scalar(config_ref)
         entries.append(
             f"""\
-  - id: {experiment_id_scalar}          # catalog experiment identifier for inspection and launch
+  - id: {experiment_id_scalar}
     config: {config_path}   # {config_note}
     {cwd_line}
-    # description: "Human-curated one-line purpose shown to the agent"
-    visible_params: none        # winner values return <redacted>; set all, or list the keys to expose
+    # description: "One line shown to the agent"
+    visible_params: none        # none, all, or a list of keys; hidden winner values return <redacted>
     # Side effects default to false. Uncomment to let the agent act:
     # allow:
     #   launch: true
@@ -112,15 +109,11 @@ def scaffold_catalog_text(output: Path, configs: Sequence[Path]) -> str:
     check_command = command_line("mcp", "check", "--catalog", str(output.resolve()))
     catalog_docs = pin_documentation_links("../../../docs/mcp.md#the-catalog")
     header = f"""\
-# MCP catalog scaffolded by `phasesweep mcp init-catalog`. Edit the entries, then run:
+# MCP catalog. Edit the entries, then run:
 #   {check_command}
-# From a shell, see `phasesweep mcp call --help` and start with
-#   {command_line("mcp", "call", "get_guide", "--catalog", str(output.resolve()))}
-# Or point your MCP client at the absolute `phasesweep-mcp` executable with
-# `--catalog` and this file's absolute path. Entry fields:
-# {catalog_docs}
+# Entry fields: {catalog_docs}
 
-state_dir: {_yaml_string_scalar(state_dir)}   # run handles and logs (operator-owned)
+state_dir: {_yaml_string_scalar(state_dir)}   # run records and logs
 experiments:
 """
     return header + "".join(entries)

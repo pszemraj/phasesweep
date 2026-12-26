@@ -20,7 +20,7 @@ from phasesweep.engine.errors import (
     StudyStorageUnavailableError,
 )
 from phasesweep.engine.ledger import ValidatedLedger
-from phasesweep.engine.locking import EXPERIMENT_LOCK_FILENAME, _experiment_lock
+from phasesweep.engine.locking import EXPERIMENT_LOCK_FILENAME
 from phasesweep.engine.paths import (
     _experiment_dir,
     _generation_config_snapshot_path,
@@ -144,10 +144,8 @@ def test_sync_tracking_refuses_a_config_without_mlflow_before_looking_for_its_st
     assert invoke_cli_boundary(["sync-tracking", str(path)], monkeypatch) == 1
 
     message = capsys.readouterr().err
-    assert message.startswith(
-        "phasesweep: sync-tracking needs an `mlflow` block, and this config has none.\n"
-    )
-    assert "No study directory" not in message
+    assert message.startswith("phasesweep: This config has no `mlflow` block.\n")
+    assert "No run has started" not in message
 
 
 @pytest.mark.parametrize("empty_directory", [False, True])
@@ -169,10 +167,8 @@ def test_study_reads_name_the_missing_directory(
         (tmp_path / "absent" / "t").mkdir(parents=True)
     assert invoke_cli_boundary([command, str(path)], monkeypatch) == 1
     message = capsys.readouterr().err
-    assert "phasesweep: No study directory at" in message
-    assert "fix:" in message
-    assert str(tmp_path / "absent" / "t") in message
-    with pytest.raises(StudyStorageUnavailableError, match="No study directory at"):
+    assert message == f"phasesweep: No run has started at {tmp_path / 'absent' / 't'}.\n"
+    with pytest.raises(StudyStorageUnavailableError, match="No run has started at"):
         experiment_status(load_experiment(path))
 
 
@@ -222,7 +218,7 @@ def test_published_winner_survives_a_failed_later_generation(
         phases = [
             experiment.phases[0].model_copy(
                 update={
-                    "n_trials": 2,
+                    "n_trials": 3,
                     "max_consecutive_failures": 1,
                 }
             )
@@ -238,7 +234,7 @@ def test_published_winner_survives_a_failed_later_generation(
         with pytest.raises(StudyFingerprintMismatchError, match="different config"):
             run_experiment(changed)
     else:
-        with pytest.raises(NoFeasibleTrialError, match="aborted"):
+        with pytest.raises(NoFeasibleTrialError, match="stopped after"):
             run_experiment(changed)
     path = tmp_path / "sweep.yaml"
     write_experiment_config(path, changed)
@@ -249,7 +245,10 @@ def test_published_winner_survives_a_failed_later_generation(
         status["current_generation_id"] if continuation == "append" else published_id
     )
     expected_label = "unpublished" if continuation == "append" else "published"
-    assert f"# winner generation: {expected_generation} ({expected_label})" in winners.output
+    # The run refused before it started leaves the published generation the one shown, so its
+    # winner needs no line of its own.
+    named = f"# winner generation: {expected_generation} ({expected_label})" in winners.output
+    assert named is (continuation != "prepend_drift")
     phases_payload = status["phases"]
     assert isinstance(phases_payload, list) and isinstance(phases_payload[0], dict)
     phase_payload = next(phase for phase in phases_payload if phase["name"] == "p")
@@ -264,10 +263,7 @@ def test_published_winner_survives_a_failed_later_generation(
         published = winners.output.split("=== p ===", 1)[1]
         assert "objective: 0.5" in published and "changed_metric:" not in published
         assert "# original annotation" in published and "changed annotation" not in published
-        assert (
-            f"# Historical experiment result: published generation {published_id} does not "
-            "match the current config."
-        ) in winners.output
+        assert "# This generation does not match the current config." in winners.output
         assert (
             "# Producing argparse trainer base, before phase overrides.\n"
             "trainer_config:\n  caption: original-base"
@@ -289,8 +285,7 @@ def test_unpublished_winner_discloses_semantic_config_drift(tmp_path: Path) -> N
     path.write_text(yaml.safe_dump(payload), encoding="utf-8")
 
     result = invoke_cli(["show-winners", str(path)])
-    assert "# Historical experiment result: unpublished generation" in result.output
-    assert "does not match the current config" in result.output
+    assert "# This generation does not match the current config." in result.output
     assert "objective: 0.5" in result.output
     inspected = invoke_cli(["status", str(path)])
     status = yaml.safe_load(inspected.output)
@@ -324,7 +319,7 @@ def test_unpublished_snapshot_damage_uses_the_artifact_error_route(
     command: str,
     damage: str,
 ) -> None:
-    """Damaged producing snapshots or their digest anchors yield one restore-tree refusal."""
+    """Damaged producing snapshots or their digest anchors yield one refusal that names the file."""
     materialized = materialize("current-journal", tmp_path, mode="tree")
     generation_id = published_generation_id(materialized.experiment)
     assert generation_id is not None
@@ -362,8 +357,7 @@ def test_unpublished_snapshot_damage_uses_the_artifact_error_route(
     message = capsys.readouterr().err
     assert "Cannot read configuration snapshot for generation" in message
     assert generation_id in message and str(snapshot) in message
-    assert message.count("fix:") == 1
-    assert "restore the files and permissions identified in the error" in message
+    assert "fix:" not in message
     assert "Traceback" not in message
     if damage == "digest":
         assert "snapshot hash mismatch" in message
@@ -372,7 +366,7 @@ def test_unpublished_snapshot_damage_uses_the_artifact_error_route(
     elif damage == "missing-digest":
         assert "sha256" in message
     elif damage == "path":
-        assert "does not anchor" in message
+        assert "reproducibility.json does not match config.snapshot.yaml" in message
 
 
 def test_show_winners_reads_unpublished_phase_results(
@@ -400,11 +394,6 @@ def test_show_winners_reads_unpublished_phase_results(
     assert "ranked_trials:" not in unpublished.output
 
     status = invoke_cli(["status", str(config_path)])
-    assert (
-        "# Winner retained but not published.\n"
-        "# fix: Rerun the same config to resume and publish; completed trials are kept.\n"
-    ) in status.output
-    assert status.output.count("Winner retained but not published") == 1
     assert yaml.safe_load(status.output)["phases"][0]["winner_is_published"] is False
 
     validations: list[str] = []
@@ -419,16 +408,11 @@ def test_show_winners_reads_unpublished_phase_results(
     invoke_cli(["status", str(config_path)])
     assert validations == [experiment.experiment]
 
-    with _experiment_lock(experiment):
-        live = invoke_cli(["status", str(config_path)])
-        assert "Winner retained but not published" not in live.output
-
     # A directory where the lock file belongs makes the probe fail without creating anything.
     unreadable_lock = _experiment_dir(experiment) / EXPERIMENT_LOCK_FILENAME
     unreadable_lock.unlink(missing_ok=True)
     unreadable_lock.mkdir()
     unavailable = invoke_cli(["status", str(config_path)])
-    assert "Winner retained but not published" not in unavailable.output
     assert yaml.safe_load(unavailable.output) == yaml.safe_load(status.output)
 
 
@@ -452,7 +436,7 @@ def test_malformed_phase_policy_keeps_status_yaml_and_other_refusals(
             ]
         }
     )
-    with pytest.raises(NoFeasibleTrialError, match="aborted"):
+    with pytest.raises(NoFeasibleTrialError, match="stopped after"):
         run_experiment(changed)
     config = write_experiment_config(tmp_path / "config.yaml", changed)
     study = phase_study(experiment)
@@ -461,14 +445,14 @@ def test_malformed_phase_policy_keeps_status_yaml_and_other_refusals(
         study.set_user_attr(attribute, {**study.user_attrs[attribute], "timeout_scope": []})
     else:
         study.set_user_attr(attribute, {"malformed": True})
-    diagnostic = f"Study '{study.study_name}' has a malformed '{attribute}' record"
+    diagnostic = f"Study '{study.study_name}' has a damaged '{attribute}' record"
     expected = experiment_status(changed)
     ledger = Path(str(expected["ledger_path"]))
     original = ledger.read_bytes()
 
     shown = invoke_cli(["status", str(config)])
     assert diagnostic in shown.stdout
-    assert "# Phase 'next' previously aborted at its accepted n_trials=1" in shown.stdout
+    assert "# Phase 'next' stopped in an earlier run after 1 of 1 trials" in shown.stdout
     assert yaml.safe_load(shown.stdout) == expected
     assert expected["publication_integrity"] == "ok"
 
@@ -476,7 +460,7 @@ def test_malformed_phase_policy_keeps_status_yaml_and_other_refusals(
     assert "p: 1 of 1 trial, objective" in tables.stdout
     assert diagnostic in " ".join(tables.stdout.split())
     assert "next: 1 of 1 trial, objective" in tables.stdout
-    assert "Phase 'next' previously aborted at its accepted n_trials=1" in tables.stdout
+    assert "Phase 'next' stopped in an earlier run after 1 of 1 trials" in tables.stdout
     assert ledger.read_bytes() == original
 
 
@@ -696,26 +680,31 @@ def test_set_refuses_a_dotted_trainer_key_split_into_nested_mappings(
 
 
 @pytest.mark.parametrize(
-    ("setting", "created"),
+    ("setting", "refusal"),
     [
-        ("phases[0].n_trial=2", "phases[0].n_trial"),
-        ("phases.0.serach_space.x.low=1", "phases.0.serach_space"),
-        ("phases[lr].sampler.sed=3", "phases[lr].sampler.sed"),
-        ("unknown=1", "unknown"),
+        ("phases[0].n_trial=2", "phases.0.n_trial: unknown key; closest: phases[].n_trials"),
+        (
+            "phases.0.serach_space.x.low=1",
+            "phases.0.serach_space: unknown key; closest: phases[].search_space",
+        ),
+        (
+            "phases[lr].sampler.sed=3",
+            "phases.0.sampler.sed: unknown key; closest: phases[].sampler.seed",
+        ),
+        ("unknown=1", "unknown: unknown key"),
     ],
 )
-def test_set_names_the_argument_that_created_a_key_validation_rejects(
+def test_set_refuses_a_key_the_config_does_not_have(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     setting: str,
-    created: str,
+    refusal: str,
 ) -> None:
-    """A schema typo is reported against the ``--set`` that created the key."""
+    """A schema typo in ``--set`` is refused as the same typo in the file is."""
     message = _refused(_two_phase_config(tmp_path), monkeypatch, capsys, setting)
 
-    assert "Extra inputs are not permitted" in message
-    assert f"--set {setting.partition('=')[0]!r} created {created!r}" in message
+    assert message.rstrip().endswith(refusal)
     assert not (tmp_path / "original").exists()
 
 
@@ -739,8 +728,8 @@ def test_set_diagnostics_name_the_key_but_never_the_value(
     setting: str,
     key: str,
 ) -> None:
-    """Values can be credentials, so refusals quote the key as config errors hide input."""
+    """Values can be credentials, so refusals name the key as config errors hide input."""
     message = _refused(_two_phase_config(tmp_path), monkeypatch, capsys, setting)
 
-    assert repr(key) in message
+    assert key in message
     assert "123456789" not in message

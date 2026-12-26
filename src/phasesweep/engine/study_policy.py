@@ -2,116 +2,90 @@
 
 from __future__ import annotations
 
-import os
-import re
+import itertools
+import logging
 import typing
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from pathlib import Path
-from stat import S_ISREG
-from typing import Literal, NamedTuple, TypedDict
+from typing import Literal, NamedTuple
 
 import optuna
 
 from phasesweep.config.models import (
-    BASE_INHERITED_ENV,
     Experiment,
     Phase,
-    looks_like_credential,
 )
-from phasesweep.config.search import (
-    drawn_cells,
-    draws_whole_groups,
-    grid_cardinality,
-    phase_draws,
-    trial_target_refusal,
-)
+from phasesweep.config.search import distinct_trials, drawn_cells, draws_whole_groups
 from phasesweep.engine.attempts import _cleanup_uncertain_trials
 from phasesweep.engine.errors import (
-    ExhaustedTarget,
-    LaunchEnvironmentError,
-    RetiringRaise,
     StudyFingerprintMismatchError,
     StudySchemaMismatchError,
     TrialTargetRefusedError,
-    target_above_ceiling,
 )
 from phasesweep.engine.evidence import _validate_selection_evidence
 from phasesweep.engine.fingerprints import (
-    _recorded_inheritance,
-    _render_value,
+    _inherited_override_payload,
     _verify_recorded_identity,
-    capped_listing,
     phase_study_name,
+    refuse_changed_training,
+)
+from phasesweep.engine.launch_environment import (
+    _launch_preflight,
+    _trainer_finished,
+    _validate_environment_cohort,
 )
 from phasesweep.engine.ledger import refuse_unsupported_schemas
 from phasesweep.engine.optuna import (
-    TargetRaise,
+    DrawHistory,
     _counted_outcome,
-    _draw_positions,
-    _measured_draw_positions,
-    _retried_attempts,
-    _target_raise,
     _trial_count_state,
     _trial_run_state,
-    _trial_target,
     study_named,
+    tried_under,
 )
+from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.repeats import standing_repeat_attempts
 from phasesweep.engine.state import (
-    ATTEMPT_ID_ATTR,
-    GENERATION_ID_ATTR,
     LEFT_NOTHING_TO_SCORE_ATTR,
-    METRIC_EXTRACTOR_LABEL,
+    LOST_RUN_REASON_PREFIX,
     PHASE_DECISION_ATTR,
     PHASE_RECOVERY_ATTR,
     RERUN_OF_ATTR,
     STUDY_SCHEMA_ATTR,
-    TRAINER_ENV_ATTR,
-    TRAINER_ENV_DIGEST_ATTR,
-    TRIAL_DIR_ATTR,
     TRIAL_OUTCOME_ATTR,
     TRIAL_TARGET_ATTR,
+    Winner,
     _failure_reason_starts,
     _finished_trials,
     _malformed_record,
     _ParsedTrialOutcome,
-    _recorded_identity,
     _rerun_source,
     _stopped_before_launch,
     _unique_trial_outcomes,
     _unreplaced_attempts,
 )
 from phasesweep.engine.trial import (
-    EnvironmentIdentity,
     _environment_identity,
-    _is_search_path,
-    _missing_trainer_cwd,
 )
-from phasesweep.errors import (
-    FRESH_STUDY,
-    REJUDGE_BOUNDS_STEP,
-    RERUN_CLEANUP_RECOVERY,
-    OperatorAction,
-    grown_grid_step,
-    new_configuration_step,
-    restore_or_new_study,
-    short_digest,
-    timeout_step,
-    unreadable_objective_step,
-)
+from phasesweep.errors import STORAGE_NULL_KEEPS_NOTHING
 from phasesweep.formats import (
     ABORT_RECORD_SCHEMA_VERSION,
     ALLOCATION_CONTEXT_SCHEMA_VERSION,
     PHASE_DECISION_SCHEMA_VERSION,
     PHASE_RECOVERY_SCHEMA_VERSION,
 )
-from phasesweep.runtime.json import JsonObject, json_map, versioned_object
+from phasesweep.runtime.json import JsonObject, JsonValue, versioned_object
 from phasesweep.runtime.process import TIMEOUT_REASON_PREFIX
-from phasesweep.runtime.terminal import plural, shell_word
+from phasesweep.runtime.terminal import plural
 
 if typing.TYPE_CHECKING:
-    from phasesweep.engine.reread import AdoptionPlan
+    from phasesweep.engine.adoption_plan import AdoptionPlan
+    from phasesweep.engine.taking import Lending
+    from phasesweep.engine.trainings import TrainingPool
+
+log = logging.getLogger(__name__)
 
 _ALLOCATION_CONTEXT_ATTR = "phasesweep_allocation_context"
 
@@ -124,8 +98,8 @@ class _PhasePolicyState:
     consecutive_failures: int
     abort: JsonObject | None
     """The first standing abort recorded after the recovery boundary, if any."""
-    abort_streak: tuple[int, ...] = ()
-    """Trial numbers of the failure streak that ended at ``abort``, in completion order."""
+    streak: tuple[int, ...] = ()
+    """Trial numbers of the failure streak that ended at ``abort``, or of the current one without an abort, in completion order."""
 
 
 def _next_consecutive_failures(consecutive_failures: int, outcome: str) -> int:
@@ -164,9 +138,9 @@ def _abort_decision(
     :param str | None cause: The outcome's recorded cause, if any.
     :param str | None fatal_policy: The fatal policy of a ``"fatal"`` outcome.
     :return JsonObject | None: The abort record at the next completion sequence, or ``None``
-        when the outcome trips nothing.
+        when the outcome trips nothing, as an interruption never does.
     """
-    if abort_recorded:
+    if abort_recorded or outcome == "interrupted":
         return None
     sequence = completion_sequence + 1
     if outcome == "fatal":
@@ -174,7 +148,7 @@ def _abort_decision(
             policy=fatal_policy or "fatal_trial_exception",
             completion_sequence=sequence,
             trial_target=phase.n_trials,
-            cause=cause or f"trial {trial_number} hit a fatal objective error",
+            cause=cause or stopped_on_an_error(trial_number),
         )
     streak = _next_consecutive_failures(consecutive_failures, outcome)
     if streak < phase.max_consecutive_failures:
@@ -185,6 +159,15 @@ def _abort_decision(
         completion_sequence=sequence,
         trial_target=phase.n_trials,
     )
+
+
+def stopped_on_an_error(trial_number: int) -> str:
+    """Name the trial of a fatal abort without the error, whose text can name a host path.
+
+    :param int trial_number: The trial whose error stopped the phase.
+    :return str: A clause without a period.
+    """
+    return f"trial {trial_number} stopped on an error"
 
 
 def _abort_record(
@@ -199,7 +182,7 @@ def _abort_record(
     :param str policy: Policy that stopped the phase, such as ``"unsafe_process_cleanup"``.
     :param int completion_sequence: Completion sequence of the tripping outcome.
     :param int trial_target: Accepted ``n_trials`` target to attach.
-    :param str cause: Explanation the operator reads.
+    :param str cause: Why the phase stopped, as a clause.
     :return JsonObject: The abort record.
     """
     return {
@@ -226,14 +209,19 @@ def _failure_policy_abort_record(
     :param int trial_target: Accepted ``n_trials`` target to attach.
     :return JsonObject: The abort record.
     """
+    streak = (
+        "1 trial failed or was"
+        if consecutive_failures == 1
+        else f"{consecutive_failures} consecutive trials failed or were"
+    )
     return {
         **_abort_record(
             policy="max_consecutive_failures",
             completion_sequence=completion_sequence,
             trial_target=trial_target,
             cause=(
-                f"{consecutive_failures} consecutive failed/infeasible trials reached "
-                f"max_consecutive_failures={phase.max_consecutive_failures}."
+                f"{streak} outside the bounds "
+                f"(max_consecutive_failures={phase.max_consecutive_failures})"
             ),
         ),
         "threshold": phase.max_consecutive_failures,
@@ -252,14 +240,14 @@ def _standing_abort(
     :return tuple[JsonObject | None, bool]: The abort, or ``None`` when none stands, and whether
         new work may follow it.
     """
-    trials = study.get_trials(deepcopy=False)
-    finished = len(_finished_trials(trials))
-    target = _trial_target(phase, trials)
     abort = policy_state.abort
+    if abort is None and policy_state.consecutive_failures < phase.max_consecutive_failures:
+        return None, True
+    draws = DrawHistory(study.get_trials(deepcopy=False))
+    finished = len(draws.finished)
+    target = draws.target(phase)
     if abort is None:
-        if finished >= target or (
-            policy_state.consecutive_failures < phase.max_consecutive_failures
-        ):
+        if finished >= target:
             return None, True
         abort = _failure_policy_abort_record(
             phase,
@@ -270,9 +258,12 @@ def _standing_abort(
     if _awaits_cleanup_recovery(study, abort):
         return abort, False
     streak = _tripped_streak(abort)
-    raised_limit = streak is not None and phase.max_consecutive_failures > streak
     # A raised n_trials whose remainder lapsed leaves no slot, so the abort still stands.
-    return abort, finished < target and (_target_raised(phase, abort) or raised_limit)
+    retired = finished < target and (
+        _target_raised(phase, abort)
+        or (streak is not None and phase.max_consecutive_failures > streak)
+    )
+    return abort, retired
 
 
 def _target_raised(phase: Phase, abort: Mapping[str, object]) -> bool:
@@ -301,25 +292,28 @@ class _AcceptedPartialDecision:
 def _at_accepted_partial_target(
     decision: _AcceptedPartialDecision | None, phase: Phase
 ) -> typing.TypeGuard[_AcceptedPartialDecision]:
-    """Check whether an accepted partial result governs the phase's current target.
+    """Check whether a partial result was accepted at the phase's current target.
+
+    Whether it still ends the phase also depends on its trials (:func:`phasesweep.engine.selection.accepted_partial`).
 
     :param _AcceptedPartialDecision | None decision: Recorded decision, if any.
     :param Phase phase: Phase whose current target and opt-in are judged.
-    :return bool: Whether the decision governs this target.
+    :return bool: Whether it was accepted at this target.
     """
     return (
         decision is not None
-        and phase.n_trials == decision.trial_target
         and phase.allow_incomplete_on_timeout
+        and phase.n_trials == decision.trial_target
     )
 
 
-class _AllocationRecord(TypedDict):
-    """One validated allocation boundary and its trainer environment."""
+def _retire_partial_decision(study: optuna.Study) -> None:
+    """Drop an accepted partial result that no longer ends the phase.
 
-    generation_id: str
-    first_trial_number: int
-    trainer_environment: str
+    :param optuna.Study study: The live study, or an in-memory copy.
+    """
+    if study.user_attrs.get(PHASE_DECISION_ATTR) is not None:
+        study.set_user_attr(PHASE_DECISION_ATTR, None)
 
 
 def _load_accepted_partial_decision(
@@ -337,7 +331,7 @@ def _load_accepted_partial_decision(
     try:
         fields = versioned_object(raw, record="the record", version=PHASE_DECISION_SCHEMA_VERSION)
     except ValueError as exc:
-        raise _malformed_record(study, PHASE_DECISION_ATTR, str(exc)) from exc
+        raise _malformed_record(study, PHASE_DECISION_ATTR) from exc
     trial_target = fields.get("trial_target")
     outcome_sequence = fields.get("outcome_sequence")
     finished_trials = fields.get("finished_trials")
@@ -357,7 +351,7 @@ def _load_accepted_partial_decision(
         or measured_trials > finished_trials
         or timeout_scope not in ("phase", "run")
     ):
-        raise _malformed_record(study, PHASE_DECISION_ATTR, raw)
+        raise _malformed_record(study, PHASE_DECISION_ATTR)
     return _AcceptedPartialDecision(
         trial_target=trial_target,
         outcome_sequence=outcome_sequence,
@@ -369,7 +363,7 @@ def _load_accepted_partial_decision(
 
 def _record_accepted_partial_decision(
     study: optuna.Study,
-    trial_target: int,
+    phase: Phase,
     *,
     outcome_sequence: int,
     finished_trials: int,
@@ -379,7 +373,7 @@ def _record_accepted_partial_decision(
     """Write the accepted timeout boundary.
 
     :param optuna.Study study: The study accepting the boundary.
-    :param int trial_target: The ``n_trials`` the boundary was accepted at.
+    :param Phase phase: The phase, whose ``n_trials`` the boundary was accepted for.
     :param int outcome_sequence: The last completion sequence inside the boundary.
     :param int finished_trials: Finished trials inside the boundary.
     :param int measured_trials: COMPLETE trials inside the boundary.
@@ -390,7 +384,7 @@ def _record_accepted_partial_decision(
         {
             "schema_version": PHASE_DECISION_SCHEMA_VERSION,
             "decision": "accepted_partial_timeout",
-            "trial_target": trial_target,
+            "trial_target": phase.n_trials,
             "outcome_sequence": outcome_sequence,
             "finished_trials": finished_trials,
             "measured_trials": measured_trials,
@@ -421,7 +415,7 @@ def _load_recovery_record(study: optuna.Study) -> _RecoveryRecord | None:
             recovery, record="the record", version=PHASE_RECOVERY_SCHEMA_VERSION
         )
     except ValueError as exc:
-        raise _malformed_record(study, PHASE_RECOVERY_ATTR, str(exc)) from exc
+        raise _malformed_record(study, PHASE_RECOVERY_ATTR) from exc
     start_after_sequence = fields.get("start_after_sequence")
     trial_target = fields.get("trial_target")
     if (
@@ -430,7 +424,7 @@ def _load_recovery_record(study: optuna.Study) -> _RecoveryRecord | None:
         or type(trial_target) is not int
         or trial_target < 1
     ):
-        raise _malformed_record(study, PHASE_RECOVERY_ATTR, recovery)
+        raise _malformed_record(study, PHASE_RECOVERY_ATTR)
     return _RecoveryRecord(start_after_sequence, trial_target)
 
 
@@ -451,10 +445,7 @@ def _recorded_outcome_events(
     outcomes = _unique_trial_outcomes(study.study_name, trials)
     for trial in trials:
         if trial.state.is_finished() and trial.number not in outcomes:
-            raw = trial.user_attrs.get(TRIAL_OUTCOME_ATTR)
-            raise _malformed_record(
-                study, TRIAL_OUTCOME_ATTR, f"terminal trial {trial.number} holds {raw!r}"
-            )
+            raise _malformed_record(study, TRIAL_OUTCOME_ATTR)
     by_number = {trial.number: trial for trial in trials}
     events = sorted(
         ((parsed, by_number[number]) for number, parsed in outcomes.items()),
@@ -462,12 +453,7 @@ def _recorded_outcome_events(
     )
     max_sequence = events[-1][0].sequence if events else 0
     if recovery_boundary > max_sequence:
-        raise _malformed_record(
-            study,
-            PHASE_RECOVERY_ATTR,
-            f"it starts after sequence {recovery_boundary}, past the last recorded "
-            f"sequence {max_sequence}",
-        )
+        raise _malformed_record(study, PHASE_RECOVERY_ATTR)
     return events, recovery_boundary
 
 
@@ -522,7 +508,7 @@ def _load_phase_policy_state(study: optuna.Study, experiment: Experiment) -> _Ph
         max_sequence=max_sequence,
         consecutive_failures=consecutive_failures,
         abort=abort,
-        abort_streak=abort_streak,
+        streak=tuple(streak) if abort is None else abort_streak,
     )
 
 
@@ -541,6 +527,27 @@ def _record_recovery_boundary(study: optuna.Study, phase: Phase) -> None:
             "start_after_sequence": max_sequence,
             "trial_target": phase.n_trials,
         },
+    )
+
+
+def raised_after_crashes(phase: Phase, study: optuna.Study, state: _PhasePolicyState) -> bool:
+    """Say whether ``n_trials`` was raised since a crash in the current failure streak.
+
+    The raise follows a fix of the trainer, as the one past an abort does, so the failures before
+    it stop counting toward ``max_consecutive_failures``. A streak of results that the settings
+    refused goes on: training more changes nothing about a wrong bound or gate, and the stop names
+    it.
+
+    :param Phase phase: The phase about to launch.
+    :param optuna.Study study: Its study.
+    :param _PhasePolicyState state: The study's replayed failure-policy state.
+    :return bool: Whether the failure count starts anew.
+    """
+    trials = study.get_trials(deepcopy=False)
+    return any(
+        not _trainer_finished(trials[number])
+        and tried_under(phase, trials[number]) < phase.n_trials
+        for number in state.streak
     )
 
 
@@ -575,20 +582,17 @@ def _validate_study_direction(
     )
     if study.directions == [expected]:
         return
-    stored = ", ".join(direction.name.lower() for direction in study.directions)
-    restorable = len(study.directions) == 1 and stored in ("minimize", "maximize")
+    # A study's name follows the goal, so a changed goal addresses another study.
     raise StudySchemaMismatchError(
-        f"Study {study.study_name!r} optimizes {stored or 'no direction'}, but the config "
-        f"requires {goal}.",
-        remediation=restore_or_new_study(f"`metric.goal: {stored}`") if restorable else None,
+        f"Study {study.study_name!r} holds records this PhaseSweep cannot use."
     )
 
 
 def _accepted_trial_target(study: optuna.Study) -> int:
-    """Return the target a study's last launch ran toward, or more where its records hold more.
+    """Return the target a study's last run went toward, or more where its records hold more.
 
     A failure streak that only the current limit or bounds make an abort stopped at this target,
-    and a config snapshot that covers it supplies a reading's bounds to prune.
+    and a draw that failed up to it has used up the raise when an edit starts another study.
 
     :param optuna.Study study: Study whose accepted trial target is read.
     :return int: The largest of the stored target attr, the recovery target and the finished count.
@@ -597,243 +601,195 @@ def _accepted_trial_target(study: optuna.Study) -> int:
     finished = len(_finished_trials(study.get_trials(deepcopy=False)))
     stored = study.user_attrs.get(TRIAL_TARGET_ATTR)
     if stored is not None and (type(stored) is not int or stored < 1):
-        raise _malformed_record(study, TRIAL_TARGET_ATTR, stored)
+        raise _malformed_record(study, TRIAL_TARGET_ATTR)
     recovery = _load_recovery_record(study)
     return max(stored or 0, finished, 0 if recovery is None else recovery.trial_target)
 
 
-def _trial_target_floor(study: optuna.Study, experiment: Experiment) -> tuple[int, str]:
-    """Return the lowest ``n_trials`` the study's recorded state allows, and the reason.
+def _validate_trial_target(study: optuna.Study, phase: Phase) -> None:
+    """Reject a target below the trials a study finished.
 
-    Finished trials stand, and so do the targets a recorded decision was taken at: the raised
-    target that resumed the phase past an abort, and the target a standing abort stopped at,
-    which only a higher one retires. A target a launch accepted but never reached records no
-    decision, so a run after an interruption may lower it.
+    A stop is no floor: it refuses a target it does not allow itself, and names the one that continues.
 
-    :param optuna.Study study: Study whose recorded state is read.
-    :param Experiment experiment: Config whose bounds judge whether a recorded streak abort stands.
-    :return tuple[int, str]: The floor and what holds it, worded to follow the phase name.
-    :raises StudySchemaMismatchError: The recovery record or the recorded outcomes are malformed.
+    :param optuna.Study study: Existing study whose trials are counted.
+    :param Phase phase: Phase config supplying the requested ``n_trials`` target.
+    :raises TrialTargetRefusedError: The target is below the finished trials.
     """
     finished = len(_finished_trials(study.get_trials(deepcopy=False)))
-    floors = [(finished, f"already has {plural(finished, 'finished trial')}")]
-    recovery = _load_recovery_record(study)
-    if recovery is not None:
-        raised = recovery.trial_target
-        floors.append((raised, f"continued past an abort when n_trials was raised to {raised}"))
-    abort = _load_phase_policy_state(study, experiment).abort
-    if abort is not None and isinstance(stopped := abort["trial_target"], int):
-        floors.append((stopped, f"aborted at n_trials={stopped}"))
-    # On a tie the finished count is the reason given: it is the one that cannot change.
-    return max(floors, key=lambda floor: floor[0])
-
-
-def _validate_trial_target(study: optuna.Study, phase: Phase, experiment: Experiment) -> None:
-    """Reject a target the study's durable state does not allow.
-
-    :param optuna.Study study: Existing study whose recorded target floor is checked.
-    :param Phase phase: Phase config supplying the requested ``n_trials`` target.
-    :param Experiment experiment: Config whose bounds judge the recorded abort.
-    :raises TrialTargetRefusedError: The target is below the recorded floor or too low for the
-        grid, or too high for a fixed configuration or grid.
-    """
-    floor, reason = _trial_target_floor(study, experiment)
-    name = phase.name
-    if phase.n_trials < floor:
+    if phase.n_trials < finished:
         raise TrialTargetRefusedError(
-            f"Phase {name!r} {reason}; the config requests n_trials={phase.n_trials}.",
-            remediation=f"Set phases[{name}].n_trials to at least {floor}.",
-            phase=name,
-            n_trials_at_least=floor,
-        )
-    trials = study.get_trials(deepcopy=False)
-    finished = len(_finished_trials(trials))
-    refusal = trial_target_refusal(
-        phase, finished=finished, measured=len(_measured_draw_positions(trials)), floor=floor
-    )
-    if refusal is not None:
-        raise target_above_ceiling(refusal, name)
-    # A RUNNING attempt takes one slot whether it recovers as finished or owes a rerun.
-    # Seeded random repeats draw the groups n_trials has room for, so only a grid can come short.
-    grid = phase.sampler.type == "grid" and not phase.allow_partial_grid
-    undrawn = _undrawn_cells(phase, trials) if grid else 0
-    if not undrawn:
-        return
-    running = sum(trial.state == optuna.trial.TrialState.RUNNING for trial in trials)
-    minimum = finished + running + _pending_rerun_count(study, None) + undrawn
-    if phase.n_trials < minimum:
-        raise TrialTargetRefusedError(
-            f"Phase {name!r}: n_trials={phase.n_trials} leaves too few trials for "
-            f"the enlarged grid's {plural(undrawn, 'undrawn cell')}.",
-            remediation=f"Set phases[{name}].n_trials to at least {minimum}.",
-            phase=name,
-            n_trials_at_least=minimum,
+            f"Phase {phase.name!r} already has {plural(finished, 'finished trial')}; "
+            f"the config requests n_trials={phase.n_trials}."
         )
 
 
 def _validate_recorded_adoption_target(
     experiment: Experiment,
     phase: Phase,
+    inherited: Mapping[str, JsonValue],
     study: optuna.Study,
     siblings: Sequence[optuna.Study],
+    lending: Lending,
 ) -> AdoptionPlan | None:
     """Check an addressed study's target after projecting its kept attempts.
 
     :param Experiment experiment: Current experiment config.
     :param Phase phase: Phase whose requested target is checked.
+    :param Mapping[str, JsonValue] inherited: The parent layer the phase inherits now.
     :param optuna.Study study: The addressed study, after recovery or its projection.
     :param Sequence[optuna.Study] siblings: The phase's studies from the same ledger.
+    :param Lending lending: What other phases trained for the phase.
     :raises TrialTargetRefusedError: The target does not fit the projected study.
+    :raises StudyFingerprintMismatchError: The projected study mixes two trainer environments.
     :return AdoptionPlan | None: The projection, if the study has compatible kept attempts.
     """
-    from phasesweep.engine.reread import plan_adoption
+    from phasesweep.engine.adoption_plan import plan_adoption
 
-    record = _recorded_identity(study)
     plan = plan_adoption(
         experiment,
         phase,
-        {} if record is None else _recorded_inheritance(record),
+        inherited,
         study,
         siblings,
         study_name=study.study_name,
+        lending=lending,
     )
-    _validate_trial_target(study if plan is None else plan.failed, phase, experiment)
+    _validate_trial_target(study if plan is None else plan.failed, phase)
+    if plan is not None:
+        validate_adopted_environment(experiment, phase, plan, launching=plan.least_launches > 0)
     return plan
 
 
-def _allocation_contexts(study: optuna.Study) -> list[_AllocationRecord]:
-    """Return the valid allocation records of a study's durable context.
+def validate_recorded_adoption(
+    experiment: Experiment,
+    phase: Phase,
+    inherited: Mapping[str, JsonValue],
+    study: optuna.Study,
+    siblings: Sequence[optuna.Study],
+    pool: TrainingPool,
+) -> AdoptionPlan | None:
+    """Check a study before its phase starts, with what the phase takes from the others: the one judgement for a run, a dry run and ``status``.
+
+    :param Experiment experiment: Current experiment config.
+    :param Phase phase: Phase whose requested target is checked.
+    :param Mapping[str, JsonValue] inherited: The parent layer the phase inherits now.
+    :param optuna.Study study: The addressed study, or an empty one.
+    :param Sequence[optuna.Study] siblings: Every study of the phase.
+    :param TrainingPool pool: What the experiment trained.
+    :raises TrialTargetRefusedError: The target does not fit the projected study.
+    :raises StudyFingerprintMismatchError: The projected study mixes two trainer environments.
+    :return AdoptionPlan | None: The projection, if the study has compatible kept attempts.
+    """
+    from phasesweep.engine.reread import reusable_studies
+    from phasesweep.engine.taking import lend
+
+    environment = reusable_studies(experiment, phase, inherited, study, siblings).environment
+    lending = lend(experiment, phase, inherited, pool, environment)
+    return _validate_recorded_adoption_target(
+        experiment, phase, inherited, study, siblings, lending
+    )
+
+
+def validate_adopted_environment(
+    experiment: Experiment, phase: Phase, plan: AdoptionPlan, *, launching: bool = False
+) -> None:
+    """Refuse to add kept or taken trials to a study whose trials ran under another trainer environment.
+
+    Kept trials can fill the whole target, and then no launch compares environments before the
+    study is ranked. A study whose trials all share one environment is only replayed, so it passes
+    whatever this invocation composes. A phase that also launches is judged as the launch will be,
+    before a row is written for a run that ends in its refusal.
+
+    :param Experiment experiment: Current experiment config.
+    :param Phase phase: The phase.
+    :param AdoptionPlan plan: The projection of the study with the trials it would add.
+    :param bool launching: Whether the run goes on to launch trials, defaults to False.
+    :raises StudyFingerprintMismatchError: The trials ran under more than one environment, or a
+        launch would.
+    """
+    if plan.taken or plan.whole_run.total:
+        identity = _environment_identity(experiment, phase.name, require_wandb_online=False)
+        _validate_environment_cohort(
+            plan.complete,
+            phase,
+            identity,
+            plan.later,
+            root=_experiment_dir(experiment),
+            launching=launching,
+        )
+
+
+def _allocated_generations(study: optuna.Study) -> list[str]:
+    """Return the generations whose runs launched trials into a study.
 
     :param optuna.Study study: Study holding the allocation context.
-    :return list[_AllocationRecord]: Valid allocation records, ordered by creation.
+    :return list[str]: The generation IDs, oldest first.
     """
     try:
-        allocations = versioned_object(
+        generations = versioned_object(
             study.user_attrs.get(_ALLOCATION_CONTEXT_ATTR),
             record="the allocation context",
             version=ALLOCATION_CONTEXT_SCHEMA_VERSION,
-        ).get("allocations")
+        ).get("generations")
     except ValueError:
         return []
-    if not isinstance(allocations, list):
+    if not isinstance(generations, list):
         return []
-    records: list[_AllocationRecord] = []
-    for record in allocations:
-        if not isinstance(record, dict):
-            continue
-        generation_id, first, environment = (
-            record.get("generation_id"),
-            record.get("first_trial_number"),
-            record.get("trainer_environment"),
-        )
-        if (
-            not isinstance(generation_id, str)
-            or not generation_id
-            or type(first) is not int
-            or first < 0
-            or not isinstance(environment, str)
-            or not environment
-        ):
-            continue
-        records.append(
-            {
-                "generation_id": generation_id,
-                "first_trial_number": first,
-                "trainer_environment": environment,
-            }
-        )
-    return records
+    return [generation for generation in generations if isinstance(generation, str)]
 
 
-def _record_allocation_context(
-    study: optuna.Study,
-    *,
-    generation_id: str,
-    trainer_environment: str,
-) -> None:
-    """Persist the trainer environment before Optuna allocates a trial.
+def _record_allocation_context(study: optuna.Study, *, generation_id: str) -> None:
+    """Persist the generation before Optuna allocates one of its trials.
 
     :param optuna.Study study: Study about to allocate work.
     :param str generation_id: Generation that owns the pending allocation.
-    :param str trainer_environment: Semantic trainer-environment digest.
     """
-    trials = study.get_trials(deepcopy=False)
-    first_trial_number = max((trial.number for trial in trials), default=-1) + 1
-    records = _allocation_contexts(study)
-    records.append(
-        {
-            "generation_id": generation_id,
-            "first_trial_number": first_trial_number,
-            "trainer_environment": trainer_environment,
-        }
-    )
     study.set_user_attr(
         _ALLOCATION_CONTEXT_ATTR,
         {
             "schema_version": ALLOCATION_CONTEXT_SCHEMA_VERSION,
-            "allocations": records,
+            "generations": [*_allocated_generations(study), generation_id],
         },
     )
 
 
-def _undrawn_cells(phase: Phase, trials: Sequence[optuna.trial.FrozenTrial]) -> int:
-    """Count the draws a grid or seeded random repeats target owes that hold no position yet.
-
-    :param Phase phase: Current phase, whose grid or target may have grown.
-    :param Sequence[optuna.trial.FrozenTrial] trials: Existing attempts, including reruns.
-    :return int: Unallocated draws, or zero for any other phase.
-    """
-    cells = drawn_cells(phase, retried=_retried_attempts(trials)) if phase_draws(phase) else None
-    if cells is None:
-        return 0
-    return max(0, cells - len(set(_draw_positions(trials).values())))
-
-
 def _scheduled_reruns(
-    trials: Sequence[optuna.trial.FrozenTrial],
+    draws: DrawHistory,
     phase: Phase | None,
     *,
     after_undrawn: bool = False,
 ) -> list[optuna.trial.FrozenTrial]:
     """Return the trials a run reruns before any new draw and has not yet queued.
 
-    Interrupted trials whose draw nothing measured come first, then retried failures, each in
-    trial-number order. A failure is retried in its draw position, so under seeded random with
+    Interrupted trials whose draw nothing measured come first, those of a draw no trial finished
+    before a failure's retries, in trial-number order, then retried failures (:func:`_failed_draws`). A failure is retried in its draw position, so under seeded random with
     ``repeats`` the retry takes the failed member's place in its incomplete group.
 
-    :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of one study.
-    :param Phase | None phase: Phase whose target may retry a failed fixed trial, grid cell or
-        seeded random repeat member, or ``None`` for interrupted trials only.
-    :param bool after_undrawn: Also count the grid retries that wait for undrawn cells.
+    :param DrawHistory draws: Every trial of one study.
+    :param Phase | None phase: Phase whose target may retry a failed trial, or ``None`` for
+        interrupted trials only.
+    :param bool after_undrawn: Also count the retries of failures, which wait until a finite search has drawn every cell it will.
     :return list[optuna.trial.FrozenTrial]: The trials to rerun, in scheduling order.
     """
-    interrupted = _unreplaced_attempts(trials, interrupted=True)
-    positions = _draw_positions(trials) if interrupted else {}
-    measured = _measured_draw_positions(trials) if interrupted else set()
-    sources = sorted(
-        (trial for trial in interrupted if positions[trial.number] not in measured),
-        key=lambda trial: trial.number,
-    )
+    trials = draws.trials
+    sources = _unreplaced_attempts(trials, interrupted=True)
+    if sources:
+        positions = draws.positions
+        sources = sorted(
+            (trial for trial in sources if positions[trial.number] not in draws.measured),
+            key=lambda trial: (positions[trial.number] in draws.tries, trial.number),
+        )
     if phase is None:
         return sources
-    finished = len(_finished_trials(trials))
-    if not phase_draws(phase):
-        last_failed = bool(trials) and _trial_run_state(trials[-1]) == "FAIL"
-        if not sources and last_failed and finished < phase.n_trials:
-            sources.append(trials[-1])
-        return sources
-    undrawn = _undrawn_cells(phase, trials)
-    if phase.sampler.type == "grid":
-        retries = phase.n_trials > grid_cardinality(phase)
-        if undrawn and not after_undrawn:
-            return sources
-    else:
-        retries = draws_whole_groups(phase)
-    if not retries:
+    undrawn = draws.undrawn(phase)
+    cells = drawn_cells(phase, retried=draws.retried)
+    waits = undrawn and not after_undrawn and distinct_trials(phase) is not None
+    if waits or cells is None or phase.n_trials <= cells:
         return sources
     waiting = sum(trial.state == optuna.trial.TrialState.WAITING for trial in trials)
+    finished = len(draws.finished)
     slots = max(0, phase.n_trials - finished - len(sources) - waiting - undrawn)
-    return [*sources, *_failed_draws(trials)[:slots]]
+    return [*sources, *_failed_draws(phase, draws)[:slots]]
 
 
 def _rerun_slots(
@@ -843,12 +799,11 @@ def _rerun_slots(
 
     As in :func:`phasesweep.engine.reread.next_slot`, queued reruns launch first in trial-number
     order, then the reruns :func:`_scheduled_reruns` owes, and each spends one trial of the
-    target. A rerun past the remaining target stays queued or owed until a raised target
-    reaches it.
+    target. A rerun past the remaining target stays queued or owed until a raised target reaches it.
 
     :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of one study.
     :param Phase | None phase: Phase whose remaining target bounds the slots and may retry a
-        failed fixed trial or grid cell, or ``None`` for every interrupted trial owed a rerun.
+        failed trial, or ``None`` for every interrupted trial owed a rerun.
     :return list[optuna.trial.FrozenTrial]: Each queued WAITING rerun, then each source owed one.
     """
     queued = [
@@ -856,66 +811,78 @@ def _rerun_slots(
         for trial in trials
         if trial.state == optuna.trial.TrialState.WAITING and RERUN_OF_ATTR in trial.user_attrs
     ]
-    slots = [*queued, *_scheduled_reruns(trials, phase, after_undrawn=True)]
+    draws = DrawHistory(trials)
+    slots = [*queued, *_scheduled_reruns(draws, phase, after_undrawn=True)]
     if phase is None:
         return slots
-    return slots[: max(0, _trial_target(phase, trials) - len(_finished_trials(trials)))]
+    return slots[: max(0, draws.target(phase) - len(draws.finished))]
 
 
-def _pending_rerun_count(
-    study: optuna.Study, phase: Phase | None, *, named_in: Path | None = None
-) -> int:
-    """Count the reruns a phase's next run launches, from the slots :func:`_rerun_slots` gives.
+def _pending_reruns(
+    study: optuna.Study,
+    phase: Phase,
+    root: Path,
+    later: Sequence[optuna.trial.FrozenTrial] = (),
+) -> list[optuna.trial.FrozenTrial]:
+    """Return the trials a phase's next run launches again and reports as reruns, in launch order.
+
+    The slots of trials stopped before launch run as ordinary trials, so they are left out.
 
     :param optuna.Study study: Study holding the trials and grid history.
-    :param Phase | None phase: Phase whose remaining target bounds the count and may retry a
-        failed fixed trial or grid cell, or ``None`` to count every interrupted trial owed a
-        rerun.
-    :param Path | None named_in: The artifact root where the tree is now, to count only the
-        reruns reports name as reruns, leaving out the slots of trials stopped before launch,
-        which run as ordinary trials; defaults to None, every slot the budget holds for a rerun.
-    :return int: Reruns the next run that reaches the phase launches.
+    :param Phase phase: Phase whose slots :func:`_rerun_slots` gives.
+    :param Path root: The artifact root where the tree is now.
+    :param Sequence[optuna.trial.FrozenTrial] later: Kept trials the study takes after a launch, whose reruns need none.
+    :return list[optuna.trial.FrozenTrial]: The launched trial that each of its reruns repeats.
     """
+    filled = {row.user_attrs.get(RERUN_OF_ATTR) for row in later}
     trials = study.get_trials(deepcopy=False)
     by_number = {trial.number: trial for trial in trials}
-    return sum(
-        1
+    sources = [
+        _rerun_source(by_number, row, root)
+        if row.state == optuna.trial.TrialState.WAITING or _stopped_before_launch(row, root)
+        else row.number
         for row in _rerun_slots(trials, phase)
-        if named_in is None
-        or _rerun_source(by_number, row, named_in) is not None
-        or (
-            row.state != optuna.trial.TrialState.WAITING
-            and not _stopped_before_launch(row, named_in)
-        )
-    )
+        if row.number not in filled
+    ]
+    return [by_number[number] for number in sources if number is not None]
 
 
 def _settled_trial_count(study: optuna.Study) -> int:
     """Count the trials a launch pass settled: finished, or owed a rerun in a fresh directory.
 
     :param optuna.Study study: Study holding the trials.
-    :return int: Finished trials plus trials marked with ``LEFT_NOTHING_TO_SCORE_ATTR``.
+    :return int: Finished trials and those marked with ``LEFT_NOTHING_TO_SCORE_ATTR``.
     """
     trials = study.get_trials(deepcopy=False)
-    return len(_finished_trials(trials)) + sum(
-        trial.user_attrs.get(LEFT_NOTHING_TO_SCORE_ATTR) is True for trial in trials
-    )
+    marked = {t.number for t in trials if t.user_attrs.get(LEFT_NOTHING_TO_SCORE_ATTR) is True}
+    return len(marked | {trial.number for trial in _finished_trials(trials)})
 
 
-def _failed_draws(
-    trials: Sequence[optuna.trial.FrozenTrial],
-) -> list[optuna.trial.FrozenTrial]:
+def _failed_draws(phase: Phase, draws: DrawHistory) -> list[optuna.trial.FrozenTrial]:
     """Return each draw position's standing attempt when it failed, the retries a target owes.
 
-    A grid cell's position is its ``grid_id``; a seeded random repeat member's position fixes
-    its configuration slot and repeat value.
+    A settled draw (:meth:`phasesweep.engine.optuna.DrawHistory.settled`) is owed none.
 
-    :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of one study.
-    :return list[optuna.trial.FrozenTrial]: The failed standing attempts, by trial number.
+    The draw tried least goes first, so one that always fails cannot take every slot. Among equals a trainer that finished waits for those that did
+    not: its result is on disk, where corrected settings read it.
+
+    :param Phase phase: Phase whose ``n_trials`` pays for the retries.
+    :param DrawHistory draws: Every trial of its study.
+    :return list[optuna.trial.FrozenTrial]: The failed standing attempts, in retry order.
     """
+    positions = draws.positions
+    settled = draws.settled(phase)
     return sorted(
-        (t for t in standing_repeat_attempts(trials) if _trial_run_state(t) == "FAIL"),
-        key=lambda trial: trial.number,
+        (
+            trial
+            for trial in standing_repeat_attempts(draws.trials)
+            if _trial_run_state(trial) == "FAIL" and positions[trial.number] not in settled
+        ),
+        key=lambda trial: (
+            draws.tries[positions[trial.number]],
+            _trainer_finished(trial),
+            trial.number,
+        ),
     )
 
 
@@ -931,21 +898,22 @@ def _tripped_streak(abort: Mapping[str, object]) -> int | None:
     return streak if type(streak) is int else None
 
 
-def _streak_trials_all_infeasible(study: optuna.Study, policy_state: _PhasePolicyState) -> bool:
-    """Say whether a streak abort tripped on trials that all ended outside the bounds.
+def _streak_outside_bounds(
+    experiment: Experiment, study: optuna.Study, abort: Mapping[str, object]
+) -> bool:
+    """Say whether a failure streak stopped a phase and measured every trial, so only outside the bounds.
 
-    Infeasible means a COMPLETE trial outside the metric bounds or constraints, not a FAIL.
-
+    :param Experiment experiment: Config whose bounds the streak is replayed under.
     :param optuna.Study study: The phase's study.
-    :param _PhasePolicyState policy_state: The study's replayed failure-policy state.
-    :return bool: Whether its abort is a streak abort and none of the tripping trials failed.
+    :param Mapping[str, object] abort: The standing abort, recorded or replayed.
+    :return bool: Whether the abort is a streak's and none of its trials failed.
     """
-    if policy_state.abort is None or _tripped_streak(policy_state.abort) is None:
+    if _tripped_streak(abort) is None:
         return False
     trials = {trial.number: trial for trial in study.get_trials(deepcopy=False)}
     return all(
         trials[number].state == optuna.trial.TrialState.COMPLETE
-        for number in policy_state.abort_streak
+        for number in _load_phase_policy_state(study, experiment).streak
     )
 
 
@@ -962,198 +930,267 @@ def _awaits_cleanup_recovery(study: optuna.Study, abort: Mapping[str, object]) -
     )
 
 
-def _recovery_action(study: optuna.Study, abort: Mapping[str, object]) -> OperatorAction:
-    """Name the operator step the recovery advice for ``abort`` leads with.
+class _RaisedTarget(NamedTuple):
+    """The raised ``n_trials`` that a text about a stopped or finished phase names."""
 
-    :param optuna.Study study: The phase's study.
-    :param Mapping[str, object] abort: The recorded abort.
-    :return OperatorAction: Cleanup recovery while one is awaited, else a config change.
+    n_trials: int
+    #: How many of the results the phase lacks a run at it launches.
+    missing: int
+
+
+def _covering_target(phase: Phase, draws: DrawHistory, done: Collection[int]) -> int | None:
+    """Return the ``n_trials`` with a slot for each result a finite search space or fixed configuration lacks.
+
+    It lacks what its target asked for: every cell, or as many of them as its ``n_trials``.
+
+    :param Phase phase: A phase with a finite number of distinct trials.
+    :param DrawHistory draws: Draws of the stopped study.
+    :param Collection[int] done: The draw positions that have a result.
+    :return int | None: The target, or ``None`` when no result is missing.
     """
-    if _awaits_cleanup_recovery(study, abort):
-        return OperatorAction.RUN_RECOVER_RUN
-    return OperatorAction.FIX_CONFIG
+    cells = drawn_cells(phase, retried=0)
+    assert cells is not None  # The caller names a finite phase.
+    missing = min(cells, phase.n_trials) - len(done)
+    return len(draws.finished) + missing if missing > 0 else None
 
 
-class RaiseAnswer(NamedTuple):
-    """What raising a failed phase's targets buys: the facts its failure carries."""
+def _retrying_target(
+    phase: Phase,
+    draws: DrawHistory,
+    abort: Mapping[str, object] | None,
+    done: AbstractSet[int],
+    covering: int,
+) -> int:
+    """Return the lowest raised ``n_trials`` that launches a trial for each result a phase lacks.
 
-    #: The key whose raise retires the abort; ``None`` without one or when no raise buys a trial.
-    retiring_raise: RetiringRaise | None
-    #: The kind of target every draw of which was measured, so no raise buys a trial.
-    exhausted_target: ExhaustedTarget | None
-    #: The ``n_trials`` to raise to; ``None`` when any larger target runs trials or the raise
-    #: that does is the failure limit.
-    raised_n_trials: int | None
+    New draws use up a raise before it opens a failed one again (:meth:`phasesweep.engine.optuna.DrawHistory.settled`), so a slot for each missing result can be too few.
 
-
-def _raise_answer(
-    phase: Phase, trials: Sequence[optuna.trial.FrozenTrial], abort: Mapping[str, object] | None
-) -> RaiseAnswer:
-    """Say what a raise buys a failed phase: the one answer the advice and the MCP wording read.
-
-    A raised ``n_trials`` retires any abort once it buys a trial. While the current target still
-    leaves trials, a streak abort's own limit is the raise that runs exactly those, and any
-    other abort is retired by the smallest raised ``n_trials``.
-
-    :param Phase phase: Phase that failed.
-    :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of the phase's study.
-    :param Mapping[str, object] | None abort: The recorded abort, or ``None`` when none stopped
-        the phase.
-    :return RaiseAnswer: The retiring key, the exhausted kind and the target to raise to.
+    :param Phase phase: A phase with a finite number of distinct trials.
+    :param DrawHistory draws: Draws of the stopped study.
+    :param Mapping[str, object] | None abort: The standing abort, if one stopped the phase.
+    :param AbstractSet[int] done: The draw positions that have a result, every measured one among them.
+    :param int covering: The target with a slot for each missing result (:func:`_covering_target`).
+    :return int: The target.
     """
-    raised = _target_raise(phase, trials)
-    if isinstance(raised, TargetRaise):
-        return RaiseAnswer(None if abort is None else "n_trials", None, raised.to)
-    if raised is not None:
-        return RaiseAnswer(None, raised, None)
-    if abort is None:
-        return RaiseAnswer(None, None, None)
-    if _tripped_streak(abort) is not None:
-        return RaiseAnswer("max_consecutive_failures", None, None)
-    return RaiseAnswer("n_trials", None, phase.n_trials + 1)
+    missing = covering - len(draws.finished)
+    target = max(covering, _lowest_raise(phase, abort))
+    while True:
+        raised = phase.model_copy(update={"n_trials": target})
+        cells = drawn_cells(raised, retried=0)
+        assert cells is not None  # The caller names a finite phase.
+        if cells - len(draws.settled(raised) | done) >= missing:
+            return target
+        target += 1
 
 
-def _raised_target_step(phase: Phase, trials: Sequence[optuna.trial.FrozenTrial]) -> str | None:
-    """Name the raised ``n_trials`` that retries a phase's failed work or draws its next group, or say none does.
+def _lowest_raise(phase: Phase, abort: Mapping[str, object] | None) -> int:
+    """Return the lowest ``n_trials`` above the config's and the one an abort stopped at (:func:`_target_raised`).
 
-    :param Phase phase: Phase whose configured ``n_trials`` the step raises.
-    :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of the phase's study.
-    :return str | None: The step, lower case and period-ended; ``None`` when no raise buys a
-        trial, because the current target still leaves some or every draw was measured.
+    :param Phase phase: The phase.
+    :param Mapping[str, object] | None abort: The standing abort, if one stopped the phase.
+    :return int: The target.
     """
-    raised = _target_raise(phase, trials)
-    if not isinstance(raised, TargetRaise):
+    stopped_at = 0 if abort is None else abort["trial_target"]
+    assert isinstance(stopped_at, int)  # an abort, recorded or replayed, names its target
+    return max(phase.n_trials, stopped_at) + 1
+
+
+def _raised_target(
+    phase: Phase, draws: DrawHistory, abort: Mapping[str, object] | None
+) -> _RaisedTarget | None:
+    """Return the raised ``n_trials`` that a stopped or finished phase without a winner needs.
+
+    A finite search space or fixed configuration that lacks results needs a slot for each
+    (:func:`_covering_target`). A smaller raise launches too, and can then publish a winner chosen
+    without the values it left out, which later phases train on. A draw from an endless search
+    space is replaceable, as is a repeat group of seeded random whose target leaves some undrawn,
+    so there, and with no result missing, it is the lowest raise that launches a trial. A raise
+    too small for a whole group lapses once no draw is left to retry. Every raise passes the
+    target an abort stopped at (:func:`_target_raised`).
+
+    :param Phase phase: The phase.
+    :param DrawHistory draws: Draws of the stopped study.
+    :param Mapping[str, object] | None abort: The standing abort, if one stopped the phase.
+    :return _RaisedTarget | None: The target, or ``None`` when every configuration was measured, so
+        no raise launches a trial.
+    """
+    lowest = _lowest_raise(phase, abort)
+    finished = len(draws.finished)
+    distinct = distinct_trials(phase)
+    if distinct is None or (draws_whole_groups(phase) and phase.n_trials < distinct):
+        raises = (phase.model_copy(update={"n_trials": n}) for n in itertools.count(lowest))
+        launching = next(raised for raised in raises if draws.target(raised) > finished)
+        return _RaisedTarget(launching.n_trials, 0)
+    measured = draws.measured
+    covering = _covering_target(phase, draws, measured)
+    if covering is not None:
+        named = _retrying_target(phase, draws, abort, measured, covering)
+        raised = phase.model_copy(update={"n_trials": named})
+        return _RaisedTarget(named, draws.target(raised) - finished)
+    cells = drawn_cells(phase, retried=0)
+    if cells is not None and len(measured) >= cells:
         return None
-    name, target = phase.name, phase.n_trials
-    if raised.to is None:
-        return f"raise phases[{name}].n_trials above {target} and rerun."
-    raise_to = f"raise phases[{name}].n_trials from {target} to {raised.to} and rerun to"
-    if raised.group:
-        return f"{raise_to} draw a new group of {plural(raised.group, 'member')}."
-    if not phase_draws(phase):
-        return f"{raise_to} retry its failed attempt."
-    finished = len(_finished_trials(trials))
-    failed = len(_failed_draws(trials))
-    # Seeded random repeats retry fewer than count members per raise, or the raise draws a group.
-    retries = min(failed, raised.to - finished - _undrawn_cells(phase, trials))
-    remaining = raised.to - finished - retries
-    unit = "member" if draws_whole_groups(phase) else "cell"
-    actions = []
-    if retries:
-        of = f"{retries} of its {failed}" if retries < failed else f"its {failed}"
-        actions.append(f"retry {of} failed {unit}{'s' if failed != 1 else ''}")
-    if remaining:
-        actions.append(f"run its {plural(remaining, f'remaining {unit}')}")
-    return f"{raise_to} {' and '.join(actions)}."
+    return _RaisedTarget(max(lowest, finished + 1), 0)
 
 
-def _failure_advice(
-    trials: Sequence[optuna.trial.FrozenTrial], phase_name: str | None, step: str | None
-) -> str:
-    """Say how to retry failed trials: correct an unreadable objective first, then fix and retry.
+def _corrected_bound(trials: str) -> str:
+    """Say what a corrected ``metric.min``, ``metric.max`` or constraint bound does with measured trials.
 
-    :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of the phase's study.
-    :param str | None phase_name: Phase whose timeout a timed-out trial names, if known.
-    :param str | None step: The retry step, lower case and period-ended, or ``None`` when every
-        configuration was measured.
-    :return str: The advice.
+    :param str trials: The trials, as the text refers to them.
+    :return str: The end of a sentence that starts with an article.
     """
-    fix = (
-        f"{timeout_step(phase_name)} and fix any other failure"
-        if phase_name is not None
-        and any(_failure_reason_starts(t, TIMEOUT_REASON_PREFIX) for t in trials)
-        else "Fix the failure"
-    )
-    then = (
-        f"{fix}, then {step}"
-        if step is not None
-        else f"{fix}; every configuration was measured, so no larger n_trials retries one."
-    )
-    if not any(_failure_reason_starts(t, f"{METRIC_EXTRACTOR_LABEL}: ") for t in trials):
-        return then
-    return f"{unreadable_objective_step(persistent=True)} Otherwise, {then[0].lower()}{then[1:]}"
+    return f"corrected bound judges {trials} again without retraining."
 
 
-def _recovery_advice(
-    experiment: Experiment, phase: Phase, study: optuna.Study, abort: Mapping[str, object]
-) -> str:
-    """Say how to continue a phase whose study recorded ``abort``, or that nothing can.
+def _ending_trials(
+    experiment: Experiment,
+    study: optuna.Study,
+    draws: DrawHistory,
+    abort: Mapping[str, object] | None,
+) -> list[optuna.trial.FrozenTrial]:
+    """Return the trials whose outcomes stopped a phase or left it without a winner.
 
-    :param Experiment experiment: Config whose bounds judge the recorded trials.
-    :param Phase phase: Phase that aborted.
+    :param Experiment experiment: Config whose bounds the streak is replayed under.
     :param optuna.Study study: The phase's study.
-    :param Mapping[str, object] abort: The recorded abort.
-    :return str: The advice.
+    :param DrawHistory draws: Draws of the stopped study.
+    :param Mapping[str, object] | None abort: The standing abort, or ``None`` when the phase
+        reached its target.
+    :return list[optuna.trial.FrozenTrial]: The failure streak and the results refused before it,
+        which corrected settings read too, or every finished trial at the target; none for a phase
+        stopped on an error, which no trial's outcome explains.
     """
-    trials = study.get_trials(deepcopy=False)
-    infeasible = _streak_trials_all_infeasible(study, _load_phase_policy_state(study, experiment))
-    if infeasible:
-        lead = (
-            "The tripping trials were outside the metric bounds or constraints. "
-            f"{REJUDGE_BOUNDS_STEP} "
-        )
-    elif any(_failure_reason_starts(t, f"{METRIC_EXTRACTOR_LABEL}: ") for t in trials):
-        lead = f"{unreadable_objective_step(persistent=True)} "
+    finished = draws.finished
+    if abort is None:
+        return finished
+    if _tripped_streak(abort) is None:
+        return []
+    streak = _load_phase_policy_state(study, experiment).streak
+    return [
+        trial
+        for trial in finished
+        if trial.number in streak
+        or (_trainer_finished(trial) and draws.positions[trial.number] not in draws.measured)
+    ]
+
+
+def _unread_results(ended: Sequence[optuna.trial.FrozenTrial]) -> str:
+    """Say that trainers finished whose results the settings may have misread.
+
+    The recorded failure does not say whether the settings are wrong (a mistyped key) or the result
+    is (a gate it misses, a NaN). Reading again costs no training in either case, while a raised
+    ``n_trials`` trains trials that wrong settings fail too.
+
+    :param Sequence[optuna.trial.FrozenTrial] ended: The trials that ended the phase
+        (:func:`_ending_trials`), one of which failed after its trainer finished.
+    :return str: The sentence.
+    """
+    finished = sum(map(_trainer_finished, ended))
+    if finished < len(ended):
+        trainers = f"{finished} of {len(ended)} trainers"
     else:
-        lead = ""
-    name, target = phase.name, phase.n_trials
-    if _awaits_cleanup_recovery(study, abort):
-        then = (
-            f"Then n_trials={target} retires the abort."
-            if _target_raised(phase, abort)
-            else f"Then raise phases[{name}].n_trials above {target}."
-        )
-        return f"{lead}First confirm the cleanup: {RERUN_CLEANUP_RECOVERY}. {then}"
-    answer = _raise_answer(phase, trials, abort)
-    raise_to = answer.raised_n_trials
-    step = _raised_target_step(phase, trials)
-    # The current target still leaves trials, so the raise only has to lift the abort over them.
-    finished = len(_finished_trials(trials))
-    if step is None and answer.retiring_raise == "max_consecutive_failures":
-        left = _trial_target(phase, trials) - finished
-        step = (
-            f"raise phases[{name}].max_consecutive_failures above {_tripped_streak(abort)} and "
-            f"rerun to run the {plural(left, 'trial')} still left."
-        )
-    elif step is None and raise_to is not None:
-        # A raised target runs what the completion rule gives it, not what the current target
-        # leaves: one more trial, or under seeded random repeats a whole group past a lapsed retry.
-        raised = phase.model_copy(update={"n_trials": raise_to})
-        runs = _trial_target(raised, trials) - finished
-        step = (
-            f"raise phases[{name}].n_trials from {target} to {raise_to} and rerun to run "
-            f"{plural(runs, 'more trial')}."
-        )
-    if step is not None and abort.get("policy") == "unsafe_process_cleanup":
-        return f"{lead}Phase {name} was aborted for unconfirmed trial cleanup, which is now confirmed; {step}"
-    if step is not None:
-        return f"{lead}Otherwise, {step}" if infeasible else _failure_advice(trials, name, step)
-    # No raise retires the abort, so every draw was measured.
-    exhausted = answer.exhausted_target
-    if any(_trial_count_state(trial, experiment) == "COMPLETE" for trial in trials):
-        return f"{lead}Nothing is left to run or retry."
-    # Corrected bounds replay only a streak; a fatal abort stands under any bounds.
-    bounds = "correct the bounds, or " if _tripped_streak(abort) is not None else ""
-    if exhausted == "grid":
-        return (
-            f"{lead}Every cell was measured and none is feasible, so {bounds}"
-            f"{grown_grid_step(f'phases[{name}].n_trials')}."
-        )
+        trainers = "The trainer" if finished == 1 else f"All {finished} trainers"
     return (
-        f"{lead}Its configuration was measured and is not feasible, so {bounds}"
-        f"{new_configuration_step('name')}."
+        f"{trainers} finished; corrected metric, constraint or gate settings read "
+        f"{'its result' if finished == 1 else 'their results'} again without retraining."
     )
+
+
+def with_next_launch(
+    text: str,
+    experiment: Experiment,
+    phase: Phase,
+    study: optuna.Study,
+    abort: Mapping[str, object] | None,
+) -> str:
+    """Close a text about a phase that stopped, or has no winner, with what lets it continue.
+
+    The live stop, the refusal of a later run, the dry run, ``status`` and MCP all give the same
+    text, and add nothing when the reader has to do nothing or the phase has no trial left to launch.
+
+    :param str text: The sentences that say what happened to the phase.
+    :param Experiment experiment: Config whose storage and bounds judge the recorded trials.
+    :param Phase phase: The phase.
+    :param optuna.Study study: Its study.
+    :param Mapping[str, object] | None abort: The standing abort, or ``None`` at the target.
+    :return str: The text and its closing sentence.
+    """
+    if not experiment.persistent:
+        return f"{text} {STORAGE_NULL_KEEPS_NOTHING}."
+    if abort is not None and _awaits_cleanup_recovery(study, abort):
+        return text
+    if abort is not None and _streak_outside_bounds(experiment, study, abort):
+        one = _tripped_streak(abort) == 1
+        return (
+            f"{text} {'It was' if one else 'All of them were'} outside the bounds; "
+            f"a {_corrected_bound('it' if one else 'them')}"
+        )
+    draws = DrawHistory(study.get_trials(deepcopy=False))
+    finished = draws.finished
+    raised = _raised_target(phase, draws, abort)
+    if raised is not None:
+        ended = _ending_trials(experiment, study, draws, abort)
+        failed = [trial for trial in ended if trial.state == optuna.trial.TrialState.FAIL]
+        key = f"phases[{phase.name}].n_trials"
+        # A higher limit runs what the target has left, to which a raised n_trials adds a trial.
+        open_target = len(finished) < draws.target(phase)
+        streak = _tripped_streak(abort or {}) if open_target else None
+        limit = f"phases[{phase.name}].max_consecutive_failures above {streak} runs the rest."
+        if any(_failure_reason_starts(trial, LOST_RUN_REASON_PREFIX) for trial in failed):
+            text = (
+                f"{text} Some results went with their MLflow runs; a score read earlier still "
+                "counts under the settings that read it."
+            )
+        elif any(map(_trainer_finished, failed)):
+            text = f"{text} {_unread_results(ended)}"
+            # Corrected settings read what finished, so a raise is named only for configurations
+            # that do not fit the target, and only if it trains no finished one again.
+            positions = draws.positions
+            read = {positions[trial.number] for trial in finished if _trainer_finished(trial)}
+            covering = _covering_target(phase, draws, read) if raised.missing else None
+            if covering is not None and covering > phase.n_trials:
+                named = _retrying_target(phase, draws, abort, read, covering)
+                rest = phase.model_copy(update={"n_trials": named})
+                again = [positions[each.number] in read for each in _failed_draws(rest, draws)]
+                if again == sorted(again) and draws.target(rest) == covering:
+                    return f"{text} {key}={named} runs the rest."
+            if streak is not None:
+                return f"{text} If the settings are right, {limit}"
+            if any(trial.user_attrs.get(LEFT_NOTHING_TO_SCORE_ATTR) is not True for trial in ended):
+                return text
+            # Trained in a fresh directory, such a trial has a result; a NaN would only repeat.
+            text = f"{text} If the settings are right, there is no result to read."
+        else:
+            outside = sum(_trial_count_state(trial, experiment) == "INFEASIBLE" for trial in ended)
+            if outside:
+                judged = "it" if len(ended) == 1 else "them"
+                if failed:
+                    judged = f"the {outside} outside it"
+                text = f"{text} A {_corrected_bound(judged)}"
+            if failed and all(
+                _failure_reason_starts(trial, TIMEOUT_REASON_PREFIX) for trial in failed
+            ):
+                text = f"{text} timeout_seconds_per_trial stopped every failed trial; raise it too."
+        if raised.missing:
+            return f"{text} {key}={raised.n_trials} runs the {plural(raised.missing, 'missing result')}."
+        if streak is not None:
+            return f"{text} {limit}"
+        return f"{text} It runs again once {key} is at least {raised.n_trials}."
+    # Every configuration was measured, so the bounds alone withhold a winner. Only a streak is
+    # judged again under other ones: any other abort stands under them.
+    if abort is not None and _tripped_streak(abort) is None:
+        return text
+    return f"{text} A {_corrected_bound('it' if len(finished) == 1 else 'them')}"
 
 
 def _record_reruns(study: optuna.Study, phase: Phase | None) -> list[int]:
-    """Queue WAITING reruns for interrupted trials and the grid retries a raised target permits.
+    """Queue WAITING reruns for interrupted trials and the retries a raised target permits.
 
     :param optuna.Study study: Study about to allocate work.
-    :param Phase | None phase: Phase whose target above grid cardinality may retry failed cells.
+    :param Phase | None phase: Phase whose target above its draws may retry failed ones.
     :return list[int]: Newly queued trial numbers, interrupted sources first.
     """
     trials = study.get_trials(deepcopy=False)
-    sources = _scheduled_reruns(trials, phase)
+    sources = _scheduled_reruns(DrawHistory(trials), phase)
     first = len(trials)
     for source in sources:
         study.add_trial(
@@ -1170,591 +1207,49 @@ def _record_reruns(study: optuna.Study, phase: Phase | None) -> list[int]:
     return [trial.number for trial in study.get_trials(deepcopy=False)[first:]]
 
 
-def _trial_environment(study: optuna.Study, trial: optuna.trial.FrozenTrial) -> str | None:
-    """Return a trial's environment digest, or its allocation's when it never launched.
-
-    :param optuna.Study study: Study containing the allocation context.
-    :param optuna.trial.FrozenTrial trial: The trial.
-    :return str | None: The digest, or ``None`` when unknown.
-    """
-    attrs = trial.user_attrs
-    recorded = attrs.get(TRAINER_ENV_DIGEST_ATTR)
-    if isinstance(recorded, str) and recorded:
-        return recorded
-    if any(attr in attrs for attr in (TRIAL_DIR_ATTR, ATTEMPT_ID_ATTR, GENERATION_ID_ATTR)):
-        return None
-    for record in reversed(_allocation_contexts(study)):
-        if trial.number >= record["first_trial_number"]:
-            return record["trainer_environment"]
-    return None
-
-
-_NO_RECORDED_ENVIRONMENT = (
-    "No trial from the other cohort recorded its environment, so the difference cannot be named."
-)
-
-
-def _environment_entries(old: Mapping[str, str], new: Mapping[str, str]) -> dict[str, str]:
-    """Describe each tracked environment change by variable name.
-
-    Search paths show only the entries that differ. A name that looks like a credential is named
-    without either value, since the text reaches terminals, logs and agent transcripts.
-
-    :param Mapping[str, str] old: Mapping a trial of the other cohort recorded.
-    :param Mapping[str, str] new: Mapping this invocation composes.
-    :return dict[str, str]: Changed variables, then added ones, then removed ones.
-    """
-    changes = {}
-    for name in sorted(old.keys() & new.keys()):
-        before, after = old[name], new[name]
-        if before == after:
-            continue
-        if looks_like_credential(name):
-            changes[name] = f"{name} changed"
-        elif _is_search_path(name):
-            changes[name] = f"{name}: {_path_list_difference(before, after)}"
-        else:
-            changes[name] = f"{name} {_render_value(before)} -> {_render_value(after)}"
-    for name in sorted(new.keys() - old.keys()):
-        changes[name] = (
-            f"added {name}"
-            if looks_like_credential(name)
-            else f"added {name}={_render_value(new[name])}"
-        )
-    for name in sorted(old.keys() - new.keys()):
-        changes[name] = (
-            f"removed {name}"
-            if looks_like_credential(name)
-            else f"removed {name} (was {_render_value(old[name])})"
-        )
-    return changes
-
-
-def _path_list_difference(before: str, after: str) -> str:
-    """Name the entries two search-path lists do not share, and the recorded order if it moved.
-
-    :param str before: Recorded value.
-    :param str after: Current value.
-    :return str: ``only recorded: a, b; only current: c``, then the recorded value if reordered.
-    """
-    recorded, current = before.split(os.pathsep), after.split(os.pathsep)
-    parts = [
-        f"only {side}: {', '.join(entries)}"
-        for side, entries in (
-            ("recorded", [entry for entry in recorded if entry not in current]),
-            ("current", [entry for entry in current if entry not in recorded]),
-        )
-        if entries
-    ]
-    if [entry for entry in recorded if entry in current] != [
-        entry for entry in current if entry in recorded
-    ]:
-        shared = "shared entries" if parts else "the same entries"
-        parts.append(f"{shared} in another order (recorded {_render_value(before)})")
-    return "; ".join(parts)
-
-
-@dataclass(frozen=True)
-class _EnvironmentChange:
-    """What differs between a recorded trainer environment and this invocation's, and what gets the recorded one back.
-
-    A credential-looking name's value is never carried, so no step can print it.
-    """
-
-    #: The differences, as one sentence.
-    description: str
-    #: Recorded values a run needs again, by name; never a credential-looking name's.
-    restore: dict[str, str]
-    #: Names the recorded environment lacks, to unset; never a credential-looking or base name.
-    unset: tuple[str, ...]
-    #: Recorded names the current config no longer compares, which it must list again.
-    list_again: tuple[str, ...]
-    #: Base names the recorded environment lacks: the trainer received them uncompared, so
-    #: unsetting one would change what it runs with, and listing it is what to undo.
-    stop_listing: tuple[str, ...]
-    #: Credential-looking names that differ, which pass-through ends the comparison of.
-    credentials: tuple[str, ...]
-
-    @property
-    def named(self) -> bool:
-        """Say whether a recorded mapping named any difference a step can act on.
-
-        :return bool: Whether any name differs.
-        """
-        return bool(
-            self.restore or self.unset or self.list_again or self.stop_listing or self.credentials
-        )
-
-
-_NO_ENVIRONMENT_CHANGE = _EnvironmentChange(_NO_RECORDED_ENVIRONMENT, {}, (), (), (), ())
-
-
-def _environment_difference(
-    current: EnvironmentIdentity, trials: Sequence[optuna.trial.FrozenTrial]
-) -> _EnvironmentChange:
-    """Show what differs between this invocation's environment and another cohort's trial.
-
-    Compares the tracked mapping against the latest of ``trials`` that recorded one, leaving out
-    the names the current config passes through.
-
-    :param EnvironmentIdentity current: Environment this invocation composes.
-    :param Sequence[optuna.trial.FrozenTrial] trials: Trials from other cohorts, oldest first.
-    :return _EnvironmentChange: The differences and the steps' names; no name without a
-        recorded mapping.
-    """
-    for trial in reversed(trials):
-        mapping = json_map(trial.user_attrs.get(TRAINER_ENV_ATTR), str)
-        if mapping is None:
-            continue
-        recorded = current.comparable(mapping)
-        changes = _environment_entries(recorded, current.tracked)
-        if changes:
-            credentials = tuple(name for name in changes if looks_like_credential(name))
-            plain = [name for name in changes if name not in credentials]
-            added = [name for name in plain if name not in recorded]
-            return _EnvironmentChange(
-                description=f"Compared with trial {trial.number}: "
-                f"{capped_listing(list(changes.values()))}.",
-                restore={name: recorded[name] for name in plain if name in recorded},
-                unset=tuple(name for name in added if name not in BASE_INHERITED_ENV),
-                list_again=tuple(
-                    name for name in plain if name in recorded and name not in current.compared
-                ),
-                stop_listing=tuple(name for name in added if name in BASE_INHERITED_ENV),
-                credentials=credentials,
-            )
-    return _NO_ENVIRONMENT_CHANGE
-
-
-def _listed_names(names: Sequence[str]) -> str:
-    """Join variable names, each in backticks.
-
-    :param Sequence[str] names: The names.
-    :return str: Such as ```PATH`, `HOME```.
-    """
-    return ", ".join(f"`{name}`" for name in names)
-
-
-def _recorded_environment_step(change: _EnvironmentChange, purpose: str) -> str:
-    """Name the config edit and run that get a recorded trainer environment back.
-
-    The difference names only the entries of a search path that differ, so the command prefix
-    carries each recorded value whole and uses ``env -u`` to remove newly added variables. A
-    credential-looking name is moved to pass-through instead, which needs no value, and a name
-    the config listed or unlisted is listed again or no longer.
-
-    :param _EnvironmentChange change: The difference, with at least one name.
-    :param str purpose: What that run achieves, such as ``to continue this study``.
-    :return str: Such as ``Run with the recorded `PATH` to continue this study (prefix the
-        command with `env PATH=/opt/venv/bin:/usr/bin`)``.
-    """
-    actions = []
-    if change.credentials:
-        actions.append(f"move {_listed_names(change.credentials)} to execution.passthrough_env")
-    if change.list_again:
-        actions.append(f"list {_listed_names(change.list_again)} in execution.inherit_env again")
-    if change.stop_listing:
-        actions.append(
-            f"stop listing {_listed_names(change.stop_listing)} in execution.inherit_env"
-        )
-    parts = []
-    if change.restore:
-        parts.append(f"with the recorded {_listed_names(list(change.restore))}")
-    if change.unset:
-        parts.append(f"without {_listed_names(change.unset)}")
-    if parts:
-        actions.append(f"run {' and '.join(parts)}")
-    joined = " and ".join([", ".join(actions[:-1]), actions[-1]] if len(actions) > 1 else actions)
-    step = f"{joined[:1].upper()}{joined[1:]} {purpose}"
-    if not parts:
-        return step
-    # The process environment permits names such as TRAIN.MODE that a shell cannot assign.
-    prefix = ["env"]
-    for name in change.unset:
-        prefix.extend(("-u", shell_word(name)))
-    if any(name.startswith("-") for name in change.restore):
-        prefix.append("--")
-    prefix.extend(shell_word(f"{name}={value}") for name, value in change.restore.items())
-    return f"{step} (prefix the command with `{' '.join(prefix)}`)"
-
-
-def _environment_cohort_remediation(change: _EnvironmentChange) -> str:
-    """Name the way back to a study's recorded environment, or the way out of it.
-
-    :param _EnvironmentChange change: The difference from the recorded environment.
-    :return str: The step that continues the study and the one that starts a fresh study.
-    """
-    way_back = (
-        _recorded_environment_step(change, "to continue this study")
-        if change.named
-        else "Run in the environment that created this study to continue it"
-    )
-    # A variable the trials ran without, as when inherit_env newly lists it, may be one the
-    # trainer now needs; pass-through hands it over without comparing it.
-    hand_over = (
-        f"move {_listed_names(change.unset)} to execution.passthrough_env if "
-        f"{'its value does' if len(change.unset) == 1 else 'their values do'} not change "
-        "results, "
-        if change.unset
-        else ""
-    )
-    return f"{way_back}, {hand_over}or {FRESH_STUDY}."
-
-
-def _validate_environment_cohort(
-    study: optuna.Study,
-    current: EnvironmentIdentity,
-    later: Sequence[optuna.trial.FrozenTrial] = (),
-) -> None:
-    """Refuse to allocate into a different or unknown environment cohort.
-
-    Each trial is compared as the current config would compare it: names the config passes
-    through are left out of the recorded mapping, which a trial that never launched shares
-    with any trial recorded under the same digest.
-
-    :param optuna.Study study: Existing study whose trials define the cohort.
-    :param EnvironmentIdentity current: Semantic environment this invocation composes.
-    :param Sequence[optuna.trial.FrozenTrial] later: Kept trials the study takes after a launch.
-    :raises StudySchemaMismatchError: A populated study has a trial with no environment identity.
-    :raises StudyFingerprintMismatchError: Recorded trials belong to another environment cohort.
-    """
-    trials = [*study.get_trials(deepcopy=False), *later]
-    if not trials:
-        return
-    mappings: dict[str, dict[str, str]] = {}
-    for trial in trials:
-        digest = trial.user_attrs.get(TRAINER_ENV_DIGEST_ATTR)
-        mapping = json_map(trial.user_attrs.get(TRAINER_ENV_ATTR), str)
-        if isinstance(digest, str) and mapping is not None:
-            mappings[digest] = mapping
-    missing: list[int] = []
-    recorded: set[str] = set()
-    elsewhere: list[optuna.trial.FrozenTrial] = []
-    for trial in trials:
-        environment = _trial_environment(study, trial)
-        if environment is None:
-            missing.append(trial.number)
-            continue
-        mapping = mappings.get(environment)
-        if mapping is not None:
-            environment = current.comparable_digest(mapping)
-        recorded.add(environment)
-        if environment != current.digest:
-            elsewhere.append(trial)
-    if missing:
-        raise StudySchemaMismatchError(
-            f"Study {study.study_name!r} contains populated trial(s) without a "
-            f"semantic trainer-environment identity: {missing}.",
-        )
-    if recorded != {current.digest}:
-        # A name tracked for only some trials cannot be restored by listing or unlisting it.
-        # Either choice would still disagree with one of the recorded environments.
-        if len(recorded) > 1 and mappings:
-            first, *others = (current.comparable(values) for values in mappings.values())
-            mixed = sorted(
-                {name for other in others for name in _environment_entries(first, other)}
-            )
-            if mixed:
-                names = _listed_names(mixed)
-                raise StudyFingerprintMismatchError(
-                    f"Study {study.study_name!r} has trials with different recorded trainer "
-                    f"environments for {names}.",
-                    action=OperatorAction.FIX_CONFIG,
-                    remediation=(
-                        f"Move {names} to execution.passthrough_env if "
-                        f"{'its value does' if len(mixed) == 1 else 'their values do'} not "
-                        f"change results, or {FRESH_STUDY}."
-                    ),
-                )
-        change = _environment_difference(current, elsewhere)
-        cohorts = (
-            ""
-            if change.named
-            else f" ({', '.join(sorted(short_digest(digest) for digest in recorded))}; this run "
-            f"composes {short_digest(current.digest)})"
-        )
-        raise StudyFingerprintMismatchError(
-            f"Study {study.study_name!r} ran its trials under a different trainer "
-            f"environment{cohorts}. {change.description}",
-            action=OperatorAction.FIX_CONFIG,
-            remediation=_environment_cohort_remediation(change),
-        )
-
-
-#: Reserved words and builtins of dash and bash, either of which may be ``/bin/sh``.
-_SHELL_OWN_WORDS = frozenset(
-    [
-        "case",
-        "coproc",
-        "do",
-        "done",
-        "elif",
-        "else",
-        "esac",
-        "fi",
-        "for",
-        "function",
-        "if",
-        "in",
-        "select",
-        "then",
-        "time",
-        "until",
-        "while",
-        ".",
-        "alias",
-        "bg",
-        "bind",
-        "break",
-        "builtin",
-        "caller",
-        "cd",
-        "chdir",
-        "command",
-        "compgen",
-        "complete",
-        "compopt",
-        "continue",
-        "declare",
-        "dirs",
-        "disown",
-        "echo",
-        "enable",
-        "eval",
-        "exec",
-        "exit",
-        "export",
-        "false",
-        "fc",
-        "fg",
-        "getopts",
-        "hash",
-        "help",
-        "history",
-        "jobs",
-        "kill",
-        "let",
-        "local",
-        "logout",
-        "mapfile",
-        "popd",
-        "printf",
-        "pushd",
-        "pwd",
-        "read",
-        "readarray",
-        "readonly",
-        "return",
-        "set",
-        "shift",
-        "shopt",
-        "source",
-        "suspend",
-        "test",
-        "times",
-        "trap",
-        "true",
-        "type",
-        "typeset",
-        "ulimit",
-        "umask",
-        "unalias",
-        "unset",
-        "wait",
-    ]
-)
-_PLAIN_PROGRAM = re.compile(r"[A-Za-z0-9_./+-]+")
-
-
-def _require_launch_target(
+def _verify_reached_identities(
     experiment: Experiment,
+    studies: Mapping[str, Sequence[optuna.Study]],
     *,
-    current: EnvironmentIdentity | None = None,
-    recorded: Sequence[optuna.Study] = (),
-) -> None:
-    """Refuse a trainer directory that does not exist or a trial program the shell cannot run.
+    from_phase: str | None,
+    winners: Mapping[str, Winner],
+    unresolved: Collection[str] = (),
+) -> list[tuple[Phase, optuna.Study | None]]:
+    """Check every training identity that does not depend on a result still to come.
 
-    :param Experiment experiment: Experiment whose ``execution.cwd`` and trial command are checked.
-    :param EnvironmentIdentity | None current: The trainer environment, whose ``PATH`` a plain
-        program is looked up on, or ``None`` to judge only a program written with a ``/``.
-    :param Sequence[optuna.Study] recorded: This experiment's existing studies, whose trials'
-        recorded environment can remedy a missing program when ``inherit_env`` lists PATH.
-    :raises LaunchEnvironmentError: The trainer directory or plain program is known unavailable.
+    :param Experiment experiment: The requested run.
+    :param Mapping[str, Sequence[optuna.Study]] studies: Recorded studies by phase.
+    :param str | None from_phase: First phase the run executes, if specified.
+    :param Mapping[str, Winner] winners: The parents' winners known so far, or stand-ins for them.
+    :param Collection[str] unresolved: Phases whose study depends on a value one of those stand-ins holds, defaults to none.
+    :raises StudyFingerprintMismatchError: A phase cannot continue under its new config.
+    :return list[tuple[Phase, optuna.Study | None]]: Reached phases with recorded work and their addressed study, if open.
     """
-    try:
-        trainer_cwd = experiment.execution.resolved_cwd()
-        missing = _missing_trainer_cwd(experiment)
-        if missing is not None:
-            raise LaunchEnvironmentError(
-                missing,
-                remediation=(
-                    f"Create {trainer_cwd}, or set execution.cwd to an existing directory."
-                ),
-            )
-        cwd = trainer_cwd or Path.cwd()
-    except PermissionError as exc:
-        where = exc.filename or "the trainer directory"
-        raise LaunchEnvironmentError(
-            f"Cannot access the trainer directory: {exc}.",
-            remediation=f"Restore access to {where}.",
-        ) from exc
-    except OSError:
-        return
-    refusal = _trial_program_refusal(
-        experiment.trial_command,
-        path=None if current is None else current.values.get("PATH"),
-        cwd=cwd,
-        path_from_config="PATH" in experiment.env,
-        recorded=(
-            None if current is None or not recorded else _recorded_environment(current, recorded)
-        ),
-    )
-    if refusal is not None:
-        message, remediation = refusal
-        raise LaunchEnvironmentError(message, remediation=remediation)
-
-
-def _is_executable_file(path: Path) -> bool | None:
-    """Check for a regular executable when its path can be inspected.
-
-    :param Path path: Program candidate as resolved from the trainer's directory.
-    :return bool | None: Whether the candidate is executable, or ``None`` if unknown.
-    """
-    try:
-        return S_ISREG(path.stat().st_mode) and os.access(path, os.X_OK)
-    except (FileNotFoundError, NotADirectoryError):
-        return False
-    except OSError:
-        return None
-
-
-def _recorded_environment(
-    current: EnvironmentIdentity, studies: Sequence[optuna.Study]
-) -> _EnvironmentChange:
-    """Return what gets the latest differing environment the studies' trials recorded back.
-
-    :param EnvironmentIdentity current: The environment this invocation composes.
-    :param Sequence[optuna.Study] studies: Existing studies of the experiment, in phase order.
-    :return _EnvironmentChange: The difference; it names nothing when every recorded
-        environment matches.
-    """
-    trials = [trial for study in studies for trial in study.get_trials(deepcopy=False)]
-    return _environment_difference(current, trials)
-
-
-def _on_path(program: str, path: str, cwd: Path) -> bool:
-    """Say whether a plain program may be found on a search path.
-
-    :param str program: Program name without a ``/``.
-    :param str path: The search path, entries joined by :data:`os.pathsep`.
-    :param Path cwd: Directory relative entries resolve against.
-    :return bool: ``False`` only when every entry lacks an executable of that name.
-    """
-    return any(
-        _is_executable_file(cwd / entry / program) is not False for entry in path.split(os.pathsep)
-    )
-
-
-def _trial_program_refusal(
-    command: str,
-    *,
-    path: str | None,
-    cwd: Path,
-    path_from_config: bool = False,
-    recorded: _EnvironmentChange | None = None,
-) -> tuple[str, str] | None:
-    """Judge whether the shell that runs a trial command can find its program.
-
-    Commands with substitution, assignments or other control flow are left to the shell. When
-    PATH comes from the launching shell and the trials recorded a PATH, which they do only when
-    ``execution.inherit_env`` lists it, and that PATH has the missing program, offer the
-    recorded environment as the first remedy.
-
-    :param str command: The trial command template.
-    :param str | None path: ``PATH`` the trainer receives, or ``None`` to judge only a program
-        written with a ``/``.
-    :param Path cwd: Directory the trainer starts in, which relative paths resolve against.
-    :param bool path_from_config: Whether the config's ``env`` sets ``PATH``.
-    :param _EnvironmentChange | None recorded: The difference from the latest recorded
-        environment (:func:`_recorded_environment`), or ``None`` without a study.
-    :return tuple[str, str] | None: Diagnosis and remedy, or ``None`` when found or unjudgeable.
-    """
-    text = command
-    if "#" not in text:
-        text = re.sub(r"(?<!\\)\\\n", "", text)
-    text = text.strip(" \t\n")
-    # Only an unescaped `&&` or descriptor duplication can account for a bare ampersand.
-    control_text = re.sub(r"(?<!\\)(?:&&|[<>]&(?:[0-9]+|-)(?=$|[ \t<>]))", "", text)
-    if any(char in control_text for char in "\n\r();|&`") or "${" in text:
-        return None
-    program = re.split(r"[ \t]", text, maxsplit=1)[0]
-    if program in _SHELL_OWN_WORDS or _PLAIN_PROGRAM.fullmatch(program) is None:
-        return None
-    if "/" in program:
-        resolved = cwd / program
-        if _is_executable_file(resolved) is not False:
-            return None
-        where = (
-            f"is {program!r}" if str(resolved) == program else f"{program!r} resolves to {resolved}"
-        )
-        return (
-            f"The trial command's program {where}, which is not an executable file.",
-            f"Correct {program!r} in trial_command, or make {resolved} an executable file.",
-        )
-    if path is None or _on_path(program, path, cwd):
-        return None
-    source = (
-        "the PATH the config's `env` sets"
-        if path_from_config
-        else "the PATH PhaseSweep is launched with"
-    )
-    missing = f"The trial command's program {program!r} is not on the trainer's PATH"
-    if not path_from_config and recorded is not None:
-        earlier = recorded.restore.get("PATH")
-        if earlier is not None and _on_path(program, earlier, cwd):
-            step = _recorded_environment_step(recorded, "to continue this experiment")
-            return (
-                f"{missing}, but is on the `PATH` this experiment's trials ran under.",
-                f"{step}, or put {program!r} on {source}.",
-            )
-    return f"{missing}.", f"Put {program!r} on {source}."
-
-
-def _launch_preflight(
-    experiment: Experiment,
-    phase_name: str,
-    study: optuna.Study | None,
-    *,
-    recorded: Sequence[optuna.Study] = (),
-    later: Sequence[optuna.trial.FrozenTrial] = (),
-) -> EnvironmentIdentity:
-    """Refuse a phase launch whose trials could not start, before any trial is allocated.
-
-    :param Experiment experiment: Experiment supplying the trainer environment and command.
-    :param str phase_name: Phase about to allocate trials.
-    :param optuna.Study | None study: The phase's existing study, or ``None`` when it has none.
-    :param Sequence[optuna.Study] recorded: The experiment's other existing studies, whose
-        recorded environment can remedy a missing program when ``inherit_env`` lists PATH.
-    :param Sequence[optuna.trial.FrozenTrial] later: Kept trials projected after the first launch.
-    :return EnvironmentIdentity: The trainer environment the phase launches with.
-    :raises StudySchemaMismatchError: A populated study has a trial with no environment identity.
-    :raises StudyFingerprintMismatchError: The study's trials ran under another environment.
-    :raises LaunchEnvironmentError: The environment, working directory or program is unusable.
-    """
-    identity = _environment_identity(experiment, phase_name)
-    if study is not None:
-        _validate_environment_cohort(study, identity, later)
-    _require_launch_target(experiment, current=identity, recorded=recorded)
-    return identity
+    reached = []
+    for _, phase in experiment.phases_from(from_phase):
+        if phase.name in unresolved or any(parent not in winners for parent in phase.inherits):
+            continue
+        inherited = _inherited_override_payload(phase, winners)
+        found = studies.get(phase.name, ())
+        study = study_named(found, phase_study_name(experiment, phase, inherited))
+        if study is None or not study.get_trials(deepcopy=False):
+            # A search edit can give the phase an empty address beside incompatible training.
+            refuse_changed_training(experiment, phase, inherited, found)
+        if study is not None:
+            _verify_recorded_identity(study, experiment, phase)
+        if found:
+            reached.append((phase, study))
+    return reached
 
 
 def _reached_study_refusals(
     experiment: Experiment,
     checked: Mapping[str, Sequence[optuna.Study]],
     *,
-    siblings: Mapping[str, Sequence[optuna.Study]] | None = None,
+    pool: TrainingPool,
     from_phase: str | None,
-    preview_plans: dict[str, AdoptionPlan] | None = None,
+    winners: Mapping[str, Winner] | None = None,
+    unresolved: Collection[str] = (),
 ) -> list[Exception]:
     """Check each reached study before any phase runs: identity, target, launch, then evidence.
 
@@ -1762,41 +1257,43 @@ def _reached_study_refusals(
 
     :param Experiment experiment: Current experiment config.
     :param Mapping[str, Sequence[optuna.Study]] checked: Every study of each phase that passed the
-        direction and schema checks; only phases that inherit nothing have a study known up front.
-    :param Mapping[str, Sequence[optuna.Study]] | None siblings: Every study each phase holds, for
-        adoption, defaults to ``checked``.
+        direction and schema checks.
+    :param TrainingPool pool: What the experiment trained, for adoption.
     :param str | None from_phase: Optional first phase a launch would execute.
-    :param dict[str, AdoptionPlan] | None preview_plans: If given, receives plans by study name.
+    :param Mapping[str, Winner] | None winners: The parents' winners or stand-ins before recovery, if resolved.
+    :param Collection[str] unresolved: Phases whose study depends on a value yet to be selected, defaults to none.
     :return list[Exception]: The refusals in phase order; empty when every study passes.
     """
-    siblings = checked if siblings is None else siblings
-    reached: list[tuple[Phase, optuna.Study]] = []
-    for _, phase in experiment.phases_from(from_phase):
-        if phase.inherits:
-            continue
-        name = phase_study_name(experiment, phase, {})
-        if (study := study_named(checked.get(phase.name, ()), name)) is not None:
-            reached.append((phase, study))
-    for phase, study in reached:
-        try:
-            _verify_recorded_identity(study, experiment, phase)
-        except StudyFingerprintMismatchError as exc:
-            return [exc]
+    from phasesweep.engine.ledger import open_preview_study
+    from phasesweep.engine.selection import trials_left
+
+    try:
+        reached = _verify_reached_identities(
+            experiment,
+            checked,
+            from_phase=from_phase,
+            winners=winners or {},
+            unresolved=unresolved,
+        )
+    except StudyFingerprintMismatchError as exc:
+        return [exc]
     errors: list[Exception] = []
     for phase, study in reached:
         try:
-            plan = _validate_recorded_adoption_target(
-                experiment, phase, study, siblings[phase.name]
-            )
+            found = checked[phase.name]
+            inherited = _inherited_override_payload(phase, winners or {})
+            if study is None:
+                if winners is None:
+                    continue
+                # An edit can open a new address for an existing phase. Before recovery
+                # can stop a trainer, project that phase's launches from its kept work.
+                study = open_preview_study(
+                    experiment, phase, study_name=phase_study_name(experiment, phase, inherited)
+                )
+            plan = validate_recorded_adoption(experiment, phase, inherited, study, found, pool)
             judged = study if plan is None else plan.failed
-            partial = _load_accepted_partial_decision(judged)
-            judged_trials = judged.get_trials(deepcopy=False)
-            finished = len(_finished_trials(judged_trials))
-            needs_new_trials = (
-                _trial_target(phase, judged_trials) > finished
-                and not _at_accepted_partial_target(partial, phase)
-                if plan is None
-                else min(plan.launches) > 0
+            needs_new_trials = trials_left(judged, experiment, phase) and (
+                plan is None or plan.least_launches
             )
             if needs_new_trials:
                 _launch_preflight(
@@ -1805,10 +1302,7 @@ def _reached_study_refusals(
                     study if plan is None else plan.complete,
                     later=() if plan is None else plan.later,
                 )
-            # The phase's own check notes pruned trials, from the study it selects from.
-            _validate_selection_evidence(experiment, {phase.name: study}, note_pruned=False)
-            if preview_plans is not None and plan is not None:
-                preview_plans[study.study_name] = plan
+            _validate_selection_evidence(experiment, {phase.name: study})
         except Exception as exc:
             errors.append(exc)
     return errors

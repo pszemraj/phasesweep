@@ -48,13 +48,13 @@ def test_validate_rejects_invalid_grid_configs() -> None:
             "log_float",
             {"lr": {"type": "float", "low": 1e-5, "high": 1e-2, "log": True}},
             1,
-            "search_space.lr: the grid sampler cannot enumerate log: true",
+            "search_space.lr: the grid sampler does not take log: true",
         ),
         (
             "log_int",
             {"n": {"type": "int", "low": 1, "high": 1024, "log": True}},
             1,
-            "search_space.n: the grid sampler cannot enumerate log: true",
+            "search_space.n: the grid sampler does not take log: true",
         ),
         (
             "float_no_step",
@@ -66,31 +66,25 @@ def test_validate_rejects_invalid_grid_configs() -> None:
             "rounded_below_low",
             {"eps": {"type": "float", "low": 1.0e-13, "high": 1.1e-12, "step": 1.0e-12}},
             2,
-            "rounding the grid points to 12 decimal places breaks",
+            "grid points round to 12 decimal places, which breaks",
         ),
         (
             "rounded_above_high",
             {"eps": {"type": "float", "low": 6.0e-13, "high": 1.6e-12, "step": 1.0e-12}},
             2,
-            "rounding the grid points to 12 decimal places breaks",
+            "grid points round to 12 decimal places, which breaks",
         ),
         (
             "collapsed_rounding",
             {"x": {"type": "float", "low": 0.0, "high": 1.0e-12, "step": 1.0e-13}},
             11,
-            "rounding the grid points to 12 decimal places breaks",
+            "grid points round to 12 decimal places, which breaks",
         ),
         (
             "partial_matrix",
             {"x": {"type": "categorical", "choices": [1, 2, 3]}},
             2,
             "n_trials=2 is below the grid size 3",
-        ),
-        (
-            "over_budget",
-            {"x": {"type": "categorical", "choices": [1, 2]}},
-            3,
-            r"n_trials=3 exceeds the grid size 2\. Set phases\[p\]\.n_trials to at most 2, or add values",
         ),
     ]
 
@@ -132,7 +126,7 @@ def test_grid_rejects_oversized_cardinality_before_materializing_values(
     search_space: dict[str, IntParam | FloatParam | CategoricalParam],
 ) -> None:
     """Grid validation bounds ranges and products before expanding values."""
-    with pytest.raises(ValidationError, match="combinations, above the limit of 4,096"):
+    with pytest.raises(ValidationError, match="combinations; the limit is 4,096"):
         make_experiment(
             phases=[
                 Phase(
@@ -143,6 +137,22 @@ def test_grid_rejects_oversized_cardinality_before_materializing_values(
                 )
             ]
         )
+
+
+@pytest.mark.parametrize(
+    ("low", "high", "step"),
+    [(0.1, 0.5, 0.1), (-0.7, 0.7, 0.1), (1e-5, 1e-3, 1e-5), (0.0, 100.0, 0.1)],
+    ids=["dropout", "across-zero", "tiny-rate", "wide"],
+)
+def test_every_step_point_matches_the_float_drawn_there(
+    low: float, high: float, step: float
+) -> None:
+    """A seeded random draw is ``low + i * step`` in float arithmetic, and it is the point a config spells."""
+    param = FloatParam(type="float", low=low, high=high, step=step)
+    points = [round(low + index * step, 12) for index in range(round((high - low) / step) + 1)]
+    drawn = [min(low + index * step, high) for index in range(len(points))]
+    assert drawn != points
+    assert [param.inherited_point(value) for value in drawn] == points
 
 
 @pytest.mark.parametrize("sampler", ["random", "tpe", "cmaes", "grid"])

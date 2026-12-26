@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 590" role="img" aria-labelledby="t d">
+  <title id="t">One trial, from settings to a result</title>
+  <desc id="d">PhaseSweep writes the trial's full settings, runs your command and reads one number back. A finite number inside the bounds is COMPLETE and can win. Outside a bound or constraint it is INFEASIBLE. A crash, a trial timeout, a missing number or a failed gate is FAIL. A trial stopped from outside is INTERRUPTED and runs again.</desc>
+  <style>
+    svg { --bg: #fdfbf6; --card: #ffffff; --line: #d8d2c4; --ink: #22262b; --soft: #636a72; --run: #b9500a; --keep: #0d7168; --tint: #d5ece8; --warm: #f9e3d0; --stop: #b3261e; }
+    @media (prefers-color-scheme: dark) { svg { --bg: #121315; --card: #1c1e21; --line: #3b3f45; --ink: #efe9dd; --soft: #a8a297; --run: #f59a4a; --keep: #58c4b6; --tint: #1b3d39; --warm: #432a16; --stop: #ff8a7d; } }
+    text { font-family: system-ui, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; fill: var(--ink); font-size: 16px; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 15px; }
+    .title { font-size: 25px; font-weight: 650; }
+    .big { font-size: 18px; font-weight: 650; }
+    .head { font-size: 14px; font-weight: 650; fill: var(--soft); }
+    .tag { font-size: 14px; font-weight: 650; }
+    .small { font-size: 14px; }
+    .soft { fill: var(--soft); }
+    .run { fill: var(--run); }
+    .keep { fill: var(--keep); }
+    .stop { fill: var(--stop); }
+    .mid { text-anchor: middle; }
+    .end { text-anchor: end; }
+    .card { fill: var(--card); stroke: var(--line); stroke-width: 1.5; }
+    .rule { stroke: var(--line); stroke-width: 1.5; }
+    .arrow { fill: none; stroke: var(--soft); stroke-width: 2.5; }
+    .icon { fill: none; stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; }
+  </style>
+  <rect width="960" height="590" rx="14" fill="var(--bg)"/>
+  <text x="32" y="48" class="title">One trial, from settings to a result</text>
+  <rect x="32" y="76" width="264" height="150" rx="10" class="card"/>
+  <text x="50" y="106" class="big">1. Settings go in</text>
+  <text x="50" y="134" class="small soft">your trainer_config, plus the</text><text x="50" y="155" class="small soft">parent winner's values, plus</text><text x="50" y="176" class="small soft">the values this trial tries</text>
+  <text x="50" y="208" class="mono run">lr: 0.0003</text>
+  <path d="M296 151 H336" class="arrow"/><path d="M348 151 l-14 -7.5 v15 Z" fill="var(--soft)"/>
+  <rect x="348" y="76" width="264" height="150" rx="10" class="card"/>
+  <text x="366" y="106" class="big">2. Your command runs</text>
+  <text x="366" y="134" class="small soft">with its own folder to save in,</text><text x="366" y="155" class="small soft">and on a free GPU if the</text><text x="366" y="176" class="small soft">phase uses GPUs</text>
+  <text x="366" y="208" class="mono run">python train.py</text>
+  <path d="M612 151 H652" class="arrow"/><path d="M664 151 l-14 -7.5 v15 Z" fill="var(--soft)"/>
+  <rect x="664" y="76" width="264" height="150" rx="10" class="card"/>
+  <text x="682" y="106" class="big">3. A score comes back</text>
+  <text x="682" y="134" class="small soft">from a JSON file, a log line,</text><text x="682" y="155" class="small soft">W&amp;B or MLflow, once the</text><text x="682" y="176" class="small soft">trainer exits</text>
+  <text x="682" y="208" class="mono run">eval_loss: 0.3000</text>
+  <text x="32" y="268" class="head">What happened</text><text x="486" y="268" class="head">State</text><text x="640" y="268" class="head">Uses up a trial</text><text x="818" y="268" class="head">Can win</text>
+  <path d="M32 282 H928" class="rule"/>
+  <text x="32" y="310">It returned a number and passed every gate</text><text x="32" y="332" class="small soft">and is inside your bounds and constraints</text>
+  <text x="486" y="320" class="mono keep" font-weight="650">COMPLETE</text><text x="640" y="320">yes</text><text x="818" y="320">yes</text>
+  <path d="M32 354 H928" class="rule"/>
+  <text x="32" y="382">It returned a number you ruled out</text><text x="32" y="404" class="small soft">outside metric.min, metric.max or a constraint</text>
+  <text x="486" y="392" class="mono run" font-weight="650">INFEASIBLE</text><text x="640" y="392">yes</text><text x="818" y="392">no</text>
+  <path d="M32 426 H928" class="rule"/>
+  <text x="32" y="454">It crashed, timed out or gave no number</text><text x="32" y="476" class="small soft">or a required file or other gate check failed</text>
+  <text x="486" y="464" class="mono stop" font-weight="650">FAIL</text><text x="640" y="464">yes</text><text x="818" y="464">no</text>
+  <path d="M32 498 H928" class="rule"/>
+  <text x="32" y="526">Something else stopped it</text><text x="32" y="548" class="small soft">Ctrl-C, a reboot, or the phase or run deadline</text>
+  <text x="486" y="536" class="mono soft" font-weight="650">INTERRUPTED</text><text x="640" y="536">no</text><text x="818" y="536">it runs again</text>
+  <path d="M32 570 H928" class="rule"/>
+</svg>

@@ -2,67 +2,50 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import os
 import subprocess
 import sys
 import textwrap
-import time
-from collections.abc import Callable
 from pathlib import Path
-from unittest.mock import patch
 
 import optuna
 import pytest
 
 from phasesweep import run_experiment
-from phasesweep.config.models import Constraint, ExecutionContext, Experiment, Metric, Phase
-from phasesweep.config.search import CategoricalParam, FloatParam, IntParam, Repeats, Sampler
-from phasesweep.engine import preview as preview_ops
-from phasesweep.engine import reread as reread_ops
-from phasesweep.engine import trial as trial_ops
+from phasesweep.config.models import ExecutionContext, Experiment, Metric, Phase
+from phasesweep.config.search import CategoricalParam, FloatParam, IntParam, Sampler
+from phasesweep.engine.adoption_plan import PendingRereadNotice
 from phasesweep.engine.errors import (
     NoFeasibleTrialError,
-    PhaseTimeoutError,
+    PhaseAbortRefusedError,
     StudyFingerprintMismatchError,
-    TrialEvidenceMissingError,
-    TrialTargetRefusedError,
 )
 from phasesweep.engine.ledger import validate_ledger
 from phasesweep.engine.optuna import _PositionCmaEsSampler
 from phasesweep.engine.paths import _experiment_dir
-from phasesweep.engine.preview import validate_trial_targets
-from phasesweep.engine.read import inspect_status, read_trial_tables
+from phasesweep.engine.prune import prune_trial_directories
+from phasesweep.engine.read import inspect_status
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
-    FAILURE_REASON_ATTR,
     OBJECTIVE_PROVENANCE_ATTR,
-    PHASE_DECISION_ATTR,
-    PHASE_IDENTITY_ATTR,
-    RERUN_OF_ATTR,
     TRIAL_DIR_ATTR,
-    TRIAL_TARGET_ATTR,
     _trial_attempt_dir,
 )
-from phasesweep.evidence.evaluation import GateResult, TrialContext
 from phasesweep.evidence.models import (
     Gate,
     JsonEnvelopeExtractor,
+    JsonScalarBoundGate,
     LogRegexExtractor,
-    RequiredFileGate,
-    Sha256Gate,
     WandbExtractor,
 )
 from phasesweep.evidence.wandb import WandbRunMissingError
 from phasesweep.runtime.process import write_attempt_lifecycle
 from tests.conftest import (
     addressed_phase_study,
-    install_manual_clock,
-    invoke_cli_boundary,
-    record_accepted_partial_timeout,
     write_experiment_config,
+    write_launching_trainer,
     write_trainer,
 )
 from tests.conftest import count_launches as _launches
@@ -70,7 +53,7 @@ from tests.conftest import json_key_metric as _metric
 from tests.conftest import reading_experiment as _experiment
 from tests.conftest import three_cell_grid as _phases
 from tests.ledger_fixtures import tree_changes, tree_snapshot
-from tests.plan_helpers import example_commands, plan_lines, plan_total
+from tests.plan_helpers import most_launches, plan_lines, plan_total
 
 
 def _counting_trainer(tmp_path: Path) -> tuple[Path, Path]:
@@ -96,32 +79,35 @@ def _counting_trainer(tmp_path: Path) -> tuple[Path, Path]:
     return trainer, launches
 
 
-def _stop_after_adopted_rows(rows: int) -> Callable[..., None]:
-    """Write adopted rows as a run does, then stop the run once its study holds ``rows`` rows."""
-    write = reread_ops._write_adopted
-
-    def write_then_stop(
-        study: optuna.Study,
-        step: reread_ops.Adopt,
-        *,
-        launch_follows: bool,
-    ) -> None:
-        write(study, step, launch_follows=launch_follows)
-        if len(study.get_trials(deepcopy=False)) == rows:
-            raise RuntimeError("stop after adopted rows")
-
-    return write_then_stop
+def _random_phase(name: str, n_trials: int, *, limit: int = 5) -> Phase:
+    """A seeded random phase over ``x``, whose raised target draws new trials and retries none."""
+    return Phase(
+        name=name,
+        n_trials=n_trials,
+        gpu_policy="none",
+        sampler=Sampler(type="random", seed=0),
+        search_space={"x": IntParam(type="int", low=1, high=99)},
+        max_consecutive_failures=limit,
+    )
 
 
-def test_a_misspelled_key_is_corrected_by_re_reading_every_finished_trial(tmp_path: Path) -> None:
-    """Every trial failed at extraction under a typo; the corrected key completes them all unlaunched."""
+def test_a_misspelled_key_is_corrected_by_re_reading_every_finished_trial(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Every trial failed at extraction under a typo; the corrected key completes them all unlaunched, and the dry run says so and writes nothing."""
     trainer, launches = _counting_trainer(tmp_path)
     typo = _experiment(tmp_path, trainer, _metric("los"))
-    with pytest.raises(NoFeasibleTrialError, match="No completed trials"):
+    with pytest.raises(NoFeasibleTrialError, match="all 3 trials failed"):
         run_experiment(typo)
     assert _launches(launches) == 3
 
     fixed = _experiment(tmp_path, trainer, _metric("loss"))
+    before = tree_snapshot(tmp_path)
+    caplog.set_level(logging.INFO)
+    run_experiment(fixed, dry_run=True)
+    assert "would re-read 3 finished trials" in caplog.text
+    assert plan_total(caplog) == "would launch 0 trials"
+    assert tree_changes(before, tree_snapshot(tmp_path)) == {}
     winners = run_experiment(fixed)
 
     assert _launches(launches) == 3
@@ -157,104 +143,46 @@ def test_reread_uses_recorded_trainer_exit_after_evidence_worker_timeout(tmp_pat
 
 
 @pytest.mark.integration
-def test_reread_keeps_a_repeat_measurement_before_an_unsuccessful_retry(tmp_path: Path) -> None:
-    """A repeat that measures on re-read takes no retry slot, so only its own group is selected."""
-    counter = tmp_path / "launches"
+def test_a_retry_that_scored_keeps_its_cell_from_the_nan_it_replaced(tmp_path: Path) -> None:
+    """One configuration diverges to NaN with exit code 0, and its retry scores best. A new gate that rejects only another configuration keeps that score as the winner."""
     trainer = write_trainer(
         tmp_path / "trainer.py",
-        f"""
+        """
+        import argparse, json
         from pathlib import Path
-        launches = Path({str(counter)!r})
-        prior = launches.read_text().splitlines() if launches.exists() else []
-        with launches.open("a") as log:
-            log.write("launch\\n")
-        if len(prior) < 2:
-            print(f"loss={{len(prior) + 1.0}}")
+        ap = argparse.ArgumentParser()
+        ap.add_argument("--out")
+        ap.add_argument("--x", type=int)
+        args, _ = ap.parse_known_args()
+        diverged = Path(__file__).with_name("diverged")
+        loss = float(args.x)
+        if args.x == 1 and not diverged.exists():
+            diverged.touch()
+            loss = float("nan")
+        Path(args.out).write_text(json.dumps({"loss": loss, "size": args.x}))
         """,
     )
-    phase = Phase(
-        name="p",
-        n_trials=2,
-        gpu_policy="none",
-        max_consecutive_failures=5,
-        sampler=Sampler(type="grid"),
-        repeats=Repeats(key="seed", values=[1, 2]),
-    )
-    retry = phase.model_copy(update={"n_trials": 3})
-    for planned in (phase, retry):
-        with pytest.raises(NoFeasibleTrialError, match="No complete repeat group"):
-            run_experiment(_experiment(tmp_path, trainer, _metric("typo"), phases=[planned]))
-    regex = Metric(
-        extractor=LogRegexExtractor(type="log_regex", pattern=r"loss=(?P<value>[0-9.]+)")
-    )
-    with pytest.raises(TrialTargetRefusedError, match="allow at most 2"):
-        run_experiment(_experiment(tmp_path, trainer, regex, phases=[retry]))
-    fixed = _experiment(tmp_path, trainer, regex, phases=[phase])
 
-    winner = run_experiment(fixed)["p"]
+    def experiment(*gates: Gate, n_trials: int = 4) -> Experiment:
+        cells = CategoricalParam(type="categorical", choices=[1, 2, 3])
+        phase = Phase(
+            name="p",
+            n_trials=n_trials,
+            sampler=Sampler(type="grid"),
+            search_space={"x": cells},
+            gates=list(gates),
+        )
+        return _experiment(tmp_path, trainer, _metric("loss"), phases=[phase])
 
-    assert winner.metric == 1.5
-    assert _launches(counter) == 4  # the in-place retry found no r.json and reran fresh once
-    assert [trial.state.name for trial in addressed_phase_study(fixed).trials] == [
-        "COMPLETE",
-        "COMPLETE",
-    ]
-    [group] = read_trial_tables(fixed).phases[0].groups
-    assert group.n == 2 and group.aggregate == 1.5 and group.winner
+    run_experiment(experiment(n_trials=3))
+    first = run_experiment(experiment())["p"]
+    bound = JsonScalarBoundGate(type="json_scalar_bound", path="r.json", key="size", max=2)
+
+    again = run_experiment(experiment(bound))["p"]
+
+    assert (again.attempt_id, again.params) == (first.attempt_id, {"x": 1})
 
 
-@pytest.mark.integration
-def test_reread_releases_retry_budget_for_cells_that_now_have_a_result(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    """An old retry budget can exceed what the reread grid is able to measure.
-
-    Each retry rewrote its cell's file, so its retry slot takes it: five kept attempts, not six.
-    """
-    trainer, launches = _counting_trainer(tmp_path)
-    typo = _experiment(tmp_path, trainer, _metric("los"))
-    with pytest.raises(NoFeasibleTrialError, match="No completed trials"):
-        run_experiment(typo)
-    phase = _phases()[0]
-    retry = phase.model_copy(update={"n_trials": 6})
-    with pytest.raises(NoFeasibleTrialError, match="5 consecutive failed/infeasible trials"):
-        run_experiment(_experiment(tmp_path, trainer, _metric("los"), phases=[retry]))
-    source = addressed_phase_study(typo).get_trials()
-    assert source[-1].state == optuna.trial.TrialState.WAITING
-    assert _launches(launches) == 5
-
-    fixed = _experiment(tmp_path, trainer, _metric("loss"), phases=[retry])
-    phase = phase.model_copy(update={"n_trials": 5})
-    corrected = _experiment(tmp_path, trainer, _metric("loss"), phases=[phase])
-    caplog.set_level(logging.INFO)
-    before = tree_snapshot(tmp_path)
-    run_experiment(fixed, dry_run=True)
-    assert "warning: aborts if every re-read fails (max_consecutive_failures=5)" in caplog.text
-    run_experiment(corrected, dry_run=True)
-    assert "warning: is refused if every re-read measures" in caplog.text
-    assert "may need to launch" not in caplog.text
-    assert "p  would launch" not in caplog.text
-    assert tree_changes(before, tree_snapshot(tmp_path)) == {}
-    assert _launches(launches) == 5
-
-    with pytest.raises(TrialTargetRefusedError, match="allow at most 5") as refused:
-        run_experiment(fixed)
-    assert refused.value.remediation == (
-        "Set phases[p].n_trials to 5, or add values to its search_space to run more."
-    )
-
-    assert run_experiment(corrected)["p"].metric == 1.0
-    assert _launches(launches) == 5
-    assert addressed_phase_study(typo).user_attrs[TRIAL_TARGET_ATTR] == 6
-    assert addressed_phase_study(corrected).user_attrs.get(TRIAL_TARGET_ATTR) != 6
-    copied = addressed_phase_study(corrected).get_trials()
-    assert sorted(t.user_attrs[ATTEMPT_ID_ATTR] for t in copied) == sorted(
-        t.user_attrs[ATTEMPT_ID_ATTR] for t in source[:-1]
-    )
-    assert addressed_phase_study(typo).get_trials()[-1].state == optuna.trial.TrialState.WAITING
-
-
-@pytest.mark.integration
 def test_cmaes_topup_relearns_from_the_reread_values(tmp_path: Path) -> None:
     """A direction change replays all retained CMA-ES batches before the next draw."""
     trainer, launches = _counting_trainer(tmp_path)
@@ -297,16 +225,13 @@ def test_managed_envelope_path_change_reuses_the_producing_envelope(tmp_path: Pa
     trainer = write_trainer(
         tmp_path / "trainer.py",
         f"""
-        import json, os
+        import os
         from pathlib import Path
         from phasesweep import report_objective
         path = Path(os.environ["PHASESWEEP_OBJECTIVE_PATH"])
         with Path({str(launches)!r}).open("a") as log:
             log.write(path.name + "\\n")
         report_objective(name="loss", split="test", value=0.8, policy="final", checkpoint="last", step=10)
-        constraint = json.loads(path.read_text())
-        constraint["objective"]["value"] = 1.5
-        path.with_name("constraint.json").write_text(json.dumps(constraint))
         """,
     )
     phase = Phase(
@@ -324,25 +249,15 @@ def test_managed_envelope_path_change_reuses_the_producing_envelope(tmp_path: Pa
                 type="json_envelope", path=path, objective_name="loss", split="test", policy="final"
             )
         )
-        constraint = Constraint(
-            name="resource",
-            max=2,
-            extractor=metric.extractor.model_copy(update={"path": "constraint.json"}),
-        )
         return _experiment(
-            tmp_path,
-            trainer,
-            metric,
-            phases=[phase.model_copy(update={"n_trials": trials})],
-            constraints=[constraint],
+            tmp_path, trainer, metric, phases=[phase.model_copy(update={"n_trials": trials})]
         )
 
     original = config("original.json", 1)
     assert run_experiment(original)["p"].metric == 0.8
     original_id = addressed_phase_study(original).trials[0].user_attrs[ATTEMPT_ID_ATTR]
     changed = config("next.json", 2)
-    winner = run_experiment(changed)["p"]
-    assert winner.metric == 0.8 and winner.constraints == {"resource": 1.5}
+    run_experiment(changed)
     old, new = addressed_phase_study(changed).trials
     assert old.value == new.value == 0.8
     assert old.user_attrs[ATTEMPT_ID_ATTR] == original_id
@@ -357,7 +272,7 @@ def test_managed_envelope_path_change_reuses_the_producing_envelope(tmp_path: Pa
 def test_wandb_project_change_keeps_prior_trials_and_routes_new_draws(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """W&B lookup and offline winner verification use the launch target of each result."""
+    """Each result is read from the W&B project its trial was launched under."""
     launches = tmp_path / "launches.jsonl"
     trainer = write_trainer(
         tmp_path / "trainer.py",
@@ -397,13 +312,8 @@ def test_wandb_project_change_keeps_prior_trials_and_routes_new_draws(
     def launched_runs() -> list[list[str]]:
         return [json.loads(line) for line in launches.read_text().splitlines()]
 
-    summary_paths: list[list[str]] = []
-    position_paths: list[list[str]] = []
-
     def summary(*, project: str, run_id: str, **_: object) -> dict[str, object]:
-        path = [project, run_id]
-        summary_paths.append(path)
-        if path not in launched_runs():
+        if [project, run_id] not in launched_runs():
             raise WandbRunMissingError(run_id)
         return {
             "values": {"score": 0.25 if project == "original" else 0.5},
@@ -411,13 +321,9 @@ def test_wandb_project_change_keeps_prior_trials_and_routes_new_draws(
             "retrieved_at": "2026-01-01T00:00:00+00:00",
         }
 
-    def position(*, project: str, run_id: str, **_: object) -> int:
-        position_paths.append([project, run_id])
-        return 10
-
     monkeypatch.setattr("phasesweep.evidence.wandb.require_wandb_sdk", lambda: None)
     monkeypatch.setattr("phasesweep.evidence.evaluation.poll_wandb_summary", summary)
-    monkeypatch.setattr("phasesweep.evidence.evaluation.locate_wandb_position", position)
+    monkeypatch.setattr("phasesweep.evidence.evaluation.locate_wandb_position", lambda **_: 10)
     original = config("original", 1)
     original_id = run_experiment(original)["p"].attempt_id
     changed = config("new-project", 2)
@@ -427,83 +333,41 @@ def test_wandb_project_change_keeps_prior_trials_and_routes_new_draws(
     assert [old.value, new.value] == [0.25, 0.5]
     assert winner.attempt_id == original_id and winner.metric == 0.25
     assert launched_runs() == [["original", original_id], ["new-project", new_id]]
-    assert (
-        summary_paths
-        == position_paths
-        == [
-            ["original", original_id],
-            ["original", original_id],
-            ["new-project", new_id],
-        ]
-    )
     assert run_experiment(original)["p"].attempt_id == original_id
     assert len(launched_runs()) == 2
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("fixed", [False, True], ids=["grid", "fixed"])
-@pytest.mark.parametrize("private", [False, True], ids=["shared-json", "private-stdout"])
-def test_reread_attributes_results_to_their_attempt_and_keeps_the_retry_budget(
-    tmp_path: Path, fixed: bool, private: bool
-) -> None:
-    """A directory retry keeps its own result and is taken only for a first attempt that fails.
-
-    A private stream keeps the first score, so the raised target is refused as a fresh study's.
-
-    :param Path tmp_path: Scratch directory for the experiment and trainer.
-    :param bool fixed: Retry a fixed configuration instead of a grid cell.
-    :param bool private: Read the attempt's private captured stream instead of shared JSON.
-    """
+def test_reread_scores_a_retried_value_once_and_keeps_the_retry_budget(tmp_path: Path) -> None:
+    """A value whose trainer finished twice under a mistyped key scores from its newest attempt once the key is corrected. The other attempt keeps the trial it spent, and nothing trains again."""
     trainer, launches = _counting_trainer(tmp_path)
-    phase = Phase(name="p", n_trials=1, gpu_policy="none") if fixed else _phases()[0]
+    phase = _phases()[0]
     target = phase.n_trials + 1
     retried = phase.model_copy(update={"n_trials": target})
     for planned in (phase, retried):
         with pytest.raises(NoFeasibleTrialError):
             run_experiment(_experiment(tmp_path, trainer, _metric("typo"), phases=[planned]))
 
-    metric = (
-        Metric(extractor=LogRegexExtractor(type="log_regex", pattern=r"loss=(?P<value>[0-9.]+)"))
-        if private
-        else _metric("loss")
-    )
-    if private:
-        with pytest.raises(TrialTargetRefusedError):
-            run_experiment(_experiment(tmp_path, trainer, metric, phases=[retried]))
-    planned = phase if private else retried
-    corrected = _experiment(tmp_path, trainer, metric, phases=[planned])
+    corrected = _experiment(tmp_path, trainer, _metric("loss"), phases=[retried])
     run_experiment(corrected)
     trials = addressed_phase_study(corrected).get_trials()
-    first = trials[0]
-    retries = [trial for trial in trials if RERUN_OF_ATTR in trial.user_attrs]
-    if private:
-        assert first.state == optuna.trial.TrialState.COMPLETE
-        assert not retries
-    else:
-        [retry] = retries
-        assert retry.user_attrs[RERUN_OF_ATTR] == first.number
-        assert retry.user_attrs[TRIAL_DIR_ATTR] == first.user_attrs[TRIAL_DIR_ATTR]
-        assert retry.state == optuna.trial.TrialState.COMPLETE
-        assert first.state == optuna.trial.TrialState.FAIL
-        assert "changed after this attempt finished" in first.user_attrs[FAILURE_REASON_ATTR]
+    mistyped = _experiment(tmp_path, trainer, _metric("typo"), phases=[retried])
+    retry = addressed_phase_study(mistyped).get_trials()[-1]
+    assert trials[0].params == retry.params
+    assert trials[-1].user_attrs[ATTEMPT_ID_ATTR] == retry.user_attrs[ATTEMPT_ID_ATTR]
+    assert [trial.state.name for trial in trials] == ["FAIL"] + ["COMPLETE"] * phase.n_trials
 
-    validate_trial_targets(corrected)
-    run_experiment(corrected, dry_run=True)
-    run_experiment(corrected)
-    too_many = planned.model_copy(update={"n_trials": planned.n_trials + 1})
-    with pytest.raises(TrialTargetRefusedError):
-        validate_trial_targets(_experiment(tmp_path, trainer, metric, phases=[too_many]))
+    more = retried.model_copy(update={"n_trials": target + 1})
+    for planned in (retried, more):
+        run_experiment(_experiment(tmp_path, trainer, _metric("loss"), phases=[planned]))
     assert _launches(launches) == target
 
 
 @pytest.mark.integration
-def test_reread_does_not_score_a_file_overwritten_from_another_reading_study(
+def test_a_crashed_retry_leaves_the_finished_attempts_result_readable_after_a_prune(
     tmp_path: Path,
 ) -> None:
-    """A later retry's shared file is unavailable to a reread from a sibling study.
-
-    :param Path tmp_path: Scratch directory for the experiment and trainer.
-    """
+    """A mistyped key left every trainer's result unread, and the retry of the first value wrote another result before it crashed. The corrected key scores the attempt that finished, also after a prune, and trains nothing."""
     launches = tmp_path / "launches.txt"
     trainer = write_trainer(
         tmp_path / "trainer.py",
@@ -523,86 +387,19 @@ def test_reread_does_not_score_a_file_overwritten_from_another_reading_study(
         """,
     )
     phase = _phases()[0]
-    older = _experiment(tmp_path, trainer, _metric("typo"))
-    sibling = _experiment(tmp_path, trainer, _metric("another-typo"))
     retried = _experiment(
         tmp_path, trainer, _metric("typo"), phases=[phase.model_copy(update={"n_trials": 4})]
     )
-    for planned in (older, sibling, retried):
+    for planned in (_experiment(tmp_path, trainer, _metric("typo")), retried):
         with pytest.raises(NoFeasibleTrialError):
             run_experiment(planned)
+    prune_trial_directories(retried, planned=lambda plan: None, deleted=lambda path, size: None)
 
     corrected = _experiment(tmp_path, trainer, _metric("loss"))
-    assert run_experiment(corrected)["p"].metric == 2
+    assert run_experiment(corrected)["p"].metric == 1
     trials = addressed_phase_study(corrected).get_trials()
-    assert len(trials) == len(addressed_phase_study(sibling).get_trials()) == 3
-    assert trials[0].state == optuna.trial.TrialState.FAIL
-    assert "changed after this attempt finished" in trials[0].user_attrs[FAILURE_REASON_ATTR]
+    assert [trial.value for trial in trials] == [1, 2, 3]
     assert _launches(launches) == 4
-
-
-@pytest.mark.integration
-def test_older_winner_warns_about_its_reused_checkpoint_directory(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Warn before overwriting a shared checkpoint and identify the older winner's own model on read."""
-
-    from phasesweep.engine import read
-    from tests.conftest import invoke_cli
-
-    trainer = write_trainer(
-        tmp_path / "trainer.py",
-        """
-        import json, os
-        from pathlib import Path
-        directory = Path(os.environ["PHASESWEEP_TRIAL_DIR"])
-        shared = directory / "best.ckpt"
-        value = 2 if shared.exists() else 1
-        shared.write_text(str(value))
-        (directory / os.environ["PHASESWEEP_ATTEMPT_ID"]).write_text(str(value))
-        (directory / "r.json").write_text(json.dumps({"loss": value}))
-        """,
-    )
-
-    def config(value: int) -> Experiment:
-        digest = hashlib.sha256(str(value).encode()).hexdigest()
-        gate = Sha256Gate(type="sha256", path="best.ckpt", sha256=digest)
-        phase = Phase(
-            name="p", gpu_policy="none", n_trials=value, sampler=Sampler(type="grid"), gates=[gate]
-        )
-        return _experiment(tmp_path, trainer, _metric("loss"), phases=[phase])
-
-    original = config(1)
-    first = run_experiment(original)["p"]
-    assert not any("shared checkpoint directory" in message for message in caplog.messages)
-    read_studies = read.read_every_phase_study
-
-    def retry_before_trial_capture(ledger, phase_names):
-        later = run_experiment(config(2))["p"]
-        assert first.trial_dir == later.trial_dir and first.attempt_id != later.attempt_id
-        return read_studies(ledger, phase_names)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(read, "read_every_phase_study", retry_before_trial_capture)
-        table = read_trial_tables(original).phases[0]
-    warning = f"Use a checkpoint saved for winning attempt {first.attempt_id}"
-    assert any(warning in message for message in table.checkpoint_warnings)
-    assert any(
-        "where a finished attempt's model can be overwritten" in message
-        for message in caplog.messages
-    )
-    caplog.clear()
-    winner = run_experiment(original)["p"]
-    assert winner.metric == 1 and winner.attempt_id == first.attempt_id
-    assert first.attempt_id is not None and first.trial_dir is not None
-    directory = _experiment_dir(original) / "p" / first.trial_dir
-    assert (directory / "best.ckpt").read_text() == "2"
-    assert (directory / first.attempt_id).read_text() == "1"
-    assert any(warning in message for message in caplog.messages)
-    path = write_experiment_config(tmp_path / "sweep.yaml", original)
-    for args in (["show-winners", str(path)], ["status", str(path), "--trials"]):
-        shown = invoke_cli(args, env={"COLUMNS": "300"})
-        assert warning in " ".join(shown.output.split())
 
 
 @pytest.mark.integration
@@ -619,55 +416,19 @@ def test_a_child_follows_its_re_read_parent_from_its_own_study(
     )
 
     changed = _experiment(tmp_path, trainer, regex, phases=_phases(child=True))
-    before = tree_snapshot(tmp_path)
     caplog.set_level(logging.INFO)
     run_experiment(changed, dry_run=True)
-    assert any(
-        line.startswith(
-            "c  warning: study and launch count depend on the inherited values selected by 'p' (x)"
-        )
-        for line in plan_lines(caplog)
-    )
-    assert not any(line.startswith("c  would launch") for line in plan_lines(caplog))
-    assert example_commands(caplog)[-1][1] == "until 'p' publishes a winner: x"
-    assert plan_total(caplog) == (
-        "no launches for phases with known counts. Launch counts are unresolved for 1 phase"
-    )
-
-    caplog.clear()
-    # A child with no studies will need its full budget under every parent winner.
-    new_child = changed.phases[1].model_copy(update={"name": "new_child"})
-    run_experiment(
-        changed.model_copy(update={"phases": [*changed.phases, new_child]}), dry_run=True
-    )
-    assert "new_child  would launch 2 trials" in plan_lines(caplog)
-    assert plan_total(caplog) == (
-        "would launch 2 trials across 1 phase. Launch counts are unresolved for 1 phase"
-    )
-    assert tree_changes(before, tree_snapshot(tmp_path)) == {}
-    assert _launches(launches) == 5
-    # Status agrees with the dry run: the child's re-read holds only if the parent keeps x.
+    assert most_launches(caplog, "c") is None
+    # The child's re-read holds only if the parent keeps x.
     child = inspect_status(changed, validate_ledger(changed)).refusals["c"]
-    assert child.remediation == (
-        "Run the same configuration. If 'p' keeps its winner, this phase reuses 2 finished trials "
-        "without retraining them. Different inherited values select a different study."
-    )
+    assert isinstance(child, PendingRereadNotice) and child.finished_trials == 2
+    assert "if 'p' keeps its winner" in child.message
 
     winners = run_experiment(changed)
 
     assert _launches(launches) == 5
     assert winners["p"].effective_overrides == {"x": 4}
     assert winners["c"].effective_overrides == {"x": 4, "y": 0}
-
-
-def test_status_announces_no_re_read_when_no_trainer_finished(tmp_path: Path) -> None:
-    """Trials whose trainer failed give a changed reading nothing to reuse, so status names no pending re-read."""
-    trainer = write_trainer(tmp_path / "trainer.py", "raise SystemExit(1)")
-    with pytest.raises(NoFeasibleTrialError, match="No completed trials"):
-        run_experiment(_experiment(tmp_path, trainer, _metric("loss")))
-    changed = _experiment(tmp_path, trainer, _metric("acc"))
-
-    assert inspect_status(changed, validate_ledger(changed)).refusals == {}
 
 
 def test_a_changed_trainer_beside_a_changed_reader_is_refused_not_retrained(
@@ -683,111 +444,48 @@ def test_a_changed_trainer_beside_a_changed_reader_is_refused_not_retrained(
     assert _launches(launches) == 3
 
 
-@pytest.mark.parametrize("moved", [False, True], ids=["changed-values", "moved-from-env"])
+@pytest.mark.parametrize("listed", [["PS_PROXY"], []], ids=["passed-through", "moved-from-env"])
 def test_a_changed_reader_beside_a_passthrough_change_re_reads_without_retraining(
-    tmp_path: Path, moved: bool
+    tmp_path: Path, listed: list[str]
 ) -> None:
-    """Pass-through values say nothing about what a trial trained, so a changed reading re-reads every kept trial when ``env`` changes ``TMPDIR`` or a listed pass-through value, or a tracked ``env`` name moves to pass-through."""
+    """Pass-through values say nothing about what a trial trained, so a changed reading re-reads every kept trial when ``env`` changes ``TMPDIR`` or a pass-through value, also one listed only after the trials ran."""
     trainer, launches = _counting_trainer(tmp_path)
-    passthrough = ExecutionContext(passthrough_env=["PS_PROXY"])
-    if moved:
-        before: dict[str, object] = {"env": {"PS_PROXY": "first"}}
-        after: dict[str, object] = {"execution": passthrough}
-    else:
-        before = {"env": {"TMPDIR": str(tmp_path), "PS_PROXY": "first"}, "execution": passthrough}
-        after = {
-            "env": {"TMPDIR": str(tmp_path / "runs"), "PS_PROXY": "second"},
-            "execution": passthrough,
-        }
-    run_experiment(_experiment(tmp_path, trainer, _metric("loss"), **before))
 
-    run_experiment(_experiment(tmp_path, trainer, _metric("acc"), **after))
+    def run(key: str, tmpdir: Path, proxy: str, passthrough: list[str]) -> None:
+        run_experiment(
+            _experiment(
+                tmp_path,
+                trainer,
+                _metric(key),
+                env={"TMPDIR": str(tmpdir), "PS_PROXY": proxy},
+                execution=ExecutionContext(passthrough_env=passthrough),
+            )
+        )
+
+    run("loss", tmp_path, "first", listed)
+    run("acc", tmp_path / "runs", "second", ["PS_PROXY"])
 
     assert _launches(launches) == 3
-
-
-def test_a_dry_run_says_it_would_re_read_and_writes_nothing(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    """The preview names the re-read and launches no trainer; the ledger and runs stay as they were."""
-    trainer, launches = _counting_trainer(tmp_path)
-    run_experiment(_experiment(tmp_path, trainer, _metric("loss")))
-    changed = _experiment(tmp_path, trainer, _metric("acc"))
-    before = tree_snapshot(tmp_path)
-    caplog.set_level(logging.INFO)
-
-    run_experiment(changed, dry_run=True)
-
-    assert tree_changes(before, tree_snapshot(tmp_path)) == {}
-    assert _launches(launches) == 3
-    lines = plan_lines(caplog)
-    assert (
-        'p  reading settings changed (metric.extractor.key: "loss" -> "acc"): '
-        "would re-read 3 kept trials from other reading studies; no kept trial would retrain"
-    ) in lines
-    assert (
-        "p  target met (3 of 3 trials recorded): would select from the re-read evidence"
-    ) in lines
-    assert plan_total(caplog) == "would launch 0 trials across 0 phases"
-    assert not any("warning:" in line for line in lines)
 
 
 @pytest.mark.integration
-def test_a_dry_run_counts_the_member_retry_a_failing_re_read_would_owe(
+def test_a_dry_run_leaves_open_every_launch_a_failing_re_read_can_stop(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A re-read that may fail a seeded random repeat member owes it a retry from the target's remainder, so the preview gives that launch as conditional rather than promising none."""
-    launches = tmp_path / "launches"
-    trainer = write_trainer(
-        tmp_path / "trainer.py",
-        f"""
-        import argparse, json
-        from pathlib import Path
-        ap = argparse.ArgumentParser()
-        ap.add_argument("--out", required=True)
-        ap.add_argument("--seed", type=int)
-        args, _ = ap.parse_known_args()
-        with open({str(launches)!r}, "a") as handle:
-            handle.write("launch\\n")
-        result = {{"loss": 1.0}}
-        if args.seed == 1:
-            result["acc"] = 1.0
-        Path(args.out).write_text(json.dumps(result))
-        """,
-    )
-    phase = Phase(
-        name="p",
-        n_trials=3,
-        gpu_policy="none",
-        sampler=Sampler(type="random", seed=0),
-        search_space={"x": IntParam(type="int", low=1, high=9)},
-        repeats=Repeats(key="seed", values=[1, 2]),
-    )
+    """Re-reads that fail up to the failure limit end the run before this phase or a later one launches, so neither count is certain."""
+    trainer, launches = _counting_trainer(tmp_path)
+    phase = _random_phase("p", 3, limit=2)
     run_experiment(_experiment(tmp_path, trainer, _metric("loss"), phases=[phase]))
-    assert _launches(launches) == 2
-    changed = _experiment(tmp_path, trainer, _metric("acc"), phases=[phase])
+    raised = [phase.model_copy(update={"n_trials": 5}), _random_phase("q", 2)]
+    changed = _experiment(tmp_path, trainer, _metric("never_written"), phases=raised)
     caplog.set_level(logging.INFO)
 
     run_experiment(changed, dry_run=True)
 
-    assert _launches(launches) == 2
     lines = plan_lines(caplog)
-    assert "p  launch count unresolved" in lines
-    assert "p  warning: may need to launch up to 1 trial depending on the re-read results" in lines
-
-    caplog.clear()
-    top_up = changed.model_copy(update={"phases": [phase.model_copy(update={"n_trials": 5})]})
-    run_experiment(top_up, dry_run=True)
-    lines = plan_lines(caplog)
-    assert "p  would launch at least 2 trials to fill the target" in lines
-    assert (
-        "p  warning: may need to launch up to 3 trials depending on the re-read results "
-        "and any repeat member failures"
-    ) in lines
-    assert not any("additional rerun" in line for line in lines)
-    assert _launches(launches) == 2
-
-    with pytest.raises(NoFeasibleTrialError):
+    assert "p  would launch 0 to 2 trials, depending on the re-read results" in lines
+    assert "q  would launch 0 to 2 trials, depending on the re-read results" in lines
+    with pytest.raises(PhaseAbortRefusedError):
         run_experiment(changed)
     assert _launches(launches) == 3
 
@@ -797,7 +495,7 @@ def test_a_fill_killed_part_way_is_finished_by_the_next_run(tmp_path: Path) -> N
     """A runner killed after one copied trial leaves a fill the next run completes in place."""
     trainer, launches = _counting_trainer(tmp_path)
     typo = _experiment(tmp_path, trainer, _metric("los"))
-    with pytest.raises(NoFeasibleTrialError, match="No completed trials"):
+    with pytest.raises(NoFeasibleTrialError, match="all 3 trials failed"):
         run_experiment(typo)
     fixed = _experiment(tmp_path, trainer, _metric("loss"))
     config = write_experiment_config(tmp_path / "fixed.yaml", fixed)
@@ -809,7 +507,9 @@ def test_a_fill_killed_part_way_is_finished_by_the_next_run(tmp_path: Path) -> N
         real = optuna.Study.add_trial
         def add_then_die(self, trial):
             real(self, trial)
-            os._exit(9)
+            # The run first plans the fill in memory.
+            if not isinstance(self._storage, optuna.storages.InMemoryStorage):
+                os._exit(9)
         optuna.Study.add_trial = add_then_die
         sys.argv = ["phasesweep", "run", sys.argv[1]]
         main()
@@ -839,134 +539,19 @@ def test_a_fill_killed_part_way_is_finished_by_the_next_run(tmp_path: Path) -> N
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("scope", ["run", "phase"])
-def test_reread_keeps_rows_committed_before_its_deadline(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scope: str
-) -> None:
-    """The expired read stays pending, and the next invocation skips the committed row.
-
-    The phase budget starts with the phase, so the re-read before its first launch spends it too.
-    """
-    trainer, launches = _counting_trainer(tmp_path)
-    run_experiment(_experiment(tmp_path, trainer, _metric("loss")))
-    changed = _experiment(tmp_path, trainer, _metric("acc"))
-    if scope == "run":
-        bounded = changed.model_copy(update={"timeout_seconds_per_run": 60.0})
-    else:
-        phases = [p.model_copy(update={"timeout_seconds_per_phase": 60.0}) for p in changed.phases]
-        bounded = changed.model_copy(update={"phases": phases})
-    reads: list[int] = []
-
-    evaluate = trial_ops.evaluate_gates
-
-    def gates(ctx: TrialContext, gates: list[Gate], *, deadline: float | None) -> list[GateResult]:
-        reads.append(ctx.trial_id)
-        if len(reads) == 2 and deadline is not None:
-            clock.now = deadline - time.monotonic() + 1
-        return evaluate(ctx, gates, deadline=deadline)
-
-    with monkeypatch.context() as during_read:
-        clock = install_manual_clock(during_read, reread_ops, trial_ops, base="real", sleep="real")
-        during_read.setattr(trial_ops, "evaluate_gates", gates)
-        with pytest.raises(PhaseTimeoutError, match=f"{scope} deadline while re-reading kept"):
-            run_experiment(bounded)
-        assert reads == [0, 1]
-
-    study = addressed_phase_study(changed)
-    assert [trial.number for trial in study.get_trials()] == [0]
-    assert PHASE_IDENTITY_ATTR in study.user_attrs
-    reads.clear()
-    monkeypatch.setattr(trial_ops, "evaluate_gates", gates)
-    assert run_experiment(changed)["p"].metric == 1
-    assert reads == [1, 2]
-    assert _launches(launches) == 3
-
-
-@pytest.mark.integration
-def test_preview_checks_the_inherited_fills_trainer_cohort(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A child that keeps its parent's values preflights against its donor's cohort."""
-    trainer, _ = _counting_trainer(tmp_path)
-    parent, child = _phases(child=True)
-    short = child.model_copy(update={"n_trials": 1, "allow_partial_grid": True})
-    listed = ExecutionContext(inherit_env=["TZ"])
-    monkeypatch.setenv("TZ", "UTC")
-    run_experiment(
-        _experiment(tmp_path, trainer, _metric("loss"), phases=[parent, short], execution=listed)
-    )
-    gated = child.model_copy(
-        update={"gates": [RequiredFileGate(type="required_file", path="r.json")]}
-    )
-    changed = _experiment(
-        tmp_path, trainer, _metric("loss"), phases=[parent, gated], execution=listed
-    )
-    monkeypatch.setenv("TZ", "US/Pacific")
-
-    with pytest.raises(StudyFingerprintMismatchError, match='TZ "UTC" -> "US/Pacific"'):
-        run_experiment(changed, dry_run=True)
-
-
-@pytest.mark.integration
-def test_preview_replays_the_partial_boundary_of_a_fully_read_fill(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    """Preview reuses the checked plan to carry the partial boundary of a fully read fill."""
-    trainer, launches = _counting_trainer(tmp_path)
-    four = {"x": CategoricalParam(type="categorical", choices=[1, 2, 4, 5])}
-    short = _phases()[0].model_copy(update={"search_space": four, "allow_partial_grid": True})
-    original = _experiment(tmp_path, trainer, _metric("absent"), phases=[short])
-    with pytest.raises(NoFeasibleTrialError, match="No completed trials"):
-        run_experiment(original)
-    source = addressed_phase_study(original)
-    directory = Path(source.get_trials()[0].user_attrs[TRIAL_DIR_ATTR])
-    (directory / "r.json").write_text('{"loss": 1}')
-    record_accepted_partial_timeout(source, 4)
-    phase = short.model_copy(update={"n_trials": 4, "allow_incomplete_on_timeout": True})
-    changed = _experiment(tmp_path, trainer, _metric("acc"), phases=[phase])
-    with (
-        patch.object(reread_ops, "_write_adopted", _stop_after_adopted_rows(3)),
-        pytest.raises(RuntimeError, match="stop after adopted rows"),
-    ):
-        run_experiment(changed)
-    assert addressed_phase_study(changed).user_attrs.get(PHASE_DECISION_ATTR) is None
-
-    caplog.set_level(logging.INFO)
-    with patch.object(preview_ops, "plan_adoption", wraps=reread_ops.plan_adoption) as plan:
-        run_experiment(changed, dry_run=True)
-    plan.assert_not_called()
-    assert (
-        "accepted a partial result at 3 of 4 trials: would select from the recorded evidence"
-    ) in caplog.text
-    winner = run_experiment(changed)["p"]
-    assert winner.completion["incomplete"] and winner.completion["measured_trials"] == 2
-    assert _launches(launches) == 3
-
-
-@pytest.mark.integration
 def test_goal_flip_carries_the_scores_from_the_changed_reader(tmp_path: Path) -> None:
-    """A goal flip reuses the changed reader's verdicts and requires the selected winner."""
+    """A goal flip ranks the scores the changed reader recorded, whatever the files hold now."""
     trainer, launches = _counting_trainer(tmp_path)
     run_experiment(_experiment(tmp_path, trainer, _metric("loss")))
     reread = _experiment(tmp_path, trainer, _metric("mem"))
     run_experiment(reread)
     trials = {row.params["x"]: row for row in addressed_phase_study(reread).trials}
-    winner_dir = Path(trials[4].user_attrs[TRIAL_DIR_ATTR])
-    parked = winner_dir.rename(tmp_path / "parked")
-    maximize = _experiment(tmp_path, trainer, _metric("mem", goal="maximize"))
-
-    for dry_run in (True, False):
-        with pytest.raises(TrialEvidenceMissingError, match="would select trial") as refused:
-            run_experiment(maximize, dry_run=dry_run)
-        assert str(winner_dir) in str(refused.value.remediation)
-
-    parked.rename(winner_dir)
     loser_dir = Path(trials[1].user_attrs[TRIAL_DIR_ATTR])
     evidence = loser_dir / "r.json"
     metrics = json.loads(evidence.read_text())
     metrics["mem"] = 90.0
     evidence.write_text(json.dumps(metrics))
-    winner = run_experiment(maximize)["p"]
+    winner = run_experiment(_experiment(tmp_path, trainer, _metric("mem", goal="maximize")))["p"]
     assert (winner.params, winner.metric, winner.attempt_id) == (
         {"x": 4},
         40.0,
@@ -975,29 +560,25 @@ def test_goal_flip_carries_the_scores_from_the_changed_reader(tmp_path: Path) ->
     assert _launches(launches) == 3
 
 
-def test_dry_run_refuses_both_outcomes_of_its_only_reread(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+def test_a_goal_flip_names_the_goal_beside_a_trial_it_reads_again(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A lone reread cannot open work when both verdicts encounter a refusal."""
-    trainer, launches = _counting_trainer(tmp_path)
-    phase = Phase(
-        name="p",
-        n_trials=1,
-        gpu_policy="none",
-        fixed_overrides={"x": 1},
-        max_consecutive_failures=1,
+    """The key that measured nothing for trial 0 is still the current one, so only the goal changed."""
+    trainer, launches = write_launching_trainer(
+        tmp_path,
+        'out.write_text(json.dumps({"loss": launch} | ({"acc": launch} if launch > 1 else {})))',
     )
-    run_experiment(_experiment(tmp_path, trainer, _metric("acc"), phases=[phase]))
-    reread = _experiment(
-        tmp_path, trainer, _metric("loss"), phases=[phase.model_copy(update={"n_trials": 2})]
-    )
-    config = write_experiment_config(tmp_path / "reread.yaml", reread)
-    before = tree_snapshot(tmp_path / "runs")
+    for key in ("loss", "acc"):
+        run_experiment(_experiment(tmp_path, trainer, _metric(key)))
+    flipped = _experiment(tmp_path, trainer, _metric("acc", goal="maximize"))
 
-    assert invoke_cli_boundary(["run", str(config), "--dry-run"], monkeypatch) == 1
-    err = capsys.readouterr().err
-    assert "If it measures:" in err and "If it fails:" in err
-    assert tree_snapshot(tmp_path / "runs") == before
-    with pytest.raises(TrialTargetRefusedError):
-        run_experiment(reread)
-    assert _launches(launches) == 1
+    notice = inspect_status(flipped, validate_ledger(flipped)).refusals["p"]
+    assert isinstance(notice, PendingRereadNotice)
+    assert "(metric.goal changed)" in notice.statement
+    caplog.set_level(logging.INFO)
+    caplog.clear()
+    run_experiment(flipped)
+
+    (line,) = (each for each in caplog.messages if "reading settings changed" in each)
+    assert '(metric.goal: "minimize" -> "maximize"): re-read 1 finished trial, kept 2' in line
+    assert _launches(launches) == 3

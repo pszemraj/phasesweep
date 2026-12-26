@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import contextlib
+import io
 import json
+import logging
 import os
 import signal
 import subprocess
@@ -13,6 +15,7 @@ import time
 from collections.abc import Collection
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import optuna
 import pytest
@@ -21,6 +24,7 @@ from phasesweep import run_experiment
 from phasesweep.engine import phase as phase_module
 from phasesweep.engine.errors import NoFeasibleTrialError
 from phasesweep.runtime import shutdown as runtime_shutdown
+from phasesweep.runtime.console import ConsoleHandler
 from phasesweep.runtime.process import ATTEMPT_LIFECYCLE_FILE, fd_ready, run_supervised
 from phasesweep.runtime.reaper import PROCESS_IDENTITY_FILE
 from phasesweep.runtime.shutdown import (
@@ -30,11 +34,15 @@ from phasesweep.runtime.shutdown import (
     install_signal_handlers,
     signal_handler_scope,
 )
+from phasesweep.runtime.terminal import REPORT_LOGGER
 from tests.conftest import (
     make_experiment,
     write_constant_trainer,
     write_trainer,
 )
+
+if TYPE_CHECKING:
+    from _typeshed import ReadableBuffer
 
 
 @pytest.mark.integration
@@ -152,6 +160,63 @@ def test_a_repeated_signal_keeps_the_first_parallel_cleanup_report(
     assert raised.value.signum == signal.SIGINT
     assert raised.value.report.child_pgids == (4242,)
     assert not raised.value.report.cleanup_confirmed
+
+
+class _InterruptedWrite(io.RawIOBase):
+    """A descriptor whose first write is interrupted by Ctrl-C while its buffer is locked."""
+
+    def __init__(self) -> None:
+        """Start with nothing written."""
+        super().__init__()
+        self.written = b""
+
+    def writable(self) -> bool:
+        """Say that the stream takes text."""
+        return True
+
+    def write(self, data: ReadableBuffer, /) -> int:
+        """Take the text, and send SIGINT on the first call."""
+        first, self.written = not self.written, self.written + bytes(data)
+        if first:
+            os.kill(os.getpid(), signal.SIGINT)
+        return memoryview(data).nbytes
+
+
+@pytest.mark.signals_own_pid
+def test_a_signal_inside_a_console_write_still_stops_the_run(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Ctrl-C lands while a progress line is being written, so stderr refuses the handler's own lines. The trainers are stopped and the run ends all the same, without a traceback."""
+    guardian = subprocess.Popen([sys.executable, "-c", "pass"])
+    guardian.wait()
+    stopped: list[tuple[int, ...]] = []
+
+    def stop(pgids: tuple[int, ...], **_options: object) -> dict[int, bool]:
+        # Supervision logs from inside the handler too.
+        logging.getLogger("phasesweep.runtime.process").warning("still running")
+        stopped.append(pgids)
+        return dict.fromkeys(pgids, True)
+
+    monkeypatch.setattr(runtime_shutdown, "_terminate_process_groups", stop)
+    monkeypatch.setattr(
+        runtime_shutdown,
+        "_active_children",
+        {4242: runtime_shutdown._RegisteredGroup(guardian, "trial")},
+    )
+    terminal = _InterruptedWrite()
+    monkeypatch.setattr(
+        sys, "stderr", io.TextIOWrapper(io.BufferedWriter(terminal), line_buffering=True)
+    )
+    console, report = ConsoleHandler(), logging.getLogger(REPORT_LOGGER)
+    monkeypatch.setattr(logging.getLogger(), "handlers", [console])
+    caplog.set_level(logging.INFO, REPORT_LOGGER)
+
+    with signal_handler_scope(), pytest.raises(PhaseSweepShutdown):
+        report.info("trial 1 COMPLETE")
+
+    assert stopped == [(4242,)]
+    assert b"Logging error" not in terminal.written
+    assert logging.raiseExceptions
 
 
 def test_worker_thread_install_cannot_steal_scope_ownership() -> None:
@@ -541,7 +606,7 @@ def test_a_launch_while_a_shutdown_is_serviced_starts_no_process(
         (attempt_dir / "stderr.log").open("w") as stderr,
         pytest.raises(
             ShutdownLaunchRefusedError,
-            match="^trainer launch refused: orchestrator interrupted by SIGTERM$",
+            match="^trainer launch refused: stopped by SIGTERM$",
         ),
     ):
         run_supervised(

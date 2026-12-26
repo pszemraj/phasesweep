@@ -133,7 +133,7 @@ def test_a_rerun_that_logged_other_metrics_but_not_the_objective_is_not_scored_f
     _, ctx = _rerun(
         tmp_path, monkeypatch, earlier_steps=[(100, 0.25)], run_mode=run_mode, own_metrics=logged
     )
-    with pytest.raises(NothingToScoreError, match="though its trainer logged train/loss,"):
+    with pytest.raises(NothingToScoreError, match=r"; its trainer logged train/loss\."):
         run_extractor(ctx, _OBJECTIVE)
     assert ctx.earlier_files == []
 
@@ -142,7 +142,7 @@ def test_a_rerun_that_logged_other_metrics_but_not_the_objective_is_not_scored_f
 def test_an_empty_rerun_meets_its_gate_from_the_earlier_runs_metric_param_and_tag(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unbound: bool
 ) -> None:
-    """A rerun can borrow an earlier score and the newest required metadata."""
+    """A rerun can borrow an earlier score and the newest required metadata, when MLflow sampled system metrics in it too."""
     import mlflow
 
     gate = MlflowRequiredGate(
@@ -156,6 +156,7 @@ def test_an_empty_rerun_meets_its_gate_from_the_earlier_runs_metric_param_and_ta
         monkeypatch,
         earlier_steps=[(100, 0.25)],
         run_mode="trainer" if unbound else "managed",
+        own_metrics={"system/cpu_utilization_percentage": 3.0},
         gate=gate,
         empty_newer=unbound,
     )
@@ -203,8 +204,8 @@ def test_an_unbound_rerun_is_not_scored_past_a_newer_run_that_trained_without_th
     client.get_run("empty").data.metrics["train/loss"] = 0.4
 
     expected = (
-        "The rerun bound no MLflow run, and its trial's newest earlier run is without metric "
-        "'eval/loss' though its trainer logged train/loss,"
+        "This attempt bound no MLflow run, and the trial's earlier run empty has no metric "
+        r"'eval/loss'; its trainer logged train/loss\."
     )
     with pytest.raises(NothingToScoreError, match=expected):
         run_extractor(ctx, _OBJECTIVE)

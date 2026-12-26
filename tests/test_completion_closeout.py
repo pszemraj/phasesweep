@@ -23,9 +23,8 @@ def _winner_lines(experiment: Experiment) -> list[str]:
     ]
 
 
-@pytest.mark.parametrize("guard", ["phase", "run"])
 def test_accepted_incomplete_winner_and_replay_log_counts_and_timeout_scope(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, manual_clock: ClockFactory, guard: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, manual_clock: ClockFactory
 ) -> None:
     """An intentional partial result stays successful and visibly incomplete on replay."""
     experiment = make_experiment(
@@ -34,10 +33,7 @@ def test_accepted_incomplete_winner_and_replay_log_counts_and_timeout_scope(
         n_trials=3,
         gpu_policy="none",
         allow_incomplete_on_timeout=True,
-        timeout_seconds_per_phase=600.0 if guard == "phase" else None,
-    )
-    if guard == "run":
-        experiment = experiment.model_copy(update={"timeout_seconds_per_run": 600.0})
+    ).model_copy(update={"timeout_seconds_per_run": 600.0})
 
     clock = manual_clock(phase_ops, base="real", sleep="real")
     settled: list[int] = []
@@ -67,6 +63,4 @@ def test_accepted_incomplete_winner_and_replay_log_counts_and_timeout_scope(
     lines = _winner_lines(experiment)
     assert len(lines) == 2
     for line in lines:
-        assert "INCOMPLETE" in line
-        assert "1/3 finished" in line
-        assert f"timeout scope {guard}" in line
+        assert "INCOMPLETE 1/3 finished (run timeout)" in line

@@ -7,7 +7,9 @@ with its whole history at once and its summary a minute later.
 from __future__ import annotations
 
 import json
+import os
 import re
+import time
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -28,6 +30,7 @@ from phasesweep.evidence.evaluation import (
 from phasesweep.evidence.history import merge_attempt_histories
 from phasesweep.evidence.mlflow import select_observation
 from phasesweep.evidence.models import MlflowExtractor, WandbExtractor, WandbSummaryRequiredGate
+from phasesweep.runtime.process import ATTEMPT_LIFECYCLE_FILE
 from tests.conftest import (
     ManualClock,
     install_manual_clock,
@@ -296,7 +299,10 @@ def test_a_late_summary_scores_the_original_trial_on_resume(
     tracker = switchable_wandb(wandb_worker_sdk, tmp_path)
     tracker.switch("empty")
     experiment, launches = wandb_objective_experiment(tmp_path, n_trials=1, timeout_seconds=6)
-    with pytest.raises(TrackingTargetUnavailableError, match="summary"):
+    with pytest.raises(
+        TrackingTargetUnavailableError,
+        match=r"/e/p/\w+ when timeout_seconds \(6 s\) ran out: W&B is still processing the run",
+    ):
         run_experiment(experiment)
     (pending,) = phase_trials(experiment)
     assert pending.state.name == "RUNNING"
@@ -308,6 +314,57 @@ def test_a_late_summary_scores_the_original_trial_on_resume(
     assert recovered.state.name == "COMPLETE"
     assert recovered.user_attrs[ATTEMPT_ID_ATTR] == pending.user_attrs[ATTEMPT_ID_ATTR]
     assert launches.read_text().splitlines() == ["launch"]
+
+
+@pytest.mark.integration
+def test_a_mistyped_key_on_an_old_sweep_asks_wandb_once_per_trial(
+    tmp_path: Path, wandb_worker_sdk: Callable[[str], None]
+) -> None:
+    """The wait for a late summary counts from each trainer's end, so a re-read long after it takes the first answer."""
+    tracker = switchable_wandb(wandb_worker_sdk, tmp_path)
+    experiment, launches = wandb_objective_experiment(tmp_path, n_trials=2, timeout_seconds=3)
+    run_experiment(experiment)
+    for record in tmp_path.rglob(ATTEMPT_LIFECYCLE_FILE):
+        os.utime(record, (time.time() - 60,) * 2)
+    asked = tracker.lookups("up")
+
+    extractor = experiment.metric.extractor
+    assert isinstance(extractor, WandbExtractor)
+    mistyped = Metric(extractor=extractor.model_copy(update={"metric_key": "y"}))
+    with pytest.raises(NoFeasibleTrialError):
+        run_experiment(experiment.model_copy(update={"metric": mistyped}))
+
+    assert tracker.lookups("up") - asked == 2
+    assert launches.read_text().splitlines() == ["launch", "launch"]
+
+
+@pytest.mark.parametrize(
+    ("answer", "error", "decided_at"),
+    [
+        (("finished", {"_step": 3}, 3), wandb_reader.WandbMissingKeysError, 0),
+        (None, wandb_reader.WandbRunMissingError, 0),
+        (("running", {}, None), wandb_reader.WandbPollTimeout, 240),
+        (("finished", {"_step": 3}, None), wandb_reader.WandbPollTimeout, 240),
+    ],
+    ids=["absent-key", "missing-run", "running", "unsettled"],
+)
+def test_after_the_ingest_lag_only_an_open_question_is_polled(
+    monkeypatch: pytest.MonkeyPatch,
+    answer: Answer | None,
+    error: type[Exception],
+    decided_at: int,
+) -> None:
+    """What a finished or missing run lacks is final; a run still written to, or a summary W&B has not settled, waits for the deadline."""
+
+    def answers(read: int) -> Answer:
+        if answer is None:
+            raise ValueError("Could not find run e/p/rerun")
+        return answer
+
+    clock, _ = _serve(monkeypatch, answers)
+    with pytest.raises(error):
+        _poll(settled_at=0.0)
+    assert clock.now == decided_at
 
 
 @pytest.mark.parametrize("recovers", [False, True], ids=["outage", "recovers"])
@@ -384,7 +441,7 @@ def test_a_partial_deadline_poll_can_invalidate_a_borrowed_constraint(
         with pytest.raises(WandbPollTimeout) as caught:
             poll()
         assert not caught.value.reached
-        assert "evidence changed" in str(caught.value.last_error)
+        assert str(caught.value.last_error) == "W&B is still processing the run"
     assert paths == ["e/p/rerun", "e/p/opener", "e/p/second", "e/p/rerun"] + (
         ["e/p/opener"] if changed == "opener" else []
     )
@@ -519,18 +576,18 @@ def test_the_real_client_reads_the_history_index_with_the_summary(tmp_path, monk
 
 
 @pytest.mark.parametrize(
-    "verdict", ["missing-keys", "nothing-to-score", "earlier-run", "borrowed-key"]
+    "verdict", ["missing-run", "missing-keys", "nothing-to-score", "earlier-run", "borrowed-key"]
 )
-@pytest.mark.parametrize("capped", [False, True], ids=["source-timeout", "phase-deadline"])
+@pytest.mark.parametrize("limit", ["source-timeout", "phase-deadline", "phase-deadline-after-lag"])
 def test_a_deadline_verdict_cut_short_by_the_phase_is_an_interruption(
-    tmp_path, monkeypatch, capped: bool, verdict: str
+    tmp_path, monkeypatch, limit: str, verdict: str
 ) -> None:
-    """A verdict reached at the poll's deadline (missing keys, a rerun that left nothing to score, a rerun scored from an earlier run, or a key taken from an earlier run) interrupts the trial instead when a phase deadline shorter than the source's timeout cut the poll short."""
-    import time
-
+    """A verdict reached at the poll's deadline (a missing run, missing keys, a rerun that left nothing to score, a rerun scored from an earlier run, or a key taken from an earlier run) interrupts the trial instead when a phase deadline shorter than the source's timeout cut the poll short. A trainer that ended longer ago than that timeout leaves nothing to cut short."""
     from phasesweep.evidence import wandb as wandb_evidence
 
     def poll(**kwargs: object) -> dict[str, object]:
+        if verdict == "missing-run":
+            raise wandb_evidence.WandbRunMissingError("rerun")
         if verdict == "missing-keys":
             raise wandb_evidence.WandbMissingKeysError("rerun", [_KEY], [], 9.0)
         if verdict == "nothing-to-score":
@@ -540,8 +597,13 @@ def test_a_deadline_verdict_cut_short_by_the_phase_is_an_interruption(
 
     monkeypatch.setattr("phasesweep.evidence.evaluation.poll_wandb_summary", poll)
     extractor = WandbExtractor(type="wandb", entity="e", project="p", metric_key=_KEY)
-    deadline = time.monotonic() + 10 if capped else None
+    capped = limit == "phase-deadline"
+    deadline = None if limit == "source-timeout" else time.monotonic() + 10
     context = make_trial_context(tmp_path, wandb=extractor)
+    if limit == "phase-deadline-after-lag":
+        record = context.attempt_dir / ATTEMPT_LIFECYCLE_FILE
+        record.touch()
+        os.utime(record, (time.time() - extractor.timeout_seconds,) * 2)
     if verdict in {"earlier-run", "borrowed-key"} and not capped:
         assert run_extractor(context, extractor, deadline=deadline) == 0.5
         earlier = ["wandb:opener"] if verdict == "earlier-run" else []
@@ -555,4 +617,4 @@ def test_a_deadline_verdict_cut_short_by_the_phase_is_an_interruption(
     unscored = NothingToScoreError if verdict == "nothing-to-score" else ExtractorError
     assert type(caught.value) is (DeadlineExceededError if capped else unscored)
     if verdict == "missing-keys":
-        assert re.search(r"after 9 s", str(caught.value))
+        assert re.search(r"after waiting 9 s", str(caught.value))

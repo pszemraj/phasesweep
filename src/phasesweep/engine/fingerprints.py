@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import json
-import logging
 import platform
 from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal, TypedDict
+from typing import Literal, NamedTuple, TypedDict
 
 import optuna
 from pydantic import TypeAdapter
@@ -17,44 +15,35 @@ from pydantic.main import IncEx
 from phasesweep.config.common import TRACKER_READ_CONTROLS
 from phasesweep.config.composition import (
     effective_inherited,
+    inherited_baselines,
     parent_layer,
     plan_replaced_keys,
     replaced_keys,
+    replaced_keys_by_phase,
     without_replaced,
 )
 from phasesweep.config.models import Experiment, Phase, looks_like_credential
+from phasesweep.config.search import inherited_start
 from phasesweep.engine.bounds import selection_bounds
 from phasesweep.engine.errors import StudyFingerprintMismatchError
-from phasesweep.engine.growth import _GrowthVerdict, _search_space_growth, describe_gains
-from phasesweep.engine.optuna import _draw_positions, _phase_namespace
+from phasesweep.engine.optuna import _phase_namespace
 from phasesweep.engine.paths import _artifact_root_identity
 from phasesweep.engine.state import (
     ARTIFACT_ROOT_ATTR,
     PHASE_IDENTITY_ATTR,
     PhaseIdentityRecord,
-    SearchSpaceEntry,
     Winner,
     _recorded_identity,
 )
-from phasesweep.errors import (
-    FRESH_STUDY,
-    NEW_STUDY_STEP,
-    OperatorAction,
-    rename_step,
-    restore_or_new_study,
-    short_digest,
-)
+from phasesweep.errors import FRESH_STUDY, PathFreeStep, changed_variables_step
 from phasesweep.evidence.models import WANDB_DESTINATION_ENV, Gate, compile_wandb_query
 from phasesweep.formats import (
     EXPERIMENT_FINGERPRINT_SCHEMA_VERSION,
     FINGERPRINT_SCHEMA_VERSION,
     PHASE_IDENTITY_SCHEMA_VERSION,
 )
-from phasesweep.runtime.json import JsonObject, canonical_json_sha256, json_object
-from phasesweep.runtime.terminal import PhaseWarning, plural
+from phasesweep.runtime.json import JsonObject, JsonValue, canonical_json_sha256, json_object
 from phasesweep.tracking.models import MLFLOW_TARGET_ENV
-
-log = logging.getLogger(__name__)
 
 _RUN_CONTROL_KEYS = frozenset(
     {
@@ -271,15 +260,8 @@ def moved_trainer_directory(
         return None
     trainer = trainer_directory(experiment)
     directory = resolve_trainer_directory(experiment, recorded, recorded_root, trainer)
-    if directory is None:
+    if directory is None or (directory.exists() and not _same_directory(directory, trainer)):
         return None
-    if directory.exists():
-        try:
-            if not directory.samefile(trainer):
-                return None
-        except OSError:
-            # Keep the recorded-directory diagnostic when the current place is unavailable.
-            return None
     return directory
 
 
@@ -307,15 +289,15 @@ def judged_as_recorded(
 
 
 def trainer_moved_notice(moved_from: Path, experiment: Experiment) -> str:
-    """Say once that a study's trainer directory moved and the study now records the new one.
+    """Say once that a study records another place for its trainer directory, moved or copied.
 
     :param Path moved_from: The directory the study recorded (:func:`moved_trainer_directory`).
     :param Experiment experiment: The current config, naming the new directory.
     :return str: The notice, naming both directories absolutely.
     """
     return (
-        f"Trainer directory moved from {moved_from} to {trainer_directory(experiment)}; the "
-        "study now records the new place."
+        f"The study's records now name the trainer directory {trainer_directory(experiment)}, "
+        f"not {moved_from}."
     )
 
 
@@ -403,7 +385,7 @@ def _named_identity(record: PhaseIdentityRecord, name: str) -> PhaseIdentityReco
     payload = record["payload"]
     execution = json_object(payload["execution"])
     current: JsonObject = {**payload, "execution": {**execution, "cwd": name}}
-    return _identity_record(canonical_json_sha256(current), current, record["search_spaces"])
+    return {**record, "fingerprint": canonical_json_sha256(current), "payload": current}
 
 
 def _stamp_trainer_directory(study: optuna.Study, record: PhaseIdentityRecord, name: str) -> None:
@@ -739,10 +721,21 @@ def _inherited_values(phase: Phase, inherited: Mapping[str, object]) -> JsonObje
 
 #: Hex digits of the address digest in a study name.
 _ADDRESS_DIGEST_CHARS = 16
+#: What a phase's sampler draws and which fixed values the draws join. Changing it starts another study, which first takes every trial that trained one of its draws.
+_DRAW_SETTINGS = ("sampler", "search_space", "repeats", "fixed_overrides")
+
+
+def draw_settings(phase: JsonObject) -> JsonObject:
+    """Return the settings that say what a phase draws.
+
+    :param JsonObject phase: The ``phase`` entry of an identity payload.
+    :return JsonObject: The settings, by key.
+    """
+    return {key: phase[key] for key in _DRAW_SETTINGS}
 
 
 def phase_study_name(experiment: Experiment, phase: Phase, inherited: Mapping[str, object]) -> str:
-    """Return the name of the study holding a phase's trials under the current reading settings.
+    """Return the name of the study holding a phase's trials under the current draws and reading settings.
 
     :param Experiment experiment: Experiment supplying the namespace and the reading settings.
     :param Phase phase: The phase.
@@ -753,10 +746,18 @@ def phase_study_name(experiment: Experiment, phase: Phase, inherited: Mapping[st
     digest = canonical_json_sha256(
         {
             "inherited": _inherited_values(phase, inherited),
+            "draws": draw_settings(_semantic_phase_dump(phase, ranking=False)),
             "reading": reading_settings(experiment, phase),
         }
     )
     return f"{namespace}::{digest[:_ADDRESS_DIGEST_CHARS]}"
+
+
+class StudyAddress(NamedTuple):
+    """The study a phase's next run reads, and the parent layer that chooses it."""
+
+    name: str
+    inherited: JsonObject
 
 
 def recorded_reading(study: optuna.Study) -> JsonObject | None:
@@ -846,52 +847,26 @@ _HIDDEN = object()
 _MAX_REPORTED_CHANGES = 10
 _MAX_REPORTED_VALUE_CHARS = 80
 _REPORTED_VALUE_LEAD_CHARS = 24
-_RECORDED_VALUES = "the recorded value(s)"
 
 
-def _recorded_cwd_step(
-    experiment: Experiment, changes: Sequence[tuple[str, object, object]], recorded_root: object
-) -> str | None:
-    """Name the recorded trainer directory in the step of a refusal that changed it.
+def _trainer_directory_change(experiment: Experiment, recorded: str, recorded_root: object) -> str:
+    """Name both directories of a refused change of trainer directory, absolutely.
 
-    A refused change of directory is one whose recorded directory still exists and is not the
-    one the trainer would run in (:func:`moved_trainer_directory`), so the step names that
-    directory, resolved as the judge resolves it, and running the trainer there continues.
-    The directory that holds the ``workdir`` stands for as long as the tree does, so a project
-    that moved away and left its ``workdir`` behind is refused like a trainer started elsewhere;
-    the step for that directory also says how such a project continues. A name left
-    undetermined, with a directory at both of its places and the trainer in neither, gets the
-    recorded root's directory, where the study recorded it, and today's as the other candidate.
+    The recorded name is resolved as the judge resolves it (:func:`moved_trainer_directory`). One
+    left undetermined, with a directory at both of its places and the trainer in neither, is
+    shown where the study recorded it, beside the recorded root.
 
     :param Experiment experiment: The current config.
-    :param Sequence[tuple[str, object, object]] changes: The changed keys with old and new values.
+    :param str recorded: The trainer directory the study names.
     :param object recorded_root: The artifact root the study records, which anchors a relative
         name.
-    :return str | None: The step, or ``None`` when the trainer directory did not change.
+    :return str: The entry for the list of changes.
     """
-    recorded = next((old for path, old, _new in changes if path == "execution.cwd"), None)
-    if not isinstance(recorded, str):
-        return None
-    directory = resolve_trainer_directory(
-        experiment, recorded, recorded_root, trainer_directory(experiment)
-    )
+    current = trainer_directory(experiment)
+    directory = resolve_trainer_directory(experiment, recorded, recorded_root, current)
     if directory is None:
-        here, directory = _trainer_directory_places(experiment, Path(recorded), recorded_root)
-        hint = f" If the project moved along with its `workdir`, that directory is {here} instead."
-    elif directory == project_directory(experiment):
-        hint = (
-            " If the project moved away from its `workdir`, move the `workdir` along with it "
-            "instead."
-        )
-    else:
-        hint = ""
-    if experiment.execution.cwd is None:
-        return (
-            "execution.cwd is unset, so the trainer runs where phasesweep is started: run from "
-            f"{directory}, or set execution.cwd to it, or {FRESH_STUDY}.{hint}"
-        )
-    others = _RECORDED_VALUES + " and " if len(changes) > 1 else ""
-    return restore_or_new_study(f"{others}execution.cwd to {directory}") + hint
+        _, directory = _trainer_directory_places(experiment, Path(recorded), recorded_root)
+    return f"trainer directory: {directory} -> {current}"
 
 
 def _changed_payload_keys(
@@ -987,17 +962,25 @@ def capped_listing(entries: Sequence[str], *, limit: int = _MAX_REPORTED_CHANGES
     return "; ".join(shown)
 
 
+def changed_key_text(path: str, old: object, new: object) -> str:
+    """Render one changed config key.
+
+    :param str path: Dotted path of the key.
+    :param object old: Recorded value.
+    :param object new: Current value.
+    :return str: Such as ``trainer_config.depth: 4 -> 6``.
+    """
+    old_text, new_text = _render_changed_values(old, new)
+    return f"{path}: {old_text} -> {new_text}"
+
+
 def format_changed_keys(changes: Sequence[tuple[str, object, object]]) -> str:
     """Format the bounded list of config differences shown in phase diagnostics.
 
     :param Sequence[tuple[str, object, object]] changes: Paths with recorded and current values.
     :return str: The rendered differences and omitted count, or an empty string.
     """
-    rendered = []
-    for path, old, new in changes:
-        old_text, new_text = _render_changed_values(old, new)
-        rendered.append(f"{path}: {old_text} -> {new_text}")
-    return capped_listing(rendered)
+    return capped_listing([changed_key_text(*change) for change in changes])
 
 
 def _hide_credentials(
@@ -1021,79 +1004,6 @@ def _hide_credentials(
     return hidden
 
 
-def restore_or_rename_step(phase: Phase, *, recorded: str) -> str:
-    """Offer the rename that reruns a phase whose own keys changed, beside restoring them.
-
-    :param Phase phase: Phase whose own configuration differs from its study's.
-    :param str recorded: What to restore, as the refusal can name it.
-    :return str: The operator's step.
-    """
-    return f"Restore {recorded}, or {rename_step(phase.name)}."
-
-
-def new_study_note(
-    experiment: Experiment,
-    phase: Phase,
-    inherited: Mapping[str, object],
-    others: Sequence[optuna.Study],
-) -> str | None:
-    """Say why a phase starts a new study beside the ones it already has, and that they stay.
-
-    The old values come from the phase's last published winner; without one, only new values show.
-
-    :param Experiment experiment: The experiment whose publication holds the old values.
-    :param Phase phase: The phase whose addressed study holds no trials yet.
-    :param Mapping[str, object] inherited: The parent layer it now inherits.
-    :param Sequence[optuna.Study] others: The phase's other studies, oldest first.
-    :return str | None: The sentence, or None when no other study holds a trial.
-    """
-    populated = [study.get_trials(deepcopy=False) for study in others]
-    populated = [trials for trials in populated if trials]
-    if not populated:
-        return None
-    from phasesweep.engine.publication import _resolve_publication_pointer
-    from phasesweep.engine.read import _latest_parent_overrides
-
-    current = _inherited_values(phase, inherited)
-    recorded = _latest_parent_overrides(
-        experiment, _resolve_publication_pointer(experiment), None
-    ).get(phase.name)
-    published = (
-        {}
-        if recorded is None
-        else json_object({key: recorded[key] for key in current if key in recorded})
-    )
-    changes = _changed_payload_keys(published, current)
-    if published or not changes:
-        change = format_changed_keys(changes) or "different values"
-    else:
-        change = capped_listing([f"{path}: {_render_value(new)}" for path, _old, new in changes])
-    return (
-        f"inherits {change}, so it starts a new study; "
-        f"the earlier study keeps its {plural(len(populated[-1]), 'trial')}."
-    )
-
-
-def _identity_record(
-    fingerprint: str,
-    payload: JsonObject,
-    search_spaces: list[SearchSpaceEntry],
-) -> PhaseIdentityRecord:
-    """Build the identity record a study is bound to.
-
-    :param str fingerprint: Digest of ``payload``.
-    :param JsonObject payload: Canonical payload the fingerprint covers.
-    :param list[SearchSpaceEntry] search_spaces: Search-space history, ending with the payload's.
-    :return PhaseIdentityRecord: The record.
-    """
-    return {
-        "schema_version": PHASE_IDENTITY_SCHEMA_VERSION,
-        "fingerprint": fingerprint,
-        "payload": payload,
-        "search_spaces": search_spaces,
-    }
-
-
 def _recorded_inheritance(record: PhaseIdentityRecord) -> JsonObject:
     """Read the parent values a study's identity records as reaching the trainer.
 
@@ -1101,20 +1011,6 @@ def _recorded_inheritance(record: PhaseIdentityRecord) -> JsonObject:
     :return JsonObject: The effective inherited override values by key.
     """
     return json_object(record["payload"]["inherited_effective_overrides"])
-
-
-def _payload_search_space(payload: JsonObject) -> JsonObject:
-    """Return the phase search space a fingerprint payload holds.
-
-    :param JsonObject payload: A canonical phase fingerprint payload.
-    :raises ValueError: The payload holds no phase search space object.
-    :return JsonObject: Its ``phase.search_space``.
-    """
-    phase = payload.get("phase")
-    space = phase.get("search_space") if isinstance(phase, dict) else None
-    if not isinstance(space, dict):
-        raise ValueError("The fingerprint payload holds no phase.search_space object.")
-    return space
 
 
 def _stamp_identity(study: optuna.Study, record: PhaseIdentityRecord) -> None:
@@ -1142,50 +1038,52 @@ def _verify_fingerprint(
         incompatible change.
     :return str: The current fingerprint.
     """
-    verdict = _judge_record(
-        _recorded_identity(study),
+    verdict = _judge_study(
+        study,
         study.get_trials(deepcopy=False),
-        study.study_name,
         experiment,
         phase,
         _inherited_override_payload(phase, inherited_winners),
-        recorded_root=study_recorded_root(study),
     )
     if verdict.record is not None:
-        if verdict.rebound_from is not None:
-            log.warning(
-                PhaseWarning(
-                    phase.name,
-                    f"Rebinding the fingerprint of empty study {study.study_name} "
-                    f"({short_digest(verdict.rebound_from)} -> "
-                    f"{short_digest(verdict.fingerprint)}): no trial ever ran under the "
-                    "previous config.",
-                )
-            )
-        if verdict.gained:
-            log.info(
-                "[%s] search_space gains %s: its finished trials stand and new configurations "
-                "run from draw position %d.",
-                phase.name,
-                describe_gains(verdict.gained, sampler=phase.sampler),
-                verdict.record["search_spaces"][-1]["first_position"],
-            )
         _stamp_identity(study, verdict.record)
     return verdict.fingerprint
 
 
-@dataclass(frozen=True)
-class _IdentityVerdict:
+class _IdentityVerdict(NamedTuple):
     """The outcome of judging a config against a study's recorded identity."""
 
     #: The current config's fingerprint.
     fingerprint: str
     #: The identity to record, or None when the recorded one stands unchanged.
     record: PhaseIdentityRecord | None
-    #: The values each grown key gains over the space the study continues; empty otherwise.
-    gained: dict[str, tuple[str, ...]] = field(default_factory=dict)
-    #: The fingerprint an empty study was bound to before, when it is rebound.
-    rebound_from: str | None = None
+
+
+def _judge_study(
+    study: optuna.Study,
+    trials: Sequence[optuna.trial.FrozenTrial],
+    experiment: Experiment,
+    phase: Phase,
+    inherited: Mapping[str, JsonValue],
+) -> _IdentityVerdict:
+    """Judge the study against its own recorded identity and artifact root without writing.
+
+    :param optuna.Study study: Study being previewed or claimed.
+    :param Sequence[optuna.trial.FrozenTrial] trials: Its current trials.
+    :param Experiment experiment: Current experiment config.
+    :param Phase phase: Phase addressing the study.
+    :param Mapping[str, JsonValue] inherited: Current parent overrides.
+    :return _IdentityVerdict: The fingerprint and any record the run needs to write.
+    """
+    return _judge_record(
+        _recorded_identity(study),
+        trials,
+        study.study_name,
+        experiment,
+        phase,
+        inherited,
+        recorded_root=study_recorded_root(study),
+    )
 
 
 def _judge_record(
@@ -1194,21 +1092,21 @@ def _judge_record(
     study_name: str,
     experiment: Experiment,
     phase: Phase,
-    inherited: Mapping[str, object],
+    inherited: Mapping[str, JsonValue],
     *,
     recorded_root: object,
 ) -> _IdentityVerdict:
     """Judge the current config against a recorded identity and its trials, writing nothing.
 
-    With trials, it continues only when ``search_space`` alone changed and keys only gain
-    values, or when the change is an ``env`` name the config now passes through.
+    With trials, only the draws and the reading may differ, which are why a phase has several
+    studies, and an ``env`` name the config now passes through.
 
     :param PhaseIdentityRecord | None record: The recorded identity, or ``None``.
     :param Sequence[optuna.trial.FrozenTrial] trials: The trials the record covers.
     :param str study_name: The study the refusal names.
     :param Experiment experiment: Current experiment config.
     :param Phase phase: Phase the record belongs to.
-    :param Mapping[str, object] inherited: The parent layer.
+    :param Mapping[str, JsonValue] inherited: The parent layer.
     :param object recorded_root: The artifact root the record's study records
         (:func:`study_recorded_root`), which anchors a relative trainer-directory name.
     :raises StudyFingerprintMismatchError: Trials without a record, or a change they cannot
@@ -1224,55 +1122,34 @@ def _judge_record(
         )
     payload = _identity_payload(experiment, phase, inherited)
     fingerprint = canonical_json_sha256(payload)
-    space = _payload_search_space(payload)
-    fresh = _identity_record(fingerprint, payload, [{"search_space": space, "first_position": 0}])
+    fresh: PhaseIdentityRecord = {
+        "schema_version": PHASE_IDENTITY_SCHEMA_VERSION,
+        "fingerprint": fingerprint,
+        "payload": payload,
+        "start": inherited_start(phase, inherited_baselines(experiment, phase, inherited)),
+    }
     if record is None:
         if trials:
             raise StudyFingerprintMismatchError(
-                f"Phase {phase.name!r} study {study_name!r} has no semantic fingerprint.",
-                remediation=NEW_STUDY_STEP,
+                f"Study {study_name!r} holds records this PhaseSweep cannot use.",
+                remediation=PathFreeStep(f"{FRESH_STUDY[0].upper()}{FRESH_STUDY[1:]}."),
             )
         return _IdentityVerdict(fingerprint, fresh)
     if record["fingerprint"] == fingerprint:
         return _IdentityVerdict(fingerprint, None)
-    if not trials:
-        return _IdentityVerdict(fingerprint, fresh, rebound_from=record["fingerprint"])
-    entries = record["search_spaces"]
-    # The new space starts at the next whole repeat group.
-    drawn = len(set(_draw_positions(trials).values()))
-    count = 1 if phase.repeats is None else len(phase.repeats.values)
-    first = -(-drawn // count) * count
-    base = entries[:-1] if len(entries) > 1 and first <= entries[-1]["first_position"] else entries
     # The payload leaves out every name the config now passes through (``_trainer_core``); a
     # record made while one was a tracked ``env`` value is compared without it too.
     passthrough = frozenset(experiment.execution.effective_passthrough_env())
-    base_payload = _without_names(
-        _with_search_space(record["payload"], base[-1]["search_space"]), passthrough
-    )
-    if _same_value(base_payload, payload):
-        return _IdentityVerdict(
-            fingerprint,
-            _identity_record(fingerprint, payload, list(base)),
-        )
-    growth = _growth_verdicts(base_payload, payload, phase)
-    if growth is not None and all(verdict.grows for verdict in growth.values()):
-        entry: SearchSpaceEntry = {"search_space": space, "first_position": first}
-        grown = [*base, entry]
-        return _IdentityVerdict(
-            fingerprint,
-            _identity_record(fingerprint, payload, grown),
-            gained={key: verdict.gained for key, verdict in growth.items() if verdict.gained},
-        )
-    raise _mismatch_refusal(
-        study_name,
-        experiment,
-        phase,
-        existing=record["fingerprint"],
-        recorded=base_payload,
-        payload=payload,
-        growth=growth,
-        recorded_root=recorded_root,
-    )
+    recorded = _without_names(record["payload"], passthrough)
+    aligned = {
+        **recorded,
+        "phase": {**json_object(recorded["phase"]), **draw_settings(json_object(payload["phase"]))},
+        READING_KEY: payload[READING_KEY],
+    }
+    changes = _without_moved_keys(_changed_payload_keys(aligned, payload), recorded, payload)
+    if not trials or not changes:
+        return _IdentityVerdict(fingerprint, fresh)
+    raise _mismatch_refusal(study_name, experiment, changes, recorded_root=recorded_root)
 
 
 def _without_names(payload: JsonObject, names: frozenset[str]) -> JsonObject:
@@ -1288,42 +1165,44 @@ def _without_names(payload: JsonObject, names: frozenset[str]) -> JsonObject:
     return {**payload, "env": {name: value for name, value in env.items() if name not in names}}
 
 
-def _with_search_space(payload: JsonObject, space: JsonObject) -> JsonObject:
-    """Return a fingerprint payload with its phase search space replaced.
+def refuse_changed_training(
+    experiment: Experiment,
+    phase: Phase,
+    inherited: Mapping[str, JsonValue],
+    others: Sequence[optuna.Study],
+) -> None:
+    """Refuse to start a phase again beside its trials when more than its draws, reading or inherited values changed.
 
-    :param JsonObject payload: A canonical phase fingerprint payload.
-    :param JsonObject space: The search space to put in its place.
-    :return JsonObject: The new payload; ``payload`` is unchanged.
+    A new study would hide such a change, which its addressed study refuses.
+
+    :param Experiment experiment: Current config.
+    :param Phase phase: The phase, whose addressed study holds no trials.
+    :param Mapping[str, JsonValue] inherited: The parent layer it inherits now.
+    :param Sequence[optuna.Study] others: The phase's other studies, oldest first.
+    :raises StudyFingerprintMismatchError: Every study with these inherited values has another training identity.
     """
-    phase = payload.get("phase")
-    if not isinstance(phase, dict):
-        return payload
-    return {**payload, "phase": {**phase, "search_space": space}}
-
-
-def _growth_verdicts(
-    recorded_payload: JsonObject, payload: JsonObject, phase: Phase
-) -> dict[str, _GrowthVerdict] | None:
-    """Judge each changed search-space key, when ``search_space`` is all that changed.
-
-    :param JsonObject recorded_payload: The payload of the space the study continues.
-    :param JsonObject payload: The current payload.
-    :param Phase phase: Phase whose sampler judges the change.
-    :return dict[str, _GrowthVerdict] | None: A verdict per changed key, or None when anything
-        outside ``search_space`` changed or a key was added or removed.
-    """
-    recorded, current = _payload_search_space(recorded_payload), _payload_search_space(payload)
-    if _changed_payload_keys(_with_search_space(recorded_payload, current), payload) or set(
-        recorded
-    ) != set(current):
-        return None
-    verdicts: dict[str, _GrowthVerdict] = {}
-    for key in sorted(key for key in current if not _same_value(recorded[key], current[key])):
-        old, new = recorded[key], current[key]
-        if not isinstance(old, dict) or not isinstance(new, dict):
-            return None
-        verdicts[key] = _search_space_growth(old, new, sampler=phase.sampler)
-    return verdicts or None
+    values = _inherited_values(phase, inherited)
+    refusal: StudyFingerprintMismatchError | None = None
+    for study in reversed(others):
+        record, trials = _recorded_identity(study), study.get_trials(deepcopy=False)
+        if record is None or not trials or not _same_value(_recorded_inheritance(record), values):
+            continue
+        try:
+            _judge_record(
+                record,
+                trials,
+                study.study_name,
+                experiment,
+                phase,
+                inherited,
+                recorded_root=study_recorded_root(study),
+            )
+        except StudyFingerprintMismatchError as exc:
+            refusal = refusal or exc
+        else:
+            return
+    if refusal is not None:
+        raise refusal
 
 
 def _verify_recorded_identity(study: optuna.Study, experiment: Experiment, phase: Phase) -> None:
@@ -1337,15 +1216,12 @@ def _verify_recorded_identity(study: optuna.Study, experiment: Experiment, phase
     :raises StudyFingerprintMismatchError: The config changed in a way the study cannot continue.
     """
     record = _recorded_identity(study)
-    if (
-        record is None
-        or "inherited_effective_overrides" not in record["payload"]
-        or not study.get_trials(deepcopy=False)
-    ):
+    trials = study.get_trials(deepcopy=False)
+    if record is None or not trials:
         return
     _judge_record(
         record,
-        study.get_trials(deepcopy=False),
+        trials,
         study.study_name,
         experiment,
         phase,
@@ -1354,84 +1230,92 @@ def _verify_recorded_identity(study: optuna.Study, experiment: Experiment, phase
     )
 
 
-def _growth_refusal(phase: Phase, growth: Mapping[str, _GrowthVerdict]) -> tuple[str, str] | None:
-    """Say why a search space that changed alone cannot continue, and the step for it.
+def _keys_a_phase_sets(dump: object) -> set[str]:
+    """Return the trainer keys a recorded phase payload searches, fixes or repeats over.
 
-    :param Phase phase: Phase whose search space changed.
-    :param Mapping[str, _GrowthVerdict] growth: A verdict per changed key.
-    :return tuple[str, str] | None: The sentence and the step, or None when every key grows.
+    :param object dump: The payload's ``phase`` entry.
+    :return set[str]: The dotted keys.
     """
-    rename = rename_step(phase.name)
-    dropped = {key: verdict.dropped for key, verdict in growth.items() if verdict.dropped}
-    if dropped:
-        named = "; ".join(f"{key} {', '.join(values)}" for key, values in dropped.items())
-        sentences = " ".join(
-            f"search_space {key!r} dropped {', '.join(values)};" for key, values in dropped.items()
-        )
-        return (
-            f"{sentences} added values alone keep the study and run only the new ones.",
-            f"Put back {named}, or {rename}.",
-        )
-    for key, verdict in growth.items():
-        if verdict.refusal is not None:
-            lead = (
-                f"Restore {_RECORDED_VALUES}"
-                if verdict.route is None
-                else verdict.route.format(phase=phase.name)
-            )
-            return f"search_space {key!r} {verdict.refusal}.", f"{lead}, or {rename}."
-    return None
+    phase = dump if isinstance(dump, Mapping) else {}
+    layers = [phase.get("search_space"), phase.get("fixed_overrides")]
+    keys = {str(key) for layer in layers if isinstance(layer, Mapping) for key in layer}
+    repeats = phase.get("repeats")
+    return keys | {str(repeats["key"])} if isinstance(repeats, Mapping) else keys
+
+
+def _without_moved_keys(
+    changes: list[tuple[str, object, object]], recorded: JsonObject, payload: JsonObject
+) -> list[tuple[str, object, object]]:
+    """Leave out the ``trainer_config`` values that came or went because the phase now sets the key or no longer does.
+
+    A payload omits a value the phase replaces, so adding ``repeats`` over ``seed`` reads as a removed ``trainer_config.seed`` the user never touched.
+
+    :param list[tuple[str, object, object]] changes: Every changed path.
+    :param JsonObject recorded: The recorded payload.
+    :param JsonObject payload: The current payload.
+    :return list[tuple[str, object, object]]: The paths the user changed.
+    """
+    moved = _keys_a_phase_sets(recorded.get("phase")) ^ _keys_a_phase_sets(payload.get("phase"))
+    return [
+        (path, old, new)
+        for path, old, new in changes
+        if _ABSENT not in (old, new)
+        or not any(f"trainer_config.{key}.".startswith(f"{path}.") for key in moved)
+    ]
+
+
+def _phases_reading(path: str, experiment: Experiment) -> int:
+    """Count the phases whose study holds a changed key, since each would be refused in turn.
+
+    :param str path: The changed experiment-level path in the refused phase's payload.
+    :param Experiment experiment: The config, whose phases can replace a ``trainer_config`` value.
+    :return int: The phases that neither set the key themselves nor inherit it.
+    """
+    return sum(
+        not any(f"{path}.".startswith(f"trainer_config.{key}.") for key in replaced)
+        for replaced in replaced_keys_by_phase(experiment.phases)
+    )
 
 
 def _mismatch_refusal(
     study_name: str,
     experiment: Experiment,
-    phase: Phase,
+    changes: Sequence[tuple[str, object, object]],
     *,
-    existing: str,
-    recorded: JsonObject,
-    payload: JsonObject,
-    growth: Mapping[str, _GrowthVerdict] | None,
     recorded_root: object,
 ) -> StudyFingerprintMismatchError:
-    """Build the refusal of a populated study whose recorded fingerprint differs from ``payload``.
+    """Build the refusal of a populated study whose config changed in a way it cannot continue.
 
     :param str study_name: The populated study.
     :param Experiment experiment: Current experiment config.
-    :param Phase phase: Phase the study belongs to.
-    :param str existing: The fingerprint the study recorded.
-    :param JsonObject recorded: The payload of the config the study's trials ran under.
-    :param JsonObject payload: The current payload, whose digest differs from ``existing``.
-    :param Mapping[str, _GrowthVerdict] | None growth: A verdict per changed key when only the
-        search space changed, else ``None``.
+    :param Sequence[tuple[str, object, object]] changes: The changed paths, with recorded and current values.
     :param object recorded_root: The artifact root the study records, which anchors a relative
         trainer-directory name.
     :return StudyFingerprintMismatchError: The refusal, naming the keys that changed.
     """
-    changes = _changed_payload_keys(recorded, payload)
-    cwd_step = _recorded_cwd_step(experiment, changes, recorded_root)
-    cwd_unset = experiment.execution.cwd is None and cwd_step is not None
-    refused = None if growth is None else _growth_refusal(phase, growth)
-    # Equal payloads with different digests: only the digests can be shown.
-    if not changes:
-        way_forward = NEW_STUDY_STEP
-        found = (
-            f" (fingerprint {short_digest(existing)} != "
-            f"{short_digest(canonical_json_sha256(payload))})."
-        )
+    entries = [
+        _trainer_directory_change(experiment, old, recorded_root)
+        if path == "execution.cwd" and isinstance(old, str)
+        else changed_key_text(path, old, new)
+        for path, old, new in _hide_credentials(changes)
+    ]
+    if {path.partition(".")[0] for path, _old, _new in changes} == {"env"}:
+        step = changed_variables_step()
     else:
-        found = f". Changed: {format_changed_keys(_hide_credentials(changes))}."
-        if refused is not None:
-            found += f" {refused[0]}"
-            way_forward = refused[1]
-        elif all(path.startswith("phase.") for path, _old, _new in changes):
-            way_forward = restore_or_rename_step(phase, recorded=_RECORDED_VALUES)
-        elif cwd_step is not None:
-            way_forward = cwd_step
-        else:
-            way_forward = restore_or_new_study(_RECORDED_VALUES)
+        restore = "Restore the recorded value(s)"
+        if [(path, new) for path, _old, new in changes] == [("execution.inherit_env", "all")]:
+            restore = (
+                "Restore it and list the variables the trainer needs in `execution.inherit_env`"
+            )
+        # A value the phase fixes is one of its draws, so the phases before it keep their trials.
+        own = all(
+            path.startswith("trainer_config.") and _phases_reading(path, experiment) == 1
+            for path, _old, _new in changes
+        )
+        other = "set the new one(s) in the phase's `fixed_overrides`" if own else FRESH_STUDY
+        step = PathFreeStep(f"{restore}, or {other}.")
     return StudyFingerprintMismatchError(
-        f"Study {study_name!r} was created with a different config{found}",
-        action=OperatorAction.FIX_CONFIG if cwd_unset else None,
-        remediation=cwd_step if cwd_unset and cwd_step is not None else way_forward,
+        f"Study {study_name!r} was created with a different config. Changed: "
+        f"{capped_listing(entries)}.",
+        remediation=step,
     )

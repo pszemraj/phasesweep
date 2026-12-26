@@ -1,7 +1,7 @@
 """MCP errors for agents and operators.
 
-``McpToolError`` messages exclude commands, environment values and storage URLs. Paths appear only
-in a launch refusal naming a file that blocks a required directory.
+``McpToolError`` messages hold no host path, trainer command, environment value, sampled value
+or storage URL.
 ``CatalogError`` messages are operator-facing and may include paths.
 """
 
@@ -10,10 +10,8 @@ from __future__ import annotations
 from collections.abc import Collection, Sequence
 from typing import Literal, TypeAlias
 
-from phasesweep.errors import recover_run_command
 from phasesweep.mcp.runs import UnreadableRecord
-from phasesweep.runtime.reaper import in_initial_pid_namespace
-from phasesweep.runtime.terminal import command_line, plural
+from phasesweep.runtime.terminal import command_line
 
 _MAX_LISTED_UNREADABLE_RECORDS = 5
 
@@ -24,56 +22,36 @@ NEW_RUN_RESUMES = "a new run of this experiment keeps its finished trials"
 
 
 def sweeps_running_text(
-    blockers: Sequence[tuple[str | None, str]], *, recovery_required: Collection[str] = ()
+    blockers: Sequence[tuple[str | None, str]], *, dead: Collection[str] = ()
 ) -> str:
-    """Name the sweeps a launch would compete with and the two ways out, for the agent.
+    """Name the sweeps a launch would run beside and the key that refuses it.
 
     :param Sequence[tuple[str | None, str]] blockers: Each running sweep's MCP run id, if it is
         one of this state's runs, and its experiment.
-    :param Collection[str] recovery_required: Run ids among the blockers whose runner died
-        before its cleanup was confirmed, which only operator recovery ends.
+    :param Collection[str] dead: Run ids among them whose runner is dead while a trainer it
+        started still runs, which recovery stops.
     :return str: The refusal.
     """
-    named = ", ".join(
-        f"experiment {experiment!r}" if run_id is None else f"run_id {run_id!r} ({experiment!r})"
+    named = "; ".join(
+        f"experiment {experiment!r}" + ("" if run_id is None else f", run_id {run_id!r}")
         for run_id, experiment in blockers
     )
-    one = len(blockers) <= 1
-    follow = " await_run follows a run_id." if any(run_id for run_id, _ in blockers) else ""
-    recover = ", ".join(repr(run_id) for run_id, _ in blockers if run_id in recovery_required)
-    if recover:
-        follow += (
-            f" For a run that needs recovery ({recover}), ask the operator to "
-            f"{recover_run_step('RUN_ID')}."
-        )
     return (
-        f"Another sweep is running on this machine{f': {named}' if named else ''}; two sweeps "
-        f"compete for the same GPUs and memory. Launch again once "
-        f"{'it ends' if one else 'they end'}.{follow} Or ask the operator to set "
-        "`allow_concurrent_sweeps: true` in this experiment's config; never edit the config yourself."
+        f"Another sweep or its trainer is running on this machine{f' ({named})' if named else ''}, "
+        "and this config's allow_concurrent_sweeps is false."
+    ) + "".join(
+        f" Run {run_id!r} needs recovery: its runner died and a trainer it started still runs. "
+        f"Ask the user to {recover_run_step(run_id)}."
+        for run_id in dead
     )
 
 
-#: The operator-side refusal when the launch lock is held: ``mcp check`` and recover-run.
-LAUNCH_LOCK_BUSY = "another MCP launch or recovery holds the launch lock"
-#: The agent's way out of an experiment lock another process holds, which the launch's probe and
-#: the runner's own acquisition both report.
-EXPERIMENT_LOCK_HELD = (
-    "Another process holds this experiment's lock. Launch again once it ends: get_latest_run "
-    "finds it, whether an MCP run or a sweep started outside MCP, and await_run follows it; MCP "
-    "cannot cancel a CLI operation. If get_latest_run finds nothing, a sweep in another "
-    "directory shares this experiment's storage journal: ask the operator to check."
-)
+#: The refusal when the launch lock is held: a launch, ``mcp check`` and recover-run.
+LAUNCH_LOCK_BUSY = "another launch or recovery is in progress on this server"
+#: What a runner that finds the experiment lock held reports, with no experiment id at hand.
+EXPERIMENT_LOCK_HELD = "Another phasesweep process is using this experiment."
 
-#: The operator's step for a published result an agent cannot use, by ``publication_integrity``
-#: verdict, after "ask the operator to".
-PUBLICATION_STEPS = {
-    "failed": f"inspect it with `{command_line('status', 'CONFIG')}` and restore it",
-    "permission_denied": "read it as the publishing user or restore the server's read permission",
-}
-
-
-#: The operator's command for a catalog that does not load, for an agent that never sees the
+#: The user's command for a catalog that does not load, for an agent that never sees the
 #: catalog's path, which the command refuses to run without.
 CHECK_CATALOG_COMMAND = (
     f"`{command_line('mcp', 'check', '--catalog', 'CATALOG')}` (CATALOG is this server's "
@@ -82,17 +60,20 @@ CHECK_CATALOG_COMMAND = (
 
 
 def recover_run_step(run_id: str) -> str:
-    """Return the operator's whole ``recover-run`` step for one run, to follow "ask the operator to".
+    """Return the user's ``recover-run`` step for one run, to follow "ask the user to".
 
     A host shell outside any sandbox settles a run wherever it was launched: it observes a
     host-launched runner and alone can prove a sandbox-launched run's processes gone.
 
-    :param str run_id: Run to recover, or the placeholder ``RUN_ID`` for several.
+    :param str run_id: Run to recover.
     :return str: A lower-case clause ending without a full stop.
     """
+    command = command_line(
+        "mcp", "recover-run", "--state-dir", "STATE_DIR", "--run-id", run_id, "--catalog", "CATALOG"
+    )
     return (
-        f"run {recover_run_command(run_id)} on the server host, outside any sandbox, then "
-        "repeat it with `--confirm`"
+        f"run `{command}` in a host shell (CATALOG is this server's catalog file, STATE_DIR the "
+        "`state_dir` in it)"
     )
 
 
@@ -103,72 +84,6 @@ def run_log_reference(run_id: str) -> str:
     :return str: A noun phrase locating the log under the catalog's ``state_dir``.
     """
     return f"`logs/{run_id}.log` under the catalog's `state_dir`"
-
-
-def live_runner_step(pid: int | None, pgid: int | None, run_id: str) -> str:
-    """Return the host step for a runner that cancellation or recovery found still alive.
-
-    Recorded numbers mean the same in a host shell only in the host's initial PID namespace,
-    so elsewhere the step names the run to find the runner by.
-
-    :param int | None pid: The runner's recorded PID, if any.
-    :param int | None pgid: The runner's recorded process group, if any.
-    :param str run_id: The run, to find the runner by when no number is named.
-    :return str: One sentence naming the runner and what to clear on the host.
-    """
-    if pid is not None and pgid is not None and in_initial_pid_namespace():
-        who = f"runner PID {pid} (process group {pgid})"
-    else:
-        who = (
-            f"the runner (the `runner.py --run-id {run_id}` line of `pgrep -af {run_id}` "
-            "from a host shell)"
-        )
-    return (
-        f"If {who} is still running on the host, clear what blocks SIGKILL; a process in "
-        "uninterruptible I/O ignores it."
-    )
-
-
-def _runner_stop_clause(run_id: str, pid: int | None) -> str:
-    """Name the host command that signals a run's runner, by PID only where that number holds.
-
-    :param str run_id: Run id to verify in the runner's command line.
-    :param int | None pid: Recorded runner PID, if observable in this namespace.
-    :return str: A lower-case clause naming the operator and the command.
-    """
-    runner = f"runner.py --run-id {run_id}"
-    if pid is not None and in_initial_pid_namespace():
-        step = f"check that `ps -p {pid} -o args=` shows `{runner}`, then run `kill -TERM {pid}`"
-    else:
-        step = f"find the PID of `{runner}` in `ps -A -o pid=,args=` and run `kill -TERM PID`"
-    return f"the operator can {step} from a host shell"
-
-
-def runner_stop_step(run_id: str, pid: int | None) -> str:
-    """Give the operator a host command that signals the runner handling cancellation.
-
-    :param str run_id: Run id to verify in the runner's command line.
-    :param int | None pid: Recorded runner PID, if observable in this namespace.
-    :return str: The operator's stop instruction.
-    """
-    return f"To stop this run, {_runner_stop_clause(run_id, pid)}."
-
-
-def foreign_runner_step(run_id: str) -> str:
-    """Refuse to signal a live runner started in another PID namespace, naming the operator's way to stop it.
-
-    Its recorded PID is numbered in that namespace, so nothing here may signal it. The runner
-    may be in a sandbox while this server is on the host, or on the host while this server is in
-    a sandbox, so the sentence names both. Cancel, a refused cancel's stop step and recover-run
-    all give this sentence for such a runner.
-
-    :param str run_id: Run whose runner holds its lease in another PID namespace.
-    :return str: One sentence.
-    """
-    return (
-        f"Run {run_id!r} was started in a different sandbox or on the host, so its runner cannot "
-        f"be signalled from here; to stop it, {_runner_stop_clause(run_id, None)}."
-    )
 
 
 class CatalogError(Exception):
@@ -226,8 +141,8 @@ class CatalogEntryInvalidError(UnknownExperimentError):
         """
         McpToolError.__init__(
             self,
-            f"experiment {experiment_id!r} failed to load from the catalog. Ask the operator to "
-            f"run {CHECK_CATALOG_COMMAND} and fix what it reports; do not retry until they do.",
+            f"experiment {experiment_id!r} failed to load from the catalog. Ask the user to run "
+            f"{CHECK_CATALOG_COMMAND}, which says why.",
         )
 
 
@@ -240,8 +155,7 @@ class UnknownRunError(McpToolError):
         :param str run_id: Agent-supplied run id that did not match a persisted handle.
         """
         super().__init__(
-            f"unknown run id {run_id!r}; use the run_id launch_run returned, or call "
-            "get_latest_run with the experiment id if it was lost."
+            f"unknown run id {run_id!r}; get_latest_run returns an experiment's newest run"
         )
 
 
@@ -254,31 +168,25 @@ class OutsideSweepCancelRefusedError(McpToolError):
         :param str experiment_id: Catalog id passed as the run id.
         :param bool running: Whether something holds the experiment's lock now.
         """
-        named = f"{experiment_id!r} names the experiment's sweep on disk, which this server did not"
-        if not running:
-            super().__init__(f"{named} start. It is not running, so there is nothing to cancel.")
-            return
         super().__init__(
-            f"{named} start and cannot stop. Nothing was signalled; do not retry. The operator "
-            "stops it with Ctrl-C in the shell that runs it, or SIGTERM to its `phasesweep run` "
-            "process."
+            f"{experiment_id!r} is running outside this server, which cannot stop it. Nothing was "
+            "signalled."
+            if running
+            else f"{experiment_id!r} is not running, so there is nothing to cancel."
         )
 
 
 class RunOfAnotherProjectError(McpToolError):
     """Raised when cancellation names a run whose catalog entry names a copy of the run's project."""
 
-    def __init__(self, run_id: str, experiment_id: str) -> None:
+    def __init__(self, run_id: str) -> None:
         """Refuse to stop a run from a catalog that serves only a copy of its project.
 
         :param str run_id: The run, whose launch tree still stands.
-        :param str experiment_id: Catalog id whose entry names a copy of that tree's project.
         """
         super().__init__(
-            f"run {run_id!r} belongs to the project it was launched in, which still stands; "
-            f"catalog entry {experiment_id!r} names a copy of that project, so this server "
-            "does not cancel that run. Nothing was signalled; do not retry. If it is still "
-            "running, cancel it through the server whose catalog names its own project."
+            f"run {run_id!r} belongs to another copy of this project, so this server does not "
+            "cancel it. Nothing was signalled."
         )
 
 
@@ -290,10 +198,7 @@ class NeverRunError(McpToolError):
 
         :param str experiment_id: Catalog id passed as the run id.
         """
-        super().__init__(
-            f"experiment {experiment_id!r} has never run: it has no MCP run and no sweep on "
-            "disk. Report that; launch it only at the user's request."
-        )
+        super().__init__(f"experiment {experiment_id!r} has never run.")
 
 
 class RunsUnderAnotherRootError(McpToolError):
@@ -308,25 +213,19 @@ class RunsUnderAnotherRootError(McpToolError):
         super().__init__(
             f"experiment {experiment_id!r} has no run at the output location its catalog entry "
             f"names now; its MCP runs, newest {newest_run_id!r}, wrote to another one and stay "
-            "readable by run ID. If that location changed by mistake, the operator restores the "
-            "config's `experiment` name and `workdir`."
+            "readable by run ID."
         )
 
 
 class LockProbeUnavailableError(McpToolError):
-    """Raised when a read cannot probe whether a sweep outside MCP holds an experiment's lock."""
+    """Raised when a read or a launch cannot probe whether a process holds an experiment's lock."""
 
     def __init__(self, experiment_id: str) -> None:
-        """Name the access the server needs to the experiment's lock file.
+        """Name the lock file the server cannot read.
 
         :param str experiment_id: Catalog id whose lock could not be probed.
         """
-        super().__init__(
-            f"cannot tell whether experiment {experiment_id!r} has a sweep running outside MCP: "
-            "this server cannot read the experiment's lock file. Ask the operator to restore "
-            "this server's access to the experiment's `workdir` and `storage` journal; do not "
-            "retry until they do."
-        )
+        super().__init__(f"This server cannot read the lock file of experiment {experiment_id!r}.")
 
 
 class InvalidPhaseError(McpToolError):
@@ -347,45 +246,38 @@ class InvalidPhaseError(McpToolError):
 class PermissionDeniedError(McpToolError):
     """Raised when the catalog forbids an action (launch/cancel/from_phase)."""
 
-    def __init__(
-        self,
-        action: str,
-        experiment_id: str,
-        *,
-        stop_step: str | None = None,
-        unserved: Literal["gone", "failed"] | None = None,
-    ) -> None:
+    def __init__(self, action: str, experiment_id: str) -> None:
         """Create a permission-denied tool error.
 
         :param str action: Forbidden action name.
         :param str experiment_id: Catalog id whose permissions denied the action.
-        :param str | None stop_step: For a refused cancel of a running run, the operator's
-            route to stop it from :func:`runner_stop_step` or :func:`foreign_runner_step`, or
-            the run's recovery step when its runner is gone.
-        :param Literal["gone", "failed"] | None unserved: Why the refusal recorded at launch
-            stands, when the catalog's own policy did not decide: the run's entry left the
-            catalog or names another experiment's output (``gone``), or does not load
-            (``failed``). Setting the permission does not grant the action as the catalog
-            stands, so the text must not offer that. Defaults to None.
         """
-        stop = f" {stop_step}" if stop_step is not None else ""
-        if unserved is None:
-            denial = (
-                f"action {action!r} is not permitted for experiment {experiment_id!r} by "
-                f"catalog policy; only the operator can enable it (allow.{action}: true)."
-            )
-        else:
-            entry = {
-                "gone": "has since been removed or pointed at another output location, so the "
-                "catalog cannot grant it now.",
-                "failed": f"fails to load, so allow.{action} cannot grant it until the operator "
-                f"runs {CHECK_CATALOG_COMMAND} and fixes what it reports.",
-            }[unserved]
-            denial = (
-                f"action {action!r} was not permitted for experiment {experiment_id!r} when "
-                f"this run launched, and its catalog entry {entry}"
-            )
-        super().__init__(f"{denial}{stop} Do not retry.")
+        super().__init__(
+            f"the catalog does not permit {action} for experiment {experiment_id!r} "
+            f"(allow.{action} is false)."
+        )
+
+
+class UnservedRunCancelDeniedError(PermissionDeniedError):
+    """Raised for a cancel the run's launch did not permit, when no entry serves the run now.
+
+    Setting the permission does not grant the cancel as the catalog stands, so the refusal names
+    the launch and not ``allow.cancel``.
+    """
+
+    def __init__(self, run_id: str, entry: Literal["gone", "failed"]) -> None:
+        """Say that the permission recorded at launch decided.
+
+        :param str run_id: The run.
+        :param Literal["gone", "failed"] entry: Whether the run's entry left the catalog or names
+            another experiment's output (``gone``), or does not load (``failed``).
+        """
+        now = {"gone": "is gone or names another output", "failed": "no longer loads"}[entry]
+        McpToolError.__init__(
+            self,
+            f"run {run_id!r} was launched without permission to cancel, and its catalog entry "
+            f"{now}.",
+        )
 
 
 class ConfigChangedError(McpToolError):
@@ -397,8 +289,7 @@ class ConfigChangedError(McpToolError):
         :param str experiment_id: Catalog id whose config bytes changed during the call.
         """
         super().__init__(
-            f"the config for experiment {experiment_id!r} changed on disk during this call; "
-            "retry once, and report it to the operator if it happens again."
+            f"the config for experiment {experiment_id!r} changed on disk during this call."
         )
 
 
@@ -423,28 +314,17 @@ class CatalogReloadRefusedError(McpToolError):
             empty when the catalog file itself does not validate.
         """
         if reason == "state_dir_changed":
-            message = (
+            super().__init__(
                 "the catalog names a different state_dir than this server started with, so "
-                "launches are refused until the operator restarts it. Report this to the "
-                "operator; do not retry."
+                "launches are refused."
             )
-        else:
-            if failed_ids:
-                names = ", ".join(repr(experiment_id) for experiment_id in failed_ids)
-                failing = (
-                    f"catalog entry {names} failed to load"
-                    if len(failed_ids) == 1
-                    else f"catalog entries {names} failed to load"
-                ) + " and two catalog entries share one experiment's output or study"
-                them = "it" if len(failed_ids) == 1 else "them"
-            else:
-                failing, them = "the catalog file does not validate", "it"
-            message = (
-                f"{failing}, so launches and inspection of a changed config are refused until "
-                f"the operator fixes {them}; {CHECK_CATALOG_COMMAND} shows why. Do not retry "
-                "until they report the fix."
-            )
-        super().__init__(message)
+            return
+        names = ", ".join(repr(experiment_id) for experiment_id in failed_ids)
+        failed = f" ({'entry' if len(failed_ids) == 1 else 'entries'} {names})" if names else ""
+        super().__init__(
+            f"the catalog does not load{failed}, so launches are refused. Ask the user to run "
+            f"{CHECK_CATALOG_COMMAND}, which says why."
+        )
 
 
 class RunSnapshotUnavailableError(McpToolError):
@@ -456,24 +336,23 @@ class RunSnapshotUnavailableError(McpToolError):
         :param str run_id: MCP run id whose saved config snapshot is unusable.
         """
         super().__init__(
-            f"saved config snapshot for run {run_id!r} is unavailable or invalid, so the run "
-            f"cannot be monitored. Ask the operator to restore `logs/{run_id}.config.yaml` under "
-            "the catalog's `state_dir` from a backup; do not retry until they do."
+            f"run {run_id!r} cannot be read: its saved config is missing, damaged or no longer "
+            "matches its project."
         )
 
 
 class RunPersistentStateUnavailableError(McpToolError):
-    """Raised when a live run's configured persistent state cannot be read safely."""
+    """Raised when a run's or an experiment's ledger or artifact tree cannot be read safely."""
 
-    def __init__(self, run_id: str) -> None:
+    def __init__(self, kind: Literal["run", "experiment"], name: str) -> None:
         """Create a redacted persistent-state read failure.
 
-        :param str run_id: MCP run id whose configured study state is unreadable.
+        :param Literal["run", "experiment"] kind: Whether the read named an MCP run or an
+            experiment's sweep on disk.
+        :param str name: The run id or the experiment id.
         """
         super().__init__(
-            f"run {run_id!r} cannot be read: its persistent study state is unavailable or "
-            "incompatible. Ask the operator to restore the ledger and artifact tree the "
-            "experiment's `storage` and `workdir` name; do not retry until they do."
+            f"{kind} {name!r} cannot be read; `{command_line('status', 'CONFIG')}` says why."
         )
 
 
@@ -486,15 +365,14 @@ class JournalLeftBehindByMoveError(McpToolError):
     """
 
     def __init__(self, experiment_id: str) -> None:
-        """Say why the read refuses, where the operator reads the sweep, and what restores it.
+        """Say why the read refuses and where the user reads the sweep.
 
         :param str experiment_id: Catalog id passed as the run id.
         """
         super().__init__(
             f"experiment {experiment_id!r} cannot be read by its ID: its project moved after its "
-            "last sweep, which recorded its journal at the old place. Ask the operator to read "
-            "it with `phasesweep status CONFIG`. This read works again after a run with trials "
-            "left to train; a rerun with nothing left to run does not restore it."
+            "last sweep, which recorded its journal at the old place. Ask the user to read it "
+            f"with `{command_line('status', 'CONFIG')}`."
         )
 
 
@@ -502,66 +380,42 @@ class ExperimentBusyError(McpToolError):
     """Raised when a launch is attempted while a run is live or another process holds the lock."""
 
     def __init__(
-        self,
-        experiment_id: str,
-        run_id: str | None,
-        *,
-        recovery_required: bool = False,
-        in_original: bool = False,
+        self, experiment_id: str, run_id: str | None, *, recovery_required: bool = False
     ) -> None:
         """Create an experiment-busy tool error.
 
         :param str experiment_id: Catalog id that already has a live run.
         :param str | None run_id: Existing live MCP run id blocking a new launch, or ``None``
             when no MCP run of this server holds the experiment's lock, such as a CLI sweep.
-        :param bool recovery_required: Whether the blocker requires operator recovery.
-        :param bool in_original: Whether the run is in the project the entry's tree is a copy of.
+        :param bool recovery_required: Whether the blocking run needs recovery.
         """
         if run_id is None:
-            super().__init__(f"experiment {experiment_id!r} is busy. {EXPERIMENT_LOCK_HELD}")
-            return
-        if in_original:
-            # The state directory, shared with the original or copied from it, records the
-            # original's run, and runs one sweep per experiment id.
-            then = (
-                "This server's record of it needs operator recovery: ask the operator to "
-                f"{recover_run_step(run_id)}."
-                if recovery_required
-                else "Wait for it to end with await_run before launching here."
-            )
-            super().__init__(
-                f"experiment {experiment_id!r} has an unfinished run (run_id {run_id!r}) "
-                f"in the project it was launched in; entry {experiment_id!r} names a copy of that "
-                f"project, and this server's state directory records that run. {then}"
-            )
-            return
-        if recovery_required:
-            advice = (
-                f" that needs operator recovery: ask the operator to {recover_run_step(run_id)}."
+            message = f"Another phasesweep process is using experiment {experiment_id!r}."
+        elif recovery_required:
+            message = (
+                f"experiment {experiment_id!r} has a run that needs recovery (run_id {run_id!r}). "
+                f"Ask the user to {recover_run_step(run_id)}."
             )
         else:
-            advice = (
-                ". If you just launched and lost the response, this is likely that run; "
-                "monitor it with await_run."
+            message = (
+                f"experiment {experiment_id!r} already has a running sweep (run_id {run_id!r})."
             )
-        super().__init__(
-            f"experiment {experiment_id!r} already has a running sweep (run_id {run_id!r}){advice}"
-        )
+        super().__init__(message)
 
 
 class SweepsRunningError(McpToolError):
     """Raised when a launch would start beside another sweep and its config does not opt in."""
 
     def __init__(
-        self, blockers: Sequence[tuple[str | None, str]], *, recovery_required: Collection[str] = ()
+        self, blockers: Sequence[tuple[str | None, str]], *, dead: Collection[str]
     ) -> None:
-        """Name the running sweeps and the two ways out.
+        """Name the running sweeps.
 
         :param Sequence[tuple[str | None, str]] blockers: Each running sweep's MCP run id, if
             it is one of this state's runs, and its experiment.
-        :param Collection[str] recovery_required: Blocking run ids that need operator recovery.
+        :param Collection[str] dead: Run ids among them whose runner is dead.
         """
-        super().__init__(sweeps_running_text(blockers, recovery_required=recovery_required))
+        super().__init__(sweeps_running_text(blockers, dead=dead))
 
 
 class RunStateUnknownError(McpToolError):
@@ -576,43 +430,24 @@ class RunStateUnknownError(McpToolError):
         :param Collection[UnreadableRecord] unreadable: Distinct malformed or orphaned records
             that are not abandoned launch preparations.
         """
-        listed = sorted((record.label, record.run_id is None) for record in unreadable)
-        remaining = ""
-        if listed:
-            shown_records = listed[:_MAX_LISTED_UNREADABLE_RECORDS]
-            shown = ", ".join(f"`{label}`" for label, _is_file in shown_records)
-            more = len(listed) - _MAX_LISTED_UNREADABLE_RECORDS
-            more_note = f" and {more} more" if more > 0 else ""
-            file_note = (
-                "; move a listed `runs/` file as it is"
-                if any(is_file for _label, is_file in shown_records)
-                else ""
-            )
-            # A trial's directory name carries no generation, so a trial carries the run id
-            # only in its environment, as PHASESWEEP_GENERATION_ID. The
-            # listing prints PIDs alone: its input holds each process's whole environment,
-            # credentials included, and only for the processes of the user who runs it.
-            remaining = (
-                f" Unreadable or orphaned: {shown}{more_note}. For each run id, ask the operator, "
-                "on the server host as the server's user, to wait for or stop every process "
-                "that `pgrep -af <run-id>` (its runner) and "
-                "`ps axeww | awk '/[P]HASESWEEP_GENERATION_ID=<run-id>/ {print $1}'` (its "
-                "trials) list, then move `runs/<run-id>.json` and `logs/<run-id>.*` out of the "
-                f"state directory{file_note}."
-            )
+        labels = sorted(record.label for record in unreadable)
+        shown = ", ".join(f"`{label}`" for label in labels[:_MAX_LISTED_UNREADABLE_RECORDS])
+        more = len(labels) - _MAX_LISTED_UNREADABLE_RECORDS
+        if more > 0:
+            shown = f"{shown} and {more} more"
+        records, are = ("record", "is") if len(labels) == 1 else ("records", "are")
         super().__init__(
-            "cannot tell which runs are live: the MCP state has "
-            f"{plural(len(unreadable), 'unreadable or orphaned run record')}.{remaining} "
-            "Do not retry."
+            f"cannot tell which runs are live: the run {records} {shown} in the MCP state "
+            f"directory {are} unreadable or orphaned."
         )
 
 
 class LaunchInProgressError(McpToolError):
-    """Raised when another launch holds the shared launch lock; retry the request."""
+    """Raised when another launch or recovery holds the shared launch lock."""
 
     def __init__(self) -> None:
         """Create a transient launch-in-progress tool error."""
-        super().__init__("another launch is in progress on this server; retry in a moment")
+        super().__init__(LAUNCH_LOCK_BUSY)
 
 
 class RunnerExitedBeforeReceiptError(McpToolError):
@@ -625,9 +460,8 @@ class RunnerExitedBeforeReceiptError(McpToolError):
         :param int returncode: The runner's exit code, negative for the signal that ended it.
         """
         super().__init__(
-            f"run {run_id!r} did not start: its runner exited with code {returncode} before "
-            "recording a launch receipt, and no trial ran. Do not retry; ask the operator to "
-            f"read {run_log_reference(run_id)}."
+            f"run {run_id!r} did not start: its runner exited with code {returncode}. "
+            f"{run_log_reference(run_id)} says why."
         )
 
 
@@ -640,9 +474,8 @@ class RunLaunchUnsettledError(McpToolError):
         :param str run_id: Run id whose launch has not published process identity.
         """
         super().__init__(
-            f"run {run_id!r} has not finished publishing its runner identity, so it cannot be "
-            "cancelled yet. Retry once after a short delay; if get_run_status reports "
-            "recovery_required, stop retrying: the run needs operator recovery."
+            f"Run {run_id} has no recorded runner: it is still starting, or its server stopped "
+            "before any trial ran."
         )
 
 
@@ -655,8 +488,8 @@ class RunNamespaceMismatchError(McpToolError):
         :param str run_id: Run id whose runner holds its lease in another PID namespace.
         """
         super().__init__(
-            f"{foreign_runner_step(run_id)} Nothing was signalled; do not retry cancellation, "
-            "and keep monitoring it with await_run."
+            f"Run {run_id!r} was started in another sandbox or on the host, so it cannot be "
+            "signalled from here. Nothing was signalled."
         )
 
 
@@ -668,9 +501,9 @@ class ResumeNotReadyError(McpToolError):
         experiment_id: str,
         from_phase: str,
         missing_phase: str,
-        reason: str = "has no winner yet",
+        reason: str,
         *,
-        step: str | None = None,
+        restart: bool,
     ) -> None:
         """Create a resume-not-ready tool error.
 
@@ -678,29 +511,14 @@ class ResumeNotReadyError(McpToolError):
         :param str from_phase: Requested resume phase.
         :param str missing_phase: Earlier phase whose winner could not be loaded.
         :param str reason: Safe explanation of why the earlier winner is unusable.
-        :param str | None step: The launch that gets past the refusal, from
-            :func:`relaunch_step`; ``None`` points the agent at the published winners instead.
+        :param bool restart: Whether a launch from the earlier phase is certain to get past this
+            refusal, so the text names it.
         """
-        step = step or (
-            f"To see which winners exist, call get_latest_run({experiment_id!r}), then "
-            "get_run_results with its run_id"
-        )
+        step = f" Call launch_run with from_phase={missing_phase!r}." if restart else ""
         super().__init__(
-            f"cannot resume {experiment_id!r} from phase {from_phase!r}: "
-            f"earlier phase {missing_phase!r} {reason}. {step}."
+            f"cannot start {experiment_id!r} at phase {from_phase!r}: phase {missing_phase!r} "
+            f"{reason}.{step}"
         )
-
-
-def relaunch_step(start: str | None, purpose: str) -> str:
-    """Spell the ``launch_run`` call that resumes from the phase a refusal names.
-
-    :param str | None start: Phase to resume from, from
-        :func:`phasesweep.engine.resume.resume_start`; ``None`` for a launch without one.
-    :param str purpose: What the launch does, such as ``so that phase runs first``.
-    :return str: The step, without a full stop.
-    """
-    call = "without from_phase" if start is None else f"with from_phase={start!r}"
-    return f"Call launch_run {call} {purpose}"
 
 
 class ResumePublicationUnusableError(McpToolError):
@@ -720,12 +538,9 @@ class ResumePublicationUnusableError(McpToolError):
             the recorded publication no longer validates or cannot be read by this server.
         """
         fact = (
-            "the recorded publication no longer validates"
+            "the experiment's published result is damaged; "
+            f"`{command_line('status', 'CONFIG')}` says why"
             if publication_integrity == "failed"
-            else "this server cannot read the recorded publication"
+            else "this server cannot read the experiment's published result"
         )
-        super().__init__(
-            f"cannot resume {experiment_id!r} from phase {from_phase!r}: {fact} "
-            f"(publication_integrity: {publication_integrity}). Ask the operator to "
-            f"{PUBLICATION_STEPS[publication_integrity]}; do not retry."
-        )
+        super().__init__(f"cannot start {experiment_id!r} at phase {from_phase!r}: {fact}.")

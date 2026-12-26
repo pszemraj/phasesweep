@@ -212,20 +212,12 @@ def write_launched_stale_trial(
     *,
     cleanup_confirmed: bool | None = None,
     generation_id: str = "stale-generation",
-    persist_trial_attrs: bool = True,
-    boot_id: str | None = None,
-    pid: int | None = None,
-    terminal: bool = False,
 ) -> int:
     """Leave a launched trainer's trial in the first phase with a stale process identity.
 
     :param Path config: Config owning the study.
     :param bool | None cleanup_confirmed: Cleanup attribute for a RUNNING trial, if present.
     :param str generation_id: Generation recorded on the trial.
-    :param bool persist_trial_attrs: Whether the runner recorded the trial attributes.
-    :param str | None boot_id: Boot from the process identity, defaulting to this boot.
-    :param int | None pid: Trainer PID, defaulting to a reaped process.
-    :param bool terminal: Record a failed trial whose cleanup was never confirmed.
     :return int: Number of the recorded trial.
     """
     exp = load_experiment(config)
@@ -236,21 +228,12 @@ def write_launched_stale_trial(
     trial = study.ask()
     attempt_id = f"stale-attempt-{trial.number}"
     trial_dir, attempt_dir = make_stale_trial_dirs(exp, phase.name, trial.number, attempt_id)
-    write_trial_identity(
-        attempt_dir,
-        attempt_id=attempt_id,
-        pid=pid or reaped_pid(),
-        starttime=111 if terminal else 222,
-        boot_id=boot_id,
-    )
-    if persist_trial_attrs:
-        trial.set_user_attr(TRIAL_DIR_ATTR, str(trial_dir))
-        trial.set_user_attr(GENERATION_ID_ATTR, generation_id)
-        trial.set_user_attr(ATTEMPT_ID_ATTR, attempt_id)
-        if terminal or cleanup_confirmed is not None:
-            trial.set_user_attr(CLEANUP_CONFIRMED_ATTR, False if terminal else cleanup_confirmed)
-    if terminal:
-        study.tell(trial.number, state=optuna.trial.TrialState.FAIL)
+    write_trial_identity(attempt_dir, attempt_id=attempt_id, pid=reaped_pid(), starttime=222)
+    trial.set_user_attr(TRIAL_DIR_ATTR, str(trial_dir))
+    trial.set_user_attr(GENERATION_ID_ATTR, generation_id)
+    trial.set_user_attr(ATTEMPT_ID_ATTR, attempt_id)
+    if cleanup_confirmed is not None:
+        trial.set_user_attr(CLEANUP_CONFIRMED_ATTR, cleanup_confirmed)
     return trial.number
 
 
@@ -309,16 +292,18 @@ _RUNNER = (
 
 @contextlib.contextmanager
 def runner_once(
-    config: Path, marker: Path, *, timeout: float = 30
+    config: Path, marker: Path, *, timeout: float = 30, stop: signal.Signals = signal.SIGKILL
 ) -> Iterator[subprocess.Popen[bytes]]:
     """Run ``config`` in a runner process of its own, and hand it over once ``marker`` exists.
 
     The runner's output goes to ``runner.log`` beside ``config``. On exit a runner still
-    running is SIGKILLed, so the run it leaves is the one a killed runner leaves.
+    running is stopped with ``stop``: SIGKILL leaves its trainer for the next run to wait for,
+    and SIGINT leaves an interrupted trial to rerun.
 
     :param Path config: Experiment config to run.
     :param Path marker: File the trainer creates when the runner is to be stopped.
     :param float timeout: Seconds to wait for ``marker``, defaults to 30.
+    :param signal.Signals stop: Signal that ends the runner, defaults to SIGKILL.
     :return Iterator[subprocess.Popen[bytes]]: The runner, while ``marker`` exists.
     """
     with (config.parent / "runner.log").open("w") as output:
@@ -333,8 +318,8 @@ def runner_once(
             yield runner
         finally:
             if runner.poll() is None:
-                runner.kill()
-            runner.wait(timeout=5)
+                runner.send_signal(stop)
+            runner.wait(timeout=30)
 
 
 class PhasesweepRuns:
@@ -385,7 +370,8 @@ class PhasesweepRuns:
         """Run ``config`` until ``ready()`` holds, then stop the run with ``sig``.
 
         SIGINT, SIGHUP and SIGTERM go to the run's process group, as a terminal's Ctrl-C and
-        hangup do; SIGKILL goes to the orchestrator alone, so its trainer survives it. The call
+        hangup do; SIGKILL goes to the orchestrator alone, so its trainer survives it and the
+        next run waits until :meth:`RerunHarness.release` lets it finish. The call
         returns once the run has exited, which for the first three is after its cleanup.
 
         :param Path config: Config to run.
@@ -472,6 +458,8 @@ class RerunHarness(PhasesweepRuns):
                 (gate / f"reached-{{trial}}").touch()
                 while (gate / f"hold-{{trial}}").exists():
                     time.sleep(0.05)
+            if (gate / f"crash-{{trial}}").exists():
+                sys.exit(3)
             os.execv(sys.executable, [sys.executable, {str(fake_train)!r}, *sys.argv[1:]])
             """,
         )

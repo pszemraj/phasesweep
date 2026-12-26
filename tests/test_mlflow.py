@@ -167,7 +167,7 @@ def test_unsuccessful_remote_cannot_be_finished(status, delivered):
     run = mlflow_run(binding, status=status)
     run.data.tags.update({"phasesweep.outcome": status} if delivered else {})
     client = SimpleNamespace(get_run=lambda _: run)
-    with pytest.raises(ValueError, match="unsuccessfully"):
+    with pytest.raises(ValueError, match=f"ended in '{status}'; only finished runs can provide"):
         _capture(client, _capture_request(binding, timeout_seconds=1, timeout_at=0))
 
 
@@ -282,13 +282,13 @@ def test_verification_failure_is_unknown_only_for_a_run_this_call_created():
 
     client = _creation_client(create_run=create_run)
     request = {"binding": attempt_identity(), "settings": {"experiment_id": "1"}, "run_name": "r"}
-    with pytest.raises(OperationOutcomeUnknownError, match="not bound") as caught:
+    with pytest.raises(OperationOutcomeUnknownError, match="created run failed its") as caught:
         _create(client, request)
     assert isinstance(caught.value.__cause__, ValueError)
     assert len(created) == 1
     # A run found by search was not created by this call, so contradicting the identity is definite.
     client.search_runs = lambda *a, **k: _Page([deleted])
-    with pytest.raises(ValueError, match="run is deleted") as caught:
+    with pytest.raises(ValueError, match=f"run {deleted.info.run_id} is deleted") as caught:
         _create(client, request)
     assert not isinstance(caught.value, OperationOutcomeUnknownError)
     assert len(created) == 1
@@ -328,7 +328,7 @@ def test_find_polls_for_the_identity_and_never_creates(
         "timeout_at": time.monotonic() + timeout_after,
     }
     if expected is ValueError:
-        with pytest.raises(ValueError, match="ambiguous"):
+        with pytest.raises(ValueError, match="Several MLflow runs carry the tags"):
             _find(client, request)
     else:
         assert _find(client, request) == expected
@@ -337,22 +337,22 @@ def test_find_polls_for_the_identity_and_never_creates(
 
 
 @pytest.mark.parametrize(
-    "source,name,prefix,rule",
+    "source,name,prefix",
     [
-        ("constraint", "acc@1", "constraint", "characters"),
-        ("observation", "a//b", "observed", "path"),
-        ("observation", "a/./b", "observed", "path"),
-        ("constraint", "a/../b", "constraint", "path"),
-        ("constraint", "x" * 230, "constraint", "length"),
-        ("observation", "x" * 231, "observed", "length"),
-        ("fixed_overrides", "x" * 231, "override", "length"),
-        ("search_space", "x" * 231, "override", "length"),
-        ("repeats", "x" * 231, "override", "length"),
+        ("constraint", "acc@1", "constraint"),
+        ("observation", "a//b", "observed"),
+        ("observation", "a/./b", "observed"),
+        ("constraint", "a/../b", "constraint"),
+        ("constraint", "x" * 230, "constraint"),
+        ("observation", "x" * 231, "observed"),
+        ("fixed_overrides", "x" * 231, "override"),
+        ("search_space", "x" * 231, "override"),
+        ("repeats", "x" * 231, "override"),
     ],
 )
 @pytest.mark.parametrize("publishing", [True, False])
 def test_mlflow_published_keys_validated_only_with_target(
-    tmp_path, source, name, prefix, rule, publishing
+    tmp_path, source, name, prefix, publishing
 ):
     config = native_experiment(tmp_path).model_dump()
     local_extractor = {"type": "json", "path": "result.json", "key": "x"}
@@ -381,10 +381,7 @@ def test_mlflow_published_keys_validated_only_with_target(
     assert repr(name) in message
     assert source in message
     assert f"phasesweep.{prefix}.{name}" in message
-    assert rule in message
-    assert "rename" in message.lower()
-    if source in {"fixed_overrides", "search_space", "repeats"}:
-        assert "depth" in message
+    assert "which MLflow refuses" in message
 
 
 @pytest.mark.parametrize("field", ["objective", "constraint", "metrics", "params", "tags"])
@@ -549,7 +546,7 @@ def test_wrong_binding_is_rejected_before_remote_access(tmp_path, monkeypatch, f
         pytest.fail("A foreign binding must not contact MLflow")
 
     monkeypatch.setattr("phasesweep.tracking.mlflow.request_operation", remote)
-    match = "bind_mlflow_run" if field == "unbound" else "different attempt"
+    match = "bind_mlflow_run" if field == "unbound" else f"{session.BINDING_FILE} is damaged"
     with pytest.raises(ExtractorError, match=match):
         _capture_mlflow(ctx, deadline=None)
 
@@ -578,7 +575,7 @@ def test_finished_without_a_required_metric_reaches_the_trial_as_the_extractor_e
 
     from phasesweep.evidence.baseline import EvidenceBaseline
     from phasesweep.evidence.evaluation import (
-        MlflowObjectiveMissingError,
+        ExtractorError,
         NothingToScoreError,
         _capture_mlflow,
     )
@@ -591,11 +588,12 @@ def test_finished_without_a_required_metric_reaches_the_trial_as_the_extractor_e
         mlflow, "MlflowClient", lambda tracking_uri: SimpleNamespace(get_run=lambda _: run)
     )
     run_mlflow_worker_in_process(monkeypatch)
-    expected = NothingToScoreError if reused else MlflowObjectiveMissingError
+    expected = NothingToScoreError if reused else ExtractorError
     with pytest.raises(expected) as failure:
         _capture_mlflow(ctx, deadline=None)
+    assert type(failure.value) is expected
     assert str(failure.value) == (
-        "MLflow run finished without metric 'eval/loss'; "
+        f"MLflow run {binding['run_id']} finished without metric 'eval/loss'; "
         "available metric keys: ['accuracy', 'cost']."
     )
 
@@ -724,15 +722,12 @@ def test_a_missing_recorded_run_leaves_capture_unanswered(tmp_path, monkeypatch,
     response = mlflow_worker.respond(request)
 
     assert response["status"] == "unavailable"
-    if configured == binding["tracking_uri"]:
-        assert response["message"].endswith(
-            "serve the MLflow store that holds this experiment's recorded runs."
-        )
-    else:
-        assert response["message"].endswith(
-            f"a run recorded at 'http://localhost:5000' is not on the server at {configured!r}; "
-            "set `mlflow.tracking_uri` back to 'http://localhost:5000'."
-        )
+    missing_run = (
+        "a run this trial logged to"
+        if configured == binding["tracking_uri"]
+        else f"a run this sweep recorded at {binding['tracking_uri']!r}"
+    )
+    assert response["message"].endswith(f": MLflow at {configured!r} does not hold {missing_run}.")
 
 
 def test_missing_mlflow_step_names_requested_and_available_steps() -> None:
@@ -750,5 +745,9 @@ def test_env_tracking_uri_conflicts_only_with_a_different_target(tmp_path):
     config["env"] = {"MLFLOW_TRACKING_URI": "HTTP://127.0.0.1:5000/"}
     Experiment.model_validate(config)
     config["env"] = {"MLFLOW_TRACKING_URI": "http://127.0.0.1:5001"}
-    with pytest.raises(ValidationError, match="env.MLFLOW_TRACKING_URI conflicts"):
+    refusal = (
+        r"env\.MLFLOW_TRACKING_URI is 'http://127\.0\.0\.1:5001', but the `mlflow` block sets "
+        r"'http://127\.0\.0\.1:5000'\."
+    )
+    with pytest.raises(ValidationError, match=refusal):
         Experiment.model_validate(config)

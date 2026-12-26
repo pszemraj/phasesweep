@@ -18,11 +18,9 @@ from phasesweep.config.models import Experiment
 from phasesweep.engine.prune import (
     PRUNING_DIR,
     PrunePlan,
-    PruneReadingChangedError,
     plan_prune,
     prune_trial_directories,
 )
-from phasesweep.errors import operator_step
 from phasesweep.runtime.terminal import (
     GAP,
     INDENT,
@@ -36,16 +34,6 @@ from phasesweep.runtime.terminal import (
 
 #: The action column's width: the longest action word.
 _ACTION_WIDTH = len("delete")
-
-#: What every deleted trial keeps, after the one thing a deletion cannot undo.
-_KEEPS = (
-    "Each deleted trial keeps its recorded value, rank and attempt records, including stdout.log and stderr.log. "
-    "A later reading can test those logs and re-read copies of the files its metric, constraints, "
-    "observations and JSON gates read. File gates check those copies when available. "
-    "For other artifacts, the original verdict stands. A later reading can supply a missing "
-    "pass for the same attempt and identical gate. "
-    "Without either record, the missing artifact fails the gate."
-)
 
 
 def _size_text(size: int) -> str:
@@ -76,17 +64,17 @@ def _render_prune_plan(
     plan: PrunePlan,
     config: str,
     *,
-    command: str,
+    experiment: str,
     confirm: bool,
     busy: bool | None,
     width: int | None,
     color: bool,
 ) -> str:
-    """Render the plan, and in report mode the size to delete and the command that deletes it.
+    """Render the plan, and in report mode the size to delete and what a deletion costs.
 
     :param PrunePlan plan: The plan.
     :param str config: The config path as typed.
-    :param str command: The shell-quoted ``prune ... --confirm`` command.
+    :param str experiment: The experiment's name.
     :param bool confirm: Whether the plan is being carried out rather than reported.
     :param bool | None busy: Whether another operation holds the experiment lock; ``None``
         when the probe could not run.
@@ -146,18 +134,19 @@ def _render_prune_plan(
     elif not confirm:
         lines.extend(
             wrap(
-                "Deleted trainer files cannot be restored: a run that would select a deleted "
-                f"trial refuses and names it. The directories to delete total "
-                f"{_size_text(plan.deletion_size)}. Retained copies and hard links affect how "
-                "much space is reclaimed. "
-                f"{_KEEPS}",
+                f"Total {_size_text(plan.deletion_size)}. The trainer's files in these "
+                "directories, checkpoints included, cannot be restored. These trials can still win "
+                "on the metrics read so far: their recorded values, logs and the files the metrics "
+                "were read from are kept.",
                 width,
             )
         )
         if busy:
-            refused = "A run holds this experiment's lock, so --confirm is refused until it stops."
+            refused = (
+                f"Another phasesweep process is using experiment {experiment!r}, so --confirm is "
+                "refused."
+            )
             lines.extend(wrap(refused, width))
-        lines.extend(["", "Delete them:", f"{INDENT}{command}"])
     return "\n".join(lines)
 
 
@@ -165,8 +154,6 @@ def prune_command(
     experiment: Experiment,
     config: str,
     *,
-    command: str,
-    rerun: str,
     busy: bool | None,
     confirm: bool,
 ) -> None:
@@ -174,16 +161,11 @@ def prune_command(
 
     :param Experiment experiment: The config as the command resolved it.
     :param str config: The config path as typed.
-    :param str command: The shell-quoted ``prune ... --confirm`` command.
-    :param str rerun: The shell-quoted ``run`` command for the same config.
     :param bool | None busy: Whether a run holds the experiment's lock, for the report and for
-        the step of a refusal that waits on a run.
+        the exit status of a refusal that waits on a run.
     :param bool confirm: Delete the directories instead of only reporting them.
     :raises ExperimentLockBusyError: With ``confirm``, another operation holds the lock.
-    :raises PruneReadingChangedError: The next run of this config re-reads finished trials; the
-        step ends with ``rerun`` on its own line.
-    :raises PhaseSweepError: While a run holds the lock, the same wait, whose step is to prune
-        again after that run.
+    :raises PhaseSweepError: The records do not say which directories a later run needs.
     """
     width, color = prose_width(sys.stdout), use_color(sys.stdout)
 
@@ -194,7 +176,13 @@ def prune_command(
         """
         click.echo(
             _render_prune_plan(
-                plan, config, command=command, confirm=confirm, busy=busy, width=width, color=color
+                plan,
+                config,
+                experiment=experiment.experiment,
+                confirm=confirm,
+                busy=busy,
+                width=width,
+                color=color,
             )
         )
 
@@ -207,20 +195,11 @@ def prune_command(
         shown = paint(display_path(path), "path", color=color)
         click.echo(f"deleted{GAP}{_size_text(size)}{GAP}{shown}")
 
-    try:
-        if not confirm:
-            show(plan_prune(experiment, active=busy is True))
-            return
-        plan = prune_trial_directories(experiment, planned=show, deleted=deleted)
-    except PruneReadingChangedError as exc:
-        # The engine knows the step but not the command line that names this config.
-        raise PruneReadingChangedError(
-            str(exc), remediation=f"{operator_step(exc)}\n{rerun}"
-        ) from exc
+    if not confirm:
+        show(plan_prune(experiment, active=busy is True))
+        return
+    plan = prune_trial_directories(experiment, planned=show, deleted=deleted)
     count = len(plan.deletions) + sum(len(phase.leftovers) for phase in plan.phases)
     if count:
-        text = (
-            f"Deleted {_directories(count)}. Their total size before deletion was "
-            f"{_size_text(plan.deletion_size)}."
-        )
+        text = f"Deleted {_directories(count)}, {_size_text(plan.deletion_size)}."
         click.echo("\n".join(wrap(text, width)))

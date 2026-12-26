@@ -25,15 +25,14 @@ from phasesweep.config.io import (
 )
 from phasesweep.config.models import Experiment, _metric_semantics_payload
 from phasesweep.engine.errors import LaunchEnvironmentError
+from phasesweep.engine.launch_environment import _require_launch_target
 from phasesweep.engine.locking import (
     BUSY_PROBE_ERRORS,
-    BUSY_PROBE_FAILED,
     probe_launch_locks,
     unwritable_launch_directory,
 )
 from phasesweep.engine.paths import _artifact_root_identity
-from phasesweep.engine.study_policy import _require_launch_target
-from phasesweep.errors import PhaseSweepError, operator_step
+from phasesweep.errors import PhaseSweepError
 from phasesweep.mcp.errors import (
     LAUNCH_LOCK_BUSY,
     CatalogAliasError,
@@ -64,10 +63,7 @@ from phasesweep.runtime.reaper import (
     read_pid_namespace,
     read_proc_starttime,
 )
-from phasesweep.runtime.terminal import command_line
 from phasesweep.tracking.records import MLFLOW_GENERATION_ID_MAX_LENGTH
-
-_STATE_DIR_STEP = "set state_dir to a directory path this user can write, not a file"
 
 
 def require_supported_mcp_host() -> None:
@@ -81,12 +77,9 @@ def require_supported_mcp_host() -> None:
     try:
         require_supported_runtime()
     except PlatformCapabilityError as exc:
-        raise CatalogError(str(exc), suggestion="run the MCP server on Linux or macOS") from exc
+        raise CatalogError(str(exc)) from exc
     if read_proc_starttime(os.getpid()) is None:
-        raise CatalogError(
-            "the phasesweep MCP server cannot read this process's start time",
-            suggestion="allow native process identity reads for the MCP server process",
-        )
+        raise CatalogError("the phasesweep MCP server cannot read this process's start time")
     if read_pid_namespace() is None:
         raise CatalogError(
             "the phasesweep MCP server cannot read its own PID namespace",
@@ -137,16 +130,14 @@ class _Entry(_CatalogModel):
             would be longer than a run id may be, or it ends like a minted run id.
         """
         limit = _MAX_RUN_ID_LENGTH - len(RunStore.new_run_id(""))
-        if len(_validate_safe_name("catalog id", value)) > limit:
+        if len(_validate_safe_name(value)) > limit:
             raise ValueError(
-                f"catalog id {value!r} has {len(value)} characters, but at most {limit} fit in "
-                "the run ids minted from it; shorten the id"
+                f"catalog id {value!r} is {len(value)} characters; the limit is {limit}"
             )
         if ends_like_minted_run_id(value):
             # Tools read a reference equal to a catalog id as that experiment's sweep on disk.
             raise ValueError(
-                f"catalog id {value!r} ends in '-' and 32 hex digits, as the run ids minted "
-                "for every entry do, so a tool could not tell it from a run id; rename it"
+                f"catalog id {value!r} ends in '-' and 32 hex digits, which is the form of a run id"
             )
         return value
 
@@ -272,21 +263,17 @@ def _catalog_path_errors(label: str) -> Iterator[None]:
     try:
         yield
     except (OSError, RuntimeError) as exc:
-        raise CatalogError(
-            f"cannot access paths for {label}: {exc}",
-            suggestion="Correct the path or restore access for the account running PhaseSweep.",
-        ) from exc
+        raise CatalogError(f"cannot access paths for {label}: {exc}") from exc
 
 
-def _resolve_catalog_relative_path(base: Path, path: Path, *, label: str) -> Path:
-    """Resolve an operator path relative to the catalog file when not absolute.
+def _resolve_state_dir(base: Path, path: Path) -> Path:
+    """Resolve the catalog's ``state_dir`` relative to the catalog file when not absolute.
 
     :param Path base: Directory containing the catalog file.
-    :param Path path: Operator-authored path from the catalog.
-    :param str label: Field and, for entry paths, the owning entry id.
+    :param Path path: Operator-authored ``state_dir`` path.
     :return Path: Absolute, resolved filesystem path.
     """
-    with _catalog_path_errors(f"{label} ({path})"):
+    with _catalog_path_errors(f"state_dir ({path})"):
         return (base / path.expanduser()).resolve()
 
 
@@ -299,7 +286,7 @@ def _prepare_state_dir(base: Path, path: Path, *, check_runs: bool = False) -> P
     :return Path: Absolute initialized state directory.
     :raises CatalogError: If the run store cannot create or secure its directories.
     """
-    resolved = _resolve_catalog_relative_path(base, path, label="state_dir")
+    resolved = _resolve_state_dir(base, path)
     try:
         store = RunStore(resolved)
         for directory in (resolved, resolved / "runs", resolved / "logs"):
@@ -308,10 +295,7 @@ def _prepare_state_dir(base: Path, path: Path, *, check_runs: bool = False) -> P
         if check_runs:
             with store.launch_lock() as acquired:
                 if not acquired:
-                    raise CatalogError(
-                        LAUNCH_LOCK_BUSY,
-                        suggestion="Run this check again after the launch or recovery finishes.",
-                    )
+                    raise CatalogError(LAUNCH_LOCK_BUSY)
                 blocking = {
                     record
                     for record in store.launch_inventory()[1]
@@ -327,14 +311,9 @@ def _prepare_state_dir(base: Path, path: Path, *, check_runs: bool = False) -> P
         raise CatalogError(f"state_dir is not usable: {resolved}: {exc}") from exc
     except (UnsafeLockPathError, DamagedStateError) as exc:
         # These name their own path, and a damaged layout carries its restore step.
-        raise CatalogError(
-            f"state_dir is not usable: {exc}",
-            suggestion=exc.remediation or _STATE_DIR_STEP,
-        ) from exc
+        raise CatalogError(f"state_dir is not usable: {exc}", suggestion=exc.remediation) from exc
     except OSError as exc:
-        raise CatalogError(
-            f"state_dir is not usable: {resolved}: {exc}", suggestion=_STATE_DIR_STEP
-        ) from exc
+        raise CatalogError(f"state_dir is not usable: {resolved}: {exc}") from exc
     return resolved
 
 
@@ -374,49 +353,33 @@ def _load_entry(base: Path, entry: _Entry) -> RegisteredExperiment:
     config_source = base / entry.config.expanduser()
     cfg_path = config_source.resolve()
     if not cfg_path.is_file():
-        raise CatalogError(
-            f"{entry.id!r}: config not found: {cfg_path}",
-            suggestion=(
-                "point the entry's config at an existing experiment YAML file; a relative path "
-                "resolves against the catalog's directory"
-            ),
-        )
+        raise CatalogError(f"{entry.id!r}: config not found: {cfg_path}")
     cwd_source = base / entry.cwd.expanduser() if entry.cwd is not None else cfg_path.parent
     cwd = cwd_source.resolve()
     if not cwd.is_dir():
-        raise CatalogError(
-            f"{entry.id!r}: cwd is not an existing directory: {cwd}",
-            suggestion="create that directory, or point the entry's cwd at an existing one",
-        )
-    invalid_config_fix = (
-        f"correct the config until `{command_line('validate', str(cfg_path))}` passes"
-    )
+        raise CatalogError(f"{entry.id!r}: cwd is not an existing directory: {cwd}")
     try:
         config_bytes = cfg_path.read_bytes()
         config = load_experiment_bytes(config_bytes, source=cfg_path, config_dir=cfg_path.parent)
     except ValidationError as exc:
         detail = describe_validation_error(exc)
-        raise CatalogError(
-            f"{entry.id!r}: invalid config {cfg_path}: {detail}", suggestion=invalid_config_fix
-        ) from exc
+        raise CatalogError(f"{entry.id!r}: invalid config {cfg_path}: {detail}") from exc
     except ValueError as exc:
         # A parse error already leads with the file it read, which this message names once.
         detail = str(exc).removeprefix(f"{cfg_path}: ")
-        raise CatalogError(
-            f"{entry.id!r}: invalid config {cfg_path}: {detail}", suggestion=invalid_config_fix
-        ) from exc
+        raise CatalogError(f"{entry.id!r}: invalid config {cfg_path}: {detail}") from exc
     storage = config.resolved_storage
     if storage is None:
         raise CatalogError(
-            f"{entry.id!r}: storage must be persistent",
-            suggestion="set storage: auto (a ledger at <workdir>/<experiment>/study.journal)",
+            f"{entry.id!r}: storage is null, and an MCP experiment needs a ledger",
+            suggestion="set storage: auto",
         )
     if config.mlflow is not None:
         limit = MLFLOW_GENERATION_ID_MAX_LENGTH - len(RunStore.new_run_id(""))
         if len(entry.id) > limit:
             raise CatalogError(
-                f"{entry.id!r}: at most {limit} characters fit in catalog IDs for MLflow",
-                suggestion=f"Shorten the catalog ID to {limit} characters or fewer.",
+                f"{entry.id!r}: the catalog id is {len(entry.id)} characters; with an mlflow "
+                f"block the limit is {limit}"
             )
     if config.execution.cwd is None:
         # Server fingerprints use the runner's effective trainer cwd.
@@ -452,12 +415,7 @@ def _alias_refusal(other: str, entry_id: str, kind: str, namespace: str) -> Cata
     :return CatalogAliasError: The refusal, for the caller to raise.
     """
     return CatalogAliasError(
-        f"catalog ids {other!r} and {entry_id!r} resolve to the same {kind} namespace "
-        f"({namespace})",
-        suggestion=(
-            "keep one catalog entry per experiment: remove one of these entries, or give its "
-            "config its own experiment name"
-        ),
+        f"catalog ids {other!r} and {entry_id!r} resolve to the same {kind} namespace ({namespace})"
     )
 
 
@@ -563,10 +521,7 @@ def _load_catalog_entries(
         actions = tuple(action for action, allowed in granted if allowed)
         try:
             if entry.id in seen:
-                raise CatalogError(
-                    f"duplicate catalog id {entry.id!r}",
-                    suggestion="give each catalog entry its own id",
-                )
+                raise CatalogError(f"duplicate catalog id {entry.id!r}")
             seen.add(entry.id)
             with _catalog_path_errors(f"entry {entry.id!r} ({entry.config})"):
                 registered = _load_entry(base, entry)
@@ -576,16 +531,16 @@ def _load_catalog_entries(
                         _require_launch_target(registered.experiment)
                     except LaunchEnvironmentError as exc:
                         raise CatalogError(
-                            f"{entry.id!r}: {exc}", suggestion=operator_step(exc)
+                            f"{entry.id!r}: {exc}", suggestion=exc.remediation
                         ) from exc
                     # The same probe a dry run reports, since a launch would refuse on it.
                     try:
                         probe_launch_locks(registered.experiment)
                     except BUSY_PROBE_ERRORS as exc:
                         raise CatalogError(
-                            f"{entry.id!r}: {BUSY_PROBE_FAILED % exc}",
+                            f"{entry.id!r}: {exc}",
                             suggestion=(
-                                operator_step(exc) if isinstance(exc, PhaseSweepError) else None
+                                exc.remediation if isinstance(exc, PhaseSweepError) else None
                             ),
                         ) from exc
                     try:
@@ -594,7 +549,7 @@ def _load_catalog_entries(
                         raise CatalogError(f"{entry.id!r}: {exc}") from exc
                     if unwritable is not None:
                         raise CatalogError(
-                            f"{entry.id!r}: {unwritable}", suggestion=operator_step(unwritable)
+                            f"{entry.id!r}: {unwritable}", suggestion=unwritable.remediation
                         )
                 # Last, so a refused entry leaves its namespaces to a later valid one.
                 _claim_catalog_entry_identity(registered, namespace_owners, storage_owners)
@@ -689,12 +644,11 @@ class Registry:
         require_supported_mcp_host()
         catalog, base, catalog_sha256 = _parse_catalog(catalog_path)
         if bound_state_dir is not None:
-            state_dir = _resolve_catalog_relative_path(base, catalog.state_dir, label="state_dir")
+            state_dir = _resolve_state_dir(base, catalog.state_dir)
             if state_dir != bound_state_dir:
                 raise StateDirChangedError(
-                    f"catalog {catalog_path} now resolves state_dir to {state_dir}, but this "
-                    f"server keeps its runs in {bound_state_dir}; restart the MCP server to "
-                    "serve the new state_dir"
+                    f"catalog {catalog_path} now sets state_dir to {state_dir}, but this server "
+                    f"keeps its runs in {bound_state_dir}"
                 )
         items, verdicts = _load_catalog_entries(catalog, base)
         failures = tuple(verdict for verdict in verdicts if not verdict.ok)

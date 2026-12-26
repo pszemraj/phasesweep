@@ -7,7 +7,7 @@ import logging
 import os
 import time
 from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
@@ -25,42 +25,55 @@ import phasesweep.engine.publication as publication_ops
 import phasesweep.engine.resume as resume_ops
 from phasesweep._metadata import __version__
 from phasesweep.config.common import VisibleParamsPolicy, _validate_safe_name
-from phasesweep.config.models import Experiment, Phase, _metric_semantics_payload, plan_warnings
+from phasesweep.config.models import (
+    Experiment,
+    Phase,
+    _metric_semantics_payload,
+    experiment_warnings,
+)
+from phasesweep.config.search import (
+    distinct_trials,
+    sampler_warnings,
+    search_space_warnings,
+    space_draws,
+)
 from phasesweep.engine.artifact_roots import _artifact_path_mode
+from phasesweep.engine.cleanup import await_left_trainers
 from phasesweep.engine.errors import (
-    IncompleteJournalRecordError,
     PhaseTimeoutError,
     StudyStorageUnavailableError,
     TrackingTargetUnavailableError,
 )
-from phasesweep.engine.optuna import _trial_count_state, study_named
+from phasesweep.engine.optuna import _count_states, study_named, taken_rows
 from phasesweep.engine.phase import _run_phase
 from phasesweep.engine.preview import (
     PhasePreview,
     RecordedStudies,
     _dry_run_total_line,
+    _placeholder_winner,
     _preview_ledger,
     _preview_phase,
     place_held_warnings,
+    replay_before_recovery,
 )
+from phasesweep.engine.progress import start_warnings_over
 from phasesweep.engine.state import (
     GENERATION_ID_ATTR,
     PhaseCounts,
     Winner,
     _finished_trials,
-    _interrupted_reruns,
     _recorded_trial_dir,
     _stands_under_winner,
     _unreplaced_attempts,
     _winning_trials,
 )
-from phasesweep.engine.trial_dirs import producing_attempts, reused_checkpoint_warnings
+from phasesweep.engine.trainings import measured_start
+from phasesweep.engine.trial_dirs import removed_directory_notes
 from phasesweep.errors import (
     OperatorAction,
     PhaseSweepError,
     ProcessCleanupUncertainError,
-    operator_step,
-    recover_run_command,
+    as_sentence,
 )
 from phasesweep.formats import GENERATION_SUMMARY_SCHEMA_VERSION
 from phasesweep.plan_report import DryRunOutlook, PhaseOutlook, PlanReport
@@ -80,7 +93,7 @@ from phasesweep.runtime.shutdown import (
     service_pending_shutdown,
     signal_handler_scope,
 )
-from phasesweep.runtime.terminal import PhaseWarning
+from phasesweep.runtime.terminal import PhaseWarning, and_list
 from phasesweep.tracking.records import MLFLOW_GENERATION_ID_MAX_LENGTH
 
 if TYPE_CHECKING:
@@ -102,7 +115,6 @@ class TerminalReport:
     recovered_attempt_ids: frozenset[str]
     uncertain_attempt_ids: frozenset[str]
     recovered_attempt_generations: Mapping[str, str] = field(default_factory=dict)
-    cleanup_error: BaseException | None = None
     failure_stage: str | None = None
     winners: Mapping[str, Winner] | None = None
     replayed_generation_id: str | None = None
@@ -136,6 +148,68 @@ class PublicationHook(Protocol):
         :param str generation_id: Generation whose pointer commit completed.
         """
         ...
+
+
+def trainer_default_warnings(experiment: Experiment) -> Iterator[str]:
+    """Warn per phase that trains its parent's winner again only because a searched key is left to the trainer's default.
+
+    The config alone decides it, with stand-in winners (:func:`phasesweep.engine.trainings.measured_start`). A trial that names the key's value and one that leaves it to the trainer are two inputs. An endless search space seldom draws the default, and one that leaves out another inherited value never draws the winner, so neither is named.
+
+    :param Experiment experiment: Validated experiment.
+    :return Iterator[str]: One sentence per such phase naming every such key.
+    """
+    stand_ins: dict[str, Winner] = {}
+    for phase in experiment.phases:
+        inherited = {parent: stand_ins[parent] for parent in phase.inherits}
+        stand_ins[phase.name] = _placeholder_winner(phase, inherited)
+        if distinct_trials(phase) is None:
+            continue
+        found = measured_start(experiment, phase, inherited)
+        if (
+            found is None
+            or not found.defaults
+            or not all(
+                space_draws(phase.search_space[key], value)
+                for key, value in found.baselines.items()
+            )
+        ):
+            continue
+        unset = found.defaults
+        one = len(unset) == 1
+        keys = and_list(unset)
+        yield (
+            f"phases[{phase.name}]: {keys} {'has' if one else 'have'} no value in trainer_config, "
+            f"so a trial at the trainer's {'default' if one else 'defaults'} trains again what "
+            f"its parent measured. {'It' if one else 'They'} can be set only before the first trial."
+        )
+
+
+def plan_warnings(experiment: Experiment) -> list[str]:
+    """List every config warning ``validate``, ``run --dry-run`` and a run's start print, each once.
+
+    Each is judged from the config alone, so ``validate`` reads no ledger and no environment for them.
+
+    :param Experiment experiment: Validated experiment.
+    :return list[str]: The experiment-wide warnings, the phases a trainer default alone keeps from taking a parent's winner, then each phase's sampler and search-space warnings.
+    """
+    return [
+        *experiment_warnings(experiment),
+        *trainer_default_warnings(experiment),
+        *(
+            warning
+            for phase in experiment.phases
+            for warning in (*sampler_warnings(phase), *search_space_warnings(phase))
+        ),
+    ]
+
+
+def log_plan_warnings(experiment: Experiment) -> None:
+    """Log each plan warning once: to the console and ``run.log`` for a run, into the held plan for ``validate`` and a dry run.
+
+    :param Experiment experiment: Validated experiment.
+    """
+    for warning in plan_warnings(experiment):
+        log.warning("%s", warning)
 
 
 def run_experiment(
@@ -177,6 +251,7 @@ def run_experiment(
         phase is unknown.
     :raises ResumeWinnerMissingError: A skipped phase has no published winner.
     """
+    start_warnings_over()
     # Raise outside validation callbacks that may discard an asynchronous exception.
     with defer_shutdown_signals():
         experiment = Experiment.model_validate(experiment)
@@ -184,8 +259,7 @@ def run_experiment(
         raise ValueError(f"Unknown --from-phase value {from_phase!r}.")
     if dry_run:
         with held_warnings() as hold:
-            for warning in plan_warnings(experiment):
-                log.warning("%s", warning)
+            log_plan_warnings(experiment)
             return _run_experiment_inner(
                 experiment, from_phase=from_phase, ledger=None, generation=None, hold=hold
             )
@@ -210,9 +284,7 @@ def run_experiment(
         )
     require_supported_runtime()
 
-    requested_generation_id = (
-        None if generation_id is None else _validate_safe_name("generation", generation_id)
-    )
+    requested_generation_id = None if generation_id is None else _validate_safe_name(generation_id)
     if (
         experiment.mlflow is not None
         and requested_generation_id is not None
@@ -234,22 +306,11 @@ def run_experiment(
                 ledger_ops.validate_ledger(experiment), from_phase=from_phase
             )
         except StudyStorageUnavailableError as exc:
-            unknown = f"Could not check artifact ownership: {exc}"
-            for_mcp = f"for an MCP run, then run {recover_run_command()}"
-            if isinstance(exc, IncompleteJournalRecordError):
-                raise ProcessCleanupUncertainError.rewrap(
-                    exc, unknown, remediation=f"{operator_step(exc).rstrip('.')}; {for_mcp}."
-                ) from exc
-            raise ProcessCleanupUncertainError(
-                unknown,
-                action=OperatorAction.RESTORE_LEDGER,
-                remediation=f"Restore or repair the storage ledger; {for_mcp}.",
-            ) from exc
+            # An earlier run's processes are recorded in the ledger, so none can be shown to be gone.
+            raise ProcessCleanupUncertainError.rewrap(exc, str(exc)) from exc
         if not environments_preflighted:
             resume_ops._preflight_missing_reached_phase_environments(
-                experiment,
-                claimed.studies,
-                from_phase=from_phase,
+                experiment, claimed.studies, from_phase=from_phase
             )
         run_stack.enter_context(artifact_io._file_log_handler(path_ops._run_log_path(experiment)))
         # The line carries no command line or ``--set`` value, which can hold credentials.
@@ -263,6 +324,9 @@ def run_experiment(
         override = lock_dir_override_notice()
         if override is not None:
             log.info("Run uses %s", override)
+        # The banner is already printed, so these reach the terminal before the first trial line
+        # and stay in ``run.log`` for a run that no one watches.
+        log_plan_warnings(experiment)
         generation = generation_ops.InvocationGeneration(
             experiment,
             requested_id=requested_generation_id,
@@ -285,29 +349,34 @@ def run_experiment(
                 if experiment.timeout_seconds_per_run is not None
                 else None
             )
+            # Registry recovery can stop a live trainer even when the edited search drops its
+            # value or phase and the wait sees nothing. Check stable refusals before either.
+            # Every trainer is registered before it starts, so without an entry none is left.
+            if attempt_ops._attempt_registry_entries(experiment):
+                replayed = replay_before_recovery(
+                    experiment, claimed.studies, from_phase=from_phase, run_deadline=run_deadline
+                )
+                await_left_trainers(
+                    experiment,
+                    claimed.studies,
+                    replayed.layers,
+                    cleanup,
+                    run_deadline=run_deadline,
+                )
             existing_studies = guard_ops._preflight_existing_studies(
                 claimed,
                 cleanup_report=cleanup,
                 from_phase=from_phase,
             )
             if cleanup.unreadable_evidence:
-                raise attempt_ops._pending_evidence_refusal(cleanup.unreadable_evidence)
-            resume_ops._reject_fixed_targets_without_study(
-                experiment,
-                from_phase=from_phase,
-                existing_studies=existing_studies,
-            )
-            preloaded_winners = resume_ops._preflight_skipped_winners(
+                raise attempt_ops._pending_evidence_refusal(
+                    cleanup.unreadable_evidence, cleanup.target_refusal
+                )
+            preloaded_winners = resume_ops._preflight_resume(
                 experiment,
                 from_phase=from_phase,
                 run_deadline=run_deadline,
                 studies=existing_studies,
-            )
-            resume_ops._preflight_reached_fingerprint(
-                experiment,
-                from_phase=from_phase,
-                preloaded_winners=preloaded_winners,
-                existing_studies=existing_studies,
             )
             winners = _run_experiment_inner(
                 experiment,
@@ -340,7 +409,7 @@ def run_experiment(
                     terminal_error = cleanup_exc
                 except Exception as cleanup_exc:
                     reconciliation.mark_uncertain_if_unconfirmed(cleanup_exc)
-                    log.exception("failed to reconcile all existing studies after run termination")
+                    log.exception("trials this run left could not be recorded: %s", cleanup_exc)
                 cleanup.recovered_attempt_ids.update(reconciliation.recovered_attempt_ids)
                 cleanup.recovered_attempt_generations.update(
                     reconciliation.recovered_attempt_generations
@@ -369,12 +438,10 @@ def run_experiment(
                 if isinstance(cleanup.error, ProcessCleanupUncertainError):
                     # The subclass says where cleanup can be proven, such as outside a sandbox.
                     raise type(cleanup.error).rewrap(
-                        cleanup.error,
-                        "The run failed and subsequent process cleanup could not be confirmed. "
-                        f"{cleanup.error}",
+                        cleanup.error, f"{as_sentence(primary_error)} {cleanup.error}"
                     ) from primary_error
                 raise ProcessCleanupUncertainError(
-                    "The run failed and subsequent process cleanup could not be confirmed.",
+                    f"{as_sentence(primary_error)} Its processes could not be confirmed gone.",
                     action=OperatorAction.RUN_RECOVER_RUN,
                 ) from primary_error
             if control_error is not None:
@@ -403,7 +470,6 @@ def run_experiment(
                             recovered_attempt_generations=MappingProxyType(
                                 dict(cleanup.recovered_attempt_generations)
                             ),
-                            cleanup_error=cleanup.error,
                             failure_stage=(
                                 None
                                 if terminal_error is None
@@ -454,11 +520,10 @@ def _deliver_run_closeout(
     :raises PhaseSweepShutdown: A shutdown cut short delivery after a successful run.
     """
     from phasesweep.tracking.publication import deliver_closeout, report_delivery
-    from phasesweep.tracking.session import SYNC_TRACKING_STEP
 
     generation_id = generation.generation_id
     if error is not None and not cleanup.cleanup_confirmed:
-        report_delivery(experiment, generation_id, tally)
+        report_delivery(experiment)
         return
     try:
         deliver_closeout(
@@ -471,15 +536,7 @@ def _deliver_run_closeout(
         )
     except ProcessCleanupUncertainError as exc:
         cleanup.mark_uncertain(exc)
-        if error is not None:
-            log.exception("MLflow failure delivery cleanup could not be confirmed")
-        else:
-            log.exception(
-                "An MLflow tracking worker of generation %s's run may still be running. Run %s "
-                "to retry its cleanup and delivery.",
-                generation_id,
-                SYNC_TRACKING_STEP,
-            )
+        log.exception("An MLflow tracking worker of this run may still be running.")
     except (PhaseSweepShutdown, KeyboardInterrupt) as exc:
         if error is None:
             if isinstance(exc, PhaseSweepShutdown):
@@ -487,26 +544,16 @@ def _deliver_run_closeout(
                 exc.published_result_committed = True
             raise
         cleanup.mark_uncertain_if_unconfirmed(exc)
-        log.info("MLflow failure delivery stopped by a shutdown")
     except BaseException as exc:
-        if error is not None:
-            log.exception("MLflow failure delivery did not complete; preserving the original error")
-        elif isinstance(exc, Exception):
-            log.exception(
-                "MLflow delivery records of generation %s's run were not all saved. Run %s to "
-                "rebuild them.",
-                generation_id,
-                SYNC_TRACKING_STEP,
-            )
-        else:
+        if error is None and not isinstance(exc, Exception):
             raise
+        log.exception("MLflow: the results were not all saved: %s", exc)
 
 
 def _phase_counts(
     ledger: ledger_ops.ValidatedLedger,
     experiment: Experiment,
     phase: Phase,
-    study_name: str,
     generation_id: str,
     winner: Winner,
 ) -> PhaseCounts | None:
@@ -515,18 +562,16 @@ def _phase_counts(
     :param ledger_ops.ValidatedLedger ledger: The run's ledger.
     :param Experiment experiment: Config whose bounds judge the measured trials.
     :param Phase phase: The phase that just ended.
-    :param str study_name: The study the phase ran in.
     :param str generation_id: This run's generation.
     :param Winner winner: The phase's winner.
     :return PhaseCounts | None: The counts, or ``None`` when the phase's trials cannot be read.
     """
     try:
         studies = ledger_ops.read_every_phase_study(ledger, [phase.name])[phase.name]
-        study = study_named(studies, study_name)
+        study = study_named(studies, winner.study_name)
         standing = _winning_trials(winner.trial_number, winner.attempt_id, winner.repeats)
         root = path_ops._experiment_dir(experiment)
-        producers = producing_attempts(studies, root=root)
-        for warning in reused_checkpoint_warnings(producers, standing, root):
+        for warning in removed_directory_notes(winner, root):
             log.warning(PhaseWarning(phase.name, warning))
     except (PhaseSweepError, OSError) as exc:
         log.warning(
@@ -534,7 +579,9 @@ def _phase_counts(
         )
         return None
     trials = [] if study is None else study.get_trials(deepcopy=False)
-    states = Counter(_trial_count_state(trial, experiment) for trial in trials)
+    taken = {} if study is None else taken_rows(study)
+    states = Counter(_count_states(trials, experiment).values())
+    finished = _finished_trials(trials)
     standing_dirs = (
         _recorded_trial_dir(trial, root)
         for trial in sorted(trials, key=lambda trial: trial.number)
@@ -545,15 +592,13 @@ def _phase_counts(
         infeasible=states["INFEASIBLE"],
         failed=states["FAIL"],
         interrupted=len(_unreplaced_attempts(trials, interrupted=True)),
-        earlier=len(
-            _finished_trials(
-                trial
-                for trial in trials
-                if trial.user_attrs.get(GENERATION_ID_ATTR) != generation_id
-            )
+        # A taken row keeps its lender's generation, so it is counted apart from the earlier ones.
+        earlier=sum(
+            trial.number not in taken and trial.user_attrs.get(GENERATION_ID_ATTR) != generation_id
+            for trial in finished
         ),
+        taken=Counter(taken[trial.number].phase for trial in finished if trial.number in taken),
         winner_dirs=tuple(directory for directory in standing_dirs if directory is not None),
-        reruns=_interrupted_reruns(trials, standing, producers=producers, root=root),
     )
 
 
@@ -593,19 +638,12 @@ def _run_experiment_inner(
     recorded: RecordedStudies | None = None
     previews: list[PhasePreview] = []
     outlooks: list[PhaseOutlook] = []
-    preview_context = ""
+    refusal: PhaseSweepError | None = None
 
     if dry_run:
         busy = locking_ops.preview_busy(experiment, counts=True)
-        if busy is not False:
-            preview_context = "as a hypothetical restart, "
         recorded = _preview_ledger(experiment, from_phase=from_phase, active=busy is True)
-        preloaded_winners = resume_ops._preflight_skipped_winners(
-            experiment,
-            from_phase=from_phase,
-            run_deadline=None,
-            studies=None if recorded is None else recorded.studies,
-        )
+        preloaded_winners = recorded.skipped
     for phase in experiment.phases:
         using_preloaded_winner = (
             skip_until and phase.name != from_phase and preloaded_winners is not None
@@ -615,7 +653,9 @@ def _run_experiment_inner(
             and run_deadline is not None
             and time.monotonic() >= run_deadline
         ):
-            raise resume_ops._run_deadline_refusal(experiment, phase.name)
+            # A run claims its generation when its first trial launches.
+            trained = generation is not None and generation.claimed
+            raise resume_ops._run_deadline_refusal(experiment, phase.name, finished=trained)
         if (
             using_preloaded_winner
             and preloaded_winners is not None
@@ -643,8 +683,26 @@ def _run_experiment_inner(
         skip_until = False
 
         if ledger is None:
+            assert recorded is not None
             outlooks.append(PhaseOutlook(phase.name))
-            previews.append(_preview_phase(experiment, phase, inherited, recorded, outlooks[-1]))
+            try:
+                previews.append(
+                    _preview_phase(
+                        experiment,
+                        phase,
+                        inherited,
+                        recorded,
+                        outlooks[-1],
+                        reached=not any(preview.stops for preview in previews),
+                    )
+                )
+            except PhaseSweepError as exc:
+                if all(preview.launches == 0 for preview in previews):
+                    raise
+                # The run launches the phases above, so the plan shows them before this error.
+                refusal = exc
+                outlooks.pop()
+                break
             winner = previews[-1].winner
         else:
             assert generation is not None
@@ -657,12 +715,7 @@ def _run_experiment_inner(
                 run_deadline=run_deadline,
                 tracking=tracking,
             )
-            study_name = fingerprint_ops.phase_study_name(
-                experiment, phase, fingerprint_ops._inherited_override_payload(phase, inherited)
-            )
-            counts = _phase_counts(
-                ledger, experiment, phase, study_name, generation.generation_id, winner
-            )
+            counts = _phase_counts(ledger, experiment, phase, generation.generation_id, winner)
             if counts is not None:
                 generation.phase_counts[phase.name] = counts
         if generation is not None:
@@ -674,9 +727,10 @@ def _run_experiment_inner(
         dry_warnings: list[str] = []
         if hold is not None:
             place_held_warnings(hold, outlooks, dry_warnings)
-        total = f"{preview_context}{_dry_run_total_line(previews)}"
-        outlook = DryRunOutlook(outlooks, dry_warnings, total)
+        outlook = DryRunOutlook(outlooks, dry_warnings, _dry_run_total_line(previews))
         report.info(PlanReport(experiment, "run --dry-run", outlook))
+        if refusal is not None:
+            raise refusal
         return winners
 
     if not generation.claimed:

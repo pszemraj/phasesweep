@@ -43,7 +43,7 @@ from tests.tracking_helpers import (
     killed_sweep,
     leak_tracking_worker,
     leave_cleanup_uncertain_attempt,
-    remote_mlflow_example,
+    one_trial_mlflow_example,
     signal_when_uploads_start,
 )
 
@@ -169,10 +169,7 @@ def _uncertain_attempt(
     :return tuple[Experiment, list[dict[str, object]], str]: The experiment, the upload log,
         and the attempt id.
     """
-    config, uploads = remote_mlflow_example(tmp_path, monkeypatch)
-    config["storage"] = f"journal:///{tmp_path}/study.journal"
-    config["phases"] = config["phases"][:1]
-    config["phases"][0].update(n_trials=1, sampler={"type": "random", "seed": 123})
+    config, uploads = one_trial_mlflow_example(tmp_path, monkeypatch)
     experiment = Experiment.model_validate(config)
     attempt = leave_cleanup_uncertain_attempt(experiment, monkeypatch, generation_id=generation_id)
     return experiment, uploads, attempt
@@ -213,10 +210,10 @@ def _recover_after_a_silent_preview(
 ) -> list[str]:
     """Preview recover-run, then confirm it, and check what the confirmation leaves behind.
 
-    A preview writes and sends nothing. The confirmed run delivers ``delivered`` and leaves
+    A preview writes and sends nothing. The confirmed run sends ``delivered`` and leaves
     nothing pending, no recovery required and no delivery remedy.
 
-    :param str delivered: The record count the confirmed run reports, such as ``1 record``.
+    :param str delivered: The result count the confirmed run reports, such as ``1 result``.
     :return list[str]: The MLflow request actions of the confirmed run, in order.
     """
     requests = _logged_requests(monkeypatch, down=False)
@@ -231,7 +228,7 @@ def _recover_after_a_silent_preview(
     confirmed = run.recover()
 
     assert confirmed.exit_code == 0, confirmed.output
-    assert f"MLflow: delivered {delivered} left pending." in confirmed.output
+    assert f"MLflow: sending {delivered}." in confirmed.output
     assert _PENDING_STEP not in confirmed.output
     assert not run.store.observe(run.handle).recovery_required
     delivery = run.app.status(_RUN_ID)["tracking_delivery"]
@@ -265,7 +262,7 @@ def test_recover_run_finishes_the_mlflow_run_of_each_trial_it_settles(
     sends = 2 if source == "running" else 1
 
     requests = _recover_after_a_silent_preview(
-        run, monkeypatch, delivered="1 record" if sends == 1 else f"{sends} records"
+        run, monkeypatch, delivered="1 result" if sends == 1 else f"{sends} results"
     )
 
     assert requests == ["resolve"] + ["publish"] * sends
@@ -295,7 +292,7 @@ def test_recover_run_ends_the_summary_run_of_a_run_killed_between_trials(
     run = _killed_run(tmp_path, monkeypatch, in_flight=False)
     run.uploads.clear()
 
-    requests = _recover_after_a_silent_preview(run, monkeypatch, delivered="1 record")
+    requests = _recover_after_a_silent_preview(run, monkeypatch, delivered="1 result")
 
     assert requests == ["resolve", "publish"]
     assert (run.sent(), run.summaries()) == ([], ["KILLED"])
@@ -307,7 +304,7 @@ def test_recover_run_ends_the_summary_run_of_a_run_killed_between_trials(
 def test_recover_run_leaves_outcomes_pending_while_mlflow_is_down(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A tracker that is down costs one target check and never fails the recovery.
+    """A tracker that is down costs one target check and does not fail the recovery.
 
     The outcome stays pending, recover-run counts it and names the sync-tracking step, the
     run's MCP status carries the same step, and sync-tracking sends it once.
@@ -324,8 +321,8 @@ def test_recover_run_leaves_outcomes_pending_while_mlflow_is_down(
     assert run.sent() == []
     assert read_record(run.record)["state"] == "pending"
     assert (
-        "warning: MLflow: 2 records pending; results are saved locally. Send them with "
-        "`phasesweep sync-tracking CONFIG`." in " ".join(confirmed.output.split())
+        "warning: MLflow: 2 results pending; `phasesweep sync-tracking CONFIG` retries them."
+        in " ".join(confirmed.output.split())
     )
     assert not run.store.observe(run.handle).recovery_required
     delivery = run.app.status(_RUN_ID)["tracking_delivery"]
@@ -361,7 +358,8 @@ def test_an_upload_worker_recover_run_cannot_confirm_leaves_the_run_for_another_
 
     [operation] = leaked
     assert failed.exit_code != 0
-    assert "worker cleanup is uncertain" in failed.output
+    assert "The MLflow worker of attempt" in failed.output
+    assert "could not be confirmed gone" in " ".join(failed.output.split())
     assert run.store.observe(run.handle).recovery_required
     status = run.store.recorded_terminal_status(run.handle)
     # recover-run writes the status of a runner that left none only after its uploads.
@@ -632,7 +630,10 @@ def test_recover_run_cleans_worker_before_finalizing_pending_publication(
 
     preview = recover_run_cli(registry.state_dir, _SENDING_RUN_ID)
     assert preview.exit_code == 0, preview.output
-    assert "reconcile 1 registered MLflow tracking operation" in preview.output
+    assert preview.output == (
+        f"A tracker worker of run {_SENDING_RUN_ID}: its processes are gone.\n"
+        "Report only: nothing is changed without --confirm.\n"
+    )
     assert entry.is_file() and not receipt.exists()
     assert store.status_path(_SENDING_RUN_ID).read_bytes() == before
 
@@ -642,7 +643,7 @@ def test_recover_run_cleans_worker_before_finalizing_pending_publication(
         )
         failed = recover_run_cli(registry.state_dir, _SENDING_RUN_ID, confirm=True)
     assert failed.exit_code != 0
-    assert "process cleanup could not be confirmed" in failed.output
+    assert re.search(r"process group \d+ could not be confirmed gone", failed.output)
     assert entry.is_file() and not receipt.exists()
     assert store.status_path(_SENDING_RUN_ID).read_bytes() == before
     assert store.observe(handle).recovery_required

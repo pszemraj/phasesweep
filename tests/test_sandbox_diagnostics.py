@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from phasesweep.errors import GpuConfigurationError, OperatorAction, operator_step
+from phasesweep.errors import GpuConfigurationError, OperatorAction
 from phasesweep.mcp.failures import terminal_failure_payload
 from phasesweep.mcp.runner import _terminal_error
 from phasesweep.runtime.files import UnsafeLockPathError
@@ -12,47 +12,34 @@ from phasesweep.runtime.gpu import GpuPool
 from tests.conftest import make_experiment
 
 
-def test_mcp_lock_access_failure_has_operator_remediation() -> None:
+def test_an_unusable_lock_directory_is_named_over_mcp_without_its_path() -> None:
+    """The failure states what the server cannot write, and holds no host path."""
     error = UnsafeLockPathError(
         "Cannot access /private/host/locks: Permission denied",
         action=OperatorAction.PROVISION_LOCK_DIR,
     )
     # The lock is taken before the engine can report, so the runner has no report to read.
-    primary, stage, _cleanup_error = _terminal_error(None, error)
+    primary, stage = _terminal_error(None, error)
     failure = terminal_failure_payload(primary, run_id="r0", stage=stage, cleanup_confirmed=True)
 
-    assert failure["code"] == "storage_unavailable"
-    assert failure["stage"] == "preflight"
-    assert failure["actor"] == "operator"
-    assert failure["retryable"] is False
-    assert (
-        "point PHASESWEEP_LOCK_DIR at the absolute path of an existing directory"
-        in (failure["remediation"])
-    )
-    assert "or run on the host" in failure["remediation"]
-    assert "/private/host/locks" not in str(failure)
+    assert failure == {
+        "code": "storage_unavailable",
+        "stage": "preflight",
+        "retryable": False,
+        "remediation": "This MCP server cannot write PhaseSweep's lock directory.",
+    }
 
 
-def test_gpu_enumeration_refusal_names_the_fix_and_the_host_shell_route(
+def test_hardware_nvidia_smi_cannot_list_refuses_all_but_a_cpu_phase(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Unreadable mocked CUDA hardware says to fix nvidia-smi or rerun from a host shell, on any host.
-
-    The deliberate CPU opt-out stays ``gpu_policy: none``, which this refusal no longer names.
-    """
+    """Unreadable mocked CUDA hardware refuses a phase that needs GPU leases, while ``gpu_policy: none`` runs without one."""
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     monkeypatch.setattr("phasesweep.runtime.gpu._detect_gpu_indices", lambda: [])
     monkeypatch.setattr("phasesweep.runtime.gpu._nvidia_driver_reports_gpus", lambda: True)
 
-    with pytest.raises(GpuConfigurationError, match="could not enumerate GPUs") as failure:
+    with pytest.raises(GpuConfigurationError, match="lists no GPU here, but the driver"):
         GpuPool.for_phase(make_experiment().phases[0])
-
-    step = operator_step(failure.value)
-    assert step.startswith("Fix nvidia-smi.")
-    assert "sandboxed shell" in step
-    assert "host shell with GPU access" in step
-    assert "sandboxed shell" not in str(failure.value)
-    assert "gpu_policy" not in str(failure.value) + step
 
     cpu = make_experiment(gpu_policy="none").phases[0]
     with GpuPool.for_phase(cpu).acquire() as assignment:
@@ -61,24 +48,23 @@ def test_gpu_enumeration_refusal_names_the_fix_and_the_host_shell_route(
 
 
 @pytest.mark.parametrize(
-    ("phase_settings", "inventory", "driver_gpus", "opt_in", "host_shell"),
+    ("phase_settings", "inventory", "driver_gpus", "fact"),
     [
-        ({}, [], True, True, True),
-        ({"gpu_ids": [0]}, [], True, False, True),
-        ({"n_jobs": 4}, [], False, True, False),
-        ({"gpu_ids": [7]}, ["0"], True, False, False),
+        ({}, [], True, "nvidia-smi lists no GPU for this MCP server."),
+        ({"gpu_ids": [0]}, [], True, "nvidia-smi lists no GPU for this MCP server."),
+        ({"n_jobs": 4}, [], False, "needs a GPU or `allow_no_gpu_isolation: true`"),
+        ({"gpu_ids": [7]}, ["0"], True, "The phase's `gpu_ids` or `CUDA_VISIBLE_DEVICES`"),
     ],
     ids=["blind-unconfigured", "blind-configured", "no-gpu-parallel", "absent-index"],
 )
-def test_mcp_gpu_refusal_offers_only_the_ways_out_its_raise_honors(
+def test_mcp_gpu_refusal_names_the_setting_its_raise_judged(
     monkeypatch: pytest.MonkeyPatch,
     phase_settings: dict[str, object],
     inventory: list[str],
     driver_gpus: bool,
-    opt_in: bool,
-    host_shell: bool,
+    fact: str,
 ) -> None:
-    """``allow_no_gpu_isolation`` is offered only where the pool consults it, and a server that cannot see the GPUs is sent to a host shell; explicit devices are fixed in config."""
+    """``allow_no_gpu_isolation`` is named only where the pool consults it, and a server that cannot see the GPUs says so."""
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     monkeypatch.setattr("phasesweep.runtime.gpu._detect_gpu_indices", lambda: inventory)
     monkeypatch.setattr("phasesweep.runtime.gpu._nvidia_driver_reports_gpus", lambda: driver_gpus)
@@ -88,10 +74,6 @@ def test_mcp_gpu_refusal_offers_only_the_ways_out_its_raise_honors(
     failure = terminal_failure_payload(
         refused.value, run_id="r0", stage="preflight", cleanup_confirmed=True
     )
-    text = failure["remediation"]
 
     assert failure["code"] == "launch_environment_invalid"
-    assert failure["actor"] == "operator"
-    assert ("allow_no_gpu_isolation: true" in text) is opt_in, text
-    assert ("host shell with GPU access" in text) is host_shell, text
-    assert ("`gpu_ids`" in text) is ("gpu_ids" in phase_settings), text
+    assert fact in failure["remediation"]

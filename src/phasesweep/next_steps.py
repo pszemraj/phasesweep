@@ -11,18 +11,16 @@ import sys
 from collections.abc import Mapping
 from pathlib import Path
 
-import click
-
 from phasesweep.config.models import Experiment
+from phasesweep.engine.adoption_plan import PendingNotice
 from phasesweep.engine.errors import PublicationAccessError
 from phasesweep.engine.paths import (
     _experiment_dir,
     _generation_summary_path,
     _trials_csv_path,
 )
-from phasesweep.engine.reread import PendingNotice, PendingRereadNotice
 from phasesweep.engine.run import TerminalReport
-from phasesweep.errors import PhaseSweepError, operator_step, uncounted_records, with_fix
+from phasesweep.errors import PhaseSweepError, uncounted_records, with_fix
 from phasesweep.run_report import summary
 from phasesweep.runtime.terminal import (
     command_line,
@@ -56,30 +54,25 @@ def refusal_lines(
     *,
     label: str = "",
     indent: str = "",
-    rerun: str | None = None,
 ) -> list[str]:
     """Draw a refusal, its ``fix:`` step and the commands the step sets off, which stay whole.
 
-    :param PhaseSweepError | PendingNotice refusal: The refusal, or a status notice that carries
-        its own step.
+    :param PhaseSweepError | PendingNotice refusal: The refusal, or a status notice, which has no
+        step.
     :param int | None width: Columns to wrap the prose to, or None for one line per sentence.
     :param str label: Text before the diagnosis, such as ``phasesweep:``, defaults to none.
     :param str indent: Prefix of every line, defaults to none.
-    :param str | None rerun: The run command a pending re-read asks for, defaults to None.
     :return list[str]: The lines.
     """
-    fix = operator_step(refusal) if isinstance(refusal, PhaseSweepError) else refusal.remediation
-    step, *commands = fix.split("\n")
-    if isinstance(refusal, PendingRereadNotice) and rerun is not None:
-        commands.append(rerun)
+    fix = refusal.remediation if isinstance(refusal, PhaseSweepError) else None
+    step, *commands = (fix or "").split("\n")
     if width is None:
         prose = with_fix(f"{label}{' ' if label else ''}{refusal}", step).splitlines()
     else:
         room = width - len(indent)
-        prose = [
-            *fit_lines(str(refusal), room, label=label),
-            *fit_lines(step, room, label="fix:"),
-        ]
+        prose = fit_lines(str(refusal), room, label=label)
+        if step:
+            prose = [*prose, *fit_lines(step, room, label="fix:")]
     return [indent + line for line in (*prose, *commands)]
 
 
@@ -185,54 +178,27 @@ def closing_block(
     )
 
 
-def echo_sync_step(config: Experiment, config_path: Path, settings: tuple[str, ...]) -> None:
-    """Print the ``sync-tracking`` command, whole, when a run leaves MLflow work pending.
+def unsaved_tracking_comment(config: Experiment) -> str | None:
+    """Count what idle status still owes MLflow, for a run that ended before it could say so.
 
-    :param Experiment config: The config the run was started with.
-    :param Path config_path: The config path as typed.
-    :param tuple[str, ...] settings: The ``--set`` assignments as typed.
-    """
-    if config.mlflow is None:
-        return
-    from phasesweep.tracking.publication import delivery_counts
-
-    try:
-        pending = delivery_counts(config).pending
-    except (OSError, ValueError):
-        # The engine's closing lines already report a count that failed.
-        return
-    if pending:
-        command = config_command("sync-tracking", config_path, settings)
-        click.echo(f"MLflow: to send what is pending without training, run:\n{command}", err=True)
-
-
-def unsaved_tracking_comment(
-    config: Experiment, config_path: Path, settings: tuple[str, ...]
-) -> str | None:
-    """Name the missing MLflow summary records of ended runs in idle status.
+    A run that saves its summary prints this line itself as it closes.
 
     :param Experiment config: The config status reads.
-    :param Path config_path: The config path as typed.
-    :param tuple[str, ...] settings: The ``--set`` assignments as typed.
-    :return str | None: The comment and its command, or ``None`` when no unsaved run can be shown.
+    :return str | None: The comment, or ``None`` when every ended run saved its summary or the
+        records cannot be read.
     """
     if config.mlflow is None:
         return None
-    from phasesweep.tracking.publication import owed_summaries
+    from phasesweep.tracking.publication import delivery_counts, owed_summaries
+    from phasesweep.tracking.session import SYNC_TRACKING_STEP
 
     try:
-        count = len(owed_summaries(config)[0])
-    except (OSError, PublicationAccessError):
+        if not owed_summaries(config)[0]:
+            return None
+        pending = delivery_counts(config).pending
+    except (OSError, ValueError, PublicationAccessError):
         return None
-    if not count:
-        return None
-    its, runs = ("its", "run") if count == 1 else ("their", "runs")
-    command = config_command("sync-tracking", config_path, settings)
-    return (
-        f"# MLflow: {plural(count, 'run')} ended before saving {its} MLflow summary, so MLflow "
-        f"may still show {its} summary {runs} as RUNNING, without winner tags. Save and send:\n"
-        f"# {command}"
-    )
+    return f"# MLflow: {plural(pending, 'result')} pending; {SYNC_TRACKING_STEP} retries them."
 
 
 def sync_stopped_text(config: Experiment, generation_id: str | None, command: str) -> str:
@@ -244,7 +210,6 @@ def sync_stopped_text(config: Experiment, generation_id: str | None, command: st
     :return str: The sentence, wrapped to the terminal, then the command on a line of its own.
     """
     from phasesweep.tracking.publication import delivery_counts
-    from phasesweep.tracking.session import count_text
 
     try:
         counts = delivery_counts(config, generation_id, shared=True)
@@ -253,5 +218,5 @@ def sync_stopped_text(config: Experiment, generation_id: str | None, command: st
     else:
         if not counts.pending:
             return "phasesweep: stopped with nothing pending."
-        done = f" with {count_text(counts.records, counts.creations)} pending"
+        done = f" with {plural(counts.pending, 'result')} pending"
     return stopped_text(command, step="send what is left", done=done)

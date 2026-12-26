@@ -239,6 +239,15 @@ def plural(count: int, noun: str) -> str:
     return f"{count:,} {noun}{'' if count == 1 else 's'}"
 
 
+def and_list(items: Sequence[str]) -> str:
+    """Join items for a sentence: ``a``, ``a and b``, ``a, b and c``.
+
+    :param Sequence[str] items: At least one item.
+    :return str: The items, the last joined by "and".
+    """
+    return items[0] if len(items) == 1 else f"{', '.join(items[:-1])} and {items[-1]}"
+
+
 def numbered(noun: str, numbers: Sequence[int], *, ranges: bool = False) -> str:
     """Name trials or groups by number, the noun in the plural for more than one.
 

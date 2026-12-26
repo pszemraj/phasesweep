@@ -18,7 +18,11 @@ from phasesweep.config.models import Experiment
 from phasesweep.engine import guards
 from phasesweep.engine import phase as phase_module
 from phasesweep.engine.attempts import _cleanup_recovered_trial_numbers
-from phasesweep.engine.errors import TrackingSyncRefusedError
+from phasesweep.engine.errors import (
+    NoFeasibleTrialError,
+    TrackingSyncRefusedError,
+    TrackingTargetUnavailableError,
+)
 from phasesweep.engine.generation import _recorded_generation
 from phasesweep.engine.ledger import claim_ledger, open_phase_study, validate_ledger
 from phasesweep.engine.paths import (
@@ -28,32 +32,43 @@ from phasesweep.engine.paths import (
     _generation_record_path,
 )
 from phasesweep.engine.provenance import _write_generation_provenance
-from phasesweep.engine.read import experiment_status, read_status
+from phasesweep.engine.read import experiment_status
 from phasesweep.engine.run import run_experiment
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     CLEANUP_CONFIRMED_ATTR,
     DURATION_ATTR,
+    FAILURE_REASON_ATTR,
     GENERATION_ID_ATTR,
+    LOST_RUN_REASON_PREFIX,
     OVERRIDES_ATTR,
     RERUN_OF_ATTR,
     RETURN_CODE_ATTR,
     STUDY_SCHEMA_ATTR,
+    TRIAL_DIR_ATTR,
     _trial_attempt_dir,
     _trial_interrupted,
 )
-from phasesweep.errors import ProcessCleanupUncertainError, UnsafeProcessCleanupError, operator_step
+from phasesweep.errors import (
+    OperatorAction,
+    ProcessCleanupUncertainError,
+    UnsafeProcessCleanupError,
+)
 from phasesweep.formats import (
     MLFLOW_RECORD_SCHEMA_VERSION,
     STUDY_SCHEMA_VERSION,
 )
 from phasesweep.runtime import process
 from phasesweep.runtime.json import JsonObject
-from phasesweep.runtime.remote_worker import WORKER_CACHE_STEP, WorkerPreparationError
+from phasesweep.runtime.remote_worker import WorkerPreparationError
 from phasesweep.runtime.shutdown import PhaseSweepShutdown, ShutdownCleanupReport
 from phasesweep.tracking import mlflow as worker
 from phasesweep.tracking import publication, session
-from phasesweep.tracking.mlflow import _publish
+from phasesweep.tracking.mlflow import (
+    OperationRejectedError,
+    OperationUnavailableError,
+    _publish,
+)
 from phasesweep.tracking.session import (
     BINDING_FILE,
     INHERITS_FILE,
@@ -62,11 +77,7 @@ from phasesweep.tracking.session import (
     tracking_root,
     write_record,
 )
-from tests.conftest import (
-    addressed_phase_study,
-    lose_record_writes,
-    study_name,
-)
+from tests.conftest import addressed_phase_study, lose_record_writes, read_status, study_name
 from tests.tracking_helpers import (
     RunnerKilled,
     attempt_finish_statuses,
@@ -76,6 +87,7 @@ from tests.tracking_helpers import (
     mlflow_binding,
     mlflow_run,
     native_experiment,
+    one_trial_mlflow_example,
     remote_mlflow_example,
 )
 
@@ -83,7 +95,7 @@ from tests.tracking_helpers import (
 def test_unsent_mirror_keeps_the_result_and_pending_delivery_for_a_later_sync(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A local cache failure leaves accepted results intact and sync names the same repair."""
+    """A local cache failure leaves accepted results intact, and a sync refuses with the same error."""
     config, uploads = remote_mlflow_example(tmp_path, monkeypatch)
     experiment = Experiment.model_validate(config)
     failure = WorkerPreparationError(
@@ -102,8 +114,6 @@ def test_unsent_mirror_keeps_the_result_and_pending_delivery_for_a_later_sync(
     counts = publication.delivery_counts(experiment)
     assert counts.pending > 0
     assert str(failure) in caplog.text
-    assert WORKER_CACHE_STEP in caplog.text
-    assert session.NO_ANSWER_STEP not in caplog.text
     with pytest.raises(WorkerPreparationError) as caught:
         publication.sync_tracking(experiment)
     assert caught.value is failure
@@ -119,10 +129,7 @@ def test_unsent_attempt_creation_stops_before_launch_and_retries_the_draw(
 ) -> None:
     """A cache error before trainer launch interrupts its draw so the next run can retry it."""
     real_request = worker.request_operation
-    config, _ = remote_mlflow_example(tmp_path, monkeypatch)
-    config["storage"] = f"journal:///{tmp_path}/study.journal"
-    config["phases"] = config["phases"][:1]
-    config["phases"][0].update(n_trials=1, sampler={"type": "random", "seed": 123})
+    config, _ = one_trial_mlflow_example(tmp_path, monkeypatch)
     experiment = Experiment.model_validate(config)
     cache = tmp_path / "tracker-cache"
     monkeypatch.setenv("XDG_CACHE_HOME", str(cache))
@@ -158,10 +165,10 @@ def test_unsent_attempt_creation_stops_before_launch_and_retries_the_draw(
 
     with monkeypatch.context() as fault:
         fault.setattr(session, "request_operation", attempt_creation)
-        with pytest.raises(WorkerPreparationError, match="request was not sent") as refused:
+        with pytest.raises(WorkerPreparationError, match="nothing was sent") as refused:
             run_experiment(experiment)
     assert str(worker_cache) in str(refused.value)
-    assert operator_step(refused.value) == WORKER_CACHE_STEP
+    assert refused.value.remediation is None
     [interrupted] = addressed_phase_study(experiment, "depth").get_trials(deepcopy=False)
     assert _trial_interrupted(interrupted)
     attempt_id = interrupted.user_attrs[ATTEMPT_ID_ATTR]
@@ -177,6 +184,120 @@ def test_unsent_attempt_creation_stops_before_launch_and_retries_the_draw(
     assert retried.state == TrialState.COMPLETE
     assert retried.params == original.params
     assert retried.user_attrs[RERUN_OF_ATTR] == original.number
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("failure", ["unavailable", "unconfirmed"])
+def test_an_outage_between_two_trials_stops_the_phase_and_spends_no_value(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    """A server gone after the first of four trials stops a managed phase before its next launch, and the run after the outage measures every value once, whether or not MLflow may have taken the lost creation."""
+    config, _ = remote_mlflow_example(tmp_path, monkeypatch)
+    config["storage"] = "auto"
+    config["phases"] = config["phases"][:1]
+    config["phases"][0]["n_trials"] = 4
+    config["phases"][0]["search_space"]["model.depth"]["choices"] = [1, 2, 3, 4]
+    experiment = Experiment.model_validate(config)
+    respond = session.request_operation
+    created: list[str] = []
+    outage = True
+
+    def tracker(request: JsonObject, **kwargs: object) -> JsonObject:
+        if outage and len(created) == 2:
+            if failure == "unavailable":
+                raise OperationUnavailableError("MLflow create failed (ConnectionError).")
+            raise TimeoutError("MLflow did not answer in time.")
+        if request["action"] == "find":
+            return {"found": False}
+        if request["action"] == "create":
+            created.append(request["binding"]["attempt_id"])
+        return respond(request, **kwargs)
+
+    # The summary run and the first trial's run are created before the server goes away.
+    monkeypatch.setattr(session, "request_operation", tracker)
+    with pytest.raises(TrackingTargetUnavailableError) as stopped:
+        run_experiment(experiment)
+    assert stopped.value.action is OperatorAction.RETRY
+    first, unlaunched = addressed_phase_study(experiment, "depth").get_trials(deepcopy=False)
+    assert first.state == TrialState.COMPLETE and _trial_interrupted(unlaunched)
+    assert len(session.pending_creation_records(experiment)) == (failure == "unconfirmed")
+
+    outage = False
+    run_experiment(experiment)
+
+    trials = addressed_phase_study(experiment, "depth").get_trials(deepcopy=False)
+    measured = [t.params["model.depth"] for t in trials if t.state == TrialState.COMPLETE]
+    assert sorted(measured) == [1, 2, 3, 4]
+    assert [t.number for t in trials if t.state != TrialState.COMPLETE] == [unlaunched.number]
+    assert len(created) == len(set(created))
+
+
+@pytest.mark.integration
+def test_a_result_that_went_with_a_store_given_up_is_trained_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A finished trial no run had read keeps every run waiting while a store without its runs is served; once ``--new-store`` gives its own up, the next run records the trial as interrupted, trains its value again in a fresh directory and keeps the scored trial. A changed reading setting then fails the scored trial for its missing run, never waits for it, and says that its score still counts under the earlier settings beside the target that trains the missing results."""
+    config, _ = remote_mlflow_example(tmp_path, monkeypatch)
+    config["storage"] = "auto"
+    config["phases"] = config["phases"][:1]
+    experiment = Experiment.model_validate(config)
+    respond = session.request_operation
+    held: set[str] = set()
+    lost: set[str] = set()
+    captures: list[str] = []
+
+    def tracker(request: JsonObject, **kwargs: object) -> JsonObject:
+        action, run_id = request["action"], request.get("binding", {}).get("run_id")
+        if action == "resolve":
+            witness, probe = request.get("witness"), request.get("probe", [])
+            return {
+                "experiment_id": "1",
+                **({} if witness is None else {"witness_found": witness["run_id"] not in lost}),
+                "absent": [run["run_id"] for run in probe if run["run_id"] in lost],
+            }
+        if action == "capture":
+            captures.append(run_id)
+            if len(captures) == 2 or run_id in lost:
+                raise OperationUnavailableError("MLflow capture failed (ConnectionError).")
+        if action == "publish" and run_id in lost:
+            raise OperationRejectedError("the experiment or run does not exist")
+        answer = respond(request, **kwargs)
+        if action == "create":
+            held.add(answer["run_id"])
+        return answer
+
+    monkeypatch.setattr(session, "request_operation", tracker)
+    monkeypatch.setattr(worker, "request_operation", tracker)
+    with pytest.raises(TrackingTargetUnavailableError, match="finished training, but"):
+        run_experiment(experiment)
+    lost.update(held)
+    with pytest.raises(TrackingTargetUnavailableError, match="does not hold run") as refused:
+        run_experiment(experiment)
+    assert refused.value.remediation is not None
+    assert refused.value.remediation.startswith("serve the store that holds it")
+    scored, unread = addressed_phase_study(experiment, "depth").get_trials(deepcopy=False)
+    assert scored.state == TrialState.COMPLETE and unread.state == TrialState.RUNNING
+
+    publication.sync_tracking(experiment, new_store=True)
+    run_experiment(experiment)
+
+    kept, interrupted, rerun = addressed_phase_study(experiment, "depth").get_trials(deepcopy=False)
+    assert (kept.number, kept.state, kept.value) == (scored.number, scored.state, scored.value)
+    assert _trial_interrupted(interrupted) and interrupted.number == unread.number
+    assert rerun.state == TrialState.COMPLETE and rerun.params == unread.params
+    assert rerun.user_attrs[RERUN_OF_ATTR] == unread.number
+    assert rerun.user_attrs[TRIAL_DIR_ATTR] != unread.user_attrs[TRIAL_DIR_ATTR]
+    assert publication.delivery_counts(experiment).pending == 0
+
+    config["metric"]["extractor"]["metric_key"] = "alt"
+    edited = Experiment.model_validate(config)
+    with pytest.raises(
+        NoFeasibleTrialError,
+        match=r"under the settings that read it\. phases\[depth\]\.n_trials=4 runs",
+    ):
+        run_experiment(edited)
+    reread = addressed_phase_study(edited, "depth").get_trials(deepcopy=False)[0]
+    assert reread.user_attrs[FAILURE_REASON_ATTR].startswith(LOST_RUN_REASON_PREFIX)
 
 
 @pytest.mark.parametrize("requested", ["FINISHED", "FAILED", "KILLED"])
@@ -210,10 +331,7 @@ def test_managed_creation_before_launch_recovers_the_unlaunched_draw(
     tmp_path, monkeypatch, outcome
 ):
     """Creation workers never become trainer evidence, and an unlaunched draw is retried."""
-    config, uploads = remote_mlflow_example(tmp_path, monkeypatch)
-    config["storage"] = f"journal:///{tmp_path}/study.journal"
-    config["phases"] = config["phases"][:1]
-    config["phases"][0].update(n_trials=1, sampler={"type": "random", "seed": 123})
+    config, uploads = one_trial_mlflow_example(tmp_path, monkeypatch)
     experiment = Experiment.model_validate(config)
     respond = session.request_operation
     created = {}
@@ -447,15 +565,15 @@ def test_sync_rebuilds_accepted_attempt_records_from_the_ledger(tmp_path, monkey
     [generation] = [path.name for path in tracking_root(experiment).iterdir() if path.is_dir()]
     delivery = tracking_root(experiment) / generation / "delivery"
     saved = sorted(delivery.glob("attempt-*.json"))
-    assert len(saved) == 4 and all(read_record(path)["state"] == "delivered" for path in saved)
+    assert len(saved) == 3 and all(read_record(path)["state"] == "delivered" for path in saved)
     for path in saved:
         path.unlink()
     journal = (tmp_path / "study.journal").read_bytes()
 
-    assert publication.sync_tracking(experiment, generation) == {"pending": 0, "delivered": 7}
+    assert publication.sync_tracking(experiment, generation) == {"pending": 0, "delivered": 6}
     assert (tmp_path / "study.journal").read_bytes() == journal
     records = [read_record(path) for path in sorted(delivery.glob("attempt-*.json"))]
-    assert len(records) == 4
+    assert len(records) == 3
     for record in records:
         assert record["finish"] == "FINISHED"
         assert record["projection"]["metrics"]["phasesweep.objective"] == 1.0
@@ -467,10 +585,7 @@ def test_sync_rebuilds_accepted_attempt_records_from_the_ledger(tmp_path, monkey
 @pytest.mark.integration
 def test_the_run_that_confirms_an_attempts_cleanup_finishes_its_managed_run(tmp_path, monkeypatch):
     """Recovery never rewrites the failed trial; the study's ledger settles its attempt, and the run that confirmed it sends the outcome once."""
-    config, uploads = remote_mlflow_example(tmp_path, monkeypatch)
-    config["storage"] = f"journal:///{tmp_path}/study.journal"
-    config["phases"] = config["phases"][:1]
-    config["phases"][0].update(n_trials=1, sampler={"type": "random", "seed": 123})
+    config, uploads = one_trial_mlflow_example(tmp_path, monkeypatch)
     attempt = leave_cleanup_uncertain_attempt(Experiment.model_validate(config), monkeypatch)
     # The same config with a larger budget, so the resumed invocation is ordinary preflight.
     config["phases"][0]["n_trials"] = 2
@@ -549,7 +664,12 @@ def test_failure_projection_outage_preserves_error_and_retries(tmp_path, monkeyp
         requests.append(args[2])
         raise RuntimeError("Transport disconnected")
 
+    def unanswered(*args, **kwargs):
+        raise OperationUnavailableError("MLflow did not answer in time.")
+
     monkeypatch.setattr(publication, "call_tracking", outage)
+    # The question whether the refused record's run still exists meets the same outage.
+    monkeypatch.setattr(session, "call_tracking", unanswered)
     reports = []
     with pytest.raises(type(error)) as caught:
         run_experiment(experiment, terminal_callback=reports.append)
@@ -626,7 +746,6 @@ def test_mirror_failure_after_publication_keeps_the_result(tmp_path, monkeypatch
     assert set(report.winners) == {"depth", "rate"}
     # Only a worker that may still be running is cleanup evidence.
     assert report.cleanup_confirmed is (failure != "worker")
-    assert report.cleanup_error is (error if failure == "worker" else None)
     assert read_status(experiment)["published_generation_id"] == generation
     assert _recorded_generation(_generation_record_path(experiment, generation)).state == (
         "published"
@@ -634,14 +753,14 @@ def test_mirror_failure_after_publication_keeps_the_result(tmp_path, monkeypatch
     counts = publication.delivery_counts(experiment, generation)
     assert (counts.pending, counts.delivered) == {
         # The failed write left the summary run's record unsaved.
-        "intent": (1, 4),
-        "acknowledgement": (1, 6),
-        "worker": (3, 4),
-        "shutdown": (3, 4),
+        "intent": (1, 3),
+        "acknowledgement": (1, 5),
+        "worker": (3, 3),
+        "shutdown": (3, 3),
     }[failure]
     monkeypatch.setattr(publication, "write_record", session.write_record)
     monkeypatch.setattr(publication, "call_tracking", session.call_tracking)
-    assert publication.sync_tracking(experiment, generation) == {"pending": 0, "delivered": 7}
+    assert publication.sync_tracking(experiment, generation) == {"pending": 0, "delivered": 6}
     latest = {request["name"]: request for request in uploads}
     assert latest["winner-depth"]["projection"]["tags"]["phasesweep.winner"] == "true"
     winner_run = latest["winner-depth"]["binding"]["run_id"]
@@ -658,6 +777,8 @@ def test_rebuilt_winner_references_keep_the_generation_graph(tmp_path, monkeypat
     """Sync rebuilds an older generation from its own phase plan and lineage, not today's."""
     config, _uploads = remote_mlflow_example(tmp_path, monkeypatch)
     config["storage"] = f"journal:///{tmp_path}/study.journal"
+    # Without depth's rate in its grid, the rate phase trains every cell and its winner has its own run.
+    config["phases"][1]["search_space"]["optimizer.rate"]["choices"] = [3, 6]
     if edit == "rewire":
         config["phases"][1]["inherits"] = []
     _fail_mirror(monkeypatch, "intent")
@@ -721,7 +842,7 @@ def test_sync_rebuilds_a_generation_whose_record_a_post_commit_crash_lost(tmp_pa
     first_delivery = tracking_root(experiment) / first / "delivery"
     intents = ["winner-depth.json", "winner-rate.json", "generation.json"]
     assert not _generation_record_path(experiment, first).exists()
-    assert len(list(first_delivery.glob("attempt-*.json"))) == 4
+    assert len(list(first_delivery.glob("attempt-*.json"))) == 3
     assert not any((first_delivery / name).exists() for name in intents)
     uploads.clear()  # the attempt uploads are already delivered; only sync's remain to count
 
@@ -732,7 +853,7 @@ def test_sync_rebuilds_a_generation_whose_record_a_post_commit_crash_lost(tmp_pa
     assert not _generation_record_path(experiment, first).exists()
     assert publication._published(experiment, first)
 
-    assert publication.sync_tracking(experiment) == {"pending": 0, "delivered": 7}
+    assert publication.sync_tracking(experiment) == {"pending": 0, "delivered": 6}
     assert all((first_delivery / name).exists() for name in intents)
     assert read_record(first_delivery / "generation.json")["finish"] == "FINISHED"
     assert sorted(request["name"] for request in uploads) == [
@@ -749,24 +870,36 @@ def test_scoped_sync_reads_only_its_generations_attempt_records(
     """An ended generation's sync ignores other bindings and reports its own unreadable intents."""
     config, uploads = remote_mlflow_example(tmp_path, monkeypatch)
     config["phases"] = config["phases"][:1]
-    config["phases"][0].update(n_trials=1, gpu_policy="none", sampler={"type": "random", "seed": 1})
+    config["phases"][0].update(n_trials=2, gpu_policy="none", sampler={"type": "random", "seed": 1})
     experiment = Experiment.model_validate(config)
     run_experiment(experiment, generation_id="older")
     run_experiment(experiment, generation_id="newer")
     assert not experiment.persistent
 
-    (older_binding,) = session.attempt_tracking_records(experiment, BINDING_FILE, "older")
+    def loser(generation: str) -> Path:
+        """Return the binding of the attempt its generation did not select."""
+        winner = read_record(session.delivery_record_path(experiment, generation, "winner-depth"))
+        (binding,) = (
+            path
+            for path in session.attempt_tracking_records(experiment, BINDING_FILE, generation)
+            if read_record(path)["attempt_id"] != winner["binding"]["attempt_id"]
+        )
+        return binding
+
+    # The newer generation holds a record for the older winner, whose tag it cleared, and none
+    # for the older loser.
+    older_binding = loser("older")
     older_attempt = read_record(older_binding)["attempt_id"]
     broken = session.delivery_record_path(experiment, "older", f"attempt-{older_attempt}")
     write_record(broken, {**read_record(broken), "state": "garbage"})
-    with pytest.raises(ValueError, match=f"{broken} has a malformed 'state'"):
+    with pytest.raises(ValueError, match=f"{broken} is damaged"):
         publication._read_delivery(broken)
-    (newer_binding,) = session.attempt_tracking_records(experiment, BINDING_FILE, "newer")
+    newer_binding = loser("newer")
     name = f"attempt-{read_record(newer_binding)['attempt_id']}"
     selected = session.delivery_record_path(experiment, "newer", name)
     write_record(selected, {**read_record(selected), "state": "pending"})
     uploads.clear()
-    assert publication.sync_tracking(experiment, "newer") == {"pending": 0, "delivered": 3}
+    assert publication.sync_tracking(experiment, "newer") == {"pending": 0, "delivered": 5}
     assert [request["name"] for request in uploads] == [name]
     assert read_record(selected)["state"] == "delivered"
     assert read_record(broken)["state"] == "garbage"
@@ -777,7 +910,7 @@ def test_scoped_sync_reads_only_its_generations_attempt_records(
     uploads.clear()
 
     reopened = Experiment.model_validate(config)
-    assert publication.sync_tracking(reopened, "newer") == {"pending": 0, "delivered": 3}
+    assert publication.sync_tracking(reopened, "newer") == {"pending": 0, "delivered": 5}
     assert [request["binding"]["generation_id"] for request in uploads] == ["newer"]
 
     orphan = session.attempt_tracking_dir(_experiment_dir(experiment), "newer", "orphan")
@@ -785,12 +918,9 @@ def test_scoped_sync_reads_only_its_generations_attempt_records(
     pending = orphan / session.PENDING_ATTEMPT_BINDING_FILE
     pending.write_text("{}", encoding="utf-8")
     counts = publication.delivery_counts(reopened, "newer")
-    assert (counts.pending, counts.delivered) == (1, 3)
-    with pytest.raises(
-        TrackingSyncRefusedError, match="Could not reconcile local MLflow creation record"
-    ) as refused:
+    assert (counts.pending, counts.delivered) == (1, 5)
+    with pytest.raises(TrackingSyncRefusedError, match=f"{pending} is damaged"):
         publication.sync_tracking(reopened, "newer")
-    assert str(pending) in str(refused.value)
     assert pending.read_text(encoding="utf-8") == "{}"
 
 
@@ -839,7 +969,9 @@ def test_scoped_sync_confirms_workers_from_other_generations_before_retrying(
         publication.deliver_ended_generations(experiment, ledger, "newer", DeliveryTally())
     ((operation_id, directory),) = uploads
     entry = _attempts_dir(experiment) / f"{operation_id}.json"
-    with pytest.raises(ProcessCleanupUncertainError, match="durable process identity is missing"):
+    with pytest.raises(
+        ProcessCleanupUncertainError, match="A tracker worker of run newer: .*cannot be checked"
+    ):
         publication.sync_tracking(experiment, "older")
     assert entry.is_file()
     assert uploads == [(operation_id, directory)]
@@ -922,9 +1054,7 @@ def test_a_killed_runs_summary_run_is_finished_by_recovery_never_by_itself(
     ledger = validate_ledger(experiment)
     uploads.clear()
     if caller == "own-run":
-        tally = DeliveryTally()
-        publication.deliver_ended_generations(experiment, ledger, generation, tally)
-        assert tally.delivered == 0
+        publication.deliver_ended_generations(experiment, ledger, generation, DeliveryTally())
         assert not record.exists()
         assert uploads == []
         return
@@ -942,11 +1072,10 @@ def test_a_killed_runs_summary_run_is_finished_by_recovery_never_by_itself(
         assert uploads == []
     else:
         if caller == "recover-run":
-            tally = DeliveryTally()
             publication.deliver_ended_generations(
-                experiment, ledger, generation, tally, recovering=True
+                experiment, ledger, generation, DeliveryTally(), recovering=True
             )
-            assert tally.delivered == 1
+            assert generation_finish_statuses(uploads) == [(generation, "KILLED")]
             assert publication.delivery_counts(experiment).pending == 0
         else:
             # A finished attempt's accepted outcome was delivered before the kill.
@@ -1041,7 +1170,7 @@ def test_sync_refuses_a_tree_of_another_format_as_run_does_and_writes_nothing(
     monkeypatch.setattr(publication, "call_tracking", offline)
     run_experiment(experiment)
     counts = publication.delivery_counts(experiment)
-    assert (counts.pending, counts.delivered) == (7, 0)
+    assert (counts.pending, counts.delivered) == (6, 0)
     binding_path = _artifact_root_binding_path(experiment)
     current = binding_path.read_text()
     binding = json.loads(current)
@@ -1063,5 +1192,5 @@ def test_sync_refuses_a_tree_of_another_format_as_run_does_and_writes_nothing(
 
     # Restoring the binding lets the next sync deliver every pending upload.
     binding_path.write_text(current)
-    assert publication.sync_tracking(experiment) == {"pending": 0, "delivered": 7}
-    assert len(uploads) == 7
+    assert publication.sync_tracking(experiment) == {"pending": 0, "delivered": 6}
+    assert len(uploads) == 6

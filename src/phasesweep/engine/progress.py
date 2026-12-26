@@ -7,6 +7,7 @@ one as it finishes; recovery reports the trials it settles as trial lines marked
 from __future__ import annotations
 
 import logging
+import typing
 from collections.abc import Hashable, Mapping, Sequence
 
 import optuna
@@ -15,11 +16,13 @@ from phasesweep.config.models import Experiment, Phase
 from phasesweep.engine.bounds import trial_reason
 from phasesweep.engine.optuna import _trial_count_state
 from phasesweep.engine.paths import _experiment_dir
-from phasesweep.engine.repeats import repeat_axis
 from phasesweep.engine.state import DURATION_ATTR, _rerun_source
 from phasesweep.evidence.models import compile_wandb_query, is_extremum_key
 from phasesweep.run_report import duration_text, progress_line, report
 from phasesweep.runtime.terminal import PhaseWarning, Style, objective_text, param_facts, param_text
+
+if typing.TYPE_CHECKING:
+    from phasesweep.engine.trial import EnvironmentIdentity
 
 # Warnings keep the phase channel that run.log readers match on.
 log = logging.getLogger("phasesweep.engine.phase")
@@ -30,7 +33,7 @@ _STATE_STYLES: dict[str, Style] = {"FAIL": "error", "INFEASIBLE": "error", "INTE
 
 
 def _warn_once(logger: logging.Logger, key: Hashable, message: object, *args: object) -> None:
-    """Log a warning once per process for its key, which leads with the warning kind.
+    """Log a warning once per run for its key, which leads with the warning kind.
 
     :param logging.Logger logger: Logger that emits the warning.
     :param Hashable key: Warning kind and the identities defining its scope.
@@ -40,6 +43,11 @@ def _warn_once(logger: logging.Logger, key: Hashable, message: object, *args: ob
     if key not in _WARNED:
         _WARNED.add(key)
         logger.warning(message, *args)
+
+
+def start_warnings_over() -> None:
+    """Let a new invocation in this process give its own warnings, whose log an earlier preview or run did not write."""
+    _WARNED.clear()
 
 
 def _warn_deferred_extraction(
@@ -53,12 +61,9 @@ def _warn_deferred_extraction(
     :param bool persistent: Whether the trial's study outlives this run.
     """
     if persistent:
-        message = (
-            "finished training; its result is retained. The next run extracts it without "
-            "retraining."
-        )
+        message = "finished training; its result is kept and the next run reads it."
     else:
-        message = "finished training, but its result was not extracted and is lost."
+        message = "finished training, but its result was not read and is lost."
     _warn_once(
         log,
         ("deferred-extraction", attempt_id),
@@ -73,7 +78,7 @@ def _configuration_tail(phase: Phase, params: Mapping[str, object]) -> list[str]
     :param Mapping[str, object] params: The trial's parameters.
     :return list[str]: One ``key=value`` fact per param, then ``repeat key=value``.
     """
-    axis = repeat_axis(phase.repeats, phase.sampler.type)
+    axis = phase.repeats
     tail = param_facts(
         {key: value for key, value in params.items() if axis is None or key != axis.key}
     )
@@ -91,6 +96,7 @@ def log_trial_line(
     *,
     recovered: bool,
     target: int,
+    taken_from: str | None = None,
 ) -> None:
     """Report one finished trial's state, objective, duration, parameters and first cause line.
 
@@ -102,13 +108,19 @@ def log_trial_line(
         trial it reruns.
     :param int finished: Trials of the phase's study that count toward its target now.
     :param bool recovered: Whether a later run's recovery settled the trial.
-    :param int target: The study's ``_trial_target``, the finished trials that complete the phase.
+    :param int target: The number of finished trials that complete the phase.
+    :param str | None taken_from: The trial of another phase that trained this one's result, as
+        :func:`phasesweep.engine.read.source_labels` spells it; the line then carries no
+        duration, which is that trial's, defaults to None.
     """
     # Optuna's span also covers the lease wait, the evidence read and any recovery, so the
     # trainer's recorded time is shown, as `status --trials` shows it.
     duration = trial.user_attrs.get(DURATION_ATTR)
-    if isinstance(duration, int | float):
-        seconds: float | None = float(duration)
+    seconds: float | None
+    if taken_from is not None:
+        seconds = None
+    elif isinstance(duration, int | float):
+        seconds = float(duration)
     elif recovered or trial.duration is None:
         seconds = None
     else:
@@ -127,6 +139,8 @@ def log_trial_line(
         tail.append(f"rerun of {rerun_of}")
     if recovered:
         tail.append("recovered")
+    if taken_from is not None:
+        tail.append(f"taken from {taken_from}")
     style = _STATE_STYLES.get(state)
     report.info(
         progress_line(
@@ -184,9 +198,10 @@ def _log_reruns(
     study: optuna.Study,
     reruns: Sequence[int],
     *,
+    identity: EnvironmentIdentity,
     explain: bool = True,
 ) -> None:
-    """Report each rerun, optionally explain its source's cause, and warn about directory reuse.
+    """Report each rerun, optionally explain its source's cause, and warn about W&B keys that can cover only it.
 
     A trial queued for a source stopped before launch reruns nothing, so it gets no line unless
     an earlier link of its draw launched. A rerun queued past the remaining target waits for a
@@ -197,6 +212,7 @@ def _log_reruns(
     :param optuna.Study study: That study.
     :param Sequence[int] reruns: Newly queued trial numbers, as
         :func:`~phasesweep.engine.study_policy._record_reruns` returns them.
+    :param EnvironmentIdentity identity: The trainer environment the reruns launch under.
     :param bool explain: Whether to print the source's cause on the rerun line.
     """
     if not reruns:
@@ -222,50 +238,33 @@ def _log_reruns(
             )
         )
     # The trial-directory rules import this module, so they load on first use.
+    from phasesweep.engine.launch_environment import same_cohort
     from phasesweep.engine.ledger import phase_studies_for
-    from phasesweep.engine.paths import _phase_dir
-    from phasesweep.engine.trial_dirs import rerun_directory_reuse
+    from phasesweep.engine.trial_dirs import continuing_reruns
 
-    overwriting, continuing = rerun_directory_reuse(phase_studies_for(study), trials, reruns, root)
-    if len(overwriting) == 1:
-        number, name = overwriting[0]
-        log.warning(
-            PhaseWarning(
-                phase.name,
-                f"Reruns in {_phase_dir(experiment, phase.name) / name}, where a finished "
-                "attempt's model can be overwritten. "
-                'See docs/runtime.md ("Interrupted trials rerun").',
-                trial=number,
-            )
-        )
-    elif overwriting:
-        log.warning(
-            PhaseWarning(
-                phase.name,
-                f"{len(overwriting)} reruns write where finished attempts' models can be "
-                'overwritten. See docs/runtime.md ("Interrupted trials rerun").',
-            )
-        )
     query = compile_wandb_query(experiment, phase.gates)
     if query is None:
         return
+    # W&B computes a define_metric aggregate per run, so a resumed trainer's covers only the rows
+    # it logged; a key the trainer writes itself is right as read.
     unmerged = [
         key for key in query.numeric_keys if key not in query.merged_keys and is_extremum_key(key)
     ]
-    if unmerged and continuing:
-        # W&B computes a define_metric aggregate per run, so a resumed trainer's covers only
-        # the rows it logged; a key the trainer writes itself is right as read.
-        rerunning = (
-            f"Trial {continuing[0]} reruns"
+    if not unmerged:
+        return
+    continuing = continuing_reruns(
+        phase_studies_for(study),
+        trials,
+        reruns,
+        root,
+        continues=lambda source: same_cohort(identity, source),
+    )
+    if continuing:
+        covers = (
+            f"trial {continuing[0]} covers only its rerun if define_metric computes it; "
+            "`merge_attempts: true` adds the earlier attempt."
             if len(continuing) == 1
-            else f"{len(continuing)} trials rerun"
+            else f"trials {', '.join(map(str, continuing))} covers only their reruns if "
+            "define_metric computes it; `merge_attempts: true` adds the earlier attempts."
         )
-        log.warning(
-            PhaseWarning(
-                phase.name,
-                f"{rerunning} in an earlier attempt's directory. W&B "
-                f"{', '.join(repr(key) for key in unmerged)} is read from the rerun's run "
-                "alone; set merge_attempts: true if W&B computes it and the trainer resumes from "
-                'a checkpoint. See docs/config.md ("W&B evidence").',
-            )
-        )
+        log.warning(PhaseWarning(phase.name, f"W&B {', '.join(unmerged)} of {covers}"))

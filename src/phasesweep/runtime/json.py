@@ -128,9 +128,7 @@ def json_float(value: object, *, label: str, finite: bool = False) -> float:
     if finite and (number is None or not math.isfinite(number)):
         raise ValueError(f"{label} is not a finite number")
     if number is None:
-        raise ValueError(
-            f"Value at {label!r} ({type(value).__name__}) is not a number a float can hold."
-        )
+        raise ValueError(f"{label!r} is not a number ({type(value).__name__}).")
     return number
 
 
@@ -152,7 +150,7 @@ def json_value(value: object) -> JsonValue:
                 raise ValueError(f"JSON object keys must be strings, not {type(key).__name__}.")
             narrowed[key] = json_value(item)
         return narrowed
-    raise ValueError(f"{type(value).__name__} is not a JSON value.")
+    raise ValueError(f"unsupported type {type(value).__name__}.")
 
 
 def json_object(value: object) -> JsonObject:

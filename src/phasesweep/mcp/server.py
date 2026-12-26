@@ -32,6 +32,7 @@ from phasesweep.mcp.redaction import ResultSource
 from phasesweep.mcp.registry import Registry
 from phasesweep.mcp.runs import RunState, RunStore
 from phasesweep.mcp.snapshots import (
+    _VERDICT_DESCRIPTION,
     ConfoundSummary,
     McpPublicationState,
     MetricSnapshot,
@@ -87,8 +88,7 @@ RunId = Annotated[
     Field(
         description=(
             f"Run id returned by {TOOL_LAUNCH_RUN} or {TOOL_GET_LATEST_RUN}. An experiment id "
-            f"names the run {TOOL_GET_LATEST_RUN} would return for it: its newest MCP run, or a "
-            "sweep started outside MCP, such as with `phasesweep run`, when that is newer."
+            "names its newest run, a sweep started outside MCP included."
         ),
         pattern=SAFE_NAME_JSON_PATTERN,
     ),
@@ -101,15 +101,8 @@ PublicationIntegrity = Annotated[
     McpPublicationState,
     Field(
         description=(
-            "Publication validation for this result view. Terminal responses preserve "
-            "snapshot-time validation rather than rechecking the current publishing tree. "
-            "'ok': the publication passed validation. 'absent': no publication was "
-            "recorded in this view, which is normal before the first publication. "
-            "'failed': a publication was recorded but failed validation, so result fields read as "
-            "if nothing published. 'permission_denied': the publication may be healthy, but the "
-            "server could not validate its owner-only evidence. 'unknown': the terminal "
-            "placeholder could not inspect publication state. The last three withhold every "
-            "winner, and the response's failure names the operator's step."
+            "ok; absent: nothing published yet; failed, permission_denied or unknown: winners are "
+            "withheld and failure says why."
         )
     ),
 ]
@@ -117,13 +110,7 @@ ResultContext = Annotated[
     ResultContextLiteral,
     Field(
         description=(
-            "Which config's semantics label this result. 'represented_generation': the "
-            "metric name/goal and phase plan are the ones the represented generation "
-            "recorded when it ran, so they describe the numbers as produced even if the "
-            "config has since been edited. 'current_config': the represented result "
-            "recorded no semantics of its own - nothing has published yet, or the "
-            "represented generation's summary is absent or records another summary "
-            "schema version - so the currently loaded config describes it."
+            "Whether the labels come from the run's recorded config or from the current one."
         )
     ),
 ]
@@ -131,10 +118,7 @@ PublishedConfigMatchesCurrent = Annotated[
     bool | None,
     Field(
         description=(
-            "Whether the producing configuration matches the corresponding prefix of the "
-            "current phase plan. Appended phases do not invalidate that agreement. False "
-            "means the producing semantics differ and these result labels are historical. "
-            "Null when no producing fingerprint is available; null does not establish a match."
+            "False when the config changed since, so the labels are historical; null when unknown."
         )
     ),
 ]
@@ -142,45 +126,33 @@ ResultSourceField = Annotated[
     ResultSource,
     Field(
         description=(
-            "Where these facts came from: current_shared_study is the live shared study, read "
-            "while an MCP run runs and for every read of an experiment's sweep on disk; "
-            "frozen_run_snapshot is the run's immutable terminal snapshot; "
-            "terminal_snapshot_unavailable is a placeholder whose counts and winners are unknown."
+            "The live study, the run's frozen result, or no result (counts and winners unknown)."
         )
     ),
 ]
 RepresentedGenerationId = Annotated[
     str | None,
-    Field(
-        description=(
-            "Generation supplying this payload's winners and summary: the queried run's own "
-            "generation, named by its run ID, or the published generation a run that launched "
-            "nothing replayed. Null for a run refused before it wrote a generation, and for an "
-            "unavailable placeholder."
-        )
-    ),
+    Field(description="The generation whose winners these are; null when there is none."),
 ]
 RunWroteGeneration = Annotated[
     bool | None,
     Field(
         description=(
-            "Whether the queried run has written its own generation, which it does when it "
-            "launches a trial or publishes. False for a run that replayed the published winners "
-            "or was refused before its first trial; null for an unavailable placeholder. For an "
-            "experiment's sweep on disk, whether it has a current generation."
+            "False when the run wrote no generation, so any winners are an earlier run's; null "
+            "when unknown."
         )
     ),
 ]
 _FAILURE_DESCRIPTION = (
-    "What failed, who acts on it and the next step; null when nothing needs action."
+    "What failed, with the next step when there is one; null when nothing failed."
 )
 Failure = Annotated[FailurePayload | None, Field(description=_FAILURE_DESCRIPTION)]
 MaybePhaseName = Annotated[
     str | None,
     Field(
         description=(
-            "Optional phase name to resume from once the earlier phases the remaining phases "
-            "inherit have compatible published winners."
+            "Phase to start at. The earlier phases that the remaining phases inherit need "
+            "published winners."
         ),
         pattern=SAFE_NAME_JSON_PATTERN,
     ),
@@ -198,7 +170,7 @@ ConfigKey = Annotated[
 AwaitTimeoutSeconds = Annotated[
     int,
     Field(
-        description="Seconds to wait for the run to change before returning its current status.",
+        description="Longest wait in seconds before returning the run's current status.",
         ge=AWAIT_MIN_TIMEOUT_SECONDS,
         le=AWAIT_MAX_TIMEOUT_SECONDS,
     ),
@@ -229,7 +201,7 @@ class ExperimentSummaryPayload(_ToolPayload):
     """Path-free catalog entry summary."""
 
     id: ExperimentId
-    description: str = Field(description="Operator-authored catalog description.")
+    description: str = Field(description="Description from the catalog.")
     phases: list[PhaseName] = Field(description="Declared phases, in execution order.")
     metric: MetricSnapshot
     capabilities: CapabilitiesPayload
@@ -303,8 +275,8 @@ class ExplainConfigResult(_ToolPayload):
     )
     notes: str = Field(
         description=(
-            "General notes on the config file, paths, YAML typing and the study fingerprint, "
-            "one line per paragraph. Returned only when key is omitted; otherwise empty."
+            "General notes on the config file, one line per paragraph. Returned only when key is "
+            "omitted; otherwise empty."
         )
     )
 
@@ -316,21 +288,15 @@ class PhaseValidationPayload(_ToolPayload):
     n_trials: int = Field(
         ge=1,
         description=(
-            "Target number of finished attempts; COMPLETE, INFEASIBLE and FAIL trials all count. "
-            "INTERRUPTED trials never count: each reruns with its parameters before any new draw, "
-            "and one stopped before launch gives its slot to an ordinary trial."
+            "Target number of finished trials. COMPLETE, INFEASIBLE and FAIL count; INTERRUPTED "
+            "does not."
         ),
     )
-    sampler: str = Field(description="Sampler type only; sampler internals stay in the config.")
+    sampler: str = Field(description="Sampler type only; its settings stay in the config.")
     inherits: list[PhaseName] = Field(description="Parent phases inherited by this phase.")
     search_space: list[str] = Field(description="Search-space keys only, never ranges or values.")
     repeats: int | None = Field(
-        ge=2,
-        description=(
-            "How many times each configuration runs, once per repeat value, with the winner "
-            "ranked by a reducer over them; null without repeats. The repeat key and values "
-            "stay in the config."
-        ),
+        ge=2, description="Runs per configuration, one per repeat value; null without repeats."
     )
 
 
@@ -342,6 +308,7 @@ class InspectExperimentResult(_ToolPayload):
     metric: MetricSnapshot
     capabilities: CapabilitiesPayload
     phases: list[PhaseValidationPayload]
+    warnings: list[str] = Field(description="Plan warnings, which do not block a launch.")
 
 
 class RunPayload(_ToolPayload):
@@ -351,16 +318,11 @@ class RunPayload(_ToolPayload):
     state: RunState
     started_at: str | None = Field(
         description=(
-            "UTC ISO-8601 launch timestamp; null for an experiment's sweep on disk, whose start "
-            "nothing records."
+            "UTC ISO-8601 launch time; null for a sweep started outside MCP, which records none."
         )
     )
     recovery_required: bool = Field(
-        description=(
-            "True when the run needs operator recovery: an unresolved launch, uncertain "
-            "cleanup, interrupted snapshot finalization, or a runner that exited without a "
-            "final status. failure then names the operator's step."
-        )
+        description="True when the run needs recovery, which failure describes."
     )
     failure: Failure = None
 
@@ -371,9 +333,7 @@ class GetLatestRunResult(_ToolPayload):
     experiment_id: ExperimentId
     catalog_status: CatalogStatusPayload
     found: bool = Field(
-        description=(
-            "Whether this experiment has a recorded MCP run or a sweep on disk started outside MCP."
-        )
+        description="Whether this experiment has an MCP run or a sweep started outside MCP."
     )
     run: RunPayload | None
 
@@ -384,35 +344,32 @@ class PhaseStatusPayload(_ToolPayload):
     phase: PhaseName
     trials: dict[TrialStateName, int] | None = Field(
         description=(
-            "Dense cumulative study counts, or null when unavailable. Every state key is "
-            "present when counts are known. COMPLETE counts trials that finished inside every "
-            "metric bound and constraint. INFEASIBLE counts trials that finished outside "
-            "the metric bounds or constraints; they can never win. INTERRUPTED "
-            "counts trials a deadline, shutdown or orchestrator death cut short; they are "
-            "not finished, and WAITING counts their scheduled reruns."
+            "Trials by state. INFEASIBLE trials finished outside a bound and cannot win; "
+            "INTERRUPTED ones rerun and do not count as finished. Null when unavailable."
         )
     )
     target_finished_trials: int = Field(
         ge=0,
         description=(
             "Finished trials at which the phase is complete: the configured n_trials, less the "
-            "retry headroom of a seeded random repeats phase once no failed member owes a retry."
+            "retries that no failed trial needs."
         ),
     )
     finished_trials_total: int | None = Field(
         ge=0,
-        description="Cumulative COMPLETE + INFEASIBLE + FAIL study rows; null when unavailable.",
+        description="Finished trials: COMPLETE, INFEASIBLE and FAIL; null when unavailable.",
     )
     finished_trials_before_run: int | None = Field(
         ge=0,
-        description="Finished rows not owned by the queried run; null when unavailable.",
+        description=(
+            "Finished trials an earlier run trained. With finished_trials_this_run and "
+            "taken_trials it adds up to finished_trials_total; null when unavailable."
+        ),
     )
     attempts_this_run: int | None = Field(
         ge=0,
         description=(
-            "Attempts the queried run's generation started, in any state, including any that "
-            "a deadline, abort or shutdown stopped before their trainer launched; zero for a "
-            "run that started none; null when unavailable."
+            "Attempts this run started, in any state, without taken trials; null when unavailable."
         ),
     )
     finished_trials_this_run: int | None = Field(
@@ -422,15 +379,12 @@ class PhaseStatusPayload(_ToolPayload):
     remaining_trials: int | None = Field(
         ge=0,
         description=(
-            "Additional finished trials needed to reach target_finished_trials, reruns of "
-            "interrupted trials included; null when counts are unavailable."
+            "Trials still needed to reach target_finished_trials, reruns included; null when "
+            "unavailable."
         ),
     )
     target_already_satisfied: bool | None = Field(
-        description=(
-            "Whether the trials finished before this run already met target_finished_trials; "
-            "null when counts are unavailable."
-        )
+        description="Whether the phase needed no training in this run; null when unavailable."
     )
     interrupted_reruns: int | None = Field(
         ge=0,
@@ -446,29 +400,27 @@ class PhaseStatusPayload(_ToolPayload):
             "null when unavailable."
         ),
     )
-    winner_present: bool = Field(description="Whether this phase has a winner artifact.")
+    taken_trials: int | None = Field(
+        ge=0,
+        description=(
+            "Finished trials whose result another phase of the experiment had trained, taken in "
+            "this run or an earlier one; null when unavailable."
+        ),
+    )
+    winner_present: bool = Field(description="Whether this phase has a winner.")
     published_study_unavailable: bool | None = Field(
         description=(
-            "Unmatched published trial identity/history; null when unchecked. With "
-            "trial_data_available=true, restore the original ledger/study or use a new "
-            "experiment; from_phase may load saved winners for skipped phases. With false, "
-            "inspection failed; cleanup_uncertain may require operator recovery before launches."
+            "True when the ledger no longer holds a published winner's trial; null when unchecked."
         )
     )
     trial_data_available: bool = Field(
-        description=(
-            "Whether trial counts are known, including confirmed absent or empty studies. "
-            "False means inspection failed, a journal snapshot is incomplete, or no "
-            "persistent observation is available; trial counts and derived progress "
-            "fields are then null."
-        )
+        description="False when the counts could not be read; they are then null."
     )
     reread_pending: RereadPendingSnapshot | None = Field(
         default=None,
         description=(
-            "Set when a reading setting (metric extractor or goal, constraints, gates) changed "
-            "since this phase's trials were measured: its counts are empty until the next run "
-            "carries recorded outcomes or re-reads kept evidence. Null otherwise."
+            "Set when changed reading settings or changed earlier phases leave the counts empty "
+            "until the next run; null otherwise."
         ),
     )
 
@@ -479,7 +431,10 @@ class TrackingDeliveryPayload(_ToolPayload):
     pending: int
     delivered: int
     remedy: str | None = Field(
-        description="The operator's retry step once the run has ended with records pending, otherwise null."
+        description=(
+            "The command that retries pending MLflow results; null when none are pending or the "
+            "run is live."
+        )
     )
 
 
@@ -502,28 +457,18 @@ class GetRunStatusResult(_ResultContextPayload):
 
     current_generation_id: str | None = Field(
         description=(
-            "Current pointer at the live read or frozen snapshot capture, according to "
-            "result_source; may differ from this run. Null before any generation starts."
+            "Newest generation at this read, which can belong to another run; null before any "
+            "generation starts."
         )
     )
     published_generation_id: str | None = Field(
-        description=(
-            "Validated last-success pointer at the live read or frozen snapshot capture, "
-            "according to result_source; null before the first success."
-        )
+        description="Published generation at this read; null before the first publication."
     )
     is_published: bool = Field(
-        description=(
-            "True iff the non-null represented_generation_id equals published_generation_id; "
-            "a run can still expose its own winners when this is false."
-        )
+        description="Whether the represented generation is the published one."
     )
     result_phase_plan: list[PhaseName] = Field(
-        description=(
-            "Represented generation's phase plan in execution order. Terminal snapshots "
-            "preserve both phase lists captured for that run after catalog edits. "
-            "Use inspect_experiment for the current catalog plan."
-        )
+        description="Phase plan of the represented generation, in execution order."
     )
     phases: list[PhaseStatusPayload]
     summary_present: bool
@@ -531,9 +476,8 @@ class GetRunStatusResult(_ResultContextPayload):
     tracking_delivery: TrackingDeliveryPayload | None = Field(
         default=None,
         description=(
-            "This run's live MLflow counts, including after termination. Pending counts include "
-            "run creations and uploads. Scores and winners are independent of delivery. "
-            "Null when the launch config has no mlflow block or is unreadable."
+            "This run's MLflow results, pending and delivered; null without an mlflow block, for a "
+            "sweep started outside MCP, or when the run's config cannot be read."
         ),
     )
     elapsed_seconds: int | None = Field(
@@ -555,10 +499,8 @@ class AwaitRunResult(GetRunStatusResult):
     )
     reason: Literal["recovery_required", "terminal", "phase_completed", "timeout"] = Field(
         description=(
-            "Why the wait returned: operator recovery is required, the run reached a "
-            "terminal state, a phase gained a winner, or the timeout elapsed without one "
-            "of those stop conditions. At timeout, changed may still be true when trial "
-            "counts advanced."
+            "Why the wait returned: the run needs recovery, it ended, a phase gained a winner, or "
+            "the timeout passed."
         )
     )
 
@@ -578,51 +520,50 @@ class WinnerPhasePayload(_ToolPayload):
     winner_source: WinnerSourcePayload
     winner_generation: Literal["represented_generation", "prior_generation", "unknown"] = Field(
         description=(
-            "Whether the winner's source trial belongs to the represented generation or an "
-            "earlier generation; unknown when no represented generation is available for "
-            "comparison. Reselecting an earlier trial does not change its source generation."
+            "Whether the winner's trial belongs to the represented generation or to an earlier "
+            "one; unknown when there is none to compare."
         )
     )
     metric: float = Field(
-        description=(
-            "The winner's metric. For a phase with repeats it is the reducer (repeats.reduce) "
-            "over every member of the winning group, not any single trial's value."
-        )
+        description="The winner's metric; with repeats, repeats.reduce over the group."
     )
     params: dict[str, object] = Field(
-        description=(
-            "Sampled winning hyperparameters only; fixed/inherited overrides are omitted. "
-            "Values may be redacted by catalog visible_params policy."
-        )
+        description="Sampled winning parameters; hidden values read <redacted>."
     )
     params_redacted: bool = Field(
-        description=(
-            "True when any param value was withheld by catalog visible_params policy - "
-            "deliberate, not missing data."
-        )
+        description="True when the catalog's visible_params hides a value."
     )
     gates_passed: bool | None = Field(
         description="True/false when gates were declared; null when the phase has no gates."
     )
-    incomplete: bool = Field(description="Whether a wallclock timeout produced a partial winner.")
+    incomplete: bool = Field(description="Whether a timeout ended the phase before its target.")
     cost_advisory: str | None = Field(
         default=None,
-        description="Cheaper configuration within the winner's standard error; parameters follow visible_params policy.",
+        description=(
+            "Cheaper configuration within the winner's standard error; null when there is none."
+        ),
     )
     cost_advisory_status: CostAdvisoryStatus = Field(
         description="Whether cost_key is unset, comparison unavailable, no cheaper configuration qualifies, or advice is available."
     )
     tie_groups: list[TieGroupSnapshot] | None = Field(
-        description="Other repeat configurations whose mean is within the phase's pooled noise band of the winner's, with params, gap, combined_se and threshold; with reduce: median, those whose median equals the winner's, at gap 0 with combined_se and threshold null. Null when retained trials are unavailable. Parameter values follow visible_params."
+        description=(
+            "Repeat configurations within the winner's noise band; with reduce: median, those "
+            "with the same median. Null when the trials cannot be read."
+        )
     )
     edge_advisory: str | None = Field(
-        description="Searched numeric parameters whose winning value is the lowest or highest of at least three the phase tried, so no trial ran beyond it; parameters follow visible_params policy."
+        description=(
+            "Searched parameter with no trial beyond the winner's value; null when there is none."
+        )
     )
     edge_advisory_status: EdgeAdvisoryStatus = Field(
-        description="unavailable when the trials or the producing config cannot be read, not_at_edge when no parameter qualifies, available with an edge_advisory."
+        description="unavailable when the trials or the producing config cannot be read, no_warning when no parameter qualifies, available with an edge_advisory."
     )
     inherited_advisory: str | None = Field(
-        description="Set when no trial beat the configuration the phase inherited, as a parent's winner measured it. It never carries values, whatever visible_params is, because that configuration is fixed or inherited; the operator's show-winners gives them and the ways on. Null when the winner is better, no parent measured that configuration, or the producing config cannot be read."
+        description=(
+            "Set when no trial beat the configuration the phase inherited; it never carries values."
+        )
     )
     interrupted_reruns: int = Field(
         ge=0,
@@ -636,21 +577,19 @@ class WinnerPhasePayload(_ToolPayload):
         description="Whether a trial this winner stands on is among those reruns."
     )
     confound: ConfoundSummary = Field(
-        description="Verdicts on the population this winner was selected from, frozen at selection."
+        description=(
+            "Checks on the trials this winner was chosen from, made at selection. "
+            f"{_VERDICT_DESCRIPTION}"
+        )
     )
     observed: dict[str, float] = Field(
         description=(
-            "Report-only winning-trial values by name; these do not affect selection. Failed "
-            "reads are omitted; no observations yields an empty map. With repeats, each value "
-            "is the mean over members that recorded it."
+            "Observed values by name, which never affect selection; with repeats, the mean over "
+            "members."
         )
     )
     repeats: RepeatsSpread | None = Field(
-        description=(
-            "For a phase with repeats: the reducer, the spread of the member metrics and the "
-            "member trial numbers of the winning group, whose last member is "
-            "winner_source.trial_number. Null for a phase without repeats."
-        )
+        description="Reducer, spread and member trials of the winning group; null without repeats."
     )
 
 
@@ -684,8 +623,7 @@ class LaunchRunResult(_ToolPayload):
     warning: str | None = Field(
         default=None,
         description=(
-            "Set when this server runs in a sandbox, whose end also ends the run; relay it to "
-            "the user. Null otherwise."
+            "Set when this server runs in a sandbox, whose end also ends the run; null otherwise."
         ),
     )
 
@@ -701,9 +639,7 @@ class CancelRunResult(_ToolPayload):
             "Whether runner cleanup was fully confirmed; null when the run was already terminal."
         ),
     )
-    recovery_required: bool = Field(
-        description="Whether successful cancellation still needs operator result repair."
-    )
+    recovery_required: bool = Field(description="True when the run still needs recovery.")
     failure: Failure = Field(
         default=None,
         description=f"{_FAILURE_DESCRIPTION} Set only when recovery_required is true.",
@@ -741,8 +677,7 @@ def _safe_tool(
         except Exception as exc:
             log.exception("unhandled error in tool %s", name, exc_info=exc)
             raise ValueError(
-                f"internal server error in {name}; report it to the operator "
-                "and do not retry immediately"
+                f"internal server error in {name}; the server's own output has the cause"
             ) from None
 
     # FastMCP titles a tool's input schema after the function name, so it must be the tool's.
@@ -803,9 +738,8 @@ def build_server(app: PhaseSweepMCP) -> FastMCP:
     guide = tool(
         TOOL_GET_GUIDE,
         "Get Guide",
-        "Return the PhaseSweep guide: who owns the catalog and configs, the call loop, when to "
-        "stop, what to report with a winner, and where per-trial data lives. Call it once, "
-        "before any other PhaseSweep tool.",
+        "Return the PhaseSweep guide: the order of calls, when to stop, and what to report with a "
+        "winner.",
         structured_output=False,
     )(agent_prompt_text)
     mcp.prompt(
@@ -817,10 +751,8 @@ def build_server(app: PhaseSweepMCP) -> FastMCP:
     @tool(
         TOOL_LIST_EXPERIMENTS,
         "List Experiments",
-        "List the operator-approved experiments and their permitted actions. Call it after "
-        "get_guide to discover experiments, then call inspect_experiment. Read-only: use only "
-        "ids returned by this catalog. An entry that failed to load is left out and named in "
-        "catalog_status.remediation; the others work.",
+        "List the catalog's experiments and the actions it permits. Entries that failed to load "
+        "are named in catalog_status.remediation. Read-only.",
     )
     async def list_experiments() -> ListExperimentsResult:
         """List the catalog; it may reread an edited catalog, so it runs on a worker thread.
@@ -832,13 +764,8 @@ def build_server(app: PhaseSweepMCP) -> FastMCP:
     @tool(
         TOOL_EXPLAIN_CONFIG,
         "Explain Config",
-        "Explain the experiment configuration schema: the type, default and rules of one config "
-        "key and every key below it, with the section rules and shared-block descriptions that "
-        "govern them, or the top-level keys and the general notes on the config file, paths, "
-        "YAML typing and the study fingerprint when key is omitted. Call only when the user "
-        "asks for config-authoring help, narrowing with a key such as phases[].sampler; when "
-        "found=false, retry with one of closest. Read-only: it describes the schema, not any "
-        "catalog experiment, and needs no experiment id.",
+        "Explain the config schema: one key and every key below it with the rules that govern "
+        "them, or the top-level keys and general notes when key is omitted. Read-only.",
     )
     def explain_config(key: ConfigKey = None) -> ExplainConfigResult:
         """Describe one config key, or the top-level keys.
@@ -851,10 +778,8 @@ def build_server(app: PhaseSweepMCP) -> FastMCP:
     @tool(
         TOOL_INSPECT_EXPERIMENT,
         "Inspect Experiment",
-        "Inspect one approved experiment's metric, permissions, phases, trial targets, "
-        "samplers, inheritance, and search-space keys. Call after list_experiments, before "
-        "launch_run or advising on the experiment. Read-only: the server rereads an edited "
-        "catalog or config before each call, so this describes what launch_run would start now.",
+        "Show one experiment's metric, permissions, phases and plan warnings, as launch_run would "
+        "start it now. Read-only.",
     )
     async def inspect_experiment(experiment_id: ExperimentId) -> InspectExperimentResult:
         """Inspect one experiment.
@@ -869,11 +794,8 @@ def build_server(app: PhaseSweepMCP) -> FastMCP:
     @tool(
         TOOL_GET_LATEST_RUN,
         "Get Latest Run",
-        "Return the newest run for one experiment: its newest MCP run, or, when a sweep "
-        "started outside MCP (such as with `phasesweep run`) is newer, that sweep with the "
-        "experiment id as its run_id. Call to recover a lost run_id or to find such a sweep; "
-        "then use run.run_id with await_run, get_run_status, or get_run_results. Read-only: "
-        "when found is false, stop; it never authorizes launching a replacement.",
+        "Return an experiment's newest run: its newest MCP run, or a newer sweep started outside "
+        "MCP, whose run_id is the experiment id. Read-only.",
     )
     async def get_latest_run(experiment_id: ExperimentId) -> GetLatestRunResult:
         """Return an experiment's newest run.
@@ -888,9 +810,7 @@ def build_server(app: PhaseSweepMCP) -> FastMCP:
     @tool(
         TOOL_GET_RUN_STATUS,
         "Get Run Status",
-        "Read process state and per-phase progress for exactly one run_id. Use as a single "
-        "status check when await_run is unsuitable, never in a polling loop. State is "
-        "run.state; stop if run.recovery_required is true. Read-only.",
+        "Read one run's state and progress once; use await_run to wait. Read-only.",
     )
     async def get_run_status(run_id: RunId) -> GetRunStatusResult:
         """Read one run's status.
@@ -903,12 +823,8 @@ def build_server(app: PhaseSweepMCP) -> FastMCP:
     @tool(
         TOOL_AWAIT_RUN,
         "Await Run",
-        "Wait up to timeout_seconds for a launched run to change, become terminal, or require "
-        "recovery. Call after launch_run and repeat with the same run_id while run.state is "
-        "running, including after reason phase_completed and after a client disconnect; omit "
-        f"timeout_seconds for a client-safe {AWAIT_DEFAULT_TIMEOUT_SECONDS}-second wait, and "
-        "request longer waits only when the client permits them. Stop immediately if "
-        "run.recovery_required is true. Call get_run_results when terminal. Read-only.",
+        "Wait up to timeout_seconds for a run to gain a phase winner, end or need recovery. Trial "
+        "progress alone does not end the wait. Read-only.",
     )
     async def await_run(
         run_id: RunId, timeout_seconds: AwaitTimeoutSeconds = AWAIT_DEFAULT_TIMEOUT_SECONDS
@@ -926,11 +842,8 @@ def build_server(app: PhaseSweepMCP) -> FastMCP:
     @tool(
         TOOL_GET_RUN_RESULTS,
         "Get Run Results",
-        "Return terminal per-phase winners, completeness, metrics, gates, and policy-filtered "
-        "sampled parameters. Call after a run becomes terminal; this ends the normal workflow. "
-        "Say when a winner comes from an earlier generation (winner_generation "
-        "prior_generation), when its labels are historical (published_config_matches_current "
-        "false), and that a confound check reading n/a was not run. Read-only.",
+        "Return a run's winner per phase, with its metric, gates, checks and the parameters the "
+        "catalog shows. Read-only.",
     )
     async def get_run_results(run_id: RunId) -> GetRunResultsResult:
         """Read one run's winners.
@@ -943,15 +856,9 @@ def build_server(app: PhaseSweepMCP) -> FastMCP:
     @tool(
         TOOL_LAUNCH_RUN,
         "Launch Run",
-        "Launch one approved experiment as a detached run and return its run_id. Call only "
-        "after inspection and explicit user authorization for that experiment, and keep the "
-        "returned run_id for every later call. Relay a returned warning to the user: the run "
-        "ends with this server's sandbox. Never launch a replacement run on your own. "
-        "Never retry permission refusals. Retry a config-changed refusal once; report an "
-        "invalid-catalog or changed-state_dir refusal to the operator and wait for the fix. "
-        "When another sweep is running, await a named run_id or wait for the named "
-        "experiment; report runs requiring recovery to the operator before retrying, and "
-        "never edit a config to allow concurrent sweeps.",
+        "Launch one experiment as a detached run and return its run_id. Call only after "
+        "inspect_experiment and the user's explicit go; a failed or cancelled run is not a go for "
+        "another.",
         read_only=False,
         idempotent=False,
         open_world=True,
@@ -972,11 +879,7 @@ def build_server(app: PhaseSweepMCP) -> FastMCP:
     @tool(
         TOOL_CANCEL_RUN,
         "Cancel Run",
-        "Request bounded cancellation of one launched run. Call only when the user explicitly "
-        "asks; next read get_run_results if cancellation finishes cleanly. Never cancel "
-        "automatically, and stop for operator recovery when recovery_required is true. A sweep "
-        "started outside MCP, whose run_id is its experiment id, is refused with the "
-        "operator's way to stop it from its own shell.",
+        "Stop one run. Call only when the user asks.",
         read_only=False,
     )
     async def cancel_run(run_id: RunId) -> CancelRunResult:
@@ -1031,8 +934,7 @@ def _open_app(catalog: Path, *, served: bool) -> PhaseSweepMCP | None:
     )
     if importlib.util.find_spec("mcp") is None:
         print(
-            f"phasesweep mcp: MCP support is not installed; install with "
-            f"`{MCP_EXTRA_INSTALL_COMMAND}`.",
+            f"phasesweep mcp: the MCP package is not installed: {MCP_EXTRA_INSTALL_COMMAND}",
             file=sys.stderr,
         )
         return None
@@ -1104,8 +1006,7 @@ def call(catalog: Path, tool: str, arguments: JsonObject) -> int:
 #: ``phasesweep-mcp --help``; the module docstring describes the adapter to developers instead.
 _SERVE_DESCRIPTION = (
     "Serve PhaseSweep's MCP tools over stdio for the experiments a catalog lists. An MCP client "
-    "starts this command; check the catalog first with phasesweep mcp check --catalog PATH. "
-    "Exit status 2 means the catalog or the MCP package could not be loaded, as stderr says."
+    "starts this command. Exit status 2 means the catalog or the MCP package could not be loaded."
 )
 
 
@@ -1121,7 +1022,7 @@ def main(argv: list[str] | None = None) -> int:
         required=True,
         type=Path,
         metavar="PATH",
-        help="operator-written MCP catalog that maps experiment ids to config files",
+        help="MCP catalog that maps experiment ids to config files",
     )
     args = parser.parse_args(argv)
     return serve(args.catalog)

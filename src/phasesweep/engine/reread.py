@@ -1,7 +1,7 @@
 """Re-read a phase's kept attempts into the study its current reading settings address.
 
-:func:`walk` gives each of the study's next slots, in the order a run fills them, the oldest
-compatible attempt that trained it; an interrupted attempt is copied as interrupted so the
+:func:`walk` gives each of the study's next slots, in the order a run fills them, the best
+compatible attempt that trained it (:mod:`phasesweep.engine.candidates`); an interrupted attempt is copied as interrupted so the
 ordinary rerun continues it. Each adopted row is one storage write, so an interruption keeps
 every row written.
 """
@@ -13,91 +13,118 @@ import copy
 import heapq
 import logging
 import time
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import NamedTuple
 
 import optuna
 
 from phasesweep.config.models import Experiment, Phase
-from phasesweep.config.search import conditional_member_retries, phase_draws, sampler_search_space
+from phasesweep.config.search import (
+    configuration_id,
+    distinct_trials,
+    draws_adaptively,
+    draws_whole_groups,
+    retries_failures,
+    sampler_search_space,
+)
 from phasesweep.engine.attempts import (
     GateMeasurement,
     _pending_evidence_refusal,
-    _record_stale_trial_outcome,
+    _settle_waiting,
     _trial_attempt,
     artifact_gate_verdicts,
+    lost_mlflow_run,
     read_finished_attempt,
     uncopied_value_files,
 )
+from phasesweep.engine.bounds import recorded_constraints
+from phasesweep.engine.candidates import (
+    Reader,
+    _by_fit,
+    _Candidate,
+    _drop_continued,
+    _launched_again,
+    _leave_out,
+    _next_kept,
+    _read_one,
+    _spent_only,
+    _still_fitting,
+)
 from phasesweep.engine.errors import (
     StudyFingerprintMismatchError,
-    TrialEvidenceMissingError,
+    StudySchemaMismatchError,
     WinnerIntegrityError,
     phase_timeout,
 )
-from phasesweep.engine.evidence import _selection_evidence
 from phasesweep.engine.fingerprints import (
-    READING_KEY,
     _changed_payload_keys,
     _extracted_reading,
     _identity_payload,
-    _identity_record,
     _inherited_values,
-    _judge_record,
-    _payload_search_space,
     _recorded_inheritance,
-    _recorded_trainer_directory,
     _same_value,
     _stamp_identity,
-    _with_search_space,
-    _without_names,
     format_changed_keys,
-    judged_as_recorded,
-    phase_study_name,
     reading_settings,
     recorded_gates,
     recorded_reading,
     same_extraction,
-    spelled_today,
-    study_recorded_root,
+)
+from phasesweep.engine.launch_environment import (
+    _environment_difference,
+    _validate_environment_cohort,
+    phase_environment,
 )
 from phasesweep.engine.optuna import (
+    DrawHistory,
+    TakenFrom,
     _counted_outcome,
+    _DistinctSampler,
     _distribution,
     _draw_positions,
+    _launch_target,
     _measured_trial_count,
-    _PositionGridSampler,
+    _sampler_seed,
     _sampling_trial_for_reread,
     _suggest_all,
+    _trial_count_state,
     _trial_run_state,
-    _trial_target,
-    study_named,
+    taken_from,
     tpe_feasibility,
 )
 from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.provenance import _load_generation_experiment
+from phasesweep.engine.repeats import standing_repeat_attempts
+from phasesweep.engine.selection import accepted_partial, has_partial_result
 from phasesweep.engine.state import (
+    ASSUMED_ATTR,
     ATTEMPT_ID_ATTR,
+    CONSTRAINT_PREFIX,
+    DURATION_ATTR,
     FAILURE_REASON_ATTR,
-    FINISHED_TRIAL_STATES,
     OVERRIDES_ATTR,
-    PHASE_DECISION_ATTR,
+    PASSED_OVER_ATTR,
     RERUN_OF_ATTR,
-    TRAINER_ENV_DIGEST_ATTR,
+    RETURN_CODE_ATTR,
     TRIAL_OUTCOME_ABORT_KEY,
     TRIAL_OUTCOME_ATTR,
+    TRIED_UNDER_ATTR,
     PhaseIdentityRecord,
-    _completed_trainer_duration,
     _finished_trials,
     _parsed_trial_outcome,
+    _ParsedTrialOutcome,
     _recorded_identity,
+    _released_trials,
+    _trainer_ended,
+    _trainer_seconds,
     _trial_interrupted,
     _trial_outcome_payload,
     constraint_attr,
 )
 from phasesweep.engine.study_policy import (
     _abort_decision,
+    _accepted_trial_target,
     _AcceptedPartialDecision,
     _at_accepted_partial_target,
     _load_accepted_partial_decision,
@@ -105,15 +132,17 @@ from phasesweep.engine.study_policy import (
     _record_accepted_partial_decision,
     _record_recovery_boundary,
     _recorded_outcome_sequence,
+    _retire_partial_decision,
     _scheduled_reruns,
     _standing_abort,
-    _trial_environment,
-    _undrawn_cells,
-    _validate_environment_cohort,
 )
+from phasesweep.engine.taking import Lending, draws_whole_space
+from phasesweep.engine.trainings import _launched_at, redrawn_params
 from phasesweep.engine.trial import (
     EnvironmentIdentity,
+    ResultVerdict,
     TrialResult,
+    _environment_identity,
     record_trial_result,
     result_verdict,
 )
@@ -126,35 +155,22 @@ from phasesweep.engine.trial_dirs import (
 )
 from phasesweep.errors import ProcessCleanupUncertainError
 from phasesweep.evidence.baseline import artifact_path, read_evidence_baseline
-from phasesweep.evidence.models import Gate
-from phasesweep.runtime.json import JsonObject, canonical_json_sha256, json_object
-from phasesweep.runtime.terminal import REPORT_LOGGER, plural
+from phasesweep.run_report import progress_line, report
+from phasesweep.runtime.json import (
+    JsonObject,
+    JsonValue,
+    canonical_json_sha256,
+    json_object,
+)
+from phasesweep.runtime.terminal import plural
 
 log = logging.getLogger(__name__)
-report = logging.getLogger(REPORT_LOGGER)
 
-#: The recorded outcomes a re-read replaces; an interruption or a fatal outcome stands as it was.
-_REREAD_OUTCOMES = frozenset({"success", "failure"})
 #: Outcomes of attempts another study can take: a fatal outcome is no training result.
-_ADOPTED_OUTCOMES = _REREAD_OUTCOMES | {"interrupted"}
-_ADAPTIVE_SAMPLERS = frozenset({"tpe", "cmaes"})
+_ADOPTED_OUTCOMES = frozenset({"success", "failure", "interrupted"})
+#: The identity payload's sources of the trainer's input beside the phase's own ``fixed_overrides``.
+_TRAINER_INPUT_KEYS = ("trainer_config", "inherited_effective_overrides")
 _COMPLETE = optuna.trial.TrialState.COMPLETE
-
-
-def _trainer_seconds(trial: optuna.trial.FrozenTrial) -> float | None:
-    """Return a finished trial's trainer time when its trainer exited successfully.
-
-    :param optuna.trial.FrozenTrial trial: The producing row, else the row holding the attempt.
-    :return float | None: The trainer's seconds, or ``None`` when the trial is copied unread.
-    """
-    outcome = _parsed_trial_outcome(trial.user_attrs.get(TRIAL_OUTCOME_ATTR))
-    if (
-        trial.state not in {optuna.trial.TrialState.COMPLETE, optuna.trial.TrialState.FAIL}
-        or outcome is None
-        or outcome.outcome not in _REREAD_OUTCOMES
-    ):
-        return None
-    return _completed_trainer_duration(trial, None, rechecking_evidence=True)
 
 
 class Deadline(NamedTuple):
@@ -163,6 +179,8 @@ class Deadline(NamedTuple):
     at: float
     #: ``"run"`` or ``"phase"``.
     scope: str | None
+    #: Whether this run already finished a trial or saved a re-read one within that budget.
+    finished: bool = False
 
 
 def _require_reread_time(
@@ -170,7 +188,7 @@ def _require_reread_time(
 ) -> None:
     """Refuse to start another read or accept incomplete evidence after the deadline.
 
-    :param Experiment experiment: Current configuration for recovery instructions.
+    :param Experiment experiment: Current configuration, which holds the budgets.
     :param Phase phase: Phase re-reading evidence.
     :param Deadline | None deadline: The deadline the re-read stops at.
     :param bool exhausted: Whether a read already stopped at the deadline, defaults to False.
@@ -178,135 +196,151 @@ def _require_reread_time(
     """
     if deadline is not None and (exhausted or time.monotonic() >= deadline.at):
         raise phase_timeout(
-            f"Phase {phase.name!r} hit its {deadline.scope} deadline while re-reading kept "
-            "evidence. The study keeps the rows already re-read.",
+            "while re-reading finished trials",
             scope=deadline.scope,
             experiment=experiment,
+            phase=phase,
+            finished=deadline.finished,
         )
 
 
-def adoption_identity(
+def _same_search(study: optuna.Study, other: optuna.Study) -> bool:
+    """Say whether two studies of a phase draw the same params at the same positions.
+
+    :param optuna.Study study: A study with a recorded identity.
+    :param optuna.Study other: Another study.
+    :return bool: Whether their sampler, search space and repeats are equal.
+    """
+    phases = [
+        json_object(record["payload"]["phase"])
+        for each in (study, other)
+        if (record := _recorded_identity(each)) is not None
+    ]
+    return len(phases) == 2 and all(
+        _same_value(phases[0][key], phases[1][key])
+        for key in ("sampler", "search_space", "repeats")
+    )
+
+
+class Reusable(NamedTuple):
+    """The other studies a phase can continue or adopt from, and the environment that settled it."""
+
+    studies: list[optuna.Study]
+    #: What every trial the phase joins to its own ran under, or ``None`` when only the shell of a
+    #: later launch decides it (:func:`phasesweep.engine.launch_environment.phase_environment`).
+    environment: EnvironmentIdentity | None
+
+
+def reusable_studies(
     experiment: Experiment,
     phase: Phase,
     inherited: Mapping[str, object],
-    others: Sequence[optuna.Study],
-) -> PhaseIdentityRecord | None:
-    """Choose the identity an empty study takes so its draws line up with kept attempts.
+    study: optuna.Study | None,
+    studies: Sequence[optuna.Study],
+    *,
+    any_shell: bool = False,
+) -> Reusable:
+    """Return a phase's other studies, without those under other inherited values whose trials ran under another trainer environment.
 
-    A seeded draw depends on the search-space history at its position, so the empty study takes
-    the identity of the newest study holding trials under the same inherited values.
+    Such a study only saves training, so it is left alone and its configurations train again,
+    instead of stopping the sweep. A study under the same inherited values is the phase's own
+    work, and a run that does not match it is refused (:func:`_validate_environment_cohort`).
 
-    :param Experiment experiment: Current config.
-    :param Phase phase: The phase whose addressed study holds no trials.
-    :param Mapping[str, object] inherited: The parent layer the phase inherits now.
-    :param Sequence[optuna.Study] others: The phase's other studies, oldest first.
-    :raises StudyFingerprintMismatchError: Every study with these inherited values has another
-        training identity.
-    :return PhaseIdentityRecord | None: The record under the current reading settings, or ``None``
-        when no study holds these values.
-    """
-    reading = reading_settings(experiment, phase)
-    values = _inherited_values(phase, inherited)
-    refusal: StudyFingerprintMismatchError | None = None
-    for study in reversed(others):
-        record = _recorded_identity(study)
-        trials = study.get_trials(deepcopy=False)
-        if (
-            record is None
-            or not trials
-            or not _same_value(record["payload"].get("inherited_effective_overrides"), values)
-        ):
-            continue
-        payload = {**record["payload"], READING_KEY: reading}
-        candidate = _identity_record(
-            canonical_json_sha256(payload), payload, list(record["search_spaces"])
-        )
-        try:
-            verdict = _judge_record(
-                candidate,
-                trials,
-                study.study_name,
-                experiment,
-                phase,
-                inherited,
-                recorded_root=study_recorded_root(study),
-            )
-        except StudyFingerprintMismatchError as exc:
-            refusal = refusal or exc
-            continue
-        return verdict.record or candidate
-    if refusal is not None:
-        raise refusal
-    return None
+    The phase's own trials decide the environment: those of the study it addresses, else those
+    of its studies under the same inherited values, newest first. Each other study is held to it
+    as to a launch, its stopped and failed trials included, so one that is left out now stays
+    out when a run is interrupted and repeated.
 
-
-class _Candidate(NamedTuple):
-    """A kept attempt another study of the phase holds, as a slot of this study can take it."""
-
-    owner: ProducingAttempt
-    #: Draw position in the study that launched it.
-    position: int
-    #: Whether it finished with a success or failure; otherwise it was interrupted.
-    terminal: bool
-    #: Physical opener of an adaptive draw, shared by its reruns.
-    draw: str | None
-    #: The study and row recording its result under the current extraction, or ``None``.
-    recorded: tuple[optuna.Study, optuna.trial.FrozenTrial] | None
-    #: Gate verdicts from the studies that measured this physical attempt.
-    measurements: Sequence[GateMeasurement]
-
-    @property
-    def content(self) -> optuna.trial.FrozenTrial:
-        """Return the row whose result a slot takes when the attempt is not read again."""
-        return self.owner.trial if self.recorded is None else self.recorded[1]
-
-    @property
-    def measured(self) -> bool:
-        """Say whether the attempt holds a finished trainer's result."""
-        return self.terminal and _trainer_seconds(self.owner.trial) is not None
-
-    @property
-    def rereads(self) -> bool:
-        """Say whether taking the attempt reads its evidence again under the current settings."""
-        return self.measured and self.recorded is None
-
-
-def _compatible_studies(
-    experiment: Experiment, phase: Phase, study: optuna.Study, others: Sequence[optuna.Study]
-) -> list[optuna.Study]:
-    """Return the other studies whose attempts trained what this study's would.
-
-    A draw trained under another parent value is never adopted, since its score would describe
-    other training. A study is judged as :func:`_judge_record` judges a record: named as
-    today's layout names its trainer directory (:func:`spelled_today`), in its own trainer
-    directory when that moved and no run has recorded the move yet, and without the names the
-    config now passes through, which its ``env`` may still hold from before.
-
-    :param Experiment experiment: Current config.
+    :param Experiment experiment: Current experiment config.
     :param Phase phase: The phase.
-    :param optuna.Study study: Study with a recorded identity.
-    :param Sequence[optuna.Study] others: The phase's studies, oldest first.
-    :return list[optuna.Study]: Compatible studies, oldest first.
+    :param Mapping[str, object] inherited: The parent layer the phase inherits now.
+    :param optuna.Study | None study: The study the phase addresses, or ``None`` if absent.
+    :param Sequence[optuna.Study] studies: The phase's studies, oldest first.
+    :param bool any_shell: Whether the run that reuses them may start from another shell than this
+        one, as the run after a prune may, so a study only this shell rules out stays in.
+    :return Reusable: The other studies a launch can continue or adopt from.
     """
-    record = _recorded_identity(study)
-    if record is None:
-        return []
-    inherited = _recorded_inheritance(record)
-    passthrough = frozenset(experiment.execution.effective_passthrough_env())
-    compatible = []
+    values = _inherited_values(phase, inherited)
+    others = [other for other in studies if study is None or other.study_name != study.study_name]
+    beside = [
+        other
+        for other in reversed(others)
+        if (record := _recorded_identity(other)) is None
+        or _same_value(_recorded_inheritance(record), values)
+    ]
+    root = _experiment_dir(experiment)
+    environment = phase_environment(
+        _environment_identity(experiment, phase.name, require_wandb_online=False),
+        [*([] if study is None else [study]), *beside],
+        root,
+        any_shell=any_shell,
+    )
+    if environment is None:
+        return Reusable(others, None)
+    reusable = []
+    own = {other.study_name for other in beside}
     for other in others:
-        if other.study_name == study.study_name or (identity := _recorded_identity(other)) is None:
+        with contextlib.suppress(StudyFingerprintMismatchError, StudySchemaMismatchError):
+            if other.study_name not in own:
+                _validate_environment_cohort(other, phase, environment, root=root)
+            reusable.append(other)
+    return Reusable(reusable, environment)
+
+
+def study_start_note(
+    experiment: Experiment,
+    phase: Phase,
+    inherited: Mapping[str, JsonValue],
+    others: Sequence[optuna.Study],
+) -> str | None:
+    """Explain a fresh study, naming a changed environment before changes to the search.
+
+    :param Experiment experiment: Current config.
+    :param Phase phase: The phase, whose addressed study holds no trials yet.
+    :param Mapping[str, JsonValue] inherited: The parent layer it inherits now.
+    :param Sequence[optuna.Study] others: The phase's other studies, oldest first.
+    :return str | None: The note, or ``None`` when no other study holds trials.
+    """
+    payload = _identity_payload(experiment, phase, inherited)
+    for study in reversed(others):
+        drawn = redrawn_params(experiment, study, payload, phase)
+        reusable = [
+            trial
+            for trial in study.get_trials(deepcopy=False)
+            if _trainer_seconds(trial) is not None
+            and taken_from(trial) is None
+            and trial.number in drawn
+        ]
+        if not reusable:
             continue
-        identity, root = spelled_today(identity, experiment, study_recorded_root(other))
-        judged = judged_as_recorded(experiment, _recorded_trainer_directory(identity), root)
-        payload = _identity_payload(judged, phase, inherited)
-        source = _with_search_space(
-            {**identity["payload"], READING_KEY: payload[READING_KEY]},
-            _payload_search_space(payload),
+        change = _environment_difference(
+            _environment_identity(experiment, phase.name, require_wandb_online=False), reusable
         )
-        if _same_value(_without_names(source, passthrough), payload):
-            compatible.append(other)
-    return compatible
+        if change is None:
+            break
+        return (
+            f"starts a new study, since its {plural(len(reusable), 'finished trial')} ran under "
+            f"another trainer environment. {change}"
+        )
+    populated = [
+        (record, len(trials))
+        for study in others
+        if (record := _recorded_identity(study)) is not None
+        and (trials := study.get_trials(deepcopy=False))
+    ]
+    if not populated:
+        return None
+    latest, count = populated[-1]
+    changes = _changed_payload_keys(
+        _recorded_inheritance(latest), _inherited_values(phase, inherited)
+    )
+    why = f"inherits {format_changed_keys(changes)}" if changes else "has other settings"
+    kept = (
+        f"the earlier study keeps its {plural(count, 'trial')}"
+        if len(populated) == 1
+        else "the earlier studies keep their trials"
+    )
+    return f"{why}, so it starts a new study; {kept}."
 
 
 def _allocation_order(pool: Sequence[_Candidate]) -> list[_Candidate]:
@@ -327,143 +361,180 @@ def _allocation_order(pool: Sequence[_Candidate]) -> list[_Candidate]:
     return list(
         heapq.merge(
             *rows,
-            key=lambda candidate: (
-                0.0
-                if (start := candidate.owner.trial.datetime_start) is None
-                else start.timestamp()
-            ),
+            key=lambda candidate: _launched_at(candidate.owner.trial),
         )
     )
 
 
-def _draw_params_in_domain(
-    params: Mapping[str, object], domain: Mapping[str, optuna.distributions.BaseDistribution]
-) -> bool:
-    """Check whether the current search space could draw these exact parameters.
+def _as_drawn(
+    trial: optuna.trial.FrozenTrial, params: JsonObject, *, same_search: bool
+) -> optuna.trial.FrozenTrial:
+    """Return a row of a kept attempt as this study draws its input.
 
-    :param Mapping[str, object] params: Parameters of a kept attempt.
-    :param Mapping[str, optuna.distributions.BaseDistribution] domain: Current search parameters.
-    :return bool: Whether the parameters match the keys, values and types the study can draw.
+    :param optuna.trial.FrozenTrial trial: The row.
+    :param JsonObject params: The params with which this study draws its input.
+    :param bool same_search: Whether its study draws as this one, so that what its sampler recorded still applies.
+    :return optuna.trial.FrozenTrial: A copy.
     """
-    if params.keys() != domain.keys():
-        return False
-    for name, value in params.items():
-        distribution = domain[name]
-        try:
-            internal = distribution.to_internal_repr(value)
-        except (ValueError, OverflowError):
-            return False
-        # Optuna can coerce equal values such as 1.0 and 1, but slot matching cannot.
-        if not distribution._contains(internal) or not _same_value(
-            value, distribution.to_external_repr(internal)
-        ):
-            return False
-    return True
-
-
-def _domain(phase: Phase) -> dict[str, optuna.distributions.BaseDistribution]:
-    """Return the distributions the phase's sampler draws from.
-
-    :param Phase phase: The phase.
-    :return dict[str, optuna.distributions.BaseDistribution]: Distribution by parameter name.
-    """
-    space = sampler_search_space(phase.search_space, phase.repeats)
-    return {name: _distribution(param) for name, param in space.items()}
+    row = copy.copy(trial)
+    row.params = dict(params)
+    if not same_search:
+        row.system_attrs = {}
+    return row
 
 
 def kept_attempts(
-    experiment: Experiment, phase: Phase, study: optuna.Study, others: Sequence[optuna.Study]
-) -> tuple[list[_Candidate], dict[str, str]]:
-    """Collect the attempts compatible studies hold and this study does not, oldest first.
+    experiment: Experiment,
+    phase: Phase,
+    study: optuna.Study,
+    others: Sequence[optuna.Study],
+    lending: Lending,
+) -> list[_Candidate]:
+    """Collect the finished work this study does not hold and would train again: what other phases lend, then what the phase's other studies keep, oldest first.
 
-    An attempt comes from the study that launched it, else from the oldest compatible study
-    holding a copy, so deleting a study never retrains its work.
+    An attempt comes from the study that launched it, else from the oldest study holding a copy,
+    so deleting a study never retrains its work. A row taken from another phase stays in the
+    study that took it: this study takes the attempt from the phase that trained it.
 
     :param Experiment experiment: Current config.
     :param Phase phase: The phase.
-    :param optuna.Study study: Study with a recorded identity.
+    :param optuna.Study study: The addressed study, or its copy.
     :param Sequence[optuna.Study] others: The phase's studies.
-    :return tuple[list[_Candidate], dict[str, str]]: Compatible terminal and interrupted
-        attempts and the mapping from attempt IDs to physical draws for adaptive samplers.
+    :param Lending lending: What other phases trained for the phase.
+    :return list[_Candidate]: The terminal and interrupted attempts whose input a draw of this study trains.
     """
-    compatible = _compatible_studies(experiment, phase, study, others)
-    if not compatible:
-        return [], {}
-    names = {other.study_name for other in compatible}
-    present = {trial.user_attrs.get(ATTEMPT_ID_ATTR) for trial in study.get_trials(deepcopy=False)}
-    domain = _domain(phase)
+    present: set[object] = set()
+    for trial in study.get_trials(deepcopy=False):
+        present |= {
+            trial.user_attrs.get(ATTEMPT_ID_ATTR),
+            *trial.user_attrs.get(PASSED_OVER_ATTR, ()),
+        }
+    lent = [
+        _Candidate(
+            owner=owner,
+            terminal=True,
+            draw=configuration_id(phase.search_space, owner.trial.params),
+            tried_under=_launch_target(phase, owner.trial),
+            recorded=recorded,
+            measurements=measurements,
+            lent=True,
+            # A renamed phase goes on with the trials its search spent under the other name.
+            paid=_same_search(study, owner.study),
+            unasked=unasked,
+        )
+        for owner, recorded, unasked, measurements in lending.attempts
+        if owner.trial.user_attrs[ATTEMPT_ID_ATTR] not in present
+    ]
+    record = _recorded_identity(study)
+    others = [other for other in others if other.study_name != study.study_name]
+    if record is None or not others:
+        return lent
+    payload = _identity_payload(experiment, phase, _recorded_inheritance(record))
+    repeats_draws = distinct_trials(phase) is None and not draws_adaptively(phase)
     current = reading_settings(experiment, phase)
     # A row's values were read under its own study's reading (its address), so a study whose
     # extraction matches holds the attempt's current result whether it launched, re-read or
     # carried it. Two such studies hold the same measurement, so taking the newest is right.
     recorded: dict[str, tuple[optuna.Study, optuna.trial.FrozenTrial]] = {}
     measurements: dict[str, list[GateMeasurement]] = {}
+    readings: dict[str, list[JsonObject]] = {}
     has_artifacts = any(artifact_path(gate) is not None for gate in phase.gates)
-    positions: dict[str, dict[int, int]] = {}
     pool = []
-    owners = producing_attempts((study, *compatible), root=_experiment_dir(experiment))
-    for other in (*compatible, study):
+    owners = producing_attempts((study, *others), root=_experiment_dir(experiment))
+    for other in (*others, study):
         rows = {trial.number: trial for trial in other.get_trials(deepcopy=False)}
         reading = recorded_reading(other)
         matches = same_extraction(reading, current)
         gates = recorded_gates(reading) if has_artifacts else []
         for trial in rows.values():
             attempt_id = trial.user_attrs.get(ATTEMPT_ID_ATTR)
-            if not isinstance(attempt_id, str):
+            if not isinstance(attempt_id, str) or taken_from(trial) is not None:
                 continue
             if attempt_id not in owners:
                 owners[attempt_id] = ProducingAttempt(other, trial, rows)
             if attempt_id in present:
                 continue
-            if matches:
-                outcome = _parsed_trial_outcome(trial.user_attrs.get(TRIAL_OUTCOME_ATTR))
-                if outcome and outcome.outcome in _REREAD_OUTCOMES:
-                    recorded[attempt_id] = other, trial
+            if matches and _trainer_ended(trial):
+                recorded[attempt_id] = other, trial
+            if reading is not None and trial.state.is_finished():
+                readings.setdefault(attempt_id, []).append(reading)
             if gates and trial.state.is_finished():
                 original = owners[attempt_id].study.study_name == other.study_name
                 measurements.setdefault(attempt_id, []).append(
                     GateMeasurement(trial, gates, original)
                 )
-    # An adaptive draw is identified by the earliest physical attempt along its rerun chain.
-    draws: dict[str, str] = {}
-    if phase.sampler.type in _ADAPTIVE_SAMPLERS:
-        for attempt_id, owner in owners.items():
-            chain = _rerun_chain(owner.rows, owner.trial, attempts=owners)
-            identities = [trial.user_attrs.get(ATTEMPT_ID_ATTR) for trial in chain]
-            draws[attempt_id] = next(
-                (identity for identity in reversed(identities) if isinstance(identity, str)),
-                attempt_id,
-            )
+    drawn = {
+        other.study_name: redrawn_params(experiment, other, payload, phase) for other in others
+    }
+    same_search = {other.study_name: _same_search(study, other) for other in others}
+    positions: dict[str, dict[int, int]] = {}
     for attempt_id, owner in owners.items():
-        if attempt_id in present or owner.study.study_name not in names:
-            continue
+        name = owner.study.study_name
         outcome = _parsed_trial_outcome(owner.trial.user_attrs.get(TRIAL_OUTCOME_ATTR))
         if (
-            not owner.trial.state.is_finished()
+            attempt_id in present
+            or not owner.trial.state.is_finished()
             or outcome is None
             or outcome.outcome not in _ADOPTED_OUTCOMES
-            or not _draw_params_in_domain(owner.trial.params, domain)
+            or (params := drawn[name].get(owner.trial.number)) is None
         ):
             continue
-        name = owner.study.study_name
-        if name not in positions:
-            positions[name] = _draw_positions(owner.rows.values())
         kept = recorded.get(attempt_id)
         if kept is not None and kept[1].state != _COMPLETE and kept[0].study_name != name:
             # A failure another study's re-read recorded is no measurement: the evidence is
             # read again, so a directory restored since then is scored.
             kept = None
+        same = same_search[name]
+        if same and repeats_draws and name not in positions:
+            positions[name] = _draw_positions(owner.rows.values())
+        read = readings.get(attempt_id, [])
         pool.append(
             _Candidate(
-                owner,
-                positions[name][owner.trial.number],
-                outcome.outcome != "interrupted",
-                draws.get(attempt_id),
-                kept,
-                measurements.get(attempt_id, ()),
+                owner=owner._replace(trial=_as_drawn(owner.trial, params, same_search=same)),
+                terminal=_trainer_ended(owner.trial),
+                draw=configuration_id(phase.search_space, params),
+                recorded=kept and (kept[0], _as_drawn(kept[1], params, same_search=same)),
+                measurements=measurements.get(attempt_id, ()),
+                position=positions[name][owner.trial.number] if name in positions else None,
+                readings=[each for each in read if same_extraction(each, current)] or read,
             )
         )
-    return _allocation_order(pool), draws
+    # Lent ones first, so that they never break off a failure streak the phase's own trials end on.
+    pool = [*lent, *_allocation_order(pool)]
+    ended = []
+    for other in others:
+        trials = other.get_trials(deepcopy=False)
+        finished = _finished_trials(trials)
+        rerun = {row.user_attrs.get(RERUN_OF_ATTR) for row in trials if row.state.is_finished()}
+        running = any(row.state == optuna.trial.TrialState.RUNNING for row in trials)
+        # An interrupted study leaves the failures it had not reached to the next one.
+        if finished and not running and _released_trials(trials) <= rerun:
+            # A taken trial has another number here than in the study that launched it.
+            ended.append((max(map(_launched_at, finished))[0], _accepted_trial_target(other)))
+    # The study of this search that holds the most of these attempts says which of them its trials went to, taken ones among them. Without one, that of any search says what the phase spent.
+    pooled = {each.owner.trial.user_attrs[ATTEMPT_ID_ATTR] for each in pool}
+    spent: set[object] = set()
+    counted: set[object] = set()
+    for other in others:
+        finished = _finished_trials(other.get_trials(deepcopy=False))
+        ids = {row.user_attrs.get(ATTEMPT_ID_ATTR) for row in finished} & pooled
+        counted = max(ids, counted, key=len)
+        if same_search[other.study_name]:
+            spent = max(ids, spent, key=len)
+    counted = spent or counted
+    tried_under = {}
+    for each in pool:
+        if each.terminal:
+            since = [target for at, target in ended if at >= _launched_at(each.owner.trial)[0]]
+            tried_under[each.draw] = max([_launch_target(phase, each.owner.trial), *since])
+    return [
+        each._replace(
+            tried_under=tried_under.get(each.draw, 0),
+            paid=each.paid or each.owner.trial.user_attrs[ATTEMPT_ID_ATTR] in spent,
+            counted=each.owner.trial.user_attrs[ATTEMPT_ID_ATTR] in counted,
+        )
+        for each in pool
+    ]
 
 
 class Slot(NamedTuple):
@@ -513,24 +584,40 @@ def _replay_slot(
     return Slot(source)
 
 
-def next_slot(study: optuna.Study, phase: Phase, launching: Collection[int] = ()) -> Slot | None:
+#: Why a queued rerun that a kept attempt fills never launches.
+_FILLED = "a kept attempt of the phase finished this rerun"
+
+
+def next_slot(
+    study: optuna.Study,
+    experiment: Experiment,
+    phase: Phase,
+    launching: Collection[int] = (),
+    *,
+    draws: DrawHistory | None = None,
+) -> Slot | None:
     """Return the trial a run of the study allocates next: the one budget rule.
 
     A queued rerun runs first, then the reruns :func:`_scheduled_reruns` owes, then a new draw,
-    and every slot spends one trial of the target. A study holding an accepted partial result at
-    the target allocates nothing.
+    and every slot spends one trial of the target. A study an accepted partial result ends
+    (:func:`phasesweep.engine.selection.accepted_partial`) allocates nothing.
 
     :param optuna.Study study: A live study or an in-memory copy of one.
+    :param Experiment experiment: Current config, whose bounds decide what ranks.
     :param Phase phase: The phase whose target applies.
     :param Collection[int] launching: Rows whose rerun the run launches, each holding one trial
         of the target, defaults to none.
+    :param DrawHistory | None draws: History of the current study snapshot, read from the study if omitted.
     :return Slot | None: The slot, or ``None`` when the target is met or an accepted partial
         result holds it.
     """
-    trials = study.get_trials(deepcopy=False)
-    if len(_finished_trials(trials)) + len(launching) >= _trial_target(
-        phase, trials
-    ) or _at_accepted_partial_target(_load_accepted_partial_decision(study), phase):
+    if draws is None:
+        draws = DrawHistory(study.get_trials(deepcopy=False))
+    trials = draws.trials
+    if (
+        len(draws.finished) + len(launching) >= draws.target(phase)
+        or accepted_partial(study, experiment, phase) is not None
+    ):
         return None
     by_number = {trial.number: trial for trial in trials}
     for trial in trials:
@@ -540,7 +627,7 @@ def next_slot(study: optuna.Study, phase: Phase, launching: Collection[int] = ()
             if source not in launching:
                 return Slot(by_number[source], trial)
     scheduled = [
-        trial for trial in _scheduled_reruns(trials, phase) if trial.number not in launching
+        trial for trial in _scheduled_reruns(draws, phase) if trial.number not in launching
     ]
     return Slot(scheduled[0]) if scheduled else Slot(None)
 
@@ -554,6 +641,10 @@ class Adopt(NamedTuple):
     waiting: optuna.trial.FrozenTrial | None
     #: The abort the target's failure policy records with the row if a launch follows it.
     abort: JsonObject | None
+    #: Whether the row reaches the failure limit where its own study went on, so the count restarts.
+    continued: bool
+    #: Whether the row only holds the trial its attempt spent, since another attempt counts.
+    spent: bool
 
 
 class Launch(NamedTuple):
@@ -562,10 +653,6 @@ class Launch(NamedTuple):
     slot: Slot
     #: The in-memory trial the slot's proposal was asked on, which no run holds.
     asked: int | None
-
-
-#: Gives the row content an attempt reads as under the current settings.
-Reader = Callable[[_Candidate], optuna.trial.FrozenTrial]
 
 
 def mirror_study(
@@ -589,6 +676,13 @@ def mirror_study(
     """
     from phasesweep.engine.ledger import open_preview_study
 
+    if (
+        study is not None
+        and phase.sampler.seed is None
+        and (seed := _sampler_seed(study.sampler)) is not None
+    ):
+        sampler = phase.sampler.model_copy(update={"seed": seed})
+        phase = phase.model_copy(update={"sampler": sampler})
     mirror = open_preview_study(experiment, phase, study_name=study_name)
     if study is not None:
         mirror.add_trials(study.get_trials(deepcopy=False)[:upto])
@@ -597,20 +691,6 @@ def mirror_study(
     if record is not None:
         _stamp_identity(mirror, record)
     return mirror
-
-
-def _settle_waiting(study: optuna.Study, number: int) -> None:
-    """Settle a queued rerun that a kept attempt fills, so it cannot launch again.
-
-    :param optuna.Study study: The study holding the WAITING rerun.
-    :param int number: Its trial number.
-    """
-    trial = study.get_trials(deepcopy=False)[number]
-    study._storage.set_trial_state_values(trial._trial_id, optuna.trial.TrialState.RUNNING)
-    _record_stale_trial_outcome(
-        study, trial, cause="a kept attempt of the phase finished this rerun"
-    )
-    study.tell(number, state=optuna.trial.TrialState.FAIL)
 
 
 def _finish_asked(
@@ -633,35 +713,52 @@ def _finish_asked(
     study._storage.set_trial_state_values(trial_id, state, None if value is None else [value])
 
 
+def ask_draw(mirror: optuna.Study, phase: Phase) -> optuna.trial.FrozenTrial:
+    """Ask an in-memory study for a new draw, never a queued rerun, which ``Study.ask()`` could return.
+
+    :param optuna.Study mirror: An in-memory copy, which keeps the asked trial.
+    :param Phase phase: The phase whose search space is drawn.
+    :return optuna.trial.FrozenTrial: The trial with its parameters and sampling state.
+    """
+    # As ``Study.ask()`` does, or an adaptive sampler proposes from the rows it saw at the draw before.
+    mirror._thread_local.cached_all_trials = None
+    trial_id = mirror._storage.create_new_trial(mirror._study_id)
+    _suggest_all(optuna.Trial(mirror, trial_id), phase)
+    return mirror._storage.get_trial(trial_id)
+
+
 def _adopted_row(
     phase: Phase,
     study: optuna.Study,
     slot: Slot,
-    candidate: _Candidate,
     content: optuna.trial.FrozenTrial,
     proposal: optuna.trial.FrozenTrial | None,
-    outcome: JsonObject,
+    measured: _ParsedTrialOutcome,
 ) -> optuna.trial.FrozenTrial:
-    """Build the row a slot takes from a kept attempt's content as read under this study.
+    """Build the row a slot takes from an attempt's content as read under this study.
 
-    A rerun keeps the sampling state of the row it reruns; a new draw takes the proposal's, or
-    the attempt's own for an adaptive sampler. The outcome takes this study's next completion
-    sequence.
+    A rerun keeps the sampling state of the row it reruns. A new draw keeps the proposal's
+    exact parameters even when an inherited value matches by roundoff. An
+    adaptive sampler keeps the attempt's own state. The outcome takes this study's next
+    completion sequence.
 
     :param Phase phase: The phase, whose search space an adaptive new draw takes.
     :param optuna.Study study: The study, or its in-memory copy.
     :param Slot slot: The slot being filled.
-    :param _Candidate candidate: The kept attempt.
     :param optuna.trial.FrozenTrial content: The attempt's row as read under this study.
     :param optuna.trial.FrozenTrial | None proposal: The study's own draw for a seeded new slot.
-    :param JsonObject outcome: Serialized outcome with this study's next sequence.
+    :param _ParsedTrialOutcome measured: The content's recorded outcome.
     :return optuna.trial.FrozenTrial: The row.
     """
+    outcome = _trial_outcome_payload(
+        _recorded_outcome_sequence(study) + 1,
+        measured.outcome,
+        metric=measured.metric,
+        cause=measured.cause,
+        policy=measured.policy,
+    )
     attrs = {**content.user_attrs, TRIAL_OUTCOME_ATTR: outcome}
-    if not attrs.get(TRAINER_ENV_DIGEST_ATTR):
-        environment = _trial_environment(candidate.owner.study, candidate.owner.trial)
-        if environment is not None:
-            attrs[TRAINER_ENV_DIGEST_ATTR] = environment
+    attrs.pop(PASSED_OVER_ATTR, None)
     if slot.rerun is not None:
         source = slot.waiting or slot.rerun
         attrs[RERUN_OF_ATTR] = source.number
@@ -672,7 +769,8 @@ def _adopted_row(
             distributions, system_attrs = proposal.distributions, dict(proposal.system_attrs)
         else:
             sampled = _sampling_trial_for_reread(content, study.sampler)
-            distributions = _domain(phase)
+            space = sampler_search_space(phase.search_space, phase.repeats)
+            distributions = {name: _distribution(param) for name, param in space.items()}
             system_attrs = dict(sampled.system_attrs)
     return optuna.trial.FrozenTrial(
         number=len(study.get_trials(deepcopy=False)) if proposal is None else proposal.number,
@@ -680,7 +778,7 @@ def _adopted_row(
         value=content.value,
         datetime_start=content.datetime_start,
         datetime_complete=content.datetime_complete,
-        params=dict(content.params),
+        params=dict(content.params if proposal is None else proposal.params),
         distributions=distributions,
         user_attrs=attrs,
         system_attrs=system_attrs,
@@ -717,14 +815,29 @@ def _assumed_verdict(
     sequence = _recorded_outcome_sequence(study) + 1
     if assumed != optuna.trial.TrialState.COMPLETE:
         outcome = _trial_outcome_payload(sequence, "failure", cause="assumed by the projection")
-        return None, {TRIAL_OUTCOME_ATTR: outcome}
+        return None, {TRIAL_OUTCOME_ATTR: outcome, ASSUMED_ATTR: True}
     value = _inside(experiment.metric.min, experiment.metric.max)
     attrs: dict[str, object] = {
         constraint_attr(constraint.name): _inside(constraint.min, constraint.max)
         for constraint in experiment.constraints
     }
     attrs[TRIAL_OUTCOME_ATTR] = _trial_outcome_payload(sequence, "success", metric=value)
+    attrs[ASSUMED_ATTR] = True
     return value, attrs
+
+
+def finish_assumed(
+    experiment: Experiment, study: optuna.Study, trial: optuna.trial.FrozenTrial
+) -> None:
+    """Finish a RUNNING trial of an in-memory copy as if its trainer had measured.
+
+    :param Experiment experiment: Config whose bounds the measurement satisfies.
+    :param optuna.Study study: The copy.
+    :param optuna.trial.FrozenTrial trial: The trial.
+    """
+    value, attrs = _assumed_verdict(experiment, study, _COMPLETE)
+    attrs |= {RETURN_CODE_ATTR: 0, DURATION_ATTR: 0.0}
+    _finish_asked(study, trial._trial_id, _COMPLETE, value, attrs)
 
 
 def walk(
@@ -734,14 +847,13 @@ def walk(
     pool: list[_Candidate],
     read: Reader,
     *,
-    draws: Mapping[str, str],
     through_launches: bool = False,
-    assumed: optuna.trial.TrialState = optuna.trial.TrialState.COMPLETE,
+    through_target: bool = False,
     replay: _PartialReplay | None = None,
 ) -> Iterator[Adopt | Launch]:
-    """Walk a study's next slots, filling each with the oldest kept attempt that trained it.
+    """Walk a study's next slots, filling each with the best kept attempt that trained it (:func:`_next_kept`, :func:`_by_fit`, :func:`_read_one`).
 
-    An interrupted attempt fills only a new draw, so the ordinary rerun continues its checkpoint.
+    An interrupted attempt fills a new draw, or a retry that no finished one fills, so the ordinary rerun continues its checkpoint.
     The unfilled rerun of an interrupted trial holds its trial of the target and the walk goes
     on; every other unfilled slot ends it.
 
@@ -750,107 +862,131 @@ def walk(
     :param optuna.Study mirror: In-memory copy of the study, advanced as slots fill.
     :param list[_Candidate] pool: Kept attempts, consumed as slots take them.
     :param Reader read: Gives each taken attempt's content under the current settings.
-    :param Mapping[str, str] draws: Physical draw identities for adaptive attempts.
-    :param bool through_launches: Keep projecting past unfilled slots, assuming each launch ends
-        in ``assumed``, until no kept attempt can fill a later slot; otherwise stop at the first.
-    :param optuna.trial.TrialState assumed: State a projected launch ends in.
+    :param bool through_launches: Keep projecting past unfilled slots, assuming each launch
+        measures, until no kept attempt can fill a later slot; otherwise stop at the first.
+    :param bool through_target: When projecting through launches, keep drawing until the
+        target is met even if no attempt can fill a later slot.
     :param _PartialReplay | None replay: Replay already allocated slots at a sibling's accepted
         boundary in its recorded order, without scheduling slots beyond that boundary.
     :return Iterator[Adopt | Launch]: The slots in allocation order.
     """
-    adaptive = phase.sampler.type in _ADAPTIVE_SAMPLERS
-    held = (
-        {
-            draws[attempt_id]
-            for row in mirror.get_trials(deepcopy=False)
-            if isinstance(attempt_id := row.user_attrs.get(ATTEMPT_ID_ATTR), str)
-            and attempt_id in draws
-        }
-        if draws
-        else set()
+    cells = distinct_trials(phase)
+    rows = mirror.get_trials(deepcopy=False)
+    if replay is None:
+        _drop_continued(phase, rows, pool)
+        _leave_out(experiment, phase, rows, pool, read)
+    held = {configuration_id(phase.search_space, row.params) for row in rows}
+    # While the target holds every finished attempt, one for each other configuration and each
+    # interrupted retry, they fill it in the order they ran. A failure its retry made good then
+    # spends its trial again, so a changed reading launches nothing.
+    ran = [configuration_id(phase.search_space, row.params) for row in _finished_trials(rows)]
+    free = _launched_again(pool)
+    ran += [
+        kept.draw
+        for kept in pool
+        if kept.terminal and not kept.lent and id(kept.owner.trial) not in free
+    ]
+    newest = {kept.draw: kept for kept in pool}
+    retrying = {draw: kept for draw, kept in newest.items() if not kept.terminal}
+    replayed = (
+        cells is not None and len(ran) + cells - len(set(ran) - retrying.keys()) <= phase.n_trials
     )
-    positioned = phase.sampler.type == "random" and phase_draws(phase)
-    cells = None
-    if phase.sampler.type == "grid" and phase_draws(phase):
-        sampler = mirror.sampler
-        assert isinstance(sampler, _PositionGridSampler)
-        assert _recorded_identity(mirror) is not None
-        cells = len(sampler.cell_order(mirror))
+    keep_crashes = replayed or draws_whole_groups(phase)
+    # Whole groups are sized by the retries already spent, so the same search's keep their slots.
+    spent = {id(kept.owner.trial) for kept in pool if kept.terminal and kept.unasked and kept.paid}
+    if not draws_whole_groups(phase) or len(_finished_trials(rows)) + len(spent) > phase.n_trials:
+        spent = set()
+    by_result = retries_failures(phase)
     launching: set[int] = set()
-    while pool:
+    while pool or through_target:
         trials = mirror.get_trials(deepcopy=False)
+        draws = DrawHistory(trials)
+        if replay is not None:
+            candidates = pool[:1]
+        else:
+            candidates = _still_fitting(phase, pool, draws, new=not rows)
+        at = max(draws.positions.values(), default=-1) + 1
+        left = phase.n_trials - len(draws.finished) - len(launching)
+        fresh = _next_kept(phase, candidates, draws, held, at)
+        retry = None
+        if replay is None and left > 0 and keep_crashes:
+            # A retry from another search takes only a trial that the draws to come leave, so that
+            # values added since then are tried.
+            undrawn = draws.undrawn(phase)
+            standing = {
+                configuration_id(phase.search_space, row.params): row
+                for row in standing_repeat_attempts(trials)
+            }
+            for kept in candidates:
+                source = standing.get(kept.draw)
+                if source is None or not kept.terminal:
+                    continue
+                owed = _trial_run_state(source) == "FAIL" and (left > undrawn or kept.paid)
+                if owed or id(kept.owner.trial) in spent:
+                    retry = Slot(source)
+                    break
+            # Kept draws come before kept retries, as they were first tried, and both before a
+            # launch, which would end the walk or give a kept retry's slot to a new group.
+            if undrawn and fresh:
+                retry = Slot(None)
         if replay is None:
-            slot = next_slot(mirror, phase, launching)
+            slot = next_slot(mirror, experiment, phase, launching, draws=draws)
+            # Settled draws let the target lapse, but their kept retries still fill it.
+            if slot is None and accepted_partial(mirror, experiment, phase) is None:
+                slot = retry
         else:
             slot = _replay_slot(pool[0], trials, replay)
         if slot is None:
             return
-        candidates = pool if replay is None else pool[:1]
-        positions = _draw_positions(trials)
+        # A slot is allocated only past an accepted partial result, which the row that fills it
+        # could make rank again.
+        _retire_partial_decision(mirror)
+        owed = slot.rerun is not None and slot.rerun.number in _released_trials(trials)
+        if retry is not None and slot.waiting is None and not owed:
+            slot = retry
         asked: optuna.trial.FrozenTrial | None = None
         if slot.rerun is not None:
-            at = positions[slot.rerun.number]
-            params = slot.rerun.params
-            eligible = (
-                candidate
-                for candidate in candidates
-                if candidate.terminal
-                and _same_value(candidate.owner.trial.params, params)
-                and (replay is not None or not positioned or candidate.position == at)
-            )
-            attempt_id = slot.rerun.user_attrs.get(ATTEMPT_ID_ATTR)
-            draw = draws.get(attempt_id) if isinstance(attempt_id, str) else None
-            match = next(eligible, None)
-            if draw is not None and match is not None and match.draw != draw:
-                match = next((candidate for candidate in eligible if candidate.draw == draw), match)
+            draw = configuration_id(phase.search_space, slot.rerun.params)
+            fits = [kept for kept in candidates if kept.terminal and kept.draw == draw]
+            if not fits and replay is None:
+                fits = [kept for kept in pool if kept is retrying.get(draw)]
         else:
-            at = max(positions.values(), default=-1) + 1
             if cells is not None and at >= cells:
                 return
-            if adaptive:
-                match = next(
-                    (candidate for candidate in candidates if candidate.draw not in held), None
-                )
-            else:
-                # This slot needs a new draw. Study.ask() could take a queued retry
-                # already counted in launching or deferred until after a partial replay.
-                trial = optuna.Trial(mirror, mirror._storage.create_new_trial(mirror._study_id))
-                _suggest_all(trial, phase)
-                asked = mirror._storage.get_trial(trial._trial_id)
-                match = next(
-                    (
-                        candidate
-                        for candidate in candidates
-                        if _same_value(candidate.owner.trial.params, asked.params)
-                        and (not positioned or candidate.position == at)
-                    ),
-                    None,
-                )
-        if match is None:
+            fits = fresh
+            if not fits and (cells is not None or not draws_adaptively(phase)):
+                # A queued retry can already be counted in launching or be deferred until after
+                # a partial replay.
+                asked = ask_draw(mirror, phase)
+                draw = configuration_id(phase.search_space, asked.params)
+                fits = [kept for kept in candidates if kept.draw == draw]
+        if not fits:
             if replay is not None:
                 return
             yield Launch(slot, None if asked is None else asked.number)
-            if slot.rerun is not None and _trial_interrupted(slot.rerun):
+            if slot.rerun is not None and owed:
                 launching.add(slot.rerun.number)
                 continue
             if (
                 not through_launches
-                or (slot.rerun is None and adaptive)
-                or (positioned and all(candidate.position <= at for candidate in pool))
+                # The next draw depends on the result this launch will have, unless every value is drawn.
+                or (slot.rerun is None and draws_adaptively(phase) and not draws_whole_space(phase))
+                or (
+                    not through_target and cells is None and all(kept.draw in held for kept in pool)
+                )
             ):
                 return
-            # The projected launch leaves its slot finished in the assumed state.
             if slot.waiting is not None:
-                _settle_waiting(mirror, slot.waiting.number)
-            value, attrs = _assumed_verdict(experiment, mirror, assumed)
+                _settle_waiting(mirror, slot.waiting.number, _FILLED)
+            value, attrs = _assumed_verdict(experiment, mirror, _COMPLETE)
             source = slot.waiting or slot.rerun
             if asked is not None:
-                _finish_asked(mirror, asked._trial_id, assumed, value, attrs)
+                _finish_asked(mirror, asked._trial_id, _COMPLETE, value, attrs)
             else:
-                assert source is not None  # An adaptive new draw ended the walk above.
+                assert source is not None  # An endless adaptive draw ended the walk above.
                 mirror.add_trial(
                     optuna.trial.create_trial(
-                        state=assumed,
+                        state=_COMPLETE,
                         value=value,
                         params=dict(source.params),
                         distributions=source.distributions,
@@ -859,20 +995,68 @@ def walk(
                     )
                 )
             continue
-        content = read(match)
+        if id(fits[0].owner.trial) in spent:
+            # A retry goes after what it retried, since only the later one counts for the group.
+            paid = [kept for kept in fits if id(kept.owner.trial) in spent]
+            fits = _allocation_order(paid)[:1]
+        elif not replayed or fits[0].measured or any(kept.lent for kept in fits):
+            fits = _by_fit(fits, by_result=by_result)
+        match, content = _read_one(fits, read)
+        finished, spends = match.measured, False
+        scorer = match if content.state == _COMPLETE else None
+        if finished and replayed and replay is None:
+            # The input keeps as many trials as the phase spent on it, whichever attempt counts. They
+            # go in the order they ran, since the next retry follows the last. A score goes last,
+            # in place of the newest if it spent none of them.
+            before = sorted(
+                (
+                    kept
+                    for kept in fits
+                    if kept.terminal and not kept.lent and id(kept.owner.trial) not in free
+                ),
+                key=lambda kept: (kept is scorer, _launched_at(kept.owner.trial)),
+            )
+            if scorer is not None:
+                before = before[:-1]
+            if before:
+                match = before[0]
+                spends = scorer is not None and match.measured
+                content = _spent_only(match) if spends else read(match)
+        elif finished and replay is not None:
+            # The boundary keeps its order, so a later attempt at this input takes the score there.
+            spends = any(
+                kept.draw == match.draw and kept.measured and read(kept).state == _COMPLETE
+                for kept in pool[1:]
+            )
+            if spends:
+                content = _spent_only(match)
         if slot.waiting is not None:
-            _settle_waiting(mirror, slot.waiting.number)
+            _settle_waiting(mirror, slot.waiting.number, _FILLED)
         state = _load_phase_policy_state(mirror, experiment)
         measured = _parsed_trial_outcome(content.user_attrs.get(TRIAL_OUTCOME_ATTR))
         assert measured is not None  # kept_attempts takes only attempts with an outcome.
-        outcome = _trial_outcome_payload(
-            state.max_sequence + 1,
-            measured.outcome,
-            metric=measured.metric,
-            cause=measured.cause,
-            policy=measured.policy,
-        )
-        row = _adopted_row(phase, mirror, slot, match, content, asked, outcome)
+        row = _adopted_row(phase, mirror, slot, content, asked, measured)
+        row.user_attrs[TRIED_UNDER_ATTR] = min(phase.n_trials, match.tried_under)
+        # While the target holds every attempt, the phase's own fill the slots they spent before
+        # the score does. Otherwise a score settles them, and without one only an interrupted
+        # retry is left, which the slot of the next one continues.
+        settled = [
+            kept
+            for kept in fits
+            if finished
+            and kept is not match
+            and kept is not scorer
+            and (
+                row.state == _COMPLETE
+                or kept.lent
+                or id(kept.owner.trial) in free
+                or not (replayed or kept is retrying.get(match.draw))
+            )
+        ]
+        if settled:
+            row.user_attrs[PASSED_OVER_ATTR] = [
+                kept.owner.trial.user_attrs[ATTEMPT_ID_ATTR] for kept in settled
+            ]
         if row.state == optuna.trial.TrialState.COMPLETE:
             row.system_attrs.update(tpe_feasibility(phase, experiment, row))
         abort = _abort_decision(
@@ -883,14 +1067,30 @@ def walk(
             consecutive_failures=state.consecutive_failures,
             abort_recorded=state.abort is not None,
         )
+        continued = False
+        if abort is not None and not match.rereads:
+            # The outcome is the source study's, so it stops this one only while it stops that one
+            # and the search is the same: a changed one asks for new trials.
+            origin = match.owner.study if match.recorded is None else match.recorded[0]
+            stands, retired = _standing_abort(
+                phase, origin, _load_phase_policy_state(origin, experiment)
+            )
+            if stands is None or retired or not _same_search(mirror, origin):
+                abort, continued = None, True
         if asked is not None:
+            # Completing the proposal directly skips TPE's after_trial hook. Keep the
+            # feasibility information the live study receives with the adopted row.
+            for key, attr in row.system_attrs.items():
+                mirror._storage.set_trial_system_attr(asked._trial_id, key, attr)
             _finish_asked(mirror, asked._trial_id, row.state, row.value, row.user_attrs)
         else:
             mirror.add_trial(row)
-        pool.remove(match)
-        if match.draw is not None:
-            held.add(match.draw)
-        yield Adopt(match, row, slot.waiting, abort)
+        for taken in (match, *settled):
+            pool.remove(taken)
+        held.add(match.draw)
+        if continued:
+            _record_recovery_boundary(mirror, phase)
+        yield Adopt(match, row, slot.waiting, abort, continued, spends)
 
 
 def assumed_reader(experiment: Experiment, assumed: optuna.trial.TrialState) -> Reader:
@@ -918,48 +1118,6 @@ def assumed_reader(experiment: Experiment, assumed: optuna.trial.TrialState) -> 
     return read
 
 
-def _untested_artifact_gates(
-    candidate: _Candidate, experiment: Experiment, phase: Phase
-) -> tuple[Gate, ...]:
-    """Name the artifact gates a re-read cannot test after pruning.
-
-    :param _Candidate candidate: A kept attempt filling a slot.
-    :param Experiment experiment: The config naming the artifact root.
-    :param Phase phase: The phase under the current reading.
-    :return tuple[Gate, ...]: The gates with no verdict and no artifact to test.
-    """
-    if not candidate.rereads:
-        return ()
-    try:
-        record = _trial_attempt(candidate.owner.trial, phase.name, _experiment_dir(experiment))
-    except ProcessCleanupUncertainError:
-        return ()
-    # Only a gone directory leaves a gate untested, whether or not a later launch reused it.
-    verdicts = artifact_gate_verdicts(
-        record, gates=phase.gates, measurements=candidate.measurements, reused=False
-    )
-    return () if verdicts is None else verdicts.untested
-
-
-def _uncopied_value_files(
-    candidate: _Candidate, experiment: Experiment, phase: Phase
-) -> tuple[str, ...]:
-    """Name the value files a re-read cannot read after pruning.
-
-    :param _Candidate candidate: A kept attempt filling a slot.
-    :param Experiment experiment: The config whose reading applies.
-    :param Phase phase: The phase under the current reading.
-    :return tuple[str, ...]: The files with no retained copy and no trial directory.
-    """
-    if not candidate.rereads:
-        return ()
-    try:
-        record = _trial_attempt(candidate.owner.trial, phase.name, _experiment_dir(experiment))
-    except ProcessCleanupUncertainError:
-        return ()
-    return uncopied_value_files(record, experiment)
-
-
 def _evidence_reader(
     experiment: Experiment,
     phase: Phase,
@@ -973,7 +1131,7 @@ def _evidence_reader(
     :param Experiment experiment: Current config.
     :param Phase phase: The phase.
     :param optuna.Study study: The adopting study.
-    :param Sequence[optuna.Study] others: The phase's other studies.
+    :param Sequence[optuna.Study] others: Every other study whose attempts can share a directory with the ones to read.
     :param Deadline | None deadline: The deadline a re-read stops at.
     :param str reader_generation_id: Generation that owns any supervised tracker work.
     :return Reader: The reader.
@@ -984,6 +1142,9 @@ def _evidence_reader(
     )
     launches = directory_launches(attempts, root)
     producing: dict[str, Experiment | WinnerIntegrityError] = {}
+    # The walk ranks attempts by their results before it takes one.
+    done: dict[str, optuna.trial.FrozenTrial] = {}
+    before = len(study.get_trials(deepcopy=False))
 
     def read(candidate: _Candidate) -> optuna.trial.FrozenTrial:
         """Read a kept attempt under the current settings when it needs a new verdict.
@@ -993,18 +1154,24 @@ def _evidence_reader(
         :raises TrackingTargetUnavailableError: The tracker cannot supply a verdict yet.
         :return optuna.trial.FrozenTrial: Carried content or the result of re-reading.
         """
+        nonlocal deadline
         trial = candidate.owner.trial
+        # A rerun goes on from the rows this run wrote and makes every other read again.
+        if deadline is not None and len(study.get_trials(deepcopy=False)) > before:
+            deadline = deadline._replace(finished=True)
         _require_reread_time(experiment, phase, deadline)
         if not candidate.rereads:
             return candidate.content
+        attempt_id = trial.user_attrs[ATTEMPT_ID_ATTR]
+        if attempt_id in done:
+            return done[attempt_id]
         log.info(
             "Phase %s re-reading trial %d of study %s.",
             phase.name,
             trial.number,
             candidate.owner.study.study_name,
         )
-        attempt_id = trial.user_attrs.get(ATTEMPT_ID_ATTR)
-        owner = attempts.get(attempt_id) if isinstance(attempt_id, str) else None
+        owner = attempts.get(attempt_id)
         physical = trial if owner is None else owner.trial
         seconds = _trainer_seconds(physical)
         outcome = _parsed_trial_outcome(trial.user_attrs.get(TRIAL_OUTCOME_ATTR))
@@ -1018,7 +1185,7 @@ def _evidence_reader(
             return trial
         record = None
         with contextlib.suppress(ProcessCleanupUncertainError):
-            record = _trial_attempt(physical, phase.name, root)
+            record = _trial_attempt(physical, candidate.owner.phase, root)
         if record is None or record.generation_id is None or record.trial_dir is None:
             _require_reread_time(experiment, phase, deadline)
             return trial
@@ -1035,20 +1202,21 @@ def _evidence_reader(
             launched = producing[record.generation_id]
             if isinstance(launched, WinnerIntegrityError):
                 raise ValueError(str(launched))
+            earlier_attempts = directory_history(
+                launches,
+                record.trial_dir,
+                candidate.owner.rows,
+                trial,
+                attempts,
+                attempt_id=record.attempt_id,
+            )
             result = read_finished_attempt(
-                directory_history(
-                    launches,
-                    record.trial_dir,
-                    candidate.owner.rows,
-                    trial,
-                    attempts,
-                    attempt_id=record.attempt_id,
-                    baseline=baseline,
-                ),
+                earlier_attempts,
                 physical,
                 record,
                 producing=launched,
                 reading=experiment,
+                gates=phase.gates,
                 current=experiment,
                 trainer_duration=seconds,
                 baseline=baseline,
@@ -1068,13 +1236,21 @@ def _evidence_reader(
         # optional position and observation reads. Their cleanup can finish after the deadline.
         if result.metric is None:
             _require_reread_time(experiment, phase, deadline, exhausted=result.deadline_exhausted)
-        # A re-read launches nothing, so a row whose wanted evidence does not exist fails and owes
-        # no rerun; a later retry continues the directory, where the trainer can write it.
-        result = replace(result, nothing_to_score=False)
-        verdict = result_verdict(result)
+        verdict = result_verdict(result, study)
         if verdict is None:
             assert result.failure_reason is not None
-            raise _pending_evidence_refusal({record.attempt_id: result.failure_reason})
+            lost = lost_mlflow_run(
+                earlier_attempts,
+                record,
+                record.generation_id,
+                reading=experiment,
+                gates=phase.gates,
+                current=experiment,
+            )
+            if lost is None:
+                raise _pending_evidence_refusal({record.attempt_id: result.failure_reason})
+            result = replace(result, evidence_unreadable=False, failure_reason=lost)
+            verdict = ResultVerdict("failure", None, lost)
         attrs = dict(trial.user_attrs)
         attrs.update(record_trial_result(attrs, result))
         if verdict.cause is None:
@@ -1092,22 +1268,42 @@ def _evidence_reader(
         )
         row.value = verdict.metric
         row.user_attrs = attrs
+        done[attempt_id] = row
         return row
 
     return read
+
+
+class ReadingChanges(NamedTuple):
+    """The reading settings that changed since finished trials were read; both texts are empty for none."""
+
+    #: The changed keys.
+    keys: str
+    #: Each changed key with its old and new value, or :attr:`keys` when the trials were read
+    #: under several earlier settings, which have no one old value.
+    text: str
 
 
 @dataclass
 class Adoption:
     """What adoption appended to a study: rows by kind, and outcomes a re-read changed."""
 
+    #: The rows taken from other phases, which no other count includes, by number, with the trial
+    #: that trained each.
+    taken: dict[int, TakenFrom] = field(default_factory=dict)
+    #: Those of them whose evidence is read again.
+    taken_rereads: int = 0
     rereads: int = 0
-    changed: int = 0
+    #: Re-read trials whose outcome changed since the study that launched them read it, or ``None``
+    #: when :attr:`readings` leaves out that reading, or it had a constraint the config no longer
+    #: has: no study records its bound, so whether it rejected the trial is unknown.
+    changed: int | None = 0
     #: Finished trainers whose recorded results stand (:attr:`_Candidate.recorded`).
     carried: int = 0
     failures: int = 0
     interrupted: int = 0
-    #: Settings of the studies supplying the measurements we carry or re-read.
+    #: Every earlier reading of the re-read trials, or, while none is re-read, the readings that
+    #: recorded the carried scores.
     readings: list[JsonObject] = field(default_factory=list)
     #: Re-reads with an artifact gate their measurement never judged and a trial directory gone.
     untested: int = 0
@@ -1120,7 +1316,7 @@ class Adoption:
 
     @property
     def total(self) -> int:
-        """Return the number of rows appended."""
+        """Return the number of the phase's own kept rows appended."""
         return self.rereads + self.carried + self.failures + self.interrupted
 
     def count(self, step: Adopt, experiment: Experiment, phase: Phase) -> None:
@@ -1131,50 +1327,99 @@ class Adoption:
             apply to this reading.
         :param Phase phase: The phase whose gates apply to this reading.
         """
-        untested = _untested_artifact_gates(step.candidate, experiment, phase)
-        if untested:
-            self.untested += 1
-            for gate in untested:
-                label = f"{gate.type} {artifact_path(gate)}"
-                if label not in self.untested_gates:
-                    self.untested_gates.append(label)
-        unread = _uncopied_value_files(step.candidate, experiment, phase)
-        if unread:
-            self.unread += 1
-            self.unread_files.extend(path for path in unread if path not in self.unread_files)
         candidate = step.candidate
-        study = candidate.owner.study if candidate.recorded is None else candidate.recorded[0]
-        reading = recorded_reading(study)
-        if candidate.measured and reading is not None and reading not in self.readings:
-            self.readings.append(reading)
-        if step.candidate.rereads:
+        if (source := taken_from(step.row)) is not None:
+            self.taken[step.row.number] = source
+            self.taken_rereads += candidate.rereads
+            return
+        if step.spent:
+            self.failures += 1
+        elif candidate.rereads:
+            if not self.rereads:
+                self.readings.clear()
+            self.readings.extend(candidate.readings)
             self.rereads += 1
-            producer = step.candidate.owner.trial
-            self.changed += (step.row.state, step.row.value) != (producer.state, producer.value)
-        elif step.candidate.measured:
+            self._count_missing(candidate, experiment, phase)
+            producer = candidate.owner.trial
+            # A constraint the earlier reading never read rejected nothing under it.
+            read = recorded_constraints(producer, experiment)
+            earlier = experiment.model_copy(
+                update={
+                    "constraints": [each for each in experiment.constraints if each.name in read]
+                }
+            )
+            if recorded_reading(candidate.owner.study) not in candidate.readings or any(
+                key.startswith(CONSTRAINT_PREFIX) and value is not None
+                for key, value in producer.user_attrs.items()
+                if key.removeprefix(CONSTRAINT_PREFIX) not in read
+            ):
+                self.changed = None
+            if self.changed is not None:
+                self.changed += (_trial_count_state(step.row, experiment), step.row.value) != (
+                    _trial_count_state(producer, earlier),
+                    producer.value,
+                )
+        elif candidate.measured:
             self.carried += 1
-        elif step.candidate.terminal:
+            reading = candidate.recorded and recorded_reading(candidate.recorded[0])
+            if reading and not self.rereads:
+                self.readings.append(reading)
+        elif candidate.terminal:
             self.failures += 1
         else:
             self.interrupted += 1
 
-    def reading_changes(self, reading: JsonObject) -> list[tuple[str, object, object]]:
-        """Compare with the studies that supplied the scores.
+    def _count_missing(self, candidate: _Candidate, experiment: Experiment, phase: Phase) -> None:
+        """Count a re-read that needs an artifact or value file gone with the trial directory.
 
-        A goal change alone carries scores. When any scores need re-reading, report only
-        extraction changes, so the carried rows contribute no misleading differences.
+        :param _Candidate candidate: The kept attempt being re-read.
+        :param Experiment experiment: The config whose reading applies.
+        :param Phase phase: The phase whose gates apply to this reading.
+        """
+        try:
+            record = _trial_attempt(
+                candidate.owner.trial, candidate.owner.phase, _experiment_dir(experiment)
+            )
+        except ProcessCleanupUncertainError:
+            return
+        verdicts = artifact_gate_verdicts(
+            record, gates=phase.gates, measurements=candidate.measurements
+        )
+        if verdicts is not None and verdicts.untested:
+            self.untested += 1
+            for gate in verdicts.untested:
+                label = f"{gate.type} {artifact_path(gate)}"
+                if label not in self.untested_gates:
+                    self.untested_gates.append(label)
+        unread = uncopied_value_files(record, experiment)
+        if unread:
+            self.unread += 1
+            self.unread_files.extend(path for path in unread if path not in self.unread_files)
+
+    def reading_changes(self, reading: JsonObject) -> ReadingChanges:
+        """Compare with every earlier reading of the re-read trials, else with those that recorded the carried scores.
+
+        A goal change alone carries scores, so it is reported only when no trial was read under
+        another extraction.
 
         :param JsonObject reading: The current reading settings.
-        :return list[tuple[str, object, object]]: Distinct changes in adoption order.
+        :return ReadingChanges: The changed keys, with their values when one earlier reading
+            holds every old value. Pairing the values of several would show a config change
+            nobody made.
         """
-        current = _extracted_reading(reading) if self.rereads else reading
-        changes: list[tuple[str, object, object]] = []
-        for source in self.readings:
-            previous = _extracted_reading(source) if self.rereads else source
-            for change in _changed_payload_keys(previous, current):
-                if change not in changes:
-                    changes.append(change)
-        return changes
+        moved = [
+            _extracted_reading(each) for each in self.readings if not same_extraction(each, reading)
+        ]
+        current = _extracted_reading(reading) if moved else reading
+        earlier: list[JsonObject] = []
+        for previous in moved or self.readings:
+            if previous not in earlier:
+                earlier.append(previous)
+        changes = [
+            each for previous in earlier for each in _changed_payload_keys(previous, current)
+        ]
+        keys = ", ".join(sorted({path for path, _, _ in changes}))
+        return ReadingChanges(keys, format_changed_keys(changes) if len(earlier) == 1 else keys)
 
     def changed_reading(self, reading: JsonObject) -> str:
         """Name the reading settings that changed for the adopted scores.
@@ -1182,19 +1427,25 @@ class Adoption:
         :param JsonObject reading: The phase's current reading settings.
         :return str: ``reading settings changed (<keys>): ``, or empty for no changes.
         """
-        changes = format_changed_keys(self.reading_changes(reading))
+        changes = self.reading_changes(reading).text
         return f"reading settings changed ({changes}): " if changes else ""
 
     def describe(self, *, planned: bool) -> str:
-        """Name the adopted rows by kind, which a dry run and a run both report.
+        """Name the finished trials the phase reuses, which a dry run and a run both report.
 
         :param bool planned: Whether the rows are a dry run's plan rather than rows a run wrote.
-        :return str: The rows, joined into one clause.
+        :return str: One clause; empty when only failed and interrupted trials were adopted,
+            which the phase may train again.
         """
         parts = []
-        keep = "keep" if planned else "kept"
         if self.rereads:
-            notes = [] if planned else [f"{self.changed} changed outcome"]
+            # The count compares with the launching study's outcomes, which a later reading replaced.
+            counted = (
+                not planned
+                and self.changed is not None
+                and all(same_extraction(each, self.readings[0]) for each in self.readings)
+            )
+            notes = [f"{self.changed} changed outcome"] if counted else []
             could = "cannot" if planned else "could not"
             for count, verb, names, tail in (
                 (self.untested, "pass", self.untested_gates, "gone"),
@@ -1206,20 +1457,18 @@ class Adoption:
                     )
                     notes.append(f"{count} {could} {verb} {', '.join(names)}: {whose} {tail}")
             parts.append(
-                f"re-read {plural(self.rereads, 'kept trial')} from other reading studies"
+                f"re-read {plural(self.rereads, 'finished trial')}"
                 + (f" ({'; '.join(notes)})" if notes else "")
             )
         if self.carried:
+            keep = "keep" if planned else "kept"
             parts.append(f"{keep} {plural(self.carried, 'finished trial')} as recorded")
-        if self.failures:
-            parts.append(f"{keep} {plural(self.failures, 'trainer failure')} as recorded")
-        if self.interrupted:
-            parts.append(f"{keep} {plural(self.interrupted, 'interrupted trial')} as recorded")
         return ", ".join(parts)
 
 
 def _write_adopted(
     study: optuna.Study,
+    phase: Phase,
     step: Adopt,
     *,
     launch_follows: bool,
@@ -1230,15 +1479,16 @@ def _write_adopted(
     when the next slot needs a launch.
 
     :param optuna.Study study: The live study.
+    :param Phase phase: The phase.
     :param Adopt step: The row.
     :param bool launch_follows: Whether the slot after this row needs a launch.
     """
-    if study.user_attrs.get(PHASE_DECISION_ATTR) is not None:
-        # Adoption only gets a slot after the old decision stops governing the target.
-        study.set_user_attr(PHASE_DECISION_ATTR, None)
+    _retire_partial_decision(study)
     if step.waiting is not None:
-        _settle_waiting(study, step.waiting.number)
+        _settle_waiting(study, step.waiting.number, _FILLED)
     study.add_trial(_with_abort(step) if launch_follows else step.row)
+    if step.continued:
+        _record_recovery_boundary(study, phase)
 
 
 def _with_abort(step: Adopt) -> optuna.trial.FrozenTrial:
@@ -1265,32 +1515,45 @@ def _partial_replay(
     study: optuna.Study,
     others: Sequence[optuna.Study],
     pool: Sequence[_Candidate],
-    draws: Mapping[str, str],
 ) -> _PartialReplay | None:
-    """Find the newest compatible accepted boundary the study can replay without allocating work.
+    """Find the study's own accepted boundary, or the newest one of the same search it can replay without allocating work.
+
+    Trials re-read under the new settings are assumed to measure. A boundary whose recorded trials then leave nothing to rank is none to replay.
 
     :param Experiment experiment: Current config.
     :param Phase phase: Phase whose requested target governs the boundary.
     :param optuna.Study study: The addressed study before adoption.
     :param Sequence[optuna.Study] others: The phase's other studies.
     :param Sequence[_Candidate] pool: Kept attempts missing from the addressed study.
-    :param Mapping[str, str] draws: Physical draw identities for adaptive attempts.
     :return _PartialReplay | None: Proof the accepted cohort fits the study, or none.
     """
     trials = study.get_trials(deepcopy=False)
-    finished = len(_finished_trials(trials))
+    draws = DrawHistory(trials)
+    finished = len(draws.finished)
+    if finished >= draws.target(phase):
+        return None
+    own = accepted_partial(study, experiment, phase)
+    if own is not None:
+        # The study holds its accepted cohort, and trials another reading trained since fill on.
+        return _PartialReplay(own, [], {}) if pool else None
     current = _load_accepted_partial_decision(study)
-    if (
-        (current is not None and current.trial_target >= phase.n_trials)
-        or finished >= _trial_target(phase, trials)
-        or _load_phase_policy_state(study, experiment).abort is not None
-    ):
+    if current is not None and current.trial_target >= phase.n_trials:
         return None
     present = {trial.user_attrs.get(ATTEMPT_ID_ATTR) for trial in trials}
-    available = {item.owner.trial.user_attrs[ATTEMPT_ID_ATTR]: item for item in pool}
-    for other in reversed(_compatible_studies(experiment, phase, study, others)):
+    available = {
+        item.owner.trial.user_attrs[ATTEMPT_ID_ATTR]: item for item in pool if not item.lent
+    }
+    # The first of several for one configuration goes first in the walk too.
+    lent = {
+        canonical_json_sha256(item.content.params): item for item in reversed(pool) if item.lent
+    }
+    for other in reversed(others):
         decision = _load_accepted_partial_decision(other)
-        if not _at_accepted_partial_target(decision, phase):
+        if (
+            other.study_name == study.study_name
+            or not _at_accepted_partial_target(decision, phase)
+            or not _same_search(study, other)
+        ):
             continue
         donor_trials = {trial.number: trial for trial in other.get_trials(deepcopy=False)}
         admitted = {
@@ -1302,19 +1565,33 @@ def _partial_replay(
             and outcome.sequence <= decision.outcome_sequence
         }
         counted = {
-            attempt_id
-            for attempt_id, trial in admitted.items()
-            if _trial_run_state(trial) in FINISHED_TRIAL_STATES
+            str(trial.user_attrs[ATTEMPT_ID_ATTR]) for trial in _finished_trials(admitted.values())
         }
         roots = {
             attempt_id
             for attempt_id, trial in admitted.items()
             if RERUN_OF_ATTR not in trial.user_attrs
         }
-        required = counted - present
+        # The sibling's take stays with it, and so does its failure at a configuration another
+        # phase trained (:func:`_by_fit`): this study takes what that phase holds now.
+        cells = {key: canonical_json_sha256(trial.params) for key, trial in admitted.items()}
+        trained = {
+            cells[key]
+            for key, trial in admitted.items()
+            if trial.state == _COMPLETE and taken_from(trial) is None
+        }
+        lendable = dict(lent)
+        taken = {
+            key: lendable.pop(cells[key], None)
+            for key, trial in admitted.items()
+            if taken_from(trial) is not None
+            or (key in counted and cells[key] in lent and cells[key] not in trained)
+        }
+        required = counted - present - taken.keys()
+        lends = sum(candidate is not None for candidate in taken.values())
         if (
             len(counted) != decision.finished_trials
-            or finished + len(required) > phase.n_trials
+            or finished + len(required) + lends > phase.n_trials
             or not required <= available.keys()
         ):
             continue
@@ -1331,7 +1608,8 @@ def _partial_replay(
                 if isinstance(predecessor, str) and predecessor in represented:
                     retry_sources[attempt_id] = predecessor
                     break
-        attempts = [available[attempt_id] for attempt_id in admitted if attempt_id in missing]
+        fills = {**{attempt_id: available[attempt_id] for attempt_id in missing}, **taken}
+        attempts = [fill for attempt_id in admitted if (fill := fills.get(attempt_id)) is not None]
         replay = _PartialReplay(decision, attempts, retry_sources)
         probe = mirror_study(experiment, phase, study, study_name=study.study_name)
         placed = [
@@ -1342,30 +1620,38 @@ def _partial_replay(
                 probe,
                 list(attempts),
                 assumed_reader(experiment, _COMPLETE),
-                draws=draws,
                 replay=replay,
             )
             if isinstance(step, Adopt)
         ]
-        if required <= {item.owner.trial.user_attrs[ATTEMPT_ID_ATTR] for item in placed}:
+        if required <= {
+            item.owner.trial.user_attrs[ATTEMPT_ID_ATTR] for item in placed
+        } and has_partial_result(probe, experiment, phase):
             return replay._replace(attempts=placed)
     return None
 
 
-def carry_partial_decision(study: optuna.Study, replay: _PartialReplay) -> bool:
-    """Accept the sibling's timeout boundary with this study's durable counts.
+def carry_partial_decision(
+    study: optuna.Study, experiment: Experiment, phase: Phase, replay: _PartialReplay
+) -> bool:
+    """Accept the replayed timeout boundary with this study's durable counts.
+
+    Nothing is accepted without a result of the phase's own (:func:`phasesweep.engine.selection.has_partial_result`), as when a deadline ends a live phase, so the run trains the rest of the target.
 
     :param optuna.Study study: The study holding the whole accepted cohort.
-    :param _PartialReplay replay: The sibling decision whose timeout scope carries.
-    :return bool: Whether the combined cohort is partial, so its boundary was written.
+    :param Experiment experiment: Current config.
+    :param Phase phase: The phase.
+    :param _PartialReplay replay: The decision whose timeout scope carries.
+    :return bool: Whether the combined cohort is partial and has such a result, so its boundary was written.
     """
     trials = study.get_trials(deepcopy=False)
-    finished = len(_finished_trials(trials))
-    if finished == replay.decision.trial_target:
+    draws = DrawHistory(trials)
+    finished = len(draws.finished)
+    if finished >= draws.target(phase) or not has_partial_result(study, experiment, phase):
         return False
     _record_accepted_partial_decision(
         study,
-        replay.decision.trial_target,
+        phase,
         outcome_sequence=_recorded_outcome_sequence(study),
         finished_trials=finished,
         measured_trials=_measured_trial_count(trials),
@@ -1381,34 +1667,28 @@ def _replay_walk(
     pool: Sequence[_Candidate],
     read: Reader,
     *,
-    draws: Mapping[str, str],
     replay: _PartialReplay,
 ) -> Iterator[Adopt | Launch]:
-    """Place a sibling's accepted cohort, then fill the slots after it with other kept attempts.
+    """Place an accepted cohort, then fill the slots after it with other kept attempts.
 
     Kept attempts the cohort does not hold fill the slots after it through the ordinary walk.
-    Nothing launches before a carried boundary, so the first slot none fills ends the walk.
 
     :param Experiment experiment: Current config.
     :param Phase phase: The phase.
     :param optuna.Study mirror: In-memory copy of the study, advanced as slots fill.
     :param Sequence[_Candidate] pool: Every kept attempt the study is missing.
     :param Reader read: Gives each taken attempt's content under the current settings.
-    :param Mapping[str, str] draws: Physical draw identities for adaptive attempts.
     :param _PartialReplay replay: The accepted cohort and its retry links.
-    :return Iterator[Adopt | Launch]: The adopted slots, then the unfilled slot if one ends it.
+    :return Iterator[Adopt | Launch]: The slots in allocation order.
     """
     rest = list(pool)
-    for step in walk(
-        experiment, phase, mirror, list(replay.attempts), read, draws=draws, replay=replay
-    ):
+    for step in walk(experiment, phase, mirror, list(replay.attempts), read, replay=replay):
         assert isinstance(step, Adopt)  # A replay ends at a slot it cannot fill.
         rest.remove(step.candidate)
         yield step
-    for step in walk(experiment, phase, mirror, rest, read, draws=draws):
-        yield step
-        if isinstance(step, Launch):
-            return
+    # The study's own accepted result, which places nothing above, would allocate no slot below.
+    _retire_partial_decision(mirror)
+    yield from walk(experiment, phase, mirror, rest, read)
 
 
 def adopt_kept_attempts(
@@ -1419,9 +1699,10 @@ def adopt_kept_attempts(
     deadline: Deadline | None,
     reader_generation_id: str,
     *,
+    lending: Lending,
     launched_under: EnvironmentIdentity | None,
 ) -> Adoption:
-    """Append the kept attempts that fill the study's next slots, re-reading finished ones.
+    """Append the kept attempts and lent results that fill the study's next slots, re-reading finished ones.
 
     Rows are written one at a time, each once the slot after it is known, so a stop keeps every
     row written. Before the first launch, a compatible study's accepted partial cohort is placed
@@ -1433,6 +1714,7 @@ def adopt_kept_attempts(
     :param Sequence[optuna.Study] others: The phase's other studies.
     :param Deadline | None deadline: The deadline a re-read stops at.
     :param str reader_generation_id: Generation that owns any tracker reader.
+    :param Lending lending: What other phases trained for the phase.
     :param EnvironmentIdentity | None launched_under: The phase's launch environment, or
         ``None`` before the first launch, when a replay needs no environment check.
     :raises StudyFingerprintMismatchError: A kept trial would mix trainer environments after launch.
@@ -1444,28 +1726,22 @@ def adopt_kept_attempts(
     adoption = Adoption()
     if _recorded_identity(study) is None:
         return adoption
-    pool, draws = kept_attempts(experiment, phase, study, others)
+    pool = kept_attempts(experiment, phase, study, others, lending)
     # Rows past a standing abort are new work, so adoption adds them, through the ordinary walk
     # or a sibling's partial cohort alike, only once the abort is retired, as before a launch.
     abort, retired = _standing_abort(phase, study, _load_phase_policy_state(study, experiment))
     replay = (
-        _partial_replay(experiment, phase, study, others, pool, draws)
+        _partial_replay(experiment, phase, study, others, pool)
         if launched_under is None and others and retired
         else None
     )
-    if pool and abort is not None and replay is None:
-        # The recovery boundary comes before the first row past a retired abort.
+    # The recovery boundary comes before the first row past a retired abort.
+    if abort is not None and replay is not None:
+        _record_recovery_boundary(study, phase)
+    elif pool and abort is not None:
         probe = mirror_study(experiment, phase, study, study_name=study.study_name)
         first = next(
-            walk(
-                experiment,
-                phase,
-                probe,
-                list(pool),
-                assumed_reader(experiment, _COMPLETE),
-                draws=draws,
-            ),
-            None,
+            walk(experiment, phase, probe, list(pool), assumed_reader(experiment, _COMPLETE)), None
         )
         if not retired or not isinstance(first, Adopt):
             pool = []
@@ -1473,18 +1749,19 @@ def adopt_kept_attempts(
             _record_recovery_boundary(study, phase)
     if pool:
         mirror = mirror_study(experiment, phase, study, study_name=study.study_name)
-        read = _evidence_reader(experiment, phase, study, others, deadline, reader_generation_id)
+        readable = lending.studies or others
+        read = _evidence_reader(experiment, phase, study, readable, deadline, reader_generation_id)
         held: list[Adopt] = []
 
         def flush(launch_follows: bool) -> None:
-            """Write and count any held adoption once the following slot is known.
+            """Write and count the held adoptions once the following slot is known.
 
-            :param bool launch_follows: Whether a new trial follows this row.
+            :param bool launch_follows: Whether a new trial follows these rows.
             """
-            if held:
-                row = held.pop()
-                _write_adopted(study, row, launch_follows=launch_follows)
+            for row in held:
+                _write_adopted(study, phase, row, launch_follows=launch_follows)
                 adoption.count(row, experiment, phase)
+            held.clear()
 
         def read_after_flush(candidate: _Candidate) -> optuna.trial.FrozenTrial:
             """Read the next kept attempt after committing any held adoption.
@@ -1495,60 +1772,78 @@ def adopt_kept_attempts(
             :return optuna.trial.FrozenTrial: The row under the current reading settings.
             """
             # The walk reads only for a slot a kept attempt fills, so the held row is followed by
-            # no launch, and writing it first keeps it across a stop during this read.
-            flush(False)
+            # no launch, and writing it first keeps it across a stop during this read. An
+            # interrupted attempt needs no read and trips no abort, so the finished row before it
+            # stays held for a launch that follows them both.
+            if candidate.terminal:
+                flush(False)
             return read(candidate)
 
+        def continues() -> bool:
+            """Say whether the phase trains on past these rows rather than carry a boundary.
+
+            :return bool: Whether no replayed boundary will be accepted.
+            """
+            return replay is None or not has_partial_result(mirror, experiment, phase)
+
         steps = (
-            walk(experiment, phase, mirror, pool, read_after_flush, draws=draws)
+            walk(experiment, phase, mirror, pool, read_after_flush)
             if replay is None
-            else _replay_walk(
-                experiment, phase, mirror, pool, read_after_flush, draws=draws, replay=replay
-            )
+            else _replay_walk(experiment, phase, mirror, pool, read_after_flush, replay=replay)
         )
+        launches = False
         for step in steps:
             if isinstance(step, Launch):
-                # No launch follows rows adopted before a carried boundary.
-                flush(replay is None)
+                # Kept attempts that follow go in before it starts, and one of them can score.
+                launches = True
             else:
                 if launched_under is not None:
-                    _validate_environment_cohort(study, launched_under, (step.row,))
+                    _validate_environment_cohort(
+                        study,
+                        phase,
+                        launched_under,
+                        (step.row,),
+                        root=_experiment_dir(experiment),
+                    )
                 held.append(step)
         # The kept attempts ran out, so any slot left launches.
-        flush(replay is None and next_slot(mirror, phase) is not None)
+        launches = launches or next_slot(mirror, experiment, phase) is not None
+        flush(launches and continues())
     if replay is not None:
-        carry_partial_decision(study, replay)
-    if adoption.total:
-        report.info(
-            "%s  %s%s; no kept trial was retrained.",
-            phase.name,
-            adoption.changed_reading(reading_settings(experiment, phase)),
-            adoption.describe(planned=False),
-        )
+        carry_partial_decision(study, experiment, phase, replay)
+    if rows := adoption.describe(planned=False):
+        changed = adoption.changed_reading(reading_settings(experiment, phase))
+        report.info(progress_line(experiment, phase, (), note=changed + rows, note_label=""))
     return adoption
 
 
 def launch_batch(
-    experiment: Experiment, phase: Phase, study: optuna.Study, others: Sequence[optuna.Study]
+    experiment: Experiment,
+    phase: Phase,
+    study: optuna.Study,
+    others: Sequence[optuna.Study],
+    lending: Lending,
 ) -> int:
-    """Bound launches before the next slot a kept attempt could fill.
+    """Bound launches before the next slot a kept attempt or another phase's result could fill.
 
     Launches stop at that slot so adoption runs again; with none, the whole remaining target
-    launches. A grid with undrawn cells also stops after its queued reruns and those cells, since
-    failed-cell retries are queued only after the last cell is drawn.
+    launches. A phase with undrawn cells also stops after its queued reruns and those cells, since
+    retries are queued only after the last cell is drawn.
 
     :param Experiment experiment: Current config.
     :param Phase phase: Phase whose target applies.
     :param optuna.Study study: The study about to launch trials.
     :param Sequence[optuna.Study] others: The phase's other studies.
+    :param Lending lending: What other phases trained for the phase.
     :return int: Maximum launches before checking kept attempts again.
     """
     trials = study.get_trials(deepcopy=False)
-    remaining = max(0, _trial_target(phase, trials) - len(_finished_trials(trials)))
-    if undrawn := _undrawn_cells(phase, trials):
+    draws = DrawHistory(trials)
+    remaining = max(0, draws.target(phase) - len(draws.finished))
+    if undrawn := draws.undrawn(phase):
         waiting = sum(trial.state == optuna.trial.TrialState.WAITING for trial in trials)
         remaining = min(remaining, waiting + undrawn)
-    pool, draws = kept_attempts(experiment, phase, study, others)
+    pool = kept_attempts(experiment, phase, study, others, lending)
     if not pool:
         return remaining
     mirror = mirror_study(experiment, phase, study, study_name=study.study_name)
@@ -1559,405 +1854,27 @@ def launch_batch(
         mirror,
         pool,
         assumed_reader(experiment, optuna.trial.TrialState.COMPLETE),
-        draws=draws,
         through_launches=True,
     ):
         if isinstance(step, Launch):
             launches += 1
         else:
             return min(max(1, launches), remaining)
-    return remaining
-
-
-@dataclass(frozen=True)
-class AdoptionPlan:
-    """What adoption would do to a study, projected without reading evidence or writing."""
-
-    #: Rows adopted before the first launch, by kind.
-    adoption: Adoption
-    #: Rows adopted anywhere in the run, before or after a launch, by kind, from the projection
-    #: that re-reads more: a run also adopts between launches, so these are what it reads.
-    whole_run: Adoption
-    #: Kept rows projected after the first launch, excluding the simulated launches themselves.
-    later: tuple[optuna.trial.FrozenTrial, ...]
-    #: The study at its first launch when every re-read measures, and when every one fails.
-    complete: optuna.Study
-    failed: optuna.Study
-    #: The study wherever the run can check the trial it would select, when every re-read and
-    #: launch fails: :attr:`failed`, then after each adoption that follows a launch, then after
-    #: the whole walk. The run checks once after the adoptions between two launch batches; every
-    #: adoption is held here so the set does not depend on where those batches fall. A launch
-    #: that measures either wins a check or leaves the selection on a kept trial, so these
-    #: selections are every kept trial a check can select.
-    checked: tuple[optuna.Study, ...]
-    #: Whether the kept trials the run adopts depend on how its launches end: failed launches
-    #: can complete a failure streak that a kept failure then trips, ending the walk early.
-    launch_dependent: bool
-    #: Launches to reach the target when every re-read measures, and when every one fails.
-    launches: tuple[int, int]
-    #: Extra retry slots if the projected launches fail, by re-read outcome.
-    conditional_reruns: tuple[int, int]
-    #: Whether a compatible study's accepted partial boundary carries over.
-    partial: bool
-    #: The phase's other studies the projections adopt from, which own the attempts they carry.
-    siblings: tuple[optuna.Study, ...]
-
-
-def _left_for_launch(
-    experiment: Experiment,
-    phase: Phase,
-    mirror: optuna.Study,
-    last: Adopt | None,
-    study_name: str,
-    upto: int | None,
-) -> optuna.Study:
-    """Copy a walked mirror as a run leaves the study before its first launch.
-
-    The last adopted row carries the abort its streak trips, as :func:`_write_adopted` writes it.
-
-    :param Experiment experiment: Current config.
-    :param Phase phase: The phase.
-    :param optuna.Study mirror: The walked in-memory study.
-    :param Adopt | None last: The last row adopted before the launch, if any.
-    :param str study_name: The study's address.
-    :param int | None upto: Number of the trial the launch was asked on, or ``None`` for all.
-    :return optuna.Study: The projected study.
-    """
-    if last is None or last.abort is None:
-        return mirror_study(experiment, phase, mirror, study_name=study_name, upto=upto)
-    left = mirror_study(experiment, phase, mirror, study_name=study_name, upto=last.row.number)
-    left.add_trial(_with_abort(last))
-    return left
-
-
-def plan_adoption(
-    experiment: Experiment,
-    phase: Phase,
-    inherited: Mapping[str, object],
-    study: optuna.Study | None,
-    others: Sequence[optuna.Study],
-    *,
-    study_name: str,
-) -> AdoptionPlan | None:
-    """Project adoption for a read that writes nothing: dry run, preflight, ``validate``, status.
-
-    Only re-read verdicts are unknown, so the walk runs once assuming each measures and once
-    assuming each fails. The failure policy applies to adopted rows only, so the most launches
-    is an upper bound.
-
-    :param Experiment experiment: Current config.
-    :param Phase phase: The phase.
-    :param Mapping[str, object] inherited: The parent layer the phase inherits now.
-    :param optuna.Study | None study: The addressed study as captured, or ``None`` if absent.
-    :param Sequence[optuna.Study] others: The phase's studies.
-    :param str study_name: The addressed study's name.
-    :raises StudyFingerprintMismatchError: See :func:`adoption_identity`.
-    :return AdoptionPlan | None: The projection, or ``None`` when no compatible study exists.
-    """
-    others = [other for other in others if other.study_name != study_name]
-    if not others:
-        return None
-    record = None if study is None else _recorded_identity(study)
-    if study is None or not study.get_trials(deepcopy=False):
-        record = adoption_identity(experiment, phase, inherited, others)
-    elif record is not None:
-        # The run records a grown search space before it adopts, so the projection walks the
-        # cells and draws growth adds; a refused config keeps the recorded identity and the
-        # ordinary fingerprint check reports it.
-        with contextlib.suppress(StudyFingerprintMismatchError):
-            judged = _judge_record(
-                record,
-                study.get_trials(deepcopy=False),
-                study.study_name,
-                experiment,
-                phase,
-                inherited,
-                recorded_root=study_recorded_root(study),
-            )
-            record = judged.record or record
-    if record is None:
-        return None
-    projections = []
-    later: list[optuna.trial.FrozenTrial] = []
-    replay = None
-    for assumed in (optuna.trial.TrialState.COMPLETE, optuna.trial.TrialState.FAIL):
-        mirror = mirror_study(experiment, phase, study, study_name=study_name, record=record)
-        if not _compatible_studies(experiment, phase, mirror, others):
-            return None
-        pool, draws = kept_attempts(experiment, phase, mirror, others)
-        _, retired = _standing_abort(phase, mirror, _load_phase_policy_state(mirror, experiment))
-        if not retired:
-            # The run adopts nothing past an abort the config does not retire.
-            pool = []
-        adoption = Adoption()
-        read = assumed_reader(experiment, assumed)
-        if assumed == _COMPLETE and retired:
-            replay = _partial_replay(experiment, phase, mirror, others, pool, draws)
-        if replay is not None:
-            asked: int | None = None
-            for step in _replay_walk(
-                experiment, phase, mirror, pool, read, draws=draws, replay=replay
-            ):
-                if isinstance(step, Launch):
-                    asked = step.asked
-                else:
-                    adoption.count(step, experiment, phase)
-            left = mirror_study(experiment, phase, mirror, study_name=study_name, upto=asked)
-            partial = carry_partial_decision(left, replay)
-            checked: tuple[optuna.Study, ...] = (left,)
-            projections.append((left, adoption, adoption, checked, 0, 0, partial))
-            continue
-        whole_run = Adoption()
-        first: optuna.Study | None = None
-        # The run checks its selection again after the adoptions between two launch batches.
-        between: list[optuna.Study] = []
-        last: Adopt | None = None
-        abort: JsonObject | None = None
-        # Every slot is adopted or launched, so the launches are the finished trials the target
-        # still needs after the adopted ones, unless a stop comes first. The target is read once
-        # the walk has projected the re-reads, since a re-read that fails a repeat member owes it
-        # a retry the target's remainder pays for.
-        launches = 0
-        unfilled = -len(_finished_trials(mirror.get_trials(deepcopy=False)))
-        stopped = False
-        for step in walk(
-            experiment,
-            phase,
-            mirror,
-            pool,
-            read,
-            draws=draws,
-            through_launches=True,
-            assumed=assumed,
-        ):
-            if isinstance(step, Adopt):
-                whole_run.count(step, experiment, phase)
-                if first is None:
-                    adoption.count(step, experiment, phase)
-                    last = step
-                elif assumed == _COMPLETE:
-                    later.append(step.row)
-                else:
-                    # Only the projection whose launches all fail is judged at each check.
-                    between.append(mirror_study(experiment, phase, mirror, study_name=study_name))
-                abort = step.abort
-                unfilled -= _trial_run_state(step.row) in FINISHED_TRIAL_STATES
-                continue
-            if (
-                first is None
-                and step.slot.rerun is not None
-                and _trial_interrupted(step.slot.rerun)
-                and abort is None
-            ):
-                # The run adopts past an interrupted trial's rerun and launches it with the
-                # first batch (:func:`walk`).
-                launches += 1
-                continue
-            if first is None:
-                first = _left_for_launch(experiment, phase, mirror, last, study_name, step.asked)
-            if abort is not None:
-                stopped = True
-                break
-            launches += 1
-        if first is None:
-            launch_follows = next_slot(mirror, phase) is not None
-            first = (
-                _left_for_launch(experiment, phase, mirror, last, study_name, None)
-                if launch_follows
-                else mirror_study(experiment, phase, mirror, study_name=study_name)
-            )
-            stopped = abort is not None and launch_follows
-        conditional = 0
-        if not stopped:
-            # The walked target less the rows finished before the walk or adopted in it counts
-            # the launches the walk projected as finished rows and every slot left after them.
-            target = _trial_target(phase, mirror.get_trials(deepcopy=False))
-            launches = max(0, target + unfilled)
-            if launches:
-                before_launch = len(_finished_trials(first.get_trials(deepcopy=False)))
-                conditional = conditional_member_retries(
-                    phase, target, max(0, target - before_launch)
-                )
-        checked = (first, *between, mirror)
-        projections.append((first, adoption, whole_run, checked, launches, conditional, False))
-    (
-        (complete, adoption, measured_run, _, low, low_retries, partial),
-        (failed, _, failed_run, checked, high, high_retries, _),
-    ) = projections
-    return AdoptionPlan(
-        adoption=adoption,
-        # A re-read in either projection is pending.
-        whole_run=max(measured_run, failed_run, key=lambda run: run.rereads),
-        later=tuple(later),
-        complete=complete,
-        failed=failed,
-        checked=checked,
-        # A launched slot had no kept trial to take, nor has its retry, so without re-reads both
-        # projections adopt the same kept trials until the one whose launches fail stops at an
-        # abort; only then do their counts differ.
-        launch_dependent=measured_run.total != failed_run.total,
-        launches=(low, high),
-        conditional_reruns=(low_retries, high_retries),
-        partial=partial,
-        siblings=tuple(others),
-    )
-
-
-@dataclass(frozen=True)
-class PendingNotice:
-    """A status notice that a run settles: its diagnosis, its ``fix:`` step, and what it waits on."""
-
-    message: str
-    remediation: str
-    #: Parents whose next winner the phase waits for.
-    parents: tuple[str, ...]
-
-    def __str__(self) -> str:
-        """Return the diagnosis, as a refusal's text reads.
-
-        :return str: :attr:`message`.
-        """
-        return self.message
-
-
-@dataclass(frozen=True)
-class PendingRereadNotice(PendingNotice):
-    """A phase not started under the current reading settings, which a run re-reads, not retrains."""
-
-    #: The value-free sentence the status payload carries (:func:`_pending_notice`).
-    statement: str
-    #: Finished trials the next run re-reads or keeps as recorded, retraining none.
-    finished_trials: int
-
-
-def _pending_notice(
-    rereads: int,
-    changes: Sequence[tuple[str, object, object]],
-    phase: str,
-    unsettled: Sequence[str],
-) -> PendingRereadNotice:
-    """Build both texts of a :class:`PendingRereadNotice` from one description of the re-read.
-
-    :param int rereads: Finished trials the next run re-reads or keeps as recorded.
-    :param Sequence[tuple[str, object, object]] changes: Each changed reading setting, with its
-        recorded and current value.
-    :param str phase: The phase's name.
-    :param Sequence[str] unsettled: Parents whose winner the next run selects again first.
-    :return PendingRereadNotice: The notice, with its :attr:`PendingRereadNotice.statement`.
-    """
-    opening = f"Phase {phase!r} has not started under the current reading settings"
-    trials = plural(rereads, "finished trial")
-    settings = ", ".join(dict.fromkeys(path for path, _, _ in changes)) or "reading settings"
-    if unsettled:
-        names = " and ".join(repr(name) for name in unsettled)
-        keeps = "keeps its winner" if len(unsettled) == 1 else "keep their winners"
-        remediation = (
-            f"Run the same configuration. If {names} {keeps}, this phase reuses {trials} "
-            "without retraining them. Different inherited values select a different study."
-        )
-        statement = (
-            f"{opening} ({settings} changed); the next run reuses {trials} "
-            f"if {names} {keeps}. Different inherited values select a different study."
-        )
-    else:
-        remediation = (
-            f"Run the same configuration to reuse {trials} without retraining those trials."
-        )
-        statement = (
-            f"{opening} ({settings} changed); the next run reuses {trials} without retraining them."
-        )
-    return PendingRereadNotice(
-        message=f"{opening} ({format_changed_keys(changes) or 'reading settings'}).",
-        remediation=remediation,
-        statement=statement,
-        finished_trials=rereads,
-        parents=tuple(unsettled),
-    )
-
-
-def pending_reread(
-    experiment: Experiment,
-    phase: Phase,
-    study_name: str,
-    studies: Sequence[optuna.Study],
-    *,
-    unsettled: Sequence[str] = (),
-) -> PendingRereadNotice | TrialEvidenceMissingError | None:
-    """Say that a phase's addressed study holds no rows yet and would re-read kept attempts.
-
-    :param Experiment experiment: Current config.
-    :param Phase phase: The phase.
-    :param str study_name: The study it addresses (:func:`phase_study_name`).
-    :param Sequence[optuna.Study] studies: Every study of the phase, oldest first.
-    :param Sequence[str] unsettled: Parents whose winner the next run selects again first,
-        defaults to none.
-    :raises StudyFingerprintMismatchError: A study with these inherited values has another
-        training identity (:func:`adoption_identity`).
-    :return PendingRereadNotice | TrialEvidenceMissingError | None: The notice, the run's refusal
-        when the recorded winner's evidence is gone or changed, or ``None`` when the next run
-        has no finished trial to reuse.
-    """
-    addressed = study_named(studies, study_name)
-    if addressed is not None and addressed.get_trials(deepcopy=False):
-        return None
-    projected = addressed_adoption(experiment, phase, study_name, studies)
-    if projected is None:
-        return None
-    reused = projected.plan.whole_run
-    finished = reused.rereads + reused.carried
-    if not finished:
-        # Failed and interrupted rows alone leave the next run no finished trial to reuse.
-        return None
-    if not reused.rereads and not unsettled:
-        # Every score is recorded, so the run selects from the carried rows and refuses as
-        # ``run --dry-run`` does when the winner's evidence is gone or changed.
-        try:
-            _selection_evidence(
-                experiment, phase, projected.plan.failed, siblings=projected.plan.siblings
-            )
-        except TrialEvidenceMissingError as exc:
-            return exc
-    return _pending_notice(finished, tuple(projected.changes), phase.name, unsettled)
-
-
-class AddressedAdoption(NamedTuple):
-    """What a run adopts into the study it addresses, and how its reading differs from theirs."""
-
-    plan: AdoptionPlan
-    #: Each reading setting changed since the source study scored its trials, with its recorded
-    #: and current value.
-    changes: list[tuple[str, object, object]]
-
-
-def addressed_adoption(
-    experiment: Experiment, phase: Phase, study_name: str, studies: Sequence[optuna.Study]
-) -> AddressedAdoption | None:
-    """Project what the next run adopts into the study it addresses, whether or not that study holds rows.
-
-    A populated sibling supplies the inherited values. The attempts actually adopted
-    supply the reading settings the changes are named against.
-
-    :param Experiment experiment: Current config.
-    :param Phase phase: The phase.
-    :param str study_name: The study the run addresses (:func:`phase_study_name`).
-    :param Sequence[optuna.Study] studies: Every study of the phase, oldest first.
-    :raises StudyFingerprintMismatchError: See :func:`adoption_identity`.
-    :return AddressedAdoption | None: The projection, or ``None`` when no other study holds
-        those inherited values or none is compatible.
-    """
-    addressed = study_named(studies, study_name)
-    for study in reversed(studies):
-        record = _recorded_identity(study)
-        if study is addressed or record is None or not study.get_trials(deepcopy=False):
-            continue
-        inherited = _recorded_inheritance(record)
-        if phase_study_name(experiment, phase, inherited) != study_name:
-            continue
-        plan = plan_adoption(
-            experiment, phase, inherited, addressed, studies, study_name=study_name
-        )
-        if plan is None:
-            return None
-        changes = plan.whole_run.reading_changes(reading_settings(experiment, phase))
-        return AddressedAdoption(plan, changes)
-    return None
+    # Only a finite search has attempts that wait for its sampler (:func:`phasesweep.engine.taking.lend`).
+    if not draws_adaptively(phase) or all(kept.unasked for kept in pool):
+        return remaining
+    sampler = study.sampler
+    assert isinstance(sampler, _DistinctSampler)  # The sampler of every phase that draws.
+    # The draws that start together see each other running, and which ones follow depends on their
+    # results. One that a kept attempt or another phase's result fills waits for the next batch.
+    mirror = mirror_study(experiment, phase, study, study_name=study.study_name)
+    held = {kept.draw for kept in pool}
+    for launches in range(min(phase.n_jobs, remaining)):
+        trial = mirror.ask()
+        _suggest_all(trial, phase)
+        if configuration_id(phase.search_space, trial.params) in held:
+            return max(1, launches)
+        if phase.sampler.type == "tpe":
+            position = _draw_positions(mirror.get_trials(deepcopy=False))[trial.number]
+            sampler.settle(position, trial.params)
+    return min(phase.n_jobs, remaining)

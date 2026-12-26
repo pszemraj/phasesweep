@@ -11,9 +11,11 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, TypeAlias, TypedDict, get_args
 
 from optuna.trial import TrialState
+from pydantic import TypeAdapter
 
+from phasesweep.config.search import Repeats, SearchParam, configuration_id
 from phasesweep.engine.optuna import _draw_positions
-from phasesweep.engine.paths import _parse_trial_dir_name
+from phasesweep.engine.paths import _parse_trial_dir_reference
 from phasesweep.engine.state import (
     _recorded_identity,
     _unreplaced_attempts,
@@ -26,7 +28,6 @@ if TYPE_CHECKING:
     from optuna.trial import FrozenTrial
 
     from phasesweep.config.models import Phase
-    from phasesweep.config.search import Repeats
     from phasesweep.engine.state import Winner
 
 ReduceName = Literal["mean", "median"]
@@ -36,6 +37,10 @@ REDUCERS: tuple[ReduceName, ...] = get_args(ReduceName)
 
 RepeatValue: TypeAlias = str | int | float | bool | None
 """One value of the repeat axis, such as a seed."""
+
+#: Every diagnosis of a recorded block that only a disk error or a hand edit can have changed.
+_DAMAGED = "the repeats block is damaged"
+_SEARCH_SPACE: TypeAdapter[dict[str, SearchParam]] = TypeAdapter(dict[str, SearchParam])
 
 # Two-sided 5% critical values of Student's t for 1 to 30 degrees of freedom. Past the table,
 # t_critical adds the first term of the expansion of t about the normal value, which stays
@@ -107,7 +112,8 @@ class RepeatMember(TypedDict):
     metric: float
     generation_id: str
     attempt_id: str
-    # The trial directory's name inside its phase, the one the attempt ran in.
+    # The trial directory the attempt ran in, ``<phase>/<name>`` relative to the experiment
+    # directory, as the winner's own ``trial_dir``.
     trial_dir: str
     objective_provenance: JsonObject
     trainer_input: JsonObject
@@ -138,12 +144,12 @@ class RepeatsSummary(TypedDict):
 
 @dataclass(frozen=True)
 class RepeatAxis:
-    """The repeat axis of one phase, with ``slot_size`` the repeat count for seeded random only."""
+    """The repeat axis and configuration space of one study."""
 
     key: str
     values: tuple[RepeatValue, ...]
     reduce: ReduceName
-    slot_size: int | None
+    search_space: Mapping[str, SearchParam]
 
 
 @dataclass(frozen=True)
@@ -208,6 +214,7 @@ class EvidenceMember:
     trial_number: int
     generation_id: str
     attempt_id: str
+    # ``<phase>/<name>`` relative to the experiment directory, as the winner record names it.
     trial_dir: str
     metric: float
     objective_provenance: Mapping[str, object]
@@ -216,80 +223,66 @@ class EvidenceMember:
 
 
 def study_repeat_axis(study: Study | None, phase: Phase | None) -> RepeatAxis | None:
-    """Return the repeat axis that groups a study's trials: the one it recorded, else the configured one.
+    """Read the axis and search space that group a study's trials from its recorded identity.
 
-    The recorded axis wins so that an edit to ``repeats`` cannot regroup trials already run. The
-    reducer only ranks complete groups, so a study's identity leaves it out and the configured
-    one applies; a study no phase addresses ranks by the default.
+    The configured phase supplies the axis and search space before a study records its identity.
+    The reducer only ranks complete groups, so a study's identity leaves it out and the configured
+    one applies. A study no phase addresses ranks by the default.
 
     :param Study | None study: The phase's study, or ``None`` when it has none yet.
     :param Phase | None phase: The configured phase, or ``None`` for a study no phase addresses.
     :raises StudySchemaMismatchError: The study's identity record is malformed.
-    :raises pydantic.ValidationError: The record holds an invalid sampler or repeats block.
+    :raises pydantic.ValidationError: The record holds an invalid repeats block or search space.
     :return RepeatAxis | None: The axis, or ``None`` without repeats.
     """
-    from phasesweep.config.search import Repeats, Sampler
-
     record = None if study is None else _recorded_identity(study)
     if record is None:
-        return None if phase is None else repeat_axis(phase.repeats, phase.sampler.type)
+        return None if phase is None else repeat_axis(phase.repeats, phase.search_space)
     recorded = record["payload"].get("phase")
     if not isinstance(recorded, dict) or recorded.get("repeats") is None:
         return None
-    sampler = Sampler.model_validate(recorded.get("sampler"))
     repeats = Repeats.model_validate(recorded["repeats"])
     if phase is not None and phase.repeats is not None:
         repeats = repeats.model_copy(update={"reduce": phase.repeats.reduce})
-    return repeat_axis(repeats, sampler.type)
+    return repeat_axis(repeats, _SEARCH_SPACE.validate_python(recorded["search_space"]))
 
 
-def repeat_axis(repeats: Repeats | None, sampler_type: str) -> RepeatAxis | None:
-    """Build a phase's repeat axis from its repeats block and the sampler that draws it.
+def repeat_axis(
+    repeats: Repeats | None, search_space: Mapping[str, SearchParam]
+) -> RepeatAxis | None:
+    """Build a phase's repeat axis from its repeats block.
 
     :param Repeats | None repeats: The repeats block, or ``None`` without repeats.
-    :param str sampler_type: The phase's sampler type.
-    :return RepeatAxis | None: The axis, slotted by repeat count under seeded random.
+    :param Mapping[str, SearchParam] search_space: The phase's search space without the repeat key.
+    :return RepeatAxis | None: The axis.
     """
     if repeats is None:
         return None
-    return RepeatAxis(
-        key=repeats.key,
-        values=tuple(repeats.values),
-        reduce=repeats.reduce,
-        slot_size=len(repeats.values) if sampler_type == "random" else None,
-    )
+    return RepeatAxis(repeats.key, tuple(repeats.values), repeats.reduce, search_space)
 
 
-def group_key(position: int, params: Mapping[str, object], axis: RepeatAxis) -> str:
+def group_key(params: Mapping[str, object], axis: RepeatAxis) -> str:
     """Return the key that groups a trial with the other repeats of its configuration.
 
-    Seeded random adds the configuration slot to the key so two slots that drew the same params
-    stay separate groups.
-
-    :param int position: The trial's draw position.
     :param Mapping[str, object] params: The trial's recorded params.
     :param RepeatAxis axis: The phase's repeat axis.
-    :return str: Canonical JSON of the slot and the remaining params.
+    :return str: Configuration identity of the params without the repeat value.
     """
-    slot = None if axis.slot_size is None else position // axis.slot_size
     rest = {name: value for name, value in params.items() if name != axis.key}
-    return json.dumps([slot, rest], sort_keys=True, separators=(",", ":"))
+    return configuration_id(axis.search_space, json_object(rest))
 
 
 def group_labels_for(trials: Sequence[FrozenTrial], axis: RepeatAxis | None) -> dict[int, int]:
-    """Label repeat groups by their highest trial number, keeping reruns in their source slots.
+    """Label repeat groups by their highest trial number.
 
     :param Sequence[FrozenTrial] trials: Trials from one phase study.
     :param RepeatAxis | None axis: Configured repeat axis, or ``None`` without repeats.
     :return dict[int, int]: Group label by trial number; empty without a repeat axis.
     """
-    positions = _draw_positions(trials)
     if axis is None:
         return {}
     keyed = {
-        trial.number: group_key(positions[trial.number], trial.params, axis)
-        for trial in trials
-        if axis.key in trial.params
+        trial.number: group_key(trial.params, axis) for trial in trials if axis.key in trial.params
     }
     last: dict[str, int] = {}
     for number, key in keyed.items():
@@ -324,14 +317,13 @@ def configuration_slots(
     :param RepeatAxis | None axis: Configured repeat axis, or ``None`` without repeats.
     :return dict[int, tuple[str, str]]: ``(configuration, slot)`` by trial number.
     """
-    positions = _draw_positions(trials)
     slots: dict[int, tuple[str, str]] = {}
     for trial in trials:
         if axis is None:
             key = json.dumps(dict(trial.params), sort_keys=True)
             slots[trial.number] = key, key
         elif axis.key in trial.params:
-            configuration = group_key(positions[trial.number], trial.params, axis)
+            configuration = group_key(trial.params, axis)
             slots[trial.number] = configuration, json.dumps(trial.params[axis.key])
     return slots
 
@@ -483,43 +475,34 @@ def _validate_member(data: object) -> RepeatMember:
     :return RepeatMember: The member, rebuilt from plain values.
     """
     if not isinstance(data, Mapping) or set(data) != set(_MEMBER_KEYS):
-        raise ValueError(f"repeats member must have exactly {', '.join(_MEMBER_KEYS)}")
-    number = data["trial_number"]
-    if type(number) is not int or number < 0:
-        raise ValueError("repeats member trial_number is not a trial number")
-    constraints = data["constraints"]
-    if not isinstance(constraints, Mapping):
-        raise ValueError("repeats member constraints is not a mapping")
-    repeat = data["repeat"]
+        raise ValueError(_DAMAGED)
+    number, repeat, constraints = data["trial_number"], data["repeat"], data["constraints"]
+    if type(number) is not int or number < 0 or not isinstance(constraints, Mapping):
+        raise ValueError(_DAMAGED)
     if not (
         repeat is None
         or isinstance(repeat, str | bool | int)
         or (isinstance(repeat, float) and math.isfinite(repeat))
     ):
-        raise ValueError("repeats member repeat value is not a finite JSON scalar")
+        raise ValueError(_DAMAGED)
     try:
-        provenance = json_object(data["objective_provenance"])
-        trainer_input = json_object(data["trainer_input"])
-        observed = _validate_observed_block(data["observed"])
+        return {
+            "trial_number": number,
+            "repeat": repeat,
+            "metric": json_float(data["metric"], label="metric", finite=True),
+            "generation_id": nonempty_text(data["generation_id"], label="generation_id"),
+            "attempt_id": nonempty_text(data["attempt_id"], label="attempt_id"),
+            "trial_dir": _parse_trial_dir_reference(data["trial_dir"], label="trial_dir"),
+            "objective_provenance": json_object(data["objective_provenance"]),
+            "trainer_input": json_object(data["trainer_input"]),
+            "constraints": {
+                nonempty_text(name, label="constraint"): json_float(value, label=name, finite=True)
+                for name, value in constraints.items()
+            },
+            "observed": _validate_observed_block(data["observed"]),
+        }
     except ValueError as exc:
-        raise ValueError(f"repeats member {number} is malformed: {exc}") from exc
-    return {
-        "trial_number": number,
-        "repeat": repeat,
-        "metric": json_float(data["metric"], label="repeats member metric", finite=True),
-        "generation_id": nonempty_text(data["generation_id"], label="repeats member generation_id"),
-        "attempt_id": nonempty_text(data["attempt_id"], label="repeats member attempt_id"),
-        "trial_dir": _parse_trial_dir_name(data["trial_dir"], label="repeats member trial_dir")[0],
-        "objective_provenance": provenance,
-        "trainer_input": trainer_input,
-        "constraints": {
-            nonempty_text(name, label="repeats member constraint name"): json_float(
-                value, label="repeats member constraint value", finite=True
-            )
-            for name, value in constraints.items()
-        },
-        "observed": observed,
-    }
+        raise ValueError(_DAMAGED) from exc
 
 
 def _validate_repeats_block(
@@ -537,46 +520,46 @@ def _validate_repeats_block(
     :return RepeatsRecord | None: The validated block, or ``None`` without repeats.
     """
     if "repeats" not in payload:
-        raise ValueError("repeats block is missing")
+        raise ValueError(_DAMAGED)
     data = payload["repeats"]
     if data is None:
         if ranked_groups is not None:
-            raise ValueError("repeats block is null though the confound block ranked repeat groups")
+            raise ValueError(_DAMAGED)
         return None
     if not isinstance(data, Mapping) or set(data) != _REPEATS_KEYS:
-        raise ValueError("repeats block must have exactly key, reduce, spread and members")
-    key = nonempty_text(data["key"], label="repeats key")
-    reduce = data["reduce"]
-    if reduce not in REDUCERS:
-        raise ValueError(f"repeats reduce is not one of {', '.join(REDUCERS)}")
-    raw_members = data["members"]
+        raise ValueError(_DAMAGED)
+    key, reduce, raw_members = data["key"], data["reduce"], data["members"]
+    if not isinstance(key, str) or not key or reduce not in REDUCERS:
+        raise ValueError(_DAMAGED)
     if not isinstance(raw_members, list) or len(raw_members) < 2:
-        raise ValueError("repeats members is not a list of at least two trials")
+        raise ValueError(_DAMAGED)
     members = [_validate_member(member) for member in raw_members]
     numbers = [member["trial_number"] for member in members]
-    if numbers != sorted(set(numbers)):
-        raise ValueError("repeats members are not ascending and distinct")
-    if ranked_groups is None or numbers not in [list(group) for group in ranked_groups]:
-        raise ValueError("repeats members are not one of the confound block's ranked groups")
+    if (
+        numbers != sorted(set(numbers))
+        or ranked_groups is None
+        or numbers not in [list(group) for group in ranked_groups]
+    ):
+        raise ValueError(_DAMAGED)
     for index, member in enumerate(members):
         if any(member["repeat"] == earlier["repeat"] for earlier in members[:index]):
-            raise ValueError("repeats members repeat a repeat value")
+            raise ValueError(_DAMAGED)
     last: Mapping[str, object] = members[-1]
     for field in _MEMBER_KEYS:
         if field not in ("repeat", "metric", "observed") and payload.get(field) != last[field]:
-            raise ValueError(f"repeats last member disagrees with the winner's {field}")
+            raise ValueError(_DAMAGED)
     values = [member["metric"] for member in members]
-    if reduce_values(values, reduce) != metric_value:
-        raise ValueError(f"repeats {reduce} of the member metrics differs from the winner's metric")
     recomputed = spread(values)
-    if data["spread"] != recomputed:
-        raise ValueError("repeats spread differs from what its members recompute to")
-    if payload.get("observed") != observed_means([member["observed"] for member in members]):
-        raise ValueError("repeats observed means differ from the winner's observed values")
+    if (
+        reduce_values(values, reduce) != metric_value
+        or data["spread"] != recomputed
+        or payload.get("observed") != observed_means([member["observed"] for member in members])
+    ):
+        raise ValueError(_DAMAGED)
     for field in ("params", "effective_overrides"):
         block = payload.get(field)
         if isinstance(block, Mapping) and key in block:
-            raise ValueError(f"repeats key {key!r} appears in the winner's {field}")
+            raise ValueError(_DAMAGED)
     return {"key": key, "reduce": reduce, "spread": recomputed, "members": members}
 
 

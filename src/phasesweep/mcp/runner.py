@@ -9,7 +9,6 @@ import os
 import sys
 import time
 from collections.abc import Mapping
-from dataclasses import replace
 from pathlib import Path
 
 from phasesweep.config.models import Experiment
@@ -52,19 +51,18 @@ log = logging.getLogger("phasesweep.mcp.runner")
 
 def _terminal_error(
     report: TerminalReport | None, fallback: BaseException
-) -> tuple[BaseException, str | None, BaseException | None]:
-    """Return the engine's primary error, its stage and its cleanup error, or the fallback's.
+) -> tuple[BaseException, str | None]:
+    """Return the engine's primary error and its stage, or the fallback's.
 
     A failure with no report came before the engine claimed a generation, so it is preflight.
 
     :param TerminalReport | None report: Engine terminal report, when one was delivered.
     :param BaseException fallback: Exception caught by the runner.
-    :return tuple[BaseException, str | None, BaseException | None]: Primary error, failure
-        stage and recorded cleanup error.
+    :return tuple[BaseException, str | None]: Primary error and failure stage.
     """
     if report is None:
-        return fallback, "preflight", None
-    return report.primary_error or fallback, report.failure_stage, report.cleanup_error
+        return fallback, "preflight"
+    return report.primary_error or fallback, report.failure_stage
 
 
 # Sub-second backoffs between the three attempts of a terminal status write.
@@ -219,8 +217,8 @@ def _write_status(
             _write_status_file_with_retry(status_path, terminal)
         except OSError:
             log.exception(
-                "failed to persist the finalized result snapshot state; "
-                f"to recover it, {recover_run_step(str(payload['run_id']))}"
+                f"failed to save the final results of run {payload['run_id']}; to recover it, "
+                f"{recover_run_step(str(payload['run_id']))}"
             )
         return True
 
@@ -248,21 +246,13 @@ def _persist_spawned_handle(*, store: RunStore, run_id: str) -> RunHandle:
             if value is None
         ]
         raise RuntimeError(
-            f"cannot persist a PID-reuse-safe MCP runner handle: {', '.join(unreadable)} "
-            "unavailable"
+            f"the {' and '.join(unreadable)} of this runner cannot be read, so the run is not "
+            "started"
         )
     pending = store.get(run_id)
     # The server created the handle before the spawn, and the lease this runner holds keeps it.
     assert pending is not None
-    handle = replace(
-        pending,
-        pid=pid,
-        pgid=os.getpgrp(),
-        pid_starttime=pid_starttime,
-        launch_state="spawned",
-        boot_id=boot_id,
-        pid_namespace=pid_namespace,
-    )
+    handle = pending.spawned(pid, pid_starttime, boot_id, pid_namespace, pgid=os.getpgrp())
     store.update(handle)
     return handle
 
@@ -274,23 +264,25 @@ def _complete_launch_handshake(ready_fd: int, ack_fd: int) -> None:
     :param int ack_fd: Pipe descriptor supplying the server acknowledgement.
     :raises RuntimeError: If either half of the launch handshake is unavailable.
     """
+    # The server closes its ends when it exits, and when this runner took too long to report.
+    unacknowledged = "the MCP server stopped waiting before this run started"
     try:
         if os.write(ready_fd, LAUNCH_READY_BYTE) != len(LAUNCH_READY_BYTE):
-            raise RuntimeError("could not report the durable MCP launch receipt")
+            raise RuntimeError(unacknowledged)
     except OSError as exc:
-        raise RuntimeError("could not report the durable MCP launch receipt") from exc
+        raise RuntimeError(unacknowledged) from exc
     finally:
         with contextlib.suppress(OSError):
             os.close(ready_fd)
     try:
         acknowledgement = os.read(ack_fd, len(LAUNCH_ACK_BYTE))
     except OSError as exc:
-        raise RuntimeError("could not receive the MCP launch acknowledgement") from exc
+        raise RuntimeError(unacknowledged) from exc
     finally:
         with contextlib.suppress(OSError):
             os.close(ack_fd)
     if acknowledgement != LAUNCH_ACK_BYTE:
-        raise RuntimeError("MCP server exited before acknowledging the runner launch")
+        raise RuntimeError(unacknowledged)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -381,7 +373,6 @@ def main(argv: list[str] | None = None) -> int:
                         run_id=args.run_id,
                         stage=report.failure_stage,
                         cleanup_confirmed=report.cleanup_confirmed,
-                        cleanup_error=report.cleanup_error,
                     )
                 if publication_hook.snapshot is not None:
                     result_snapshot = publication_hook.snapshot
@@ -434,7 +425,7 @@ def main(argv: list[str] | None = None) -> int:
         ):
             raise
 
-        primary, failure_stage, cleanup_error = _terminal_error(terminal_report, exc)
+        primary, failure_stage = _terminal_error(terminal_report, exc)
         if shutdown is not None:
             status["returncode"] = shutdown.code if isinstance(shutdown.code, int) else 1
             status["error_class"] = "cancelled"
@@ -446,7 +437,6 @@ def main(argv: list[str] | None = None) -> int:
             run_id=args.run_id,
             stage=failure_stage,
             cleanup_confirmed=cleanup_confirmed and not cleanup_uncertain,
-            cleanup_error=cleanup_error,
         )
         raise
     finally:

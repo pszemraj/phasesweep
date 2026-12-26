@@ -14,11 +14,9 @@ import phasesweep.engine.evidence as evidence_ops
 import phasesweep.engine.fingerprints as fingerprint_ops
 import phasesweep.engine.paths as path_ops
 import phasesweep.engine.publication as publication_ops
-import phasesweep.engine.study_policy as study_policy_ops
 from phasesweep.config.composition import winner_overrides
 from phasesweep.config.io import load_experiment_bytes
 from phasesweep.config.models import Experiment, Phase
-from phasesweep.config.search import trial_target_refusal
 from phasesweep.engine.bounds import selection_bounds
 from phasesweep.engine.errors import (
     NoFeasibleTrialError,
@@ -26,50 +24,56 @@ from phasesweep.engine.errors import (
     ReplayWithoutFeasibleTrialError,
     ResumeSelectionChangedError,
     ResumeWinnerMissingError,
-    StudyFingerprintMismatchError,
     StudySchemaMismatchError,
     WinnerIntegrityError,
     phase_timeout,
-    target_above_ceiling,
 )
 from phasesweep.engine.fingerprints import _inherited_override_payload
-from phasesweep.engine.optuna import _measured_trial_count, study_named, winning_trial
+from phasesweep.engine.launch_environment import _launch_preflight
+from phasesweep.engine.optuna import (
+    _measured_trial_count,
+    study_named,
+    winning_trial,
+)
 from phasesweep.engine.publication import ValidatedPublication
 from phasesweep.engine.repeats import _check_repeats_axis
-from phasesweep.engine.selection import _phase_refusal, select_winner
+from phasesweep.engine.selection import (
+    _phase_refusal,
+    accepted_partial,
+    select_winner,
+)
 from phasesweep.engine.state import (
     TRAINER_ENV_ATTR,
     Winner,
     WinnerSource,
     _finished_trials,
-    _recorded_identity,
 )
 from phasesweep.engine.study_policy import (
-    _AcceptedPartialDecision,
-    _at_accepted_partial_target,
-    _load_accepted_partial_decision,
     _PhasePolicyState,
     _standing_abort,
     _validate_trial_target,
+    _verify_reached_identities,
 )
-from phasesweep.errors import REJUDGE_BOUNDS_STEP, OperatorAction, grown_grid_step, short_digest
+from phasesweep.errors import OperatorAction
 from phasesweep.runtime.json import JsonObject, json_map
 
-# The only way past a skipped phase's published winner when no study outlives the run.
-_WITHOUT_FROM_PHASE_IN_MEMORY = "without --from-phase to start every phase again"
 
-
-def _run_deadline_refusal(experiment: Experiment, phase_name: str) -> PhaseTimeoutError:
+def _run_deadline_refusal(
+    experiment: Experiment, phase_name: str, *, finished: bool
+) -> PhaseTimeoutError:
     """Refuse a phase that the whole-run deadline passed before it could start.
 
-    :param Experiment experiment: Experiment whose storage decides the rerun step.
+    :param Experiment experiment: Experiment whose budget ran out.
     :param str phase_name: Phase the deadline reached before it started.
+    :param bool finished: Whether an earlier phase trained in this run.
     :return PhaseTimeoutError: The routed refusal, for the caller to raise.
     """
     return phase_timeout(
-        f"Run wallclock deadline reached before phase {phase_name!r} could start.",
+        "before it started",
         scope="run",
         experiment=experiment,
+        phase=experiment.phase(phase_name),
+        finished=finished,
     )
 
 
@@ -100,10 +104,10 @@ def _preflight_skipped_winners(
     :raises ResumeWinnerMissingError: A required skipped phase has no persisted ``winner.yaml``.
     :raises WinnerIntegrityError: A skipped phase's persisted winner is invalid
         or incomplete.
-    :raises StudyFingerprintMismatchError: A skipped phase's winner fingerprint
-        disagrees with the current config.
-    :raises ResumeSelectionChangedError: The current bounds, ``repeats.reduce`` or reading
-        settings require reselecting a skipped winner.
+    :raises StudyFingerprintMismatchError: The study a skipped winner was selected from does not
+        fit the current config.
+    :raises ResumeSelectionChangedError: The current bounds, ``repeats.reduce``, reading
+        settings or another change the study fits require reselecting a skipped winner.
     :raises TrialEvidenceMissingError: A skipped winner's source trial evidence
         is missing or changed.
     :raises PublicationAccessError: The recorded publication cannot be read as
@@ -129,7 +133,7 @@ def _preflight_skipped_winners(
         winners: dict[str, Winner] = {}
         for phase in experiment.phases:
             if run_deadline is not None and time.monotonic() >= run_deadline:
-                raise _run_deadline_refusal(experiment, phase.name)
+                raise _run_deadline_refusal(experiment, phase.name, finished=False)
             if phase.name == from_phase:
                 break
             if phase.name not in required:
@@ -146,33 +150,6 @@ def _preflight_skipped_winners(
         if mapped is exc:
             raise
         raise mapped from None
-
-
-def resume_start(experiment: Experiment, phase_name: str) -> str | None:
-    """Name the phase to resume from after a resume refused a skipped phase's winner.
-
-    :param Experiment experiment: The experiment being resumed.
-    :param str phase_name: The skipped phase whose winner was refused.
-    :return str | None: That phase, or ``None`` when it is the first phase, where a run with
-        no resume point is the same step.
-    """
-    return None if phase_name == experiment.phases[0].name else phase_name
-
-
-def selection_restart(experiment: Experiment, phase_name: str) -> tuple[str | None, str]:
-    """Name where to resume after a changed selection input refused a skipped winner, and what that does.
-
-    :param Experiment experiment: The experiment being resumed.
-    :param str phase_name: The skipped phase whose winner the change refused.
-    :return tuple[str | None, str]: The phase to resume from, ``None`` for a run with no resume
-        point, and a clause saying what that run does.
-    """
-    if experiment.persistent:
-        return phase_name, "to reselect from the phase's recorded trials"
-    start = resume_start(experiment, phase_name)
-    if start is None:
-        return None, "to start every phase again"
-    return start, "to run it and the phases after it again"
 
 
 def _load_winner(
@@ -200,29 +177,25 @@ def _load_winner(
     :raises ResumeWinnerMissingError: The publication holds no winner for the phase.
     :raises WinnerIntegrityError: The winner is incomplete, incompatible with the current
         partial-result policy, or carries a ``repeats`` block that is not the phase's axis.
-    :raises StudyFingerprintMismatchError: The winner was produced by a different config.
-    :raises ResumeSelectionChangedError: The current bounds, ``repeats.reduce`` or reading
-        settings require reselecting the winner.
+    :raises StudyFingerprintMismatchError: The study the winner was selected from does not fit
+        the current config, so running the phase would be refused too.
+    :raises ResumeSelectionChangedError: The current bounds, ``repeats.reduce``, reading
+        settings or any other part of the config require the phase to run or reselect first.
     :raises TrialEvidenceMissingError: The winner's source trial evidence is missing or changed.
     :return Winner: The accepted winner; a copy fingerprinted in the current trainer directory
         when it was accepted in the recorded one that moved.
     """
     inherited_winners = {parent: winners[parent] for parent in phase.inherits}
+    # Skipped phases are checked in order, so every phase before this one has its winner.
+    run_it_first = f"Run with `--from-phase {phase.name}`."
     if publication is None or phase.name not in publication.winners:
-        absent = (
-            "no generation has been published."
-            if publication is None
-            else "The last published generation holds no winner for it."
-        )
-        start = resume_start(experiment, phase.name)
-        if start is not None:
-            step = f"Run with `--from-phase {start}` so the phase missing its winner runs first."
-        elif experiment.persistent:
-            step = "Run without --from-phase so the earlier phases run first."
-        else:
-            step = f"Run {_WITHOUT_FROM_PHASE_IN_MEMORY}."
         raise ResumeWinnerMissingError(
-            f"Winner file missing for phase {phase.name!r}: {absent}", remediation=step
+            f"Skipped phase {phase.name!r} has no published winner.", remediation=run_it_first
+        )
+    if not experiment.persistent:
+        # A journal selects again from the trials it kept, so there the same step trains nothing.
+        run_it_first = (
+            f"Run with `--from-phase {phase.name}`; with `storage: null` it trains again."
         )
     path = path_ops._generation_winner_path(experiment, publication.generation_id, phase.name)
     winner = publication.winners[phase.name]
@@ -261,70 +234,53 @@ def _load_winner(
             stored_fp,
             lambda config: fingerprint_ops._phase_fingerprint(config, phase, inherited_winners),
         )
+    study = None if studies is None else study_named(studies.get(phase.name, ()), winner.study_name)
     if stored_fp != current_fp:
-        reading_changed = False
+        reader, read_phase = judge, phase
         if previous is not None and experiment.persistent:
             # A persistent study can re-read its trials when restoring the published reading
             # accounts for the whole mismatch.
             reader, read_phase = fingerprint_ops.with_reading_of(judge, phase, previous)
-            reading_changed = (
-                fingerprint_ops.fingerprint_as_recorded(
-                    reader,
-                    recorded_root,
-                    stored_fp,
-                    lambda config: fingerprint_ops._phase_fingerprint(
-                        config, read_phase, inherited_winners
-                    ),
+            read_fp = fingerprint_ops.fingerprint_as_recorded(
+                reader,
+                recorded_root,
+                stored_fp,
+                lambda config: fingerprint_ops._phase_fingerprint(
+                    config, read_phase, inherited_winners
+                ),
+            )
+            if read_fp == stored_fp:
+                raise ResumeSelectionChangedError(
+                    f"Skipped phase {phase.name!r} was selected under different reading settings.",
+                    remediation=run_it_first,
+                    changed=("different reading settings",),
                 )
-                == stored_fp
-            )
-        if reading_changed:
-            raise ResumeSelectionChangedError(
-                f"Skipped phase {phase.name!r} was selected under different reading settings.",
-                remediation=f"Run with `--from-phase {phase.name}` to re-read the phase's kept trials.",
-                changed=("different reading settings",),
-            )
-        # A winner file records only the hash, so the refusal can name no changed key. MCP shows
-        # the step without the message, so the step names the winner it means.
-        produced = f"the config that produced the winner of `{phase.name}`"
-        raise StudyFingerprintMismatchError(
-            f"Winner file {path} was produced by a different config (stored fingerprint "
-            f"{short_digest(stored_fp)} != current {short_digest(current_fp)}).",
-            action=OperatorAction.FIX_CONFIG,
-            remediation=(
-                f"{fingerprint_ops.restore_or_rename_step(phase, recorded=produced)} "
-                "If its search_space only gained values or an `env` name moved to "
-                f"`execution.passthrough_env`, run from `{phase.name}` "
-                f"(`--from-phase {phase.name}`)."
-                if experiment.persistent
-                else f"Restore {produced}, or run {_WITHOUT_FROM_PHASE_IN_MEMORY}."
-            ),
+        # A winner file records only the hash. Its study records the config, so it names the
+        # changed keys, and refuses here what a run of this phase would refuse next.
+        if study is not None:
+            fingerprint_ops._verify_recorded_identity(study, reader, read_phase)
+        raise ResumeSelectionChangedError(
+            f"Skipped phase {phase.name!r} was selected under a different config.",
+            remediation=run_it_first,
+            changed=("a different config",),
         )
 
     if winner.completion.get("incomplete") is True and not phase.allow_incomplete_on_timeout:
-        # Without the opt-in, running the phase continues the work its deadline left
-        # (study_policy._at_accepted_partial_target), so that step leads.
-        finish = (
-            "finish its interrupted trials" if experiment.persistent else "run it again in full"
-        )
         raise WinnerIntegrityError(
-            f"Winner file {path} records an incomplete result for skipped phase {phase.name!r}.",
+            f"Skipped phase {phase.name!r} has an incomplete result, and "
+            "allow_incomplete_on_timeout is false.",
             action=OperatorAction.FIX_CONFIG,
-            remediation=(
-                f"Run from `{phase.name}` (`--from-phase {phase.name}`) to {finish}, or set "
-                "allow_incomplete_on_timeout: true to use the incomplete result."
-            ),
+            remediation=run_it_first,
         )
 
     try:
         _check_repeats_axis(winner.repeats, phase.repeats, ranking=False)
     except ValueError as exc:
         raise WinnerIntegrityError(
-            f"Winner file {path} is invalid or incomplete for skipped phase {phase.name!r}: {exc}"
+            f"Winner file {path} of phase {phase.name!r} is damaged: {exc}"
         ) from exc
     if studies is not None:
         # A skipped winner's environment drift only warns; ordinary top-ups refuse it.
-        study = study_named(studies.get(phase.name, ()), winner.study_name)
         trial = winning_trial(
             () if study is None else study.get_trials(deepcopy=False),
             winner.trial_number,
@@ -346,15 +302,9 @@ def _load_winner(
         if recorded != configured:
             changed.append(f"repeats.reduce {recorded!r}, not the configured {configured!r}")
     if changed:
-        start, purpose = selection_restart(experiment, phase.name)
-        step = (
-            f"Run without --from-phase {purpose}."
-            if start is None
-            else f"Run with `--from-phase {start}` {purpose}."
-        )
         raise ResumeSelectionChangedError(
             f"Skipped phase {phase.name!r} was selected under {' and '.join(changed)}.",
-            remediation=step,
+            remediation=run_it_first,
             changed=tuple(changed),
         )
     evidence_ops._verify_winner_evidence(experiment, phase, winner)
@@ -376,8 +326,7 @@ def _preflight_missing_reached_phase_environments(
     """Check, before recovery, that each reached phase with no durable study could start its trials.
 
     When ``execution.inherit_env`` lists PATH, so the other phases recorded the one the shell
-    supplied, and theirs has the missing program, the first refusal offers that recorded
-    environment as the remedy.
+    supplied, and theirs has the missing program, the first refusal says so.
 
     :param Experiment experiment: Parsed experiment supplying phase environments.
     :param Mapping[str, Sequence[optuna.Study]] existing_studies: Durable studies found under
@@ -385,73 +334,39 @@ def _preflight_missing_reached_phase_environments(
     :param str | None from_phase: Optional first phase this invocation can execute.
     :raises LaunchEnvironmentError: A missing reached phase has an invalid launch environment, a
         missing trainer directory or a trial program its trainer cannot find; see
-        :func:`phasesweep.engine.study_policy._launch_preflight`.
+        :func:`phasesweep.engine.launch_environment._launch_preflight`.
     """
     recorded = [study for studies in existing_studies.values() for study in studies]
     for _index, phase in experiment.phases_from(from_phase):
         if phase.name not in existing_studies:
-            study_policy_ops._launch_preflight(experiment, phase.name, None, recorded=recorded)
+            # Checked even if other phases' trials could fill every draw, which is known only once
+            # the phases ahead have their winners.
+            _launch_preflight(experiment, phase.name, None, later=(), recorded=recorded)
 
 
-def _reject_fixed_targets_without_study(
+def _preflight_resume(
     experiment: Experiment,
     *,
     from_phase: str | None,
-    existing_studies: Mapping[str, object],
-) -> None:
-    """Reject the oversized fixed-configuration target of each reached phase with no study, before any phase launches.
+    run_deadline: float | None,
+    studies: Mapping[str, Sequence[optuna.Study]],
+) -> dict[str, Winner]:
+    """Check skipped winners and the studies already addressed without writing the ledger.
 
-    :param Experiment experiment: Parsed experiment whose phase chain is scanned
-        from ``from_phase`` (or the start) onward.
-    :param str | None from_phase: Optional resume point; phases before it are skipped.
-    :param Mapping[str, object] existing_studies: Every existing study of each phase, keyed by
-        phase name, as returned by :func:`phasesweep.engine.guards._preflight_existing_studies`.
-        A phase with any study is left to the check of the study it addresses.
-    :raises TrialTargetRefusedError: A reached fixed configuration without a
-        study asks for more than one trial.
-    """
-    for _index, phase in experiment.phases_from(from_phase):
-        if phase.name not in existing_studies:
-            refusal = trial_target_refusal(phase, finished=0, measured=0, floor=0)
-            if refusal is not None:
-                raise target_above_ceiling(refusal, phase.name)
-
-
-def _preflight_reached_fingerprint(
-    experiment: Experiment,
-    *,
-    from_phase: str | None,
-    preloaded_winners: dict[str, Winner],
-    existing_studies: Mapping[str, Sequence[optuna.Study]],
-) -> None:
-    """Verify the first reached study before any phase runs.
-
-    :param Experiment experiment: Parsed experiment whose first reached phase
-        (``from_phase``, or the first declared phase) is checked.
+    :param Experiment experiment: Requested experiment, including phases whose parents are skipped.
     :param str | None from_phase: Optional resume point identifying the first
         phase that will actually execute.
-    :param dict[str, Winner] preloaded_winners: Validated skipped-phase winners,
-        used to resolve the reached phase's inherited values and so its study.
-    :param Mapping[str, Sequence[optuna.Study]] existing_studies: Every existing study of each
-        phase, keyed by phase name; a no-op if the reached phase addresses none yet, or one that
-        records no identity, which the phase's run stamps before it adopts kept attempts
-        (:mod:`phasesweep.engine.reread`).
+    :param float | None run_deadline: Whole-run monotonic deadline, when configured.
+    :param Mapping[str, Sequence[optuna.Study]] studies: Every existing study by phase name.
     :raises StudyFingerprintMismatchError: The reached study's stored
         fingerprint does not match the current config.
+    :return dict[str, Winner]: The skipped winners.
     """
-    phase = experiment.phases[0]
-    if from_phase is not None:
-        phase = experiment.phase(from_phase)
-    inherited = {name: preloaded_winners[name] for name in phase.inherits}
-    study = study_named(
-        existing_studies.get(phase.name, ()),
-        fingerprint_ops.phase_study_name(
-            experiment, phase, fingerprint_ops._inherited_override_payload(phase, inherited)
-        ),
+    winners = _preflight_skipped_winners(
+        experiment, from_phase=from_phase, run_deadline=run_deadline, studies=studies
     )
-    if study is None or _recorded_identity(study) is None:
-        return
-    fingerprint_ops._verify_fingerprint(study, experiment, phase, inherited)
+    _verify_reached_identities(experiment, studies, from_phase=from_phase, winners=winners)
+    return winners
 
 
 def _winner_completion(
@@ -481,6 +396,26 @@ def _winner_completion(
         "reason": reason,
         "timeout_scope": timeout_scope,
     }
+
+
+def no_result_timeout(
+    experiment: Experiment, phase: Phase, scope: str | None, *, finished: bool
+) -> PhaseTimeoutError:
+    """Word the timeout of a phase its deadline cut before any trial it trained could win.
+
+    :param Experiment experiment: Parsed experiment config.
+    :param Phase phase: The phase.
+    :param str | None scope: The deadline that cut the phase short.
+    :param bool finished: Whether this run finished a trial within that deadline's budget.
+    :return PhaseTimeoutError: The timeout to raise.
+    """
+    return phase_timeout(
+        "before any trial it trained finished inside the metric bounds and constraints",
+        scope=scope,
+        experiment=experiment,
+        phase=phase,
+        finished=finished,
+    )
 
 
 def _select_phase_winner(
@@ -523,12 +458,8 @@ def _select_phase_winner(
     except NoFeasibleTrialError as exc:
         if deadline_scope is None:
             raise
-        raise phase_timeout(
-            f"Phase {phase.name!r} hit its {deadline_scope} deadline before any trial completed "
-            "inside the metric bounds and constraints; no winner can be selected.",
-            scope=deadline_scope,
-            experiment=experiment,
-        ) from exc
+        # The phase met its target or ended its retries, which takes a finished trial.
+        raise no_result_timeout(experiment, phase, deadline_scope, finished=True) from exc
     winner.effective_overrides = winner_overrides(
         phase,
         _inherited_override_payload(phase, inherited_winners),
@@ -556,7 +487,7 @@ class _PhaseResume:
 
     policy_state: _PhasePolicyState
     phase_fingerprint: str
-    partial_decision: _AcceptedPartialDecision | None
+    #: The abort the config retires, which the run records before new work.
     recovery_abort: JsonObject | None
 
 
@@ -579,16 +510,15 @@ def _judge_recorded_phase(
     :param _PhasePolicyState policy_state: The study's replayed failure-policy state.
     :param str phase_fingerprint: Fingerprint carried on a replayed winner.
     :param bool verify_evidence: Whether this is the run's own judgement, which re-proves a replayed winner's evidence and reports its advisories, rather than a preview's.
-    :raises TrialTargetRefusedError: ``phase.n_trials`` is below what the study's records allow.
+    :raises TrialTargetRefusedError: ``phase.n_trials`` is below the study's finished trials.
     :raises PhaseAbortRefusedError: A recorded abort or failure streak still stops the phase.
-    :raises TimeoutError: An accepted partial-timeout decision replays with no feasible trial.
     :raises StudySchemaMismatchError: Durable phase state contradicts the study's trials.
     :raises TrialEvidenceMissingError: A replayed winner's evidence is missing or altered.
     :return _PhaseResume | Winner: The validated state, or the replayed partial-timeout winner.
     """
-    _validate_trial_target(study, phase, experiment)
-    partial_decision = _load_accepted_partial_decision(study)
-    if _at_accepted_partial_target(partial_decision, phase):
+    _validate_trial_target(study, phase)
+    partial_decision = accepted_partial(study, experiment, phase)
+    if partial_decision is not None:
         trials = study.get_trials(deepcopy=False)
         if (
             policy_state.max_sequence != partial_decision.outcome_sequence
@@ -596,8 +526,8 @@ def _judge_recorded_phase(
             or _measured_trial_count(trials) != partial_decision.measured_trials
         ):
             raise StudySchemaMismatchError(
-                f"Study {study.study_name!r} changed after its accepted partial-timeout "
-                "decision was committed."
+                f"Phase {phase.name!r} has a damaged record: its study changed after its partial "
+                "result was accepted."
             )
         return _select_phase_winner(
             experiment,
@@ -614,17 +544,17 @@ def _judge_recorded_phase(
                 timeout_scope=partial_decision.timeout_scope,
             ),
             study_outcome_sequence=policy_state.max_sequence,
-            deadline_scope=partial_decision.timeout_scope,
+            deadline_scope=None,
             verify_evidence=verify_evidence,
         )
     refusal = _phase_refusal(experiment, phase, study, policy_state)
     if refusal is not None:
         raise refusal
+    abort, retired = _standing_abort(phase, study, policy_state)
     return _PhaseResume(
         policy_state=policy_state,
         phase_fingerprint=phase_fingerprint,
-        partial_decision=partial_decision,
-        recovery_abort=_standing_abort(phase, study, policy_state)[0],
+        recovery_abort=abort if retired else None,
     )
 
 
@@ -645,16 +575,12 @@ def _replay_met_target(
     :param optuna.Study study: The phase's study, live or a read-only snapshot.
     :param _PhaseResume resume: The phase's validated durable state.
     :param bool verify_evidence: Whether this is the run's own replay, which re-proves the winner's evidence and reports its advisories like a fresh selection, rather than a preview's.
-    :raises StudySchemaMismatchError: An abort recovery target was accepted with no slots left.
     :raises ReplayWithoutFeasibleTrialError: No recorded trial is complete, feasible and in bounds.
     :raises TrialEvidenceMissingError: The selected winner's evidence is missing or altered.
     :return Winner: The winner the recorded trials select.
     """
-    if resume.recovery_abort is not None:
-        raise StudySchemaMismatchError(
-            f"Phase {phase.name!r} accepted an abort recovery target but has no "
-            "remaining trial slots."
-        )
+    # The config retires an abort only while the target leaves a slot.
+    assert resume.recovery_abort is None
     trials = study.get_trials(deepcopy=False)
     try:
         return _select_phase_winner(
@@ -676,17 +602,4 @@ def _replay_met_target(
             verify_evidence=verify_evidence,
         )
     except NoFeasibleTrialError as exc:
-        raise ReplayWithoutFeasibleTrialError(
-            f"Phase {phase.name!r} launched no trial: its recorded trials already meet "
-            f"n_trials={phase.n_trials}. {exc}",
-            action=exc.action,
-            remediation=(
-                f"{REJUDGE_BOUNDS_STEP} To try other configurations, "
-                f"{grown_grid_step(f'phases[{phase.name}].n_trials')}."
-                if exc.exhausted_target == "grid"
-                else exc.remediation
-            ),
-            phase=phase.name,
-            exhausted_target=exc.exhausted_target,
-            raised_n_trials=exc.raised_n_trials,
-        ) from exc
+        raise ReplayWithoutFeasibleTrialError(str(exc)) from exc

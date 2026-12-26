@@ -1,4 +1,4 @@
-"""The fix step when a trainer ran but its objective could not be read."""
+"""Trials whose trainer ran but whose objective could not be read."""
 
 from __future__ import annotations
 
@@ -15,13 +15,10 @@ from phasesweep.evidence.evaluation import ExtractorError, run_extractor
 from phasesweep.evidence.models import JsonEnvelopeExtractor, JsonExtractor
 from tests.conftest import (
     addressed_phase_study,
-    cli_refusal_text,
     make_experiment,
     make_trial_context,
     write_trainer,
 )
-
-_UNREADABLE = "A trainer ran but its objective could not be read"
 
 
 def _write_result_trainer(directory: Path, *, keys: list[str]) -> Path:
@@ -40,10 +37,10 @@ def _write_result_trainer(directory: Path, *, keys: list[str]) -> Path:
 
 
 @pytest.mark.integration
-def test_an_aborted_phase_with_an_unreadable_objective_gives_steps_that_work(
+def test_a_phase_stopped_on_unreadable_objectives_runs_again_after_either_correction(
     tmp_path: Path,
 ) -> None:
-    """The failure-streak abort leads with the same sentence, and each branch it names runs."""
+    """A corrected extractor key reads the finished trials again at the same target, and a trainer that now writes the key runs at a raised one."""
     trainer = _write_result_trainer(tmp_path, keys=["loss"])
 
     def experiment(name: str, key: str, n_trials: int) -> Experiment:
@@ -64,13 +61,8 @@ def test_an_aborted_phase_with_an_unreadable_objective_gives_steps_that_work(
         )
 
     wrong = experiment("t", "lossz", 4)
-    with pytest.raises(NoFeasibleTrialError) as aborted:
+    with pytest.raises(NoFeasibleTrialError, match=r"All 2 trainers finished; corrected metric"):
         run_experiment(wrong)
-    message = cli_refusal_text(aborted.value)
-    assert message.index(_UNREADABLE) < message.index(
-        "not retrained. Otherwise, fix the failure, then raise phases[p].n_trials"
-    )
-    assert "correct them and rerun" in message
 
     def states_of(config: Experiment) -> list[str]:
         study = addressed_phase_study(config)
@@ -80,15 +72,13 @@ def test_an_aborted_phase_with_an_unreadable_objective_gives_steps_that_work(
     run_experiment(corrected)
     assert states_of(corrected) == ["COMPLETE"] * 4
 
-    # The other branch, in an experiment whose only study is the aborted one.
+    # The other correction, in an experiment whose only study is the stopped one.
     unfixed = experiment("u", "lossz", 4)
     with pytest.raises(NoFeasibleTrialError):
         run_experiment(unfixed)
     _write_result_trainer(tmp_path, keys=["loss", "lossz"])
-    run_experiment(experiment("u", "lossz", 6))
-    states = states_of(unfixed)
-    assert states.count("FAIL") == 2
-    assert states.count("COMPLETE") == 4
+    run_experiment(experiment("u", "lossz", 5))
+    assert states_of(unfixed) == ["FAIL"] * 2 + ["COMPLETE"] * 3
 
 
 @pytest.fixture

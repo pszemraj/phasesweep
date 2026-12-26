@@ -8,7 +8,6 @@ import re
 import shlex
 from collections.abc import Callable, Mapping
 from copy import deepcopy
-from datetime import date
 from pathlib import Path
 from typing import Literal, NamedTuple
 
@@ -16,7 +15,6 @@ import yaml
 from pydantic import ConfigDict, TypeAdapter, ValidationError
 from pydantic import JsonValue as PydanticJsonValue
 
-from phasesweep.config.common import _find_prefix_collisions
 from phasesweep.runtime.json import JsonObject, JsonValue
 
 _CliOverrideFormat = Literal["argparse", "hydra"]
@@ -57,20 +55,14 @@ class _OverrideValueError(TypeError):
         :param str position: Nested list position used in the diagnostic.
         """
         where = f" at position {position}" if position else ""
+        # Argparse takes every string, so only Hydra refuses one.
         reason = (
-            "Hydra cannot pass literal strings containing '${' interpolation syntax or control characters. "
-            if fmt == "hydra" and isinstance(value, str)
+            " A Hydra string cannot hold '${' or a control character."
+            if isinstance(value, str)
             else ""
         )
-        if isinstance(value, float):
-            reason = 'Use a finite value, or quote it in YAML (e.g. "inf") to send it as text. '
-        elif isinstance(value, date):
-            reason = "Quote YAML dates or timestamps to send them as strings. "
         super().__init__(
-            f"override_format={fmt!r} supports null, booleans, integers, finite "
-            f"floats, strings, and lists of those; got{where} "
-            f"{type(value).__name__}: {value!r}. {reason}Use the default "
-            "override_format='yaml_file' for structured trainer configuration."
+            f"override_format={fmt!r} cannot pass {type(value).__name__}: {value!r}{where}.{reason}"
         )
 
 
@@ -174,20 +166,11 @@ def _validate_file_config_value(payload: object, *, position: str) -> None:
             position += f"[{part}]" if isinstance(part, int) else f".{part}"
         value = error["input"]
         if is_key:
-            message = (
-                f"{position} has non-string mapping key {value!r} "
-                f"({type(value).__name__}). Trainer config keys must be strings."
-            )
+            message = f"{position} has non-string key {value!r} ({type(value).__name__})."
         elif error["type"] == "finite_number":
             message = f"{position} must be finite; got {type(value).__name__}: {value!r}."
-        elif error["type"] == "recursion_loop":
-            message = f"{position} contains a recursive YAML container."
         else:
-            message = (
-                f"{position} has unsupported type {type(value).__name__}: {value!r}. "
-                "Use strings, booleans, integers, finite floats, null, lists, and "
-                "string-keyed mappings; quote YAML dates or timestamps to keep them strings."
-            )
+            message = f"{position} has unsupported type {type(value).__name__}: {value!r}."
         raise ValueError(message) from exc
 
 
@@ -250,10 +233,7 @@ def flatten_trainer_config(mapping: Mapping[str, JsonValue]) -> dict[str, JsonVa
     flat: dict[str, JsonValue] = {}
     for key, value in mapping.items():
         if not isinstance(key, str):
-            raise TypeError(
-                f"trainer_config has non-string mapping key {key!r} "
-                f"({type(key).__name__}). Trainer config keys must be strings."
-            )
+            raise TypeError(f"trainer_config has non-string key {key!r} ({type(key).__name__}).")
         leaves = (
             {f"{key}.{sub}": leaf for sub, leaf in flatten_trainer_config(value).items()}
             if isinstance(value, dict) and value
@@ -262,8 +242,8 @@ def flatten_trainer_config(mapping: Mapping[str, JsonValue]) -> dict[str, JsonVa
         for path, leaf in leaves.items():
             if path in flat:
                 raise ValueError(
-                    f"trainer_config produces the dotted key {path!r} twice; a literal key "
-                    "containing a dot collides with the nested mapping of the same path."
+                    f"trainer_config has {path!r} as a literal key with dots beside the nested one, "
+                    "which overrides set. Write it nested only."
                 )
             flat[path] = leaf
     return flat
@@ -290,13 +270,6 @@ def compose_trainer_input(
         raise ValueError(f"Unknown override_format: {fmt}")
     if fmt in ("argparse", "hydra") and not trainer_config:
         return dict(overrides)
-    if fmt == "json_file":
-        collisions = {child for _, child in _find_prefix_collisions(set(overrides))}
-        for key in overrides:
-            if key in collisions:
-                raise ValueError(
-                    f"Cannot expand override {key!r}: a parent key is also overridden."
-                )
     try:
         composed = (
             _substitute_trainer_config_placeholders(trainer_config, substitutions)
@@ -328,10 +301,13 @@ def compose_trainer_input(
         current[parts[-1]] = deepcopy(value)
     if fmt == "yaml_file":
         _validate_file_config_value(composed, position="trainer_config")
+    # A file that held a key both ways would leave the trainer to read whichever one it looks for.
+    flat = flatten_trainer_config(composed)
+    if fmt == "yaml_file":
         return yaml.safe_dump(composed, sort_keys=True, allow_unicode=True)
     if fmt == "json_file":
         return dump_overrides_json(composed)
-    return flatten_trainer_config(composed)
+    return flat
 
 
 def trial_substitutions(

@@ -10,10 +10,9 @@ from pathlib import Path
 
 import pytest
 
-from phasesweep.config.models import Metric
-from phasesweep.config.search import FloatParam
+from phasesweep.config.models import ExecutionContext, Metric, Phase
+from phasesweep.config.search import CategoricalParam, FloatParam
 from phasesweep.engine.errors import NoFeasibleTrialError
-from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.read import read_result
 from phasesweep.engine.run import run_experiment
 from phasesweep.evidence.models import JsonEnvelopeExtractor
@@ -29,13 +28,16 @@ from phasesweep.mcp.snapshots import (
 from phasesweep.runtime.json import json_text
 from tests.conftest import (
     make_experiment,
+    run_log_text,
     write_constant_trainer,
     write_experiment_config,
     write_trainer,
 )
+from tests.experiments import phase_payload
 from tests.mcp_helpers import (
     ALLOW_SIDE_EFFECTS,
     assert_no_sensitive,
+    call_mcp_tool,
     make_mcp_app,
     patch_popen_capture,
     write_mcp_catalog,
@@ -80,6 +82,7 @@ def test_run_workflow_payloads_never_leak_sensitive_fields(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """No tool's response, from listing through launch, reads and cancellation, carries a command, path or environment value."""
     app, registry, store = make_mcp_app(_write_catalog(tmp_path, allow=ALLOW_SIDE_EFFECTS))
     reg = registry.get("redact_me")
     patch_popen_capture(monkeypatch)
@@ -177,11 +180,7 @@ def test_winners_payload_applies_visible_params_policy(tmp_path: Path) -> None:
 def test_trial_failure_reasons_and_their_stderr_quote_never_reach_status_or_snapshots(
     tmp_path: Path,
 ) -> None:
-    """A failed trial's reason quotes trainer stderr, and no MCP status surface carries any reason.
-
-    The reason stays in ``run.log``, ``trials.csv`` and the ledger the operator owns. The
-    status payloads are built from trial counts and winner facts alone.
-    """
+    """A failed trial's reason quotes trainer stderr in ``run.log``, and no MCP status surface carries any reason."""
     trainer = write_trainer(
         tmp_path / "trainer.py",
         """
@@ -196,8 +195,7 @@ def test_trial_failure_reasons_and_their_stderr_quote_never_reach_status_or_snap
     with pytest.raises(NoFeasibleTrialError):
         run_experiment(experiment)
 
-    run_log = (_experiment_dir(experiment) / "run.log").read_text()
-    assert "reason: non-zero exit code 1; stderr: RuntimeError: STDERR_SENTINEL" in run_log
+    assert "STDERR_SENTINEL" in run_log_text(experiment)
     capture = read_result(experiment)[0]
     status = capture.payload()
     payloads = [
@@ -215,3 +213,66 @@ def test_trial_failure_reasons_and_their_stderr_quote_never_reach_status_or_snap
     assert status["phases"][0]["trials"]["FAIL"] == 2
     for payload in payloads:
         assert_no_sensitive(payload, ["STDERR_SENTINEL", "leaked-credential-123", "non-zero exit"])
+
+
+def _inspected_warnings(tmp_path: Path, **fields: object) -> list[str]:
+    """Inspect a catalog experiment built from ``fields`` over the wire and return its warnings."""
+    config = write_experiment_config(
+        tmp_path / "exp.yaml", make_experiment(persistent=tmp_path / "tree", **fields)
+    )
+    app, _registry, _store = make_mcp_app(write_mcp_catalog(tmp_path, {"srv": config}))
+    result = call_mcp_tool(app, "inspect_experiment", {"experiment_id": "srv"})
+    assert result.structuredContent is not None
+    warnings = result.structuredContent["warnings"]
+    assert isinstance(warnings, list)
+    return [str(warning) for warning in warnings]
+
+
+def test_inspection_relays_plan_warnings_without_any_config_value(tmp_path: Path) -> None:
+    """A grid child whose searched key only the trainer sets gets the plan's warning, while one that would quote a choice is left out."""
+    phases = [
+        Phase.model_validate(phase_payload(name="a", gpu_policy="none")),
+        Phase.model_validate(
+            phase_payload(
+                name="b",
+                inherits=["a"],
+                n_trials=2,
+                sampler={"type": "grid"},
+                search_space={"lr": {"type": "categorical", "choices": [0.0625, 0.4375]}},
+                gpu_policy="none",
+            )
+        ),
+    ]
+
+    (warning,) = _inspected_warnings(tmp_path, phases=phases)
+    assert "phases[b]: lr has no value in trainer_config" in warning
+    assert_no_sensitive([warning], ["0.0625", "0.4375", str(tmp_path)])
+
+    numeric_looking = CategoricalParam(type="categorical", choices=["1e-4", "SECRET_CHOICE"])
+    quoting = _inspected_warnings(
+        tmp_path, n_trials=2, gpu_policy="none", search_space={"opt": numeric_looking}
+    )
+    assert_no_sensitive(quoting, ["1e-4", "SECRET_CHOICE", "opt"])
+
+
+def test_inspection_names_the_listed_variables_the_trainer_would_start_without(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A listed name the server lacks is reported, and so is ``PYTHONPATH``, which the runner never receives; one the server has or ``env`` supplies is not."""
+    monkeypatch.delenv("PS_TEST_MCP_UNSET", raising=False)
+    monkeypatch.setenv("PS_TEST_MCP_SET", "SECRET_SET")
+    monkeypatch.setenv("PYTHONPATH", "/SECRET_SOURCE_TREE")
+
+    warnings = _inspected_warnings(
+        tmp_path,
+        execution=ExecutionContext(
+            passthrough_env=["PS_TEST_MCP_UNSET", "PS_TEST_MCP_SET", "PS_TEST_MCP_FROM_ENV"],
+            inherit_env=["PYTHONPATH"],
+        ),
+        env={"PS_TEST_MCP_FROM_ENV": "SECRET_ENV"},
+    )
+
+    assert len(warnings) == 2
+    for name in ("PS_TEST_MCP_UNSET", "PYTHONPATH"):
+        assert sum(f"`{name}`" in warning for warning in warnings) == 1
+    assert_no_sensitive(warnings, ["SECRET_SET", "/SECRET_SOURCE_TREE", "SECRET_ENV"])

@@ -13,10 +13,9 @@ from phasesweep import load_experiment
 from phasesweep.config.io import describe_validation_error
 from phasesweep.config.models import ExecutionContext
 from phasesweep.engine.ledger import _resolve_storage
-from phasesweep.engine.read import read_status
 from phasesweep.engine.run import run_experiment
 from phasesweep.runtime.files import storage_locator
-from tests.conftest import make_experiment, study_name
+from tests.conftest import make_experiment, read_status, study_name
 from tests.experiments import json_metric, phase_payload, write_experiment
 
 
@@ -91,7 +90,7 @@ def test_non_journal_storage_is_refused_at_config_load(tmp_path: Path, storage: 
     with pytest.raises(ValidationError) as excinfo:
         load_experiment(path)
 
-    message = str(excinfo.value)
-    assert "storage must be null, auto, or a journal:/// URL" in message
-    assert repr(storage) in message
-    assert "see: `phasesweep explain storage`" in describe_validation_error(excinfo.value)
+    assert describe_validation_error(excinfo.value) == (
+        f"storage: must be null, auto or a journal:/// URL; got {storage!r}.\n"
+        "see: `phasesweep explain storage`"
+    )

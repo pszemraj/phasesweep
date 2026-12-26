@@ -5,16 +5,15 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, ClassVar, Literal, TypeAlias
 
 from phasesweep.errors import (
-    FRESH_STUDY,
-    PERSISTENT_STUDY_KEEPS_TRIALS,
     STORAGE_NULL_KEEPS_NOTHING,
     OperatorAction,
+    PathFreeStep,
     PhaseSweepError,
 )
+from phasesweep.runtime.terminal import param_text
 
 if TYPE_CHECKING:
-    from phasesweep.config.models import Experiment
-    from phasesweep.config.search import TargetCeilingRefusal
+    from phasesweep.config.models import Experiment, Phase
 
 
 class StudyFingerprintMismatchError(PhaseSweepError):
@@ -24,7 +23,7 @@ class StudyFingerprintMismatchError(PhaseSweepError):
 
 
 class ResumeSelectionChangedError(StudyFingerprintMismatchError):
-    """A resume would skip a phase whose winner was selected under bounds, a ``repeats.reduce`` or reading settings the config has since changed."""
+    """A resume would skip a phase whose winner was selected under a config that has since changed."""
 
     default_action: ClassVar[OperatorAction] = OperatorAction.FIX_CONFIG
 
@@ -39,7 +38,7 @@ class ResumeSelectionChangedError(StudyFingerprintMismatchError):
 
         :param object args: Exception arguments; the first is the message.
         :param OperatorAction | None action: Action for this raise, defaults to the class's.
-        :param str | None remediation: Concrete step, defaults to the action's generic step.
+        :param str | None remediation: The one next step, defaults to none.
         :param tuple[str, ...] changed: Each selection input the config changed since the
             selection, as a clause after "selected under" that names no path or environment
             value, such as ``different metric or constraint bounds``.
@@ -67,6 +66,18 @@ class StudySchemaMismatchError(PhaseSweepError):
 #: original's MLflow runs its tracking records name, or the same experiment lock.
 CopyShares: TypeAlias = Literal["trainers", "journal", "mlflow_runs", "lock"]
 
+#: Ends the refusal of a tree or study that a standing tree elsewhere owns.
+CONTINUES_THERE = "While that tree stands, the sweep continues only there."
+
+#: How a refused copy's text ends, after "shares its": what it shares and where or when the
+#: sweep goes on. A new `experiment` name is no step, since it trains every finished trial again.
+COPY_SHARES_TEXT: dict[CopyShares, str] = {
+    "trainers": "running trainers. This copy can run once that sweep ends.",
+    "journal": f"journal. {CONTINUES_THERE}",
+    "mlflow_runs": f"MLflow runs. {CONTINUES_THERE}",
+    "lock": f"experiment lock. {CONTINUES_THERE}",
+}
+
 
 class ArtifactRootConflictError(PhaseSweepError):
     """A study or artifact tree names a different owner or format."""
@@ -84,7 +95,7 @@ class ArtifactRootConflictError(PhaseSweepError):
 
         :param object args: Exception arguments; the first is the message.
         :param OperatorAction | None action: Action for this raise, defaults to the class's.
-        :param str | None remediation: Concrete step, defaults to the action's generic step.
+        :param str | None remediation: The one next step, defaults to none.
         :param CopyShares | None copy_shares: For a copy of a tree that still stands, what a
             write from it would reach; ``None`` for any other conflict.
         """
@@ -139,66 +150,11 @@ class TrialEvidenceMissingError(PhaseSweepError):
 
     default_action: ClassVar[OperatorAction] = OperatorAction.RESTORE_TREE
 
-    def __init__(
-        self,
-        *args: object,
-        action: OperatorAction | None = None,
-        remediation: str | None = None,
-        other_format: bool = False,
-    ) -> None:
-        """Create the refusal with the agent-safe fact its MCP remediation names.
-
-        :param object args: Exception arguments; the first is the message.
-        :param OperatorAction | None action: Action for this raise, defaults to the class's.
-        :param str | None remediation: Concrete step, defaults to the action's generic step.
-        :param bool other_format: Another PhaseSweep record format wrote the evidence, so only a
-            fresh experiment and ledger clear it, defaults to False.
-        """
-        super().__init__(*args, action=action, remediation=remediation)
-        self.other_format = other_format
-
-
-ExhaustedTarget: TypeAlias = Literal["fixed", "grid"]
-#: The phase key whose raise retires a recorded abort.
-RetiringRaise: TypeAlias = Literal["n_trials", "max_consecutive_failures"]
-
 
 class NoFeasibleTrialError(PhaseSweepError):
     """Raised when no trial in a completed phase satisfies all constraints."""
 
     default_action: ClassVar[OperatorAction] = OperatorAction.INSPECT_LOGS
-
-    def __init__(
-        self,
-        *args: object,
-        action: OperatorAction | None = None,
-        remediation: str | None = None,
-        phase: str | None = None,
-        abort_policy: str | None = None,
-        retiring_raise: RetiringRaise | None = None,
-        exhausted_target: ExhaustedTarget | None = None,
-        raised_n_trials: int | None = None,
-    ) -> None:
-        """Create the failure with the agent-safe facts its MCP remediation names.
-
-        :param object args: Exception arguments; the first is the message.
-        :param OperatorAction | None action: Action for this raise, defaults to the class's.
-        :param str | None remediation: Concrete step, defaults to the action's generic step.
-        :param str | None phase: The phase left without a winner, if known.
-        :param str | None abort_policy: The recorded policy of the abort that stopped the phase,
-            such as ``"unsafe_process_cleanup"``; ``None`` when none stopped it.
-        :param RetiringRaise | None retiring_raise: The key whose raise retires the abort that
-            stopped the phase; ``None`` when none stopped it or no raise buys a trial.
-        :param ExhaustedTarget | None exhausted_target: The kind of target already measured in full, if any.
-        :param int | None raised_n_trials: The ``n_trials`` to raise to, as the operator advice
-            names it; ``None`` when any larger target runs trials or no raised ``n_trials`` does.
-        """
-        super().__init__(*args, action=action, remediation=remediation)
-        self.phase = phase
-        self.abort_policy = abort_policy
-        self.retiring_raise = retiring_raise
-        self.exhausted_target = exhausted_target
-        self.raised_n_trials = raised_n_trials
 
 
 class PhaseTrialsFailedError(NoFeasibleTrialError):
@@ -229,32 +185,18 @@ class PhaseAbortRefusedError(PhaseSweepError):
         *args: object,
         action: OperatorAction | None = None,
         remediation: str | None = None,
-        phase: str | None = None,
-        abort_policy: str | None = None,
-        retiring_raise: RetiringRaise | None = None,
-        exhausted_target: ExhaustedTarget | None = None,
-        raised_n_trials: int | None = None,
+        path_free: str | None = None,
     ) -> None:
-        """Create the refusal with the phase its MCP remediation names.
+        """Create the refusal, with the text MCP reports when the message quotes an error.
 
         :param object args: Exception arguments; the first is the message.
         :param OperatorAction | None action: Action for this raise, defaults to the class's.
-        :param str | None remediation: Concrete step, defaults to the action's generic step.
-        :param str | None phase: The refused phase, if known.
-        :param str | None abort_policy: The recorded abort's policy, such as
-            ``"unsafe_process_cleanup"``, if known.
-        :param RetiringRaise | None retiring_raise: The key whose raise retires the abort;
-            ``None`` when no raise buys a trial.
-        :param ExhaustedTarget | None exhausted_target: The kind of target already measured in full, if any.
-        :param int | None raised_n_trials: The ``n_trials`` to raise to, as the operator advice
-            names it; ``None`` when any larger target runs trials or no raised ``n_trials`` does.
+        :param str | None remediation: The one next step, defaults to none.
+        :param str | None path_free: The message without the recorded error it quotes, which can
+            name a host path; ``None`` when it quotes none.
         """
         super().__init__(*args, action=action, remediation=remediation)
-        self.phase = phase
-        self.abort_policy = abort_policy
-        self.retiring_raise = retiring_raise
-        self.exhausted_target = exhausted_target
-        self.raised_n_trials = raised_n_trials
+        self.path_free = path_free
 
 
 class StudyStorageUnavailableError(PhaseSweepError):
@@ -285,12 +227,6 @@ class ExperimentLockBusyError(PhaseSweepError):
     default_action: ClassVar[OperatorAction] = OperatorAction.RETRY
 
 
-#: Why one sweep at a time is the default, which every refusal of a second sweep states.
-CONCURRENT_SWEEPS_COMPETE = "two sweeps compete for the same GPUs and memory"
-#: The config change that lets a sweep start beside others, after "set".
-CONCURRENT_SWEEPS_OPT_IN = "`allow_concurrent_sweeps: true` in this config"
-
-
 class ConcurrentSweepError(PhaseSweepError):
     """Another sweep holds its marker on this machine, and this config does not opt in."""
 
@@ -307,7 +243,7 @@ class ConcurrentSweepError(PhaseSweepError):
 
         :param object args: Exception arguments; the first is the message.
         :param OperatorAction | None action: Action for this raise, defaults to the class's.
-        :param str | None remediation: Concrete step, defaults to the action's generic step.
+        :param str | None remediation: The one next step, defaults to none.
         :param tuple[str, ...] experiments: Experiment of each running sweep, as its marker
             names it.
         """
@@ -316,24 +252,18 @@ class ConcurrentSweepError(PhaseSweepError):
 
     @classmethod
     def naming(cls, experiments: tuple[str, ...]) -> ConcurrentSweepError:
-        """Name the running sweeps and the two ways out.
+        """Name the running sweeps and the setting that refuses to start beside them.
 
         :param tuple[str, ...] experiments: Experiment of each running sweep.
         :return ConcurrentSweepError: The refusal.
         """
         named = ", ".join(repr(name) for name in experiments)
-        one = len(experiments) == 1
         return cls(
-            f"Another sweep is running on this machine "
-            f"({'experiment' if one else 'experiments'} {named}); {CONCURRENT_SWEEPS_COMPETE}.",
-            remediation=(
-                f"Wait for {'it' if one else 'them'} to finish, or set {CONCURRENT_SWEEPS_OPT_IN}."
-            ),
+            "Another sweep or its trainer is running on this machine "
+            f"({'experiment' if len(experiments) == 1 else 'experiments'} {named}), and this "
+            "config's allow_concurrent_sweeps is false.",
             experiments=experiments,
         )
-
-
-TimeoutBudgetKey: TypeAlias = Literal["timeout_seconds_per_run", "timeout_seconds_per_phase"]
 
 
 class PhaseTimeoutError(PhaseSweepError, TimeoutError):
@@ -341,98 +271,49 @@ class PhaseTimeoutError(PhaseSweepError, TimeoutError):
 
     default_action: ClassVar[OperatorAction] = OperatorAction.FIX_CONFIG
 
-    def __init__(
-        self,
-        *args: object,
-        action: OperatorAction | None = None,
-        remediation: str | None = None,
-        budget_key: TimeoutBudgetKey | None = None,
-        partial_selection: bool = False,
-    ) -> None:
-        """Create the failure with the budget key and the opt-in its MCP remediation names.
 
-        :param object args: Exception arguments; the first is the message.
-        :param OperatorAction | None action: Action for this raise, defaults to the class's.
-        :param str | None remediation: Concrete step, defaults to the action's generic step.
-        :param TimeoutBudgetKey | None budget_key: The config key of the budget that ran out.
-        :param bool partial_selection: The phase's ``allow_incomplete_on_timeout`` would turn
-            this timeout into a selection from its finished trials, defaults to False.
-        """
-        super().__init__(*args, action=action, remediation=remediation)
-        self.budget_key = budget_key
-        self.partial_selection = partial_selection
+class BudgetBelowOneTrialError(PhaseTimeoutError):
+    """The budget ran out before the run finished a trial, so the same run would stop there again."""
 
 
 def phase_timeout(
-    message: str, *, scope: str | None, experiment: Experiment, partial_selection: bool = False
+    progress: str, *, scope: str | None, experiment: Experiment, phase: Phase, finished: bool
 ) -> PhaseTimeoutError:
-    """Build a timeout refusal whose step names the budget key and what a rerun keeps.
+    """Build the failure of a phase whose budget ran out, or the run's before it was done.
 
-    :param str message: Where the deadline stopped work.
+    Every run starts with a fresh budget, so a rerun continues a phase that got somewhere. A
+    budget in which no trial finished would stop the same work again, so it has to be raised.
+
+    :param str progress: How far the phase came, such as ``before it launched a trial``.
     :param str | None scope: ``run`` for the run budget, otherwise the phase budget.
-    :param Experiment experiment: Config whose storage decides what a rerun keeps.
-    :param bool partial_selection: The phase's ``allow_incomplete_on_timeout`` would select a
-        winner from the trials that finished, defaults to False.
-    :return PhaseTimeoutError: The refusal.
+    :param Experiment experiment: Config whose storage decides what a rerun continues.
+    :param Phase phase: The phase the deadline stopped.
+    :param bool finished: Whether this run finished a trial within the budget.
+    :return PhaseTimeoutError: The failure; :class:`BudgetBelowOneTrialError` when no trial finished.
     """
-    key: TimeoutBudgetKey = (
-        "timeout_seconds_per_run" if scope == "run" else "timeout_seconds_per_phase"
+    key, seconds = (
+        ("timeout_seconds_per_run", experiment.timeout_seconds_per_run)
+        if scope == "run"
+        else ("timeout_seconds_per_phase", phase.timeout_seconds_per_phase)
     )
-    kept = PERSISTENT_STUDY_KEEPS_TRIALS if experiment.persistent else STORAGE_NULL_KEEPS_NOTHING
-    return PhaseTimeoutError(
-        message,
-        remediation=f"Raise {key} and rerun; {kept}.",
-        budget_key=key,
-        partial_selection=partial_selection,
+    reached = f"Phase {phase.name!r} reached {key}={param_text(seconds)}"
+    if not finished:
+        return BudgetBelowOneTrialError(
+            f"{reached} before it finished a trial in this run.",
+            remediation=PathFreeStep(f"Raise `{key}`."),
+        )
+    rerun = (
+        "A rerun continues it with a fresh budget"
+        if experiment.persistent
+        else STORAGE_NULL_KEEPS_NOTHING
     )
+    return PhaseTimeoutError(f"{reached} {progress}. {rerun}.")
 
 
 class TrialTargetRefusedError(PhaseSweepError):
-    """A phase's ``n_trials`` contradicts its recorded study."""
+    """A phase's ``n_trials`` is below the trials its study finished."""
 
     default_action: ClassVar[OperatorAction] = OperatorAction.FIX_CONFIG
-
-    def __init__(
-        self,
-        *args: object,
-        action: OperatorAction | None = None,
-        remediation: str | None = None,
-        phase: str | None = None,
-        n_trials_at_least: int | None = None,
-        n_trials_at_most: int | None = None,
-    ) -> None:
-        """Create the refusal with the agent-safe facts its MCP remediation names.
-
-        :param object args: Exception arguments; the first is the message.
-        :param OperatorAction | None action: Action for this raise, defaults to the class's.
-        :param str | None remediation: Concrete step, defaults to the action's generic step.
-        :param str | None phase: The refused phase, if known.
-        :param int | None n_trials_at_least: The lowest ``n_trials`` the study accepts, when the
-            refusal is a target set too low, or the one target left when it equals the most.
-        :param int | None n_trials_at_most: The most trials a grid or fixed configuration can
-            run, when the refusal is a target set above it.
-        """
-        super().__init__(*args, action=action, remediation=remediation)
-        self.phase = phase
-        self.n_trials_at_least = n_trials_at_least
-        self.n_trials_at_most = n_trials_at_most
-
-
-def target_above_ceiling(refusal: TargetCeilingRefusal, phase: str) -> TrialTargetRefusedError:
-    """Build the refusal of a target above what a grid or fixed configuration can run.
-
-    :param TargetCeilingRefusal refusal: The diagnosis, remedy and ceiling.
-    :param str phase: The refused phase.
-    :return TrialTargetRefusedError: The refusal, carrying the ceiling and, when it equals the
-        lowest target the study's records allow, that target as its lower bound too.
-    """
-    return TrialTargetRefusedError(
-        refusal.diagnosis,
-        remediation=refusal.remedy,
-        phase=phase,
-        n_trials_at_least=refusal.at_most if refusal.exact else None,
-        n_trials_at_most=refusal.at_most,
-    )
 
 
 class TrackingTargetUnavailableError(PhaseSweepError):
@@ -441,23 +322,13 @@ class TrackingTargetUnavailableError(PhaseSweepError):
     default_action: ClassVar[OperatorAction] = OperatorAction.FIX_CONFIG
 
 
-TRACKER_UNREADABLE_STEP = (
-    "Run the same config again once the tracker serves the evidence. Finished training is kept. "
-    "If access failed, check credentials and SDK installation. If the tracker's records are gone "
-    "for good, run without the reading change that needs them, or, for training whose only "
-    f"result was there, {FRESH_STUDY}."
-)
-
-
 def tracker_unreadable(message: str) -> TrackingTargetUnavailableError:
-    """Build the retryable refusal for finished training whose tracker could not be read.
+    """Build the retryable refusal for a launch or finished training whose tracker gave no answer.
 
-    :param str message: The pending trials and the tracker's failure.
+    :param str message: The tracker's failure, with the trials it leaves pending, if any.
     :return TrackingTargetUnavailableError: The refusal.
     """
-    return TrackingTargetUnavailableError(
-        message, action=OperatorAction.RETRY, remediation=TRACKER_UNREADABLE_STEP
-    )
+    return TrackingTargetUnavailableError(message, action=OperatorAction.RETRY)
 
 
 class TrackingSyncRefusedError(PhaseSweepError):

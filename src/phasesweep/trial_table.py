@@ -11,19 +11,20 @@ from pathlib import Path
 
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import CategoricalParam, sampler_search_space
+from phasesweep.engine.cleanup import LeftTrials, stale_running_notice
 from phasesweep.engine.code_state import CodeStateGroup, patch_path
-from phasesweep.engine.evidence import pruned_trials_note
 from phasesweep.engine.paths import TRIALS_CSV_FILENAME
 from phasesweep.engine.read import (
     _REPEAT_GROUP_COLUMN,
     _RERUN_OF_COLUMN,
+    _TAKEN_FROM_COLUMN,
     RepeatGroupView,
     TrialTable,
     TrialTables,
 )
 from phasesweep.engine.state import OBSERVED_PREFIX
 from phasesweep.next_steps import refusal_lines
-from phasesweep.run_report import INTERRUPTED_LABEL, duration_text, interrupted_clause
+from phasesweep.run_report import duration_text, taken_clause
 from phasesweep.runtime.json import (
     JsonObject,
     JsonValue,
@@ -219,6 +220,9 @@ def _trial_lines(
     if _RERUN_OF_COLUMN in table.columns:
         cells = tuple(_optional_text(row[_RERUN_OF_COLUMN]) for row in rows)
         columns.append(_Column("rerun of", cells, numeric=True))
+    if _TAKEN_FROM_COLUMN in table.columns:
+        cells = tuple(_optional_text(row[_TAKEN_FROM_COLUMN]) for row in rows)
+        columns.append(_Column("taken from", cells, numeric=False))
     labels = {
         number: _code_label(index)
         for index, group in enumerate(table.code_states)
@@ -309,9 +313,9 @@ def _group_lines(
 
     :param Sequence[RepeatGroupView] groups: The phase's repeat groups.
     :param Phase phase: The configured phase, for its search space and repeat key.
-    :param int width: Terminal width the explanatory lines wrap to.
+    :param int width: Columns available to each line.
     :param bool color: Whether to style the winner rows.
-    :return list[str]: Two explanatory lines, then the table.
+    :return list[str]: A blank line and the heading, then the table.
     """
     order, param_columns = _by_params(
         phase,
@@ -348,8 +352,7 @@ def _group_lines(
         columns.append(_Column(f"observed_n:{name}", counts, numeric=True))
     return [
         "",
-        *wrap("Repeat groups (statistics include infeasible measured members):", width),
-        *wrap("Group numbers can change as members arrive.", width),
+        "Repeat groups:",
         *_table_lines(columns, [group.winner for group in ordered], width=width, color=color),
     ]
 
@@ -377,7 +380,6 @@ def _phase_lines(
     csv_root: Path | None,
     width: int,
     color: bool,
-    rerun_command: str | None,
 ) -> list[str]:
     """Render one phase: its heading, its refusal and other notes, its trials and repeat groups.
 
@@ -388,7 +390,6 @@ def _phase_lines(
     :param Path | None csv_root: Artifact directory of an experiment that keeps no ledger.
     :param int width: Terminal width the prose wraps to.
     :param bool color: Whether to style the winner rows.
-    :param str | None rerun_command: Shell-quoted run command for a phase waiting to re-read.
     :return list[str]: The phase's lines, without a leading blank line.
     """
     notes: list[str] = []
@@ -403,11 +404,12 @@ def _phase_lines(
         count = "no trials yet"
     else:
         count = f"{table.finished} of {plural(table.target, 'trial')}"
-        if table.uncounted:
-            others = ", ".join(f"{rows} {state.lower()}" for state, rows in table.uncounted)
-            count = f"{count} ({others})"
-        if (interrupted := interrupted_clause(table.reruns)) is not None:
-            notes.append(f"{INTERRUPTED_LABEL} {interrupted}")
+        facts = [
+            *([taken_clause(dict(table.taken))] if table.taken else []),
+            *(f"{rows} {state.lower()}" for state, rows in table.uncounted),
+        ]
+        if facts:
+            count = f"{count} ({', '.join(facts)})"
     better = "lower" if experiment.metric.goal == "minimize" else "higher"
     lines = wrap(
         f"{table.phase}: {count}, {experiment.metric.name} ({better} is better)",
@@ -415,18 +417,7 @@ def _phase_lines(
         subsequent_indent=INDENT,
     )
     if table.refusal is not None:
-        lines.extend(refusal_lines(table.refusal, width, indent=INDENT, rerun=rerun_command))
-    for position, gains in table.growth:
-        lines.extend(
-            wrap(
-                f"search_space grew at draw position {position}: {gains}",
-                width,
-                indent=INDENT,
-                subsequent_indent=INDENT * 2,
-            )
-        )
-    if table.pruned:
-        notes.append(pruned_trials_note(table.pruned))
+        lines.extend(refusal_lines(table.refusal, width, indent=INDENT))
     notes.extend(table.checkpoint_warnings)
     if winner_generation is not None:
         notes.append(f"winner from {winner_generation}")
@@ -446,7 +437,6 @@ def render_trial_tables(
     csv_root: Path | None,
     width: int,
     color: bool,
-    rerun_command: str | None = None,
 ) -> str:
     """Render every phase's trial table under a header that names where the winner marks come from.
 
@@ -458,11 +448,10 @@ def render_trial_tables(
         ledger holds them.
     :param int width: Terminal width that prose wraps to; tables keep their natural width.
     :param bool color: Whether to style the winner rows, from ``use_color`` on the output stream.
-    :param str | None rerun_command: Shell-quoted run command for a phase waiting to re-read.
     :return str: The experiment name, the generation line, then each phase's heading and table.
     """
     sources = set(tables.winner_generations.values())
-    represented = tables.represented_generation_id or tables.published_generation_id
+    represented = tables.represented_generation_id
     mixed_sources = len(sources) > 1
     if mixed_sources:
         generation = "winners come from different generations; each phase names its own"
@@ -487,28 +476,28 @@ def render_trial_tables(
                 csv_root=csv_root,
                 width=width,
                 color=color,
-                rerun_command=rerun_command,
             )
         )
     return "\n".join(lines)
 
 
-def unsettled_running_comment(running: int, command: str, width: int | None = None) -> str:
-    """Say that trials recorded RUNNING belong to no live run and that a rerun settles them.
+def activity_comment(experiment: str, left: LeftTrials | None, width: int | None) -> str:
+    """Say who may still change what ``status`` shows: another process, or only the next run.
 
-    :param int running: How many trials the ledger records as RUNNING while no run holds the locks.
-    :param str command: The shell-quoted ``phasesweep run`` command that repeats the invocation.
+    :param str experiment: The experiment's name.
+    :param LeftTrials | None left: The trials the ledger records as RUNNING while no process
+        holds the experiment's lock, or ``None`` while one does.
     :param int | None width: Terminal width to wrap to, ``# ``-prefixing each line; ``None`` keeps
         the sentence on one line.
-    :return str: The ``#`` comment, its last line the command.
+    :return str: The ``#`` comment.
     """
-    verb, pronoun = ("is", "it") if running == 1 else ("are", "them")
-    text = (
-        f"No run is active; {plural(running, 'trial')} {verb} recorded RUNNING. Rerun the same "
-        f"config to settle {pronoun}. A trainer still running is stopped, so let it exit first "
-        "to keep its result."
-    )
-    lines = (
-        [f"# {text}"] if width is None else wrap(text, width, indent="# ", subsequent_indent="# ")
-    )
-    return "\n".join([*lines, f"# {command}"])
+    if left is None:
+        text = (
+            f"Another phasesweep process is using experiment {experiment!r}; counts and winners "
+            "are as of this read."
+        )
+    else:
+        text = f"No run is active; {stale_running_notice(left)}"
+    if width is None:
+        return f"# {text}"
+    return "\n".join(wrap(text, width, indent="# ", subsequent_indent="# "))

@@ -18,13 +18,13 @@ pip install phasesweep
 phasesweep --version
 ```
 
-The demo runs four trials of the packaged toy trainer, which needs no GPU and takes a few seconds, and writes its results under `runs/` in the new directory:
+The demo trains three trials of the packaged toy trainer, which needs no GPU and takes a few seconds, and writes its results under `runs/` in the new directory:
 
 ```bash
 mkdir phasesweep-demo && cd phasesweep-demo
 phasesweep init                           # writes starter.yaml without overwriting files
 phasesweep validate starter.yaml          # checks the config without launching work
-phasesweep run starter.yaml               # runs the four trials
+phasesweep run starter.yaml               # trains three trials
 phasesweep status starter.yaml --trials   # lists every recorded trial and marks each winner
 phasesweep show-winners starter.yaml      # prints each phase's winner and the path to its full record
 phasesweep prune starter.yaml             # lists the finished, non-winning trial directories it can delete; --confirm deletes them
@@ -43,17 +43,17 @@ depth: 2 of 2 trials, eval_loss (lower is better)
   winner trial 0 directory:
     runs/phasesweep_starter/depth/trial_00000__d5a3153f2a1049998f24289fa2136e7d
 
-learning_rate: 2 of 2 trials, eval_loss (lower is better)
-          trial  eval_loss  optimizer.lr  state     time
-              1   0.413822        0.0001  COMPLETE  0.5s
-  winner      0        0.3        0.0003  COMPLETE  0.5s
-  winner trial 0 directory:
-    runs/phasesweep_starter/learning_rate/trial_00000__e762c86f3ffa4f6a95bcfc07fc77388b
+learning_rate: 2 of 2 trials (1 taken from depth), eval_loss (lower is better)
+          trial  eval_loss  optimizer.lr  state     time  taken from
+              0   0.413822        0.0001  COMPLETE  0.5s  depth trial 0
+  winner      1        0.3        0.0003  COMPLETE  0.5s  -
+  winner trial 1 directory:
+    runs/phasesweep_starter/learning_rate/trial_00001__e762c86f3ffa4f6a95bcfc07fc77388b
 ```
 
 The depth winner's `model.n_layers: 8` becomes a fixed input to every learning-rate trial: phases inherit parameter values, not weights. The complete [starter YAML](https://github.com/pszemraj/phasesweep/blob/main/src/phasesweep/templates/starter.yaml) and [phase composition guide](https://github.com/pszemraj/phasesweep/blob/main/docs/config.md#phase-composition) explain the configuration and its tradeoffs.
 
-Results live under `runs/phasesweep_starter/` beside the config, including `run.log`. `show-winners` adds the generation directory and publication state to each winner record; finished phases appear as unpublished while later phases run. See [inspection commands](https://github.com/pszemraj/phasesweep/blob/main/docs/runtime.md#inspection-commands) for the output.
+Results live under `runs/phasesweep_starter/` beside the config, including `run.log`. `show-winners` prints the generation directory once, above the winners, and marks it as unpublished while later phases run. See [inspection commands](https://github.com/pszemraj/phasesweep/blob/main/docs/runtime.md#inspection-commands) for the output.
 
 ## Use your own trainer
 

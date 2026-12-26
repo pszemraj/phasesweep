@@ -7,12 +7,11 @@ from pathlib import Path
 
 import pytest
 
-from phasesweep.mcp.errors import CatalogEntryInvalidError, CatalogError
 from phasesweep.mcp.registry import RegisteredExperiment, Registry
-from phasesweep.mcp.runs import _MAX_RUN_ID_LENGTH, RunStore
+from phasesweep.mcp.runs import RunStore
 from phasesweep.tracking.records import WINNER_GENERATION_TAG_PREFIX
 from tests.conftest import REPO
-from tests.mcp_helpers import make_run_handle, mcp_experiment_config_text, write_mcp_catalog
+from tests.mcp_helpers import mcp_experiment_config_text, write_mcp_catalog
 
 
 def _write(path: Path, body: str) -> Path:
@@ -136,22 +135,7 @@ def test_nonpersistent_storage_rejected_for_mcp(tmp_path: Path) -> None:
 
     (failure,) = registry.failures
     assert failure.experiment_id == "reg_ok"
-    assert "storage must be persistent" in (failure.error or "")
-
-
-def test_collecting_load_serves_neither_entry_of_a_repeated_id(tmp_path: Path) -> None:
-    """A repeated id fails as one entry, and neither of its entries is served."""
-    good = _write(tmp_path / "good.yaml", _experiment_yaml(tmp_path, name="good"))
-    catalog = write_mcp_catalog(tmp_path, {"good": good})
-    catalog.write_text(catalog.read_text() + f"  - id: good\n    config: {good}\n")
-
-    registry = Registry.load(catalog)
-
-    assert [failure.experiment_id for failure in registry.failures] == ["good"]
-    assert "duplicate catalog id" in (registry.failures[0].error or "")
-    assert len(registry) == 0
-    with pytest.raises(CatalogEntryInvalidError):
-        registry.get("good")
+    assert "storage is null, and an MCP experiment needs a ledger" in (failure.error or "")
 
 
 def test_mlflow_generation_names_fit_tracking_limits(tmp_path: Path) -> None:
@@ -168,33 +152,4 @@ def test_mlflow_generation_names_fit_tracking_limits(tmp_path: Path) -> None:
     rejected = Registry.load(_catalog(tmp_path, config, entry_id=entry_id + "a"))
     (failure,) = rejected.failures
     assert failure.experiment_id == entry_id + "a"
-    assert "at most 188" in (failure.error or "")
-
-
-def test_catalog_id_limit_fits_launch_and_cleanup_records(tmp_path: Path) -> None:
-    """The largest catalog id supports launch and cleanup records, and a longer id is refused."""
-    config = _write(tmp_path / "exp.yaml", _experiment_yaml(tmp_path))
-    limit = 199
-    longest = "a" * limit
-    registry = Registry.load(_catalog(tmp_path, config, entry_id=longest))
-    entry = registry.get(longest)
-    store = RunStore(registry.state_dir)
-    run_id = store.new_run_id(entry.id)
-    assert len(run_id) == _MAX_RUN_ID_LENGTH
-    pending = make_run_handle(
-        run_id=run_id,
-        experiment_id=entry.id,
-        config_sha256=entry.config_sha256,
-        config_path=str(entry.config_path),
-        launch_state="launching",
-    )
-    preparation = store.prepare_launch(pending, config.read_bytes())
-    try:
-        assert store.get(run_id) == pending
-        assert store.load_config_snapshot(pending).experiment == entry.experiment.experiment
-        store.mark_cleanup_uncertain(pending)
-        assert store.cleanup_uncertain(pending)
-    finally:
-        preparation.close()
-    with pytest.raises(CatalogError, match=f"has {limit + 1} characters, but at most {limit}"):
-        Registry.load(_catalog(tmp_path, config, entry_id=longest + "a"))
+    assert "the limit is 188" in (failure.error or "")

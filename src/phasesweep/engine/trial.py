@@ -15,22 +15,25 @@ import os
 import re
 import signal
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from stat import S_ISDIR
-from typing import NamedTuple, TypedDict
+from typing import Literal, NamedTuple, TypedDict
 
 import optuna
 from optuna.trial import FrozenTrial
 
-from phasesweep.config.models import TRIAL_BOUND_ENV, Experiment, Observation
-from phasesweep.engine.errors import LaunchEnvironmentError, TrialEvidenceMissingError
-from phasesweep.engine.evidence import (
-    _measured_files,
-    _preserve_attempt_files,
-    _preserve_shared_measurements,
+from phasesweep.config.models import (
+    BASE_INHERITED_ENV,
+    BUILTIN_PASSTHROUGH_ENV,
+    TRIAL_BOUND_ENV,
+    ExecutionContext,
+    Experiment,
+    Observation,
+    looks_like_credential,
 )
+from phasesweep.engine.errors import LaunchEnvironmentError
 from phasesweep.engine.locking import held_sweep_marker_fds
 from phasesweep.engine.progress import _warn_once
 from phasesweep.engine.state import (
@@ -47,13 +50,12 @@ from phasesweep.engine.state import (
     constraint_attr,
     observed_attr,
 )
-from phasesweep.evidence.baseline import trial_read_paths, write_evidence_baseline
+from phasesweep.evidence.baseline import write_evidence_baseline
 from phasesweep.evidence.evaluation import (
     DeadlineExceededError,
     EvidenceUnreadableError,
     ExtractorError,
     GateResult,
-    MlflowObjectiveMissingError,
     NothingToScoreError,
     TrialContext,
     evaluate_gates,
@@ -85,7 +87,7 @@ from phasesweep.runtime.process import (
     ProcessResult,
     run_supervised,
 )
-from phasesweep.runtime.terminal import PhaseWarning
+from phasesweep.runtime.terminal import PhaseWarning, and_list
 from phasesweep.tracking.models import MLFLOW_TARGET_ENV, compose_mlflow_environment
 
 log = logging.getLogger("phasesweep.engine.trial")
@@ -145,23 +147,22 @@ class TrialResult:
     # whose extraction failed or came out non-finite is absent.
     observed: dict[str, float] = field(default_factory=dict)
     # True only when every failure is a :class:`NothingToScoreError` or a gate marked
-    # ``nothing_to_score``: the attempt is interrupted and reruns in a fresh directory.
+    # ``nothing_to_score``: a rerun of the attempt starts in a fresh directory.
     nothing_to_score: bool = False
-    # True on a measured result whose objective, constraints or gates read a file an earlier
-    # attempt of the trial wrote and this one did not rewrite.
+    # True on a measured result whose objective, constraints or gates read a file or log that an
+    # earlier attempt of the trial wrote.
     earlier_attempt_result: bool = False
 
 
 def _fresh_rerun_reason(reason: str) -> str:
-    """Add the fresh-directory rerun that a launch or its recovery owes an attempt that left nothing to score.
+    """Say that an attempt left nothing to score, which its launch or its recovery reruns in a fresh directory.
 
     :param str reason: Why no value could be read.
-    :return str: The reason, then that the attempt is unscored and its rerun starts afresh.
+    :return str: The reason, then why the attempt is no failure of its configuration.
     """
     return (
-        f"{reason.removesuffix('.')}; the trainer exited 0 in a directory an earlier attempt "
-        "used and left nothing to score there, so its rerun starts from step 0 in a fresh "
-        "directory."
+        f"{reason.removesuffix('.')}; the trainer exited 0 in a directory an earlier attempt used "
+        "and did not write it there"
     )
 
 
@@ -233,14 +234,19 @@ class ResultVerdict(NamedTuple):
     cause: str | None
 
 
-def result_verdict(result: TrialResult, *, can_wait: bool = True) -> ResultVerdict | None:
+def result_verdict(
+    result: TrialResult, study: optuna.Study, *, can_wait: bool = True
+) -> ResultVerdict | None:
     """Decide the verdict of a finished trainer's extraction, for a launch, its recovery and a re-read alike.
 
     The verdict reads only the extraction: a trainer that failed carries its failure in
     ``result`` and is never rescued into a measurement here. An attempt that left nothing to
-    score is owed a fresh rerun; a re-read, which launches nothing, clears that flag first.
+    score is owed a fresh rerun once the study has measured a trial. Until then the settings may
+    be what found nothing, so it fails and corrected ones read it again; the first measurement
+    then releases it for its rerun (:func:`phasesweep.engine.state._released_trials`).
 
     :param TrialResult result: The extraction result.
+    :param optuna.Study study: The study the verdict is recorded in.
     :param bool can_wait: Whether the ledger can keep finished training while its tracker gives
         no answer, defaults to True; an in-memory study cannot.
     :return ResultVerdict | None: The verdict, or None while the tracker gives no answer.
@@ -253,7 +259,10 @@ def result_verdict(result: TrialResult, *, can_wait: bool = True) -> ResultVerdi
         return None
     if result.deadline_exhausted:
         return ResultVerdict("interrupted", None, cause)
-    if result.nothing_to_score:
+    if result.nothing_to_score and any(
+        trial.state == optuna.trial.TrialState.COMPLETE
+        for trial in study.get_trials(deepcopy=False)
+    ):
         return ResultVerdict("interrupted", None, _fresh_rerun_reason(cause))
     return ResultVerdict("failure", None, cause)
 
@@ -275,6 +284,104 @@ _MISSING_ENVIRONMENT_STDERR = re.compile(
     r"|KeyError: ['\"][A-Z][A-Z0-9_]*['\"]"
     r"|(?i:environment variable|is not set)"
 )
+# A variable's name as such a line spells it, outside a path: ``HF_TOKEN`` in ``KeyError: 'HF_TOKEN'``.
+_VARIABLE_NAME = re.compile(r"(?<![\w/.-])[A-Z][A-Z0-9]*_[A-Z0-9_]+\b")
+
+
+def _received_ambient_names(
+    execution: ExecutionContext, ambient: Mapping[str, str] | None = None
+) -> tuple[str, ...] | None:
+    """List the ambient variables the trainer receives: admitted or passed through, and set here.
+
+    :param ExecutionContext execution: Environment contract of the experiment.
+    :param Mapping[str, str] | None ambient: The environment phasesweep runs in, defaults to this process's.
+    :return tuple[str, ...] | None: Sorted names set in the environment, or None when ``inherit_env`` is ``all`` and every variable is inherited.
+    """
+    admitted = execution.inherited_env_names()
+    if admitted is None:
+        return None
+    source = os.environ if ambient is None else ambient
+    names = {*admitted, *execution.effective_passthrough_env()}
+    return tuple(sorted(name for name in names if name in source))
+
+
+class UnsetListedNames(NamedTuple):
+    """Names a config lists that its trainer would start without.
+
+    :ivar tuple[str, ...] inherit: Sorted ``execution.inherit_env`` names.
+    :ivar tuple[str, ...] passthrough: Sorted ``execution.passthrough_env`` names.
+    """
+
+    inherit: tuple[str, ...]
+    passthrough: tuple[str, ...]
+
+
+def _unset_listed_names(
+    execution: ExecutionContext, composed: Mapping[str, str]
+) -> UnsetListedNames:
+    """Find the listed variables the trainer's composed environment lacks.
+
+    A name ``env`` or a tracker supplies is in ``composed``, and the built-in names are inherited
+    when set and never expected, so neither is reported. Nor is a name PhaseSweep sets for each
+    trial, or ``CUDA_VISIBLE_DEVICES``, which a lease sets and which otherwise means every GPU
+    when it is unset. Under ``inherit_env: all`` only the pass-through names are judged: ``all``
+    lists none.
+
+    :param ExecutionContext execution: Environment contract of the experiment.
+    :param Mapping[str, str] composed: The trainer's environment, as in :attr:`EnvironmentIdentity.values`.
+    :return UnsetListedNames: The listed names that are not in ``composed``.
+    """
+    exempt = {
+        *BASE_INHERITED_ENV,
+        *BUILTIN_PASSTHROUGH_ENV,
+        *TRIAL_BOUND_ENV,
+        "PYTHONUNBUFFERED",
+        "CUDA_VISIBLE_DEVICES",
+    }
+
+    def missing(names: Sequence[str]) -> tuple[str, ...]:
+        """Sort the names that a launch has to supply and does not.
+
+        :param Sequence[str] names: One key's listed names.
+        :return tuple[str, ...]: The unset ones.
+        """
+        return tuple(sorted(name for name in names if name not in exempt and name not in composed))
+
+    return UnsetListedNames(
+        missing(execution.tracked_env_names()), missing(execution.passthrough_env)
+    )
+
+
+def unset_listed_sentence(
+    unset: UnsetListedNames, *, where: Literal["launch", "mcp", "mcp-stripped"]
+) -> str | None:
+    """Word the warning that a listed variable is unset, naming its key and never a value.
+
+    :param UnsetListedNames unset: The names found unset.
+    :param Literal["launch", "mcp", "mcp-stripped"] where: ``launch`` for a run started from a shell, ``mcp`` for one an MCP server starts, ``mcp-stripped`` for names the MCP server's runner never receives.
+    :return str | None: The sentence, or None when nothing is unset.
+    """
+    clauses = [
+        f"{key} lists {and_list([f'`{name}`' for name in names])}"
+        for key, names in (
+            ("execution.inherit_env", unset.inherit),
+            ("execution.passthrough_env", unset.passthrough),
+        )
+        if names
+    ]
+    if not clauses:
+        return None
+    one = len(unset.inherit) + len(unset.passthrough) == 1
+    are = "is" if one else "are"
+    reasons = {
+        "launch": f"which {are} not set where phasesweep is launched",
+        "mcp": f"which {are} not set in the environment the MCP server runs trials with",
+        "mcp-stripped": "which the MCP server's runner never receives",
+    }
+    return (
+        f"{' and '.join(clauses)}, {reasons[where]}, so the trainer starts without "
+        f"{'it' if one else 'them'}."
+    )
 
 
 @dataclass(frozen=True)
@@ -284,7 +391,6 @@ class EnvironmentIdentity:
     :ivar str digest: Hash of ``tracked``.
     :ivar dict[str, str] tracked: Semantic environment values, the study cohort.
     :ivar dict[str, str] values: Launch environment, including pass-through and ambient values.
-    :ivar frozenset[str] compared: Names whose values the config compares, set or not.
     :ivar frozenset[str] passed_through: Names the config passes through, whose values it
         declares never matter, in a recorded environment as in this one.
     """
@@ -292,7 +398,6 @@ class EnvironmentIdentity:
     digest: str
     tracked: dict[str, str]
     values: dict[str, str]
-    compared: frozenset[str]
     passed_through: frozenset[str]
 
     def comparable(self, recorded: Mapping[str, str]) -> dict[str, str]:
@@ -302,14 +407,6 @@ class EnvironmentIdentity:
         :return dict[str, str]: The values this config compares with :attr:`tracked`.
         """
         return {name: value for name, value in recorded.items() if name not in self.passed_through}
-
-    def comparable_digest(self, recorded: Mapping[str, str]) -> str:
-        """Hash a recorded mapping as this config compares it, to set beside :attr:`digest`.
-
-        :param Mapping[str, str] recorded: The mapping a trial recorded.
-        :return str: The digest of :meth:`comparable`.
-        """
-        return environment_digest(self.comparable(recorded))
 
 
 def environment_digest(tracked: Mapping[str, str]) -> str:
@@ -336,12 +433,14 @@ def _environment_identity(
     phase_name: str,
     *,
     require_wandb_online: bool = True,
+    ambient: Mapping[str, str] | None = None,
 ) -> EnvironmentIdentity:
     """Hash the trainer environment's semantic values, without pass-through or per-trial bindings, for the study cohort.
 
     :param Experiment experiment: Experiment supplying the environment contract.
     :param str phase_name: Phase whose remote consumers normalize W&B defaults.
     :param bool require_wandb_online: Reject offline or disabled W&B for new remote work.
+    :param Mapping[str, str] | None ambient: The environment phasesweep runs in, defaults to this process's; an MCP inspection passes the one its runner will have.
     :raises LaunchEnvironmentError: The managed W&B bindings conflict with the configured
         environment, or W&B logging is offline or disabled.
     :return EnvironmentIdentity: Tracked values, their digest, the full launch environment, and
@@ -349,12 +448,9 @@ def _environment_identity(
     """
     # Only names the config gives join the cohort; the base set reaches the trainer uncompared.
     cohort_names = set(experiment.execution.tracked_env_names()) | set(experiment.env)
-    admitted = experiment.execution.inherited_env_names()
-    if admitted is None:
-        env = os.environ.copy()
-    else:
-        names = [*admitted, *experiment.execution.effective_passthrough_env()]
-        env = {name: os.environ[name] for name in names if name in os.environ}
+    source = os.environ if ambient is None else ambient
+    received = _received_ambient_names(experiment.execution, source)
+    env = dict(source) if received is None else {name: source[name] for name in received}
     env.update(experiment.env)
     # Ambient copies cannot affect the trainer or its study cohort; each trial
     # receives its own bindings at launch.
@@ -394,7 +490,6 @@ def _environment_identity(
         digest=environment_digest(tracked),
         tracked=tracked,
         values=env,
-        compared=frozenset(cohort_names - passthrough),
         passed_through=passthrough,
     )
 
@@ -532,7 +627,7 @@ def _trainer_failure_reason(
         return_code = lifecycle.return_code
     elif ended_by == "timed_out":
         # The live timeout names its budget in seconds, which no attempt record keeps.
-        return f"{TIMEOUT_REASON_PREFIX}the phase's timeout_seconds_per_trial"
+        return f"{TIMEOUT_REASON_PREFIX}timeout_seconds_per_trial"
     else:
         return None
     if return_code == 0:
@@ -749,6 +844,9 @@ def launch_trial(
         # This is a reserved, extractor-dependent value. Do not let an ambient
         # variable direct a log-backed trial to an unrelated path.
         env.pop("PHASESWEEP_OBJECTIVE_PATH", None)
+    # Python drops buffered output when it is stopped, and with it the scores a rerun of a
+    # finished training is read from. Set here, it never joins the study's compared environment.
+    env.setdefault("PYTHONUNBUFFERED", "1")
 
     if gpu_id is not None:
         env["CUDA_VISIBLE_DEVICES"] = gpu_id
@@ -770,10 +868,8 @@ def launch_trial(
             ("dropped-cuda-visibility", experiment.experiment, phase_name, ambient_devices),
             PhaseWarning(
                 phase_name,
-                f"ambient CUDA_VISIBLE_DEVICES={ambient_devices!r} is dropped by "
-                f"execution.inherit_env={experiment.execution.inherit_env!r} and this phase "
-                "leases no device, so trials see every host GPU. Set a top-level "
-                "env.CUDA_VISIBLE_DEVICES to bind them.",
+                f"CUDA_VISIBLE_DEVICES={ambient_devices!r} is not passed to the trainer and this "
+                "phase leases no GPU, so trials see every host GPU.",
             ),
         )
     _record_trainer_environment(experiment, environment_identity, env, attempt_dir)
@@ -805,8 +901,6 @@ def launch_trial(
             cwd=None if trainer_cwd is None else str(trainer_cwd),
             held_lock_fds=(*gpu_lease_fds, *held_sweep_marker_fds(experiment)),
         )
-    for notice in proc_result.notices:
-        log.warning(PhaseWarning(phase_name, notice, trial=trial_id))
 
     ctx = TrialContext(
         phase=phase_name,
@@ -832,7 +926,6 @@ def extract_trial_result(
     experiment: Experiment,
     executed: ExecutedTrial,
     gates: list[Gate] | None = None,
-    rereading: bool = False,
     deadline: float | None = None,
 ) -> TrialResult:
     """Extract a trial's metric, constraints and then observations after releasing the GPU lease.
@@ -840,7 +933,6 @@ def extract_trial_result(
     :param Experiment experiment: Experiment defining extractors.
     :param ExecutedTrial executed: Trial context and supervised process result.
     :param list[Gate] | None gates: Evidence gates required for acceptance.
-    :param bool rereading: Reading a finished trial under a sibling study's settings.
     :param float | None deadline: Absolute monotonic phase/run deadline, checked at stage
         boundaries. Local stages may overrun by their duration; W&B requests use the remaining
         budget. Objective evaluation-position reads use the remainder without changing
@@ -857,16 +949,15 @@ def extract_trial_result(
         duration_seconds=executed.process.duration_seconds,
     )
 
-    def deadline_reached(stage: str) -> bool:
+    def deadline_reached() -> bool:
         """Record a deadline failure before an evidence stage starts.
 
-        :param str stage: Human-readable stage for the reason.
         :return bool: Whether the deadline has passed.
         """
         if deadline is None or time.monotonic() < deadline:
             return False
         result.failure_reason = (
-            f"phase/run wallclock deadline exceeded before {stage}; the trainer finished"
+            "stopped at the phase or run deadline before its result was read; the trainer finished"
         )
         result.deadline_exhausted = True
         return True
@@ -875,26 +966,37 @@ def extract_trial_result(
         stderr_line = _stderr_last_line(ctx.attempt_dir)
         failure_reason = _with_stderr(_nonzero_exit_reason(rc), stderr_line)
         # A signal death is not a missing-environment failure: the trainer never chose
-        # to exit, so the inheritance hint would send the operator the wrong way.
+        # to exit, so the inheritance hint would send the reader the wrong way.
         # A stderr line naming another cause rules the hint out; no line still permits it.
-        admitted = experiment.execution.inherited_env_names()
+        received = _received_ambient_names(experiment.execution)
         if (
             rc > 0
             and _shell_reported_signal(rc) is None
-            and admitted is not None
+            and received is not None
             and (stderr_line is None or _MISSING_ENVIRONMENT_STDERR.search(stderr_line))
         ):
-            last_line = "" if stderr_line is None else f' Last stderr line: "{stderr_line}".'
+            # Listed in inherit_env, a credential's value would be recorded and could not rotate.
+            passed = experiment.execution.effective_passthrough_env()
+            credential = next(
+                (
+                    f" List {name} in execution.passthrough_env, which lets its value change."
+                    for name in _VARIABLE_NAME.findall(stderr_line or "")
+                    if looks_like_credential(name) and name not in passed
+                ),
+                "",
+            )
+            listed = (
+                " List any other variable it needs in execution.inherit_env, or in "
+                "execution.passthrough_env if it cannot change results."
+            )
             _warn_once(
                 log,
                 ("narrowed-environment-exit", experiment.experiment, ctx.phase),
                 PhaseWarning(
                     ctx.phase,
-                    f"the trainer exited with code {rc} under "
-                    f"execution.inherit_env={experiment.execution.inherit_env!r}, so it received "
-                    f"only {', '.join(admitted)} plus env and passthrough_env values.{last_line} "
-                    "If it needs another ambient variable, name it in execution.inherit_env: "
-                    "[NAME]; see `phasesweep explain execution.inherit_env`.",
+                    f"the trainer received only {', '.join(received)} from this shell, plus the "
+                    "config's env values (execution.inherit_env: "
+                    f"{experiment.execution.inherit_env}).{credential or listed}",
                     trial=ctx.trial_id,
                 ),
             )
@@ -906,7 +1008,7 @@ def extract_trial_result(
         )
         return result
 
-    if deadline_reached("metric extraction"):
+    if deadline_reached():
         return result
 
     objective_provenance: JsonObject = {}
@@ -931,33 +1033,11 @@ def extract_trial_result(
         except ExtractorError as exc:
             exhausted = isinstance(exc, DeadlineExceededError)
             unreadable = isinstance(exc, EvidenceUnreadableError)
-            # A failed trial prints the same cause as its ``reason:``; only a trial left
-            # pending by an unreadable tracker has no progress line to carry it.
-            outcome = (
-                "exceeded deadline"
-                if exhausted
-                else "got no answer from the tracker"
-                if unreadable
-                else "failed"
+            # The failed trial's ``reason:``, or the refusal that leaves it pending, says it on the
+            # console.
+            log.info(
+                PhaseWarning(ctx.phase, f"{log_label} extraction failed: {exc}", trial=ctx.trial_id)
             )
-            log.log(
-                logging.WARNING if unreadable else logging.INFO,
-                PhaseWarning(
-                    ctx.phase, f"{log_label} extraction {outcome}: {exc}", trial=ctx.trial_id
-                ),
-            )
-            if isinstance(exc, MlflowObjectiveMissingError):
-                _warn_once(
-                    log,
-                    ("mlflow-objective-missing", experiment.experiment, ctx.phase),
-                    PhaseWarning(
-                        ctx.phase,
-                        "the managed MLflow run finished without the objective metric. Log the "
-                        "configured metric key into the run PhaseSweep supplies (MLFLOW_RUN_ID); "
-                        "see `phasesweep explain mlflow.run_mode`.",
-                        trial=ctx.trial_id,
-                    ),
-                )
             # Gates run only on a result that has its objective. A trial left pending by an
             # unreadable tracker meets them when a later read answers, with the same verdict.
             result.failure_reason = f"{label}: {exc}"
@@ -966,14 +1046,6 @@ def extract_trial_result(
             result.nothing_to_score = isinstance(exc, NothingToScoreError)
             return None
         if not math.isfinite(value):
-            # The failed trial's ``reason:`` says the same on the console.
-            log.info(
-                "[%s/trial_%d] %s returned non-finite value: %r",
-                ctx.phase,
-                ctx.trial_id,
-                label if label == METRIC_EXTRACTOR_LABEL else log_label,
-                value,
-            )
             result.failure_reason = f"{label} returned non-finite value: {value!r}"
             return None
         return value
@@ -991,7 +1063,7 @@ def extract_trial_result(
     primary_source = objective_provenance.get("source")
     constraint_files: list[JsonValue] = []
     for c in experiment.constraints:
-        if deadline_reached(f"constraint extractor {c.name!r}"):
+        if deadline_reached():
             return result
         provenance: JsonObject | None = {} if isinstance(c.extractor, LocalExtractor) else None
         v = extract_required(
@@ -1006,12 +1078,10 @@ def extract_trial_result(
         if provenance is not None:
             source = provenance["source"]
             assert isinstance(source, dict) and isinstance(source["path"], str)
-            fields = ("path", "sha256", "size_bytes")
-            if isinstance(primary_source, dict) and all(
-                primary_source.get(field) == source[field] for field in fields
-            ):
+            fields = ("path", "attempt_id", "sha256", "size_bytes")
+            file = {field: source[field] for field in fields if field in source}
+            if isinstance(primary_source, dict) and file.items() <= primary_source.items():
                 continue
-            file = {field: source[field] for field in fields}
             if file not in constraint_files:
                 constraint_files.append(file)
 
@@ -1027,12 +1097,6 @@ def extract_trial_result(
     if failed_gates:
         detail = "; ".join(gate.detail for gate in failed_gates)
         unreadable = all(gate.evidence_unreadable for gate in failed_gates)
-        # As for an extractor: only a trial left pending by an unreadable tracker lacks a
-        # progress line that carries the failure.
-        log.log(
-            logging.WARNING if unreadable else logging.INFO,
-            PhaseWarning(ctx.phase, f"evidence gate(s) failed: {detail}", trial=ctx.trial_id),
-        )
         result.failure_reason = f"evidence gates failed: {detail}"
         result.objective_provenance = objective_provenance
         result.gate_results = gate_results
@@ -1043,7 +1107,7 @@ def extract_trial_result(
         return result
 
     result.gate_results = gate_results
-    if deadline_reached("the trial result could be accepted"):
+    if deadline_reached():
         return result
 
     # Accepted. Where the objective was logged is advisory, so it is read
@@ -1059,32 +1123,7 @@ def extract_trial_result(
     )
     result.metric = metric_value
     result.objective_provenance = objective_provenance
-    # A later launch can look up this reading's objective, constraints and gates in the
-    # ledger. It cannot look up the files behind report-only observations there.
-    observation_files: list[JsonObject] = []
-    values: set[str] = set()
-    result.observed = _observe(
-        ctx,
-        experiment.observe,
-        deadline=deadline,
-        files=observation_files if rereading else None,
-        omitted=values if rereading else None,
-    )
-    if ctx.next_launch is not None or observation_files:
-        recorded = objective_provenance if ctx.next_launch is not None else None
-        measured = _measured_files(ctx.attempt_id, recorded, observation_files)
-        _preserve_shared_measurements(ctx.trial_dir, measured)
-    if ctx.next_launch is not None:
-        # A re-read can be the first measurement of an attempt after its directory was
-        # reused. Keep the bytes before recording the row, while the launch stamps still
-        # identify the JSON gate files. A copy of the tree changes those stamps.
-        values.update(
-            path.relative for path in trial_read_paths(gates or []) if path.kind == "value"
-        )
-    if values:
-        changed = _preserve_attempt_files(ctx.trial_dir, ctx.attempt_id, values, ctx.next_launch)
-        if changed:
-            raise TrialEvidenceMissingError(f"{changed[0]} changed while retaining the re-read.")
+    result.observed = _observe(ctx, experiment.observe, deadline=deadline)
     result.earlier_attempt_result = earlier
     return result
 
@@ -1094,43 +1133,25 @@ def _observe(
     observations: list[Observation],
     *,
     deadline: float | None,
-    files: list[JsonObject] | None = None,
-    omitted: set[str] | None = None,
 ) -> dict[str, float]:
     """Read the advisory observations of an accepted trial, warning on and omitting any unreadable one.
 
     :param TrialContext ctx: Trial context of the accepted attempt.
     :param list[Observation] observations: Configured report-only observations.
     :param float | None deadline: Optional absolute ``time.monotonic()`` deadline.
-    :param list[JsonObject] | None files: Collect successful sources for a re-read.
-    :param set[str] | None omitted: Collect files read without a usable scalar.
     :return dict[str, float]: Finite value of each observation that was read.
     """
     observed: dict[str, float] = {}
     for observation in observations:
         try:
-            provenance: JsonObject | None = {} if files is not None else None
-            value = run_extractor(
-                ctx, observation.extractor, deadline=deadline, provenance=provenance
-            )
+            value = run_extractor(ctx, observation.extractor, deadline=deadline)
         except ExtractorError as exc:
             cause = str(exc)
-            read = not isinstance(exc, DeadlineExceededError) and not isinstance(
-                exc.__cause__, OSError
-            )
         else:
             if math.isfinite(value):
                 observed[observation.name] = value
-                if files is not None and provenance is not None:
-                    source = provenance["source"]
-                    assert isinstance(source, dict)
-                    files.append(source)
                 continue
             cause = f"extractor returned non-finite value {value!r}"
-            read = True
-        if omitted is not None and read:
-            # A corrected key or pattern can still score the file this reading opened.
-            omitted.update(path.relative for path in trial_read_paths([observation.extractor]))
         log.warning(
             PhaseWarning(
                 ctx.phase,

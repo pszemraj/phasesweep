@@ -2,24 +2,28 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+import contextlib
+import math
+import time
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
+from operator import itemgetter
 from typing import NamedTuple
 
 import optuna
 
-from phasesweep.config.models import Experiment
+from phasesweep.config.models import Experiment, Phase
 from phasesweep.engine.artifacts import _refresh_recovered_trials_csv
 from phasesweep.engine.attempts import (
+    _attempt_subject,
     _AttemptRecord,
     _cleanup_recovered_trial_numbers,
     _cleanup_uncertain_trials,
     _preflight_active_attempts,
     _PreflightCleanupReport,
     _record_cleanup_recovery,
-    _record_stale_trial_outcome,
-    _record_trial_environment,
     _record_unfinished_trial_outcome,
+    _resolve_attempt,
     _retire_active_attempt,
     _settle_stale_attempt,
     _stale_trial_settlement,
@@ -27,40 +31,126 @@ from phasesweep.engine.attempts import (
     _trial_attempt,
 )
 from phasesweep.engine.errors import StudyStorageUnavailableError
-from phasesweep.engine.ledger import copy_studies_for_recovery
+from phasesweep.engine.fingerprints import (
+    _identity_payload,
+    _recorded_inheritance,
+    phase_study_name,
+)
+from phasesweep.engine.ledger import copy_studies_for_recovery, experiment_studies_for
+from phasesweep.engine.optuna import _study_phase, study_named
 from phasesweep.engine.paths import _experiment_dir, _trial_dir_for
+from phasesweep.engine.progress import _configuration_tail
+from phasesweep.engine.reread import finish_assumed
+from phasesweep.engine.selection import trials_left
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     GENERATION_ID_ATTR,
     TRIAL_DIR_ATTR,
-    TRIAL_OUTCOME_ATTR,
-    _trial_outcome_payload,
+    _recorded_identity,
     _unique_trial_outcomes,
 )
-from phasesweep.errors import OperatorAction, PhaseSweepError, ProcessCleanupUncertainError
+from phasesweep.engine.trainings import ParentLayer, redrawn_params
+from phasesweep.errors import (
+    OperatorAction,
+    PhaseSweepError,
+    ProcessCleanupUncertainError,
+    as_sentence,
+)
+from phasesweep.run_report import progress_line
+from phasesweep.run_report import report as run_report
+from phasesweep.runtime.reaper import (
+    PROCESS_IDENTITY_FILE,
+    StaleProcessIdentity,
+    _stale_guardian_state,
+    _stop_stale_guardian,
+    read_stale_process_identity,
+    stale_trial_process_decision,
+)
+from phasesweep.runtime.shutdown import PhaseSweepShutdown
+from phasesweep.runtime.supervisor import TIMEOUT_CANCEL_SIGNAL
+from phasesweep.runtime.terminal import plural
 
 _RUNNING = optuna.trial.TrialState.RUNNING
 
 
-def unread_result_refusal(phase_name: str, *, command: str, unable: str) -> PhaseSweepError:
-    """Refuse a read-only plan while the active operation has yet to read a finished trainer's result.
-
-    The operation in progress records it, so the step is to rerun the same command, not to
-    start the run that would recover it.
+def unread_result_refusal(phase_name: str, unable: str, *, active: bool) -> PhaseSweepError:
+    """Refuse a read-only plan over a finished trainer whose result no run has read yet.
 
     :param str phase_name: Phase holding the trial.
-    :param str command: The refused command as the step names it, such as ``the dry run``.
     :param str unable: What the command cannot do without that result.
-    :return PhaseSweepError: The refusal, whose action retries the command unchanged.
+    :param bool active: Whether another operation holds the experiment's lock. It reads the
+        result itself, so the same command then works unchanged.
+    :return PhaseSweepError: The refusal.
     """
     return PhaseSweepError(
-        f"Phase {phase_name!r} has a trial whose training finished and whose result the active "
-        f"operation has not read yet, so {command} {unable}.",
-        action=OperatorAction.RETRY,
-        remediation=(
-            f"Run {command} again once the active run has recorded that trial's result, which "
-            "`phasesweep status --trials` with the same config shows."
-        ),
+        f"Phase {phase_name!r} has a finished trial whose result no run has read yet, so {unable}.",
+        action=OperatorAction.RETRY if active else OperatorAction.RUN_RECOVER_RUN,
+    )
+
+
+class LeftTrials(NamedTuple):
+    """The trials recorded RUNNING that no active run owns."""
+
+    running: int
+    #: How many of them the config still has a trial for; the next run stops the others' trainers.
+    wanted: int
+    #: How many of those have a trainer that runs on, whose result needs no launch.
+    surviving: int = 0
+
+
+def left_trials(
+    experiment: Experiment, phase: Phase, studies: Sequence[optuna.Study], layer: ParentLayer
+) -> LeftTrials:
+    """Count the RUNNING trials of a phase's studies, and those the next run waits for or reads.
+
+    :param Experiment experiment: Current config.
+    :param Phase phase: Phase that owns the studies.
+    :param Sequence[optuna.Study] studies: Every study of the phase, as recorded.
+    :param ParentLayer layer: What the phase inherits before the run launches anything.
+    :return LeftTrials: The counts over all of them.
+    """
+    running = wanted = surviving = 0
+    for study in studies:
+        recorded = held = len(study.get_trials(deepcopy=False, states=(_RUNNING,)))
+        # A damaged study has a refusal of its own.
+        with contextlib.suppress(PhaseSweepError):
+            training, ended, slots = _awaited(experiment, phase, study, studies, layer)
+            held = min(len(training), slots) + ended
+            surviving += min(len(_live(experiment, phase.name, training)), slots)
+        running += recorded
+        wanted += held
+    return LeftTrials(running, wanted, surviving)
+
+
+def stale_running_notice(left: LeftTrials) -> str:
+    """Say what the next run does with trials recorded RUNNING that no active run owns.
+
+    A count from the ledger does not show whether the trainers still run, so a plan that counts
+    these trials as reruns can be too high.
+
+    :param LeftTrials left: The trials.
+    :return str: One sentence.
+    """
+    one = left.running == 1
+    recorded = f"{plural(left.running, 'trial')} {'is' if one else 'are'} recorded RUNNING"
+    if not left.wanted:
+        result, trainer = (
+            ("its result", "its trainer") if one else ("their results", "their trainers")
+        )
+        return (
+            f"{recorded}, but the config cannot use {result}; the next run stops "
+            f"{trainer} if still running."
+        )
+    if left.wanted < left.running:
+        return (
+            f"{recorded}, but the config can use only {left.wanted} of their results; the next "
+            "run waits for as many trainers if still running and stops the others."
+        )
+    trainer, its = ("trainer", "its") if one else ("trainers", "their")
+    return (
+        f"{recorded}; the next run waits "
+        f"for {its} {trainer} if still running and reruns "
+        f"{'it only if it' if one else 'only those that'} left no result."
     )
 
 
@@ -68,8 +158,9 @@ class RecoveryProjection(NamedTuple):
     """One phase's in-memory studies after predictable recovery, and its unsettled counts."""
 
     studies: Sequence[optuna.Study]
-    running: dict[str, int]
-    evidence_pending: bool
+    running: int
+    #: How many of the running trials finished with a result no run has read.
+    evidence_pending: int
 
 
 def project_stale_trials(
@@ -77,63 +168,79 @@ def project_stale_trials(
     phase_name: str,
     studies: Sequence[optuna.Study],
     *,
-    assume_pending_failures: bool = False,
+    awaited: Collection[tuple[str, int]] = (),
 ) -> RecoveryProjection:
-    """Settle predictable stale rows in an in-memory copy of a phase's sibling studies before planning.
+    """Settle stale rows in an in-memory copy of a phase's sibling studies before planning, a result that no run has read as one inside the bounds.
 
     :param Experiment experiment: Current configuration supplying the artifact root.
     :param str phase_name: Phase whose studies a launch recovers.
     :param Sequence[optuna.Study] studies: Captured sibling studies, oldest first.
-    :param bool assume_pending_failures: Whether to count unresolved reads as failures.
+    :param Collection[tuple[str, int]] awaited: Study name and number of each trial whose trainer runs on and is assumed to measure too, defaults to none.
     :return RecoveryProjection: Studies with their settled rows, or the original capture when
-        no settlement is needed or the launch plan awaits evidence.
+        no settlement is needed.
     """
-    running = {
-        study.study_name: count
-        for study in studies
-        if (count := len(study.get_trials(deepcopy=False, states=(_RUNNING,))))
-    }
+    running = sum(len(study.get_trials(deepcopy=False, states=(_RUNNING,))) for study in studies)
     if not running:
-        return RecoveryProjection(studies, running, False)
+        return RecoveryProjection(studies, running, 0)
 
     projected = copy_studies_for_recovery(studies)
-    evidence_pending = False
+    stale = []
     for mirror in projected:
-        if mirror.study_name not in running:
-            continue
         outcomes = _unique_trial_outcomes(mirror.study_name, mirror.get_trials(deepcopy=False))
         for trial in mirror.get_trials(deepcopy=False, states=(_RUNNING,)):
             outcome = outcomes.get(trial.number)
             settlement = _stale_trial_settlement(trial, outcome, _experiment_dir(experiment))
-            _record_trial_environment(mirror, trial)
-            if settlement.state == "EVIDENCE_PENDING":
-                evidence_pending = True
-                if not assume_pending_failures:
-                    return RecoveryProjection(studies, running, True)
-                if outcome is None:
-                    _record_stale_trial_outcome(mirror, trial, "failure")
-                else:
-                    mirror._storage.set_trial_user_attr(
-                        trial._trial_id,
-                        TRIAL_OUTCOME_ATTR,
-                        _trial_outcome_payload(outcome.sequence, "failure"),
-                    )
-            elif outcome is None:
-                _record_unfinished_trial_outcome(
-                    mirror,
-                    trial,
-                    None,
-                    settlement,
-                    record=(
-                        _trial_attempt(trial, phase_name, _experiment_dir(experiment))
-                        if settlement.failure
-                        else None
-                    ),
-                    experiment=experiment,
-                )
-            _record_cleanup_recovery(mirror, trial)
-            mirror._storage.set_trial_state_values(trial._trial_id, optuna.trial.TrialState.FAIL)
-    return RecoveryProjection(projected, running, evidence_pending)
+            stale.append((mirror, trial, outcome, settlement))
+    pending = 0
+    for mirror, trial, outcome, settlement in stale:
+        unread = settlement.state == "EVIDENCE_PENDING"
+        pending += unread
+        if unread or (mirror.study_name, trial.number) in awaited:
+            finish_assumed(experiment, mirror, trial)
+            continue
+        if outcome is None:
+            _record_unfinished_trial_outcome(
+                mirror,
+                trial,
+                None,
+                settlement,
+                record=(
+                    _trial_attempt(trial, phase_name, _experiment_dir(experiment))
+                    if settlement.failure
+                    else None
+                ),
+                experiment=experiment,
+            )
+        _record_cleanup_recovery(mirror, trial)
+        mirror._storage.set_trial_state_values(trial._trial_id, optuna.trial.TrialState.FAIL)
+    return RecoveryProjection(projected, running, pending)
+
+
+def project_left_trials(
+    experiment: Experiment,
+    phase_name: str,
+    studies: Sequence[optuna.Study],
+    layer: ParentLayer | None,
+) -> Sequence[optuna.Study]:
+    """Settle a phase's RUNNING trials as the next run does if every trainer it waits for measures.
+
+    :param Experiment experiment: Current config.
+    :param str phase_name: Phase that owns the studies, in the config or not.
+    :param Sequence[optuna.Study] studies: Every study of the phase, as recorded.
+    :param ParentLayer | None layer: What the phase inherits before the run launches anything, or ``None`` to count no trainer still running.
+    :return Sequence[optuna.Study]: The settled studies, or ``studies`` when no trial is RUNNING or a record is damaged, which recovery refuses in its own words.
+    """
+    awaited: set[tuple[str, int]] = set()
+    try:
+        if layer is not None:
+            phase = experiment.phase(phase_name)
+            for study in studies:
+                training, _, slots = _awaited(experiment, phase, study, studies, layer)
+                live = _live(experiment, phase_name, training)[:slots]
+                awaited |= {(study.study_name, trial.number) for trial, *_ in live}
+        return project_stale_trials(experiment, phase_name, studies, awaited=awaited).studies
+    except (ValueError, PhaseSweepError):
+        return studies
 
 
 def _recover_study_trials(
@@ -166,7 +273,7 @@ def _recover_study_trials(
         uncertain = {trial.number for trial in _cleanup_uncertain_trials(study, trials)}
     except Exception as exc:
         raise ProcessCleanupUncertainError(
-            f"Could not inspect study {study.study_name!r} for stale trials.",
+            f"Trials of phase {phase_name!r} could not be read: {as_sentence(exc)}",
             action=OperatorAction.RESTORE_LEDGER,
         ) from exc
     for trial in trials:
@@ -195,13 +302,7 @@ def _recover_study_trials(
             trial,
             record,
             terminal=terminal,
-            context=(
-                f"{'Finished' if terminal else 'RUNNING'} trial {trial.number} "
-                f"in study {study.study_name!r}"
-                if launched
-                else None
-            ),
-            evidence_action=OperatorAction.INSPECT_LOGS,
+            launched=launched,
             confirm=confirm,
             experiment=experiment,
             report=report,
@@ -351,3 +452,166 @@ class RecoveryPass:
             if attempt_generation == generation_id or attempt_id in causal_attempt_ids:
                 attempts[attempt_id] = (phase_name, trial.number, attempt_generation)
         return attempts
+
+
+def await_left_trainers(
+    experiment: Experiment,
+    studies: Mapping[str, Sequence[optuna.Study]],
+    layers: Mapping[str, ParentLayer],
+    cleanup_report: _PreflightCleanupReport,
+    *,
+    run_deadline: float | None,
+) -> None:
+    """Wait for the trainers a killed run left running, so that recovery reads their results.
+
+    This only delays recovery, which settles their trials. Nothing has applied the per-trial
+    timeout since the kill, so the wait applies it, and the run's deadline.
+
+    :param Experiment experiment: Current config.
+    :param Mapping[str, Sequence[optuna.Study]] studies: Every existing study of each phase.
+    :param Mapping[str, ParentLayer] layers: What each phase inherits before the run launches anything.
+    :param _PreflightCleanupReport cleanup_report: The run's cleanup evidence.
+    :param float | None run_deadline: Deadline of the whole run, if configured.
+    :raises PhaseSweepShutdown: A shutdown signal ended the wait, and the trainers were stopped.
+    """
+    deadline = math.inf if run_deadline is None else run_deadline
+    waiting: list[tuple[float, StaleProcessIdentity]] = []
+    try:
+        for phase in experiment.phases:
+            timeout = phase.timeout_seconds_per_trial
+            siblings = studies.get(phase.name, ())
+            for study in siblings:
+                training, _, slots = _awaited(
+                    experiment, phase, study, siblings, layers[phase.name]
+                )
+                left = _live(experiment, phase.name, training)
+                # Stopped before the wait, during which it could finish and exceed the target.
+                for _, attempt, _, _ in left[slots:]:
+                    _resolve_attempt(attempt, confirm=True)
+                for trial, _, identity, age in left[:slots]:
+                    limit = math.inf if timeout is None else time.monotonic() + timeout - age
+                    waiting.append((limit, identity))
+                    facts = _configuration_tail(phase, trial.params)
+                    note = "left by an earlier run; waiting for its result; Ctrl-C stops it"
+                    head = [f"trial {trial.number}", "RUNNING"]
+                    run_report.info(progress_line(experiment, phase, head, [*facts, note]))
+        for limit, identity in sorted(waiting, key=itemgetter(0)):
+            while _stale_guardian_state(identity) != "gone" and time.monotonic() < deadline:
+                if time.monotonic() >= limit:
+                    # The signal of a live run's timeout, so that recovery records one.
+                    _stop_stale_guardian(identity, TIMEOUT_CANCEL_SIGNAL)
+                    break
+                time.sleep(0.1)
+    except PhaseSweepShutdown:
+        # The run has claimed no generation yet, so no pass follows it to stop them.
+        with contextlib.suppress(Exception):
+            RecoveryPass(experiment, confirm=True, report=cleanup_report).registry()
+        raise
+
+
+def _awaited(
+    experiment: Experiment,
+    phase: Phase,
+    study: optuna.Study,
+    siblings: Sequence[optuna.Study],
+    layer: ParentLayer,
+) -> tuple[list[optuna.trial.FrozenTrial], int, int]:
+    """Find the RUNNING trials of one study that the next run waits for if their trainers still run.
+
+    :param Experiment experiment: Experiment supplying the artifact root.
+    :param Phase phase: Phase that owns ``study``.
+    :param optuna.Study study: Study whose RUNNING trials are inspected.
+    :param Sequence[optuna.Study] siblings: All studies of the phase, including the one the edit addresses.
+    :param ParentLayer layer: What the phase inherits before the run launches anything. While a parent has yet to select a value, a trial counts if some selection makes the phase draw its input.
+    :return tuple[list[optuna.trial.FrozenTrial], int, int]: Those whose result the phase can use and
+        whose trainers are not known to have ended by themselves, how many such did end, and for how
+        many of the first the phase has a trial left.
+    """
+    trials = study.get_trials(deepcopy=False, states=(_RUNNING,))
+    record = _recorded_identity(study)
+    remaining = len(trials)
+    if trials and record is not None:
+        inherited = layer.supposing(_recorded_inheritance(record))
+        name = phase_study_name(experiment, phase, inherited)
+        addressed = study_named(siblings, name)
+        remaining = (
+            phase.n_trials if addressed is None else trials_left(addressed, experiment, phase)
+        )
+        if remaining and study.study_name != name:
+            # The new study can already be full even if this study was interrupted.
+            # Leave room for every launch that a changed reading might still need.
+            from phasesweep.engine.adoption_plan import plan_adoption
+
+            plan = plan_adoption(experiment, phase, inherited, addressed, siblings, study_name=name)
+            if plan is not None:
+                remaining = sum(plan.most_launches)
+        if layer.marks or study.study_name != name:
+            # Another study takes a trial by the input it trained, running or finished.
+            payload = _identity_payload(experiment, phase, layer.values)
+            drawn = redrawn_params(experiment, study, payload, phase, layer.marks)
+            trials = [trial for trial in trials if trial.number in drawn]
+    training = []
+    ended = 0
+    root = _experiment_dir(experiment)
+    for trial in trials:
+        # Recovery words the refusal of a record that cannot be used.
+        with contextlib.suppress(ValueError, ProcessCleanupUncertainError):
+            # Asked first: the slot of a finished trainer can hold the reader of its evidence,
+            # which recovery restarts.
+            if _stale_trial_settlement(trial, None, root).state != "INTERRUPTED":
+                ended += 1
+            else:
+                training.append(trial)
+    return training, ended, max(0, remaining - ended)
+
+
+def work_is_left(experiment: Experiment, studies: Mapping[str, Sequence[optuna.Study]]) -> bool:
+    """Say whether a killed run left a trainer that still runs or a result that no run has read, in any study of the ledger.
+
+    :param Experiment experiment: Experiment supplying the artifact root.
+    :param Mapping[str, Sequence[optuna.Study]] studies: Every existing study of each phase.
+    :return bool: Whether it did.
+    """
+    recorded = next((study for found in studies.values() for study in found), None)
+    root = _experiment_dir(experiment)
+    for study in () if recorded is None else experiment_studies_for(recorded):
+        named = _study_phase(study.study_name)
+        assert named is not None  # Every live phase study is addressed.
+        for trial in study.get_trials(deepcopy=False, states=(_RUNNING,)):
+            # Recovery words the refusal of a record that cannot be used.
+            with contextlib.suppress(ProcessCleanupUncertainError):
+                # The guardian outlives a trainer that ended by itself for a moment.
+                state = _stale_trial_settlement(trial, None, root).state
+                if state == "EVIDENCE_PENDING" or (
+                    state == "INTERRUPTED" and _live(experiment, named[1], [trial])
+                ):
+                    return True
+    return False
+
+
+def _live(
+    experiment: Experiment, phase_name: str, trials: Sequence[optuna.trial.FrozenTrial]
+) -> list[tuple[optuna.trial.FrozenTrial, _AttemptRecord, StaleProcessIdentity, float]]:
+    """Find the trials whose trainer runs on under a live guardian.
+
+    :param Experiment experiment: Experiment supplying the artifact root.
+    :param str phase_name: Phase that owns the trials, in the config or not.
+    :param Sequence[optuna.trial.FrozenTrial] trials: RUNNING trials.
+    :return list[tuple[optuna.trial.FrozenTrial, _AttemptRecord, StaleProcessIdentity, float]]: Each
+        with its attempt, its processes and the seconds since its trainer's launch.
+    """
+    left = []
+    root = _experiment_dir(experiment)
+    for trial in trials:
+        # Recovery words the refusal of a record that cannot be used.
+        with contextlib.suppress(ValueError, ProcessCleanupUncertainError):
+            record = _trial_attempt(trial, phase_name, root)
+            identity = read_stale_process_identity(
+                record.attempt_dir, expected_attempt_id=record.attempt_id
+            )
+            decision = stale_trial_process_decision(identity, subject=_attempt_subject(record))
+            if decision.action == "guardian":
+                # The identity is written once, just before the trainer starts.
+                launched = (record.attempt_dir / PROCESS_IDENTITY_FILE).stat().st_mtime
+                left.append((trial, record, identity, time.time() - launched))
+    return left

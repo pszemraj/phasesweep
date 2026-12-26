@@ -8,8 +8,8 @@ from __future__ import annotations
 from typing import Literal, TypeAlias
 
 # Optuna ledger: study and trial attrs, guarded by STUDY_SCHEMA_VERSION.
-STUDY_SCHEMA_VERSION = 30
-PHASE_IDENTITY_SCHEMA_VERSION = 4
+STUDY_SCHEMA_VERSION = 31
+PHASE_IDENTITY_SCHEMA_VERSION = 5
 # Increment the schema versions when their fingerprint payloads change. The execution identity
 # holds the trainer cwd and whether inherit_env is all, never the listed or pass-through names.
 FINGERPRINT_SCHEMA_VERSION = 15
@@ -17,9 +17,9 @@ TRIAL_OUTCOME_SCHEMA_VERSION = 4
 # The phase abort record a trial outcome carries when it tripped an abort policy.
 ABORT_RECORD_SCHEMA_VERSION = 1
 PHASE_RECOVERY_SCHEMA_VERSION = 2
-PHASE_DECISION_SCHEMA_VERSION = 4
+PHASE_DECISION_SCHEMA_VERSION = 5
 TRAINER_INPUT_SCHEMA_VERSION = 1
-ALLOCATION_CONTEXT_SCHEMA_VERSION = 1
+ALLOCATION_CONTEXT_SCHEMA_VERSION = 2
 # Objective-evidence provenance, a trial attr copied into each winner record.
 EVIDENCE_PROVENANCE_SCHEMA_VERSION = 10
 # Log-regex evaluation revision, hashed into provenance. Revision 4 matches with UTF-8 replacement.
@@ -29,7 +29,7 @@ MLFLOW_QUERY_REVISION = 1
 
 # Artifact root: generations, winners and trial records, guarded by
 # ARTIFACT_ROOT_BINDING_SCHEMA_VERSION.
-ARTIFACT_ROOT_BINDING_SCHEMA_VERSION = 38
+ARTIFACT_ROOT_BINDING_SCHEMA_VERSION = 39
 GENERATION_SUMMARY_SCHEMA_VERSION = 11
 PUBLICATION_POINTER_SCHEMA_VERSION = 2
 # The record includes the generation ID source and any MCP launch visibility policy.
@@ -56,10 +56,10 @@ PROCESS_IDENTITY_SCHEMA_VERSION = 4
 ATTEMPT_LIFECYCLE_SCHEMA_VERSION = 4
 
 # MCP state directory, guarded by MCP_STATE_FORMAT_VERSION.
-MCP_STATE_FORMAT_VERSION = 19
+MCP_STATE_FORMAT_VERSION = 20
 CLEANUP_UNCERTAINTY_SCHEMA_VERSION = 1
-ResultSnapshotSchemaVersion: TypeAlias = Literal[11]
-RESULT_SNAPSHOT_SCHEMA_VERSION: ResultSnapshotSchemaVersion = 11
+ResultSnapshotSchemaVersion: TypeAlias = Literal[12]
+RESULT_SNAPSHOT_SCHEMA_VERSION: ResultSnapshotSchemaVersion = 12
 
 # The objective result envelope a trainer writes with phasesweep.report_objective, its
 # layout documented in docs/config.md. It is a public trainer-facing contract, so it

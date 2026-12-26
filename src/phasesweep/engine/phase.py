@@ -8,7 +8,7 @@ import json
 import logging
 import threading
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -38,51 +38,60 @@ from phasesweep.engine.errors import (
     tracker_unreadable,
 )
 from phasesweep.engine.evidence import (
-    _preserve_attempt_files,
-    _preserve_shared_measurements,
-    _shared_measurements,
-    _SharedFiles,
-    _trainer_input_measurement,
     _validate_selection_evidence,
 )
 from phasesweep.engine.fingerprints import (
     _inherited_override_payload,
-    _stamp_identity,
     _verify_fingerprint,
-    new_study_note,
     phase_study_name,
+    refuse_changed_training,
 )
 from phasesweep.engine.generation import InvocationGeneration
-from phasesweep.engine.ledger import ClaimedLedger, open_phase_study
+from phasesweep.engine.launch_environment import (
+    _launch_preflight,
+    checkpoint_from_elsewhere,
+    warn_unset_listed,
+)
+from phasesweep.engine.ledger import (
+    ClaimedLedger,
+    experiment_studies_for,
+    open_phase_study,
+)
 from phasesweep.engine.optuna import (
+    DrawHistory,
     _measured_trial_count,
     _suggest_all,
-    _trial_count_state,
-    _trial_target,
+    taken_rows,
 )
-from phasesweep.engine.paths import _attempt_dir, _experiment_dir, _phase_dir, _trials_csv_path
+from phasesweep.engine.paths import (
+    _attempt_dir,
+    _experiment_dir,
+    _phase_dir,
+    _trials_csv_path,
+)
 from phasesweep.engine.progress import (
     _log_reruns,
     _log_trial_start,
     _warn_deferred_extraction,
     log_trial_line,
 )
-from phasesweep.engine.provenance import _load_generation_experiment
 from phasesweep.engine.repeats import study_repeat_axis
 from phasesweep.engine.reread import (
     Deadline,
-    _trainer_seconds,
     adopt_kept_attempts,
-    adoption_identity,
     launch_batch,
+    next_slot,
+    reusable_studies,
+    study_start_note,
 )
 from phasesweep.engine.resume import (
     _judge_recorded_phase,
     _replay_met_target,
     _select_phase_winner,
     _winner_completion,
+    no_result_timeout,
 )
-from phasesweep.engine.selection import rank_study
+from phasesweep.engine.selection import has_partial_result, retries_ended, trials_left
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     CLEANUP_CONFIRMED_ATTR,
@@ -90,7 +99,6 @@ from phasesweep.engine.state import (
     FAILURE_REASON_ATTR,
     GENERATION_ID_ATTR,
     OVERRIDES_ATTR,
-    PHASE_DECISION_ATTR,
     RERUN_OF_ATTR,
     RETURN_CODE_ATTR,
     STUDY_SCHEMA_ATTR,
@@ -104,29 +112,37 @@ from phasesweep.engine.state import (
     _completed_trainer_duration,
     _finished_trials,
     _parsed_trial_outcome,
-    _recorded_identity,
     _trial_lifecycle,
     _trial_outcome_payload,
 )
 from phasesweep.engine.study_policy import (
     _abort_decision,
-    _launch_preflight,
     _load_phase_policy_state,
     _next_consecutive_failures,
-    _pending_rerun_count,
+    _pending_reruns,
     _PhasePolicyState,
-    _raise_answer,
     _record_accepted_partial_decision,
     _record_allocation_context,
     _record_recovery_boundary,
     _record_reruns,
-    _recovery_action,
-    _recovery_advice,
+    _rerun_slots,
+    _retire_partial_decision,
     _settled_trial_count,
-    _streak_trials_all_infeasible,
+    _streak_outside_bounds,
+    _validate_recorded_adoption_target,
     _validate_study_direction,
     _validate_study_schema,
+    raised_after_crashes,
+    with_next_launch,
 )
+from phasesweep.engine.taking import (
+    NOTHING_LENT,
+    counted_takes,
+    lend,
+    log_takes,
+    winning_attempts,
+)
+from phasesweep.engine.trainings import training_pool
 from phasesweep.engine.trial import (
     _STOPPED_BY_PHASESWEEP,
     EnvironmentIdentity,
@@ -138,28 +154,23 @@ from phasesweep.engine.trial import (
     result_verdict,
 )
 from phasesweep.engine.trial_dirs import (
-    DirectoryLaunch,
-    ProducingAttempt,
     _trial_dir_for_attempt,
     directory_history,
     directory_launches,
     fresh_trial_directory,
-    next_launch_after,
     producing_attempts,
     started_launches,
 )
 from phasesweep.engine.workers import _await_worker_trials, _WorkerTrials
 from phasesweep.errors import (
-    ABORT_START_AGAIN_STEP,
     OperatorAction,
     PhaseSweepError,
     ProcessCleanupUncertainError,
     UnsafeProcessCleanupError,
     as_sentence,
 )
-from phasesweep.evidence.baseline import read_paths, trial_read_paths
 from phasesweep.formats import STUDY_SCHEMA_VERSION
-from phasesweep.run_report import phase_start, report
+from phasesweep.run_report import phase_start, progress_line, report
 from phasesweep.runtime.gpu import GpuLeaseCancelledError, GpuLeaseTimeoutError, GpuPool
 from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.process import write_attempt_lifecycle
@@ -176,8 +187,6 @@ from phasesweep.runtime.shutdown import (
 from phasesweep.runtime.terminal import PhaseWarning, plural
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from phasesweep.tracking.session import DeliveryTally
 
 log = logging.getLogger("phasesweep.engine.phase")
@@ -196,7 +205,7 @@ class _InterruptedTrialError(TrialExecutionError):
         self.report_reason = report_reason
 
 
-_UNLAUNCHED_ABORT_CAUSE = "phase aborted before this trial's trainer launched"
+_UNLAUNCHED_ABORT_CAUSE = "the phase stopped before this trial launched"
 
 
 class _TrialLeftRunning(BaseException):
@@ -215,7 +224,7 @@ _OUTCOME_WRITE_RETRY_DELAYS = (0.05, 0.25)
 _OUTCOME_WRITE_ATTEMPTS = len(_OUTCOME_WRITE_RETRY_DELAYS) + 1
 
 
-def _phase_deadline(phase: Phase, run_deadline: float | None) -> Deadline | None:
+def _phase_deadline(phase: Phase, run_deadline: float | None, *, trained: bool) -> Deadline | None:
     """Fix the phase's one deadline as it starts: the earlier of its own timeout and the run's.
 
     Everything the phase does before its first launch (re-reading kept attempts, MLflow delivery)
@@ -223,30 +232,32 @@ def _phase_deadline(phase: Phase, run_deadline: float | None) -> Deadline | None
 
     :param Phase phase: Phase supplying ``timeout_seconds_per_phase``.
     :param float | None run_deadline: Whole-run ``time.monotonic()`` deadline, if configured.
+    :param bool trained: Whether an earlier phase trained in this run, on the run's budget.
     :return Deadline | None: The phase's deadline and its guard, or ``None`` when unbounded.
     """
     deadline: Deadline | None = None
     if phase.timeout_seconds_per_phase is not None:
         deadline = Deadline(time.monotonic() + phase.timeout_seconds_per_phase, "phase")
     if run_deadline is not None and (deadline is None or run_deadline <= deadline.at):
-        deadline = Deadline(run_deadline, "run")
+        deadline = Deadline(run_deadline, "run", trained)
     return deadline
 
 
 def _require_launch_time(experiment: Experiment, phase: Phase, deadline: Deadline | None) -> None:
     """Refuse to prepare launches once the phase's deadline has passed.
 
-    :param Experiment experiment: Experiment named in the timeout refusal.
+    :param Experiment experiment: Experiment whose budgets and storage the refusal names.
     :param Phase phase: Phase about to launch trials.
     :param Deadline | None deadline: The phase's deadline.
     :raises TimeoutError: The deadline has already passed.
     """
     if deadline is not None and deadline.at <= time.monotonic():
-        budget = "Run wallclock" if deadline.scope == "run" else "Phase"
         raise phase_timeout(
-            f"{budget} deadline reached before phase {phase.name!r} could launch.",
+            "before it launched a trial",
             scope=deadline.scope,
             experiment=experiment,
+            phase=phase,
+            finished=deadline.finished,
         )
 
 
@@ -263,10 +274,11 @@ class _PhaseExecution:
     gpu_pool: GpuPool
     optimize_deadline: float | None
     timeout_source: str | None
+    # Whether an earlier phase of this run trained on the budget that sets the deadline.
+    trained_before: bool = False
     other_studies: Sequence[optuna.Study] = ()
     # Records the trainer code each trial launches under; None records nothing.
     code_state: CodeStateReader | None = None
-    shared_measurements: dict[str, _SharedFiles] | None = None
     completion_sequence: int = 0
     consecutive_failures: int = 0
     recorded_outcomes: dict[int, str] = field(default_factory=dict)
@@ -280,7 +292,6 @@ class _PhaseExecution:
     unconfirmed_outcome: StudyStorageUnavailableError | None = None
     deadline_exhausted: bool = False
     fatal_error: BaseException | None = None
-    csv_snapshot: tuple[int, float] = (0, 0.0)
     csv_lock: threading.Lock = field(default_factory=threading.Lock)
     outcome_lock: threading.Lock = field(default_factory=threading.Lock)
     fatal_lock: threading.Lock = field(default_factory=threading.Lock)
@@ -307,6 +318,15 @@ class _PhaseExecution:
         self.finished_ordinals[trial_number] = self.finished_trials
         self.consecutive_failures = _next_consecutive_failures(self.consecutive_failures, outcome)
 
+    def finished_within_budget(self) -> bool:
+        """Say whether this run finished a trial on the budget that sets the deadline.
+
+        :return bool: Whether a trial finished here, or in an earlier phase on the run's budget.
+        """
+        return self.trained_before or any(
+            outcome != "interrupted" for outcome in self.recorded_outcomes.values()
+        )
+
     def stop_launches(self) -> None:
         """Stop every queued and future trial from launching."""
         self.aborted = True
@@ -326,19 +346,11 @@ class _PhaseExecution:
         :param BaseException error: The fatal exception a worker observed.
         """
         with self.fatal_lock:
-            recorded = self.fatal_error is None or (
+            if self.fatal_error is None or (
                 isinstance(self.fatal_error, _TrialLeftRunning)
                 and isinstance(error, ProcessCleanupUncertainError)
-            )
-            if recorded:
+            ):
                 self.fatal_error = error
-        if recorded:
-            log.info(
-                "phase=%s FATAL OBJECTIVE ERROR (%s): %s",
-                self.phase.name,
-                type(error).__name__,
-                error,
-            )
         self.stop_launches()
         with contextlib.suppress(Exception):
             self.study.stop()
@@ -356,13 +368,19 @@ class _PhaseExecution:
 
 @contextlib.contextmanager
 def _tracker_preparation(run: _PhaseExecution, trial: optuna.Trial) -> Iterator[None]:
-    """Stop the phase on a target refusal and fail the trial on any other tracker error.
+    """Stop the phase on a target refusal or an unanswered request, and fail the trial its own request was refused for.
+
+    An outage says nothing about the trial's values, so it leaves the trial for the next run. An
+    in-memory study has no next run, and stopping would lose its finished trials, so there the
+    trial fails and the phase continues.
 
     :param _PhaseExecution run: The phase execution the trial belongs to.
     :param optuna.Trial trial: The trial about to launch.
-    :raises _TrialLeftRunning: The target check refused, or worker cleanup is uncertain.
+    :raises _TrialLeftRunning: The target check refused, a persistent study's request got no
+        answer, or worker cleanup is uncertain.
     :raises _InterruptedTrialError: A request was cut at the optimize deadline.
-    :raises TrialExecutionError: The tracker refused this trial's request.
+    :raises TrialExecutionError: The tracker refused this trial's request, or gave an in-memory
+        study's no answer.
     :return Iterator[None]: The guarded block.
     """
     try:
@@ -375,11 +393,20 @@ def _tracker_preparation(run: _PhaseExecution, trial: optuna.Trial) -> Iterator[
         run.record_fatal(left_running)
         raise left_running from exc
     except (OSError, ValueError, RuntimeError) as exc:
+        from phasesweep.tracking.session import gave_no_answer, unready_target_text
+
         _refuse_launch_during_shutdown()
-        reason = f"MLflow run preparation: {exc}"
+        expired = run.optimize_deadline is not None and time.monotonic() >= run.optimize_deadline
+        if run.experiment.persistent and gave_no_answer(exc) and not expired:
+            left_running = _TrialLeftRunning(
+                tracker_unreadable(unready_target_text(run.experiment, exc))
+            )
+            run.record_fatal(left_running)
+            raise left_running from exc
+        reason = str(exc)
         log.warning(PhaseWarning(run.phase.name, reason, trial=trial.number))
         trial.set_user_attr(FAILURE_REASON_ATTR, reason)
-        if run.optimize_deadline is not None and time.monotonic() >= run.optimize_deadline:
+        if expired:
             raise _InterruptedTrialError(reason, report_reason=False) from exc
         raise TrialExecutionError(reason) from exc
 
@@ -393,7 +420,7 @@ def _refuse_launch_after_deadline(run: _PhaseExecution) -> None:
     if run.optimize_deadline is not None and run.optimize_deadline - time.monotonic() <= 0.0:
         run.stop_for_deadline()
         raise _InterruptedTrialError(
-            f"{run.timeout_source} deadline reached before trial launch.",
+            "stopped at the phase or run deadline before the trainer started",
             report_reason=False,
         )
 
@@ -409,28 +436,21 @@ def _refuse_launch_during_shutdown() -> None:
 
 
 def _trial_recording_error(
-    run: _PhaseExecution, trial: optuna.Trial, record: str, detail: str
+    run: _PhaseExecution, trial: optuna.Trial, cause: object
 ) -> StudyStorageUnavailableError:
-    """Build the refusal for an unconfirmed trial write.
+    """Build the refusal for a trial write that failed or could not be confirmed.
 
     :param _PhaseExecution run: Phase execution whose study owns the trial.
     :param optuna.Trial trial: Trial whose evidence or outcome could not be confirmed.
-    :param str record: Name of the trial record being written.
-    :param str detail: Cause of the write or readback failure.
+    :param object cause: The write or readback failure.
     :return StudyStorageUnavailableError: The operator refusal.
     """
-    message = (
-        f"Could not confirm {record} for trial {trial.number} "
-        f"in study {run.study.study_name!r} {detail}."
-    )
-    if not run.experiment.persistent:
-        return StudyStorageUnavailableError(
-            f"{message} The trial result was lost.",
-            action=OperatorAction.INSPECT_LOGS,
-            remediation="Resolve the error and rerun.",
-        )
+    persistent = run.experiment.persistent
     return StudyStorageUnavailableError(
-        f"{message} The trial stays RUNNING; the next run recovers it once the ledger is writable."
+        f"Trial {trial.number} of phase {run.phase.name!r} could not be recorded: "
+        f"{as_sentence(cause)} "
+        f"{'The next run recovers it.' if persistent else 'Its result is lost.'}",
+        action=None if persistent else OperatorAction.INSPECT_LOGS,
     )
 
 
@@ -496,18 +516,13 @@ def _record_outcome(
                     )
                 except Exception as read_error:
                     stored = None
-                    detail = f"readback failed ({type(read_error).__name__}: {read_error})"
+                    detail = f"the check of the write failed ({read_error})"
                 else:
                     if stored is None:
                         continue
-                    detail = "readback found a different outcome"
+                    detail = "the ledger holds a different outcome"
                 if stored != payload:
-                    run.unconfirmed_outcome = _trial_recording_error(
-                        run,
-                        trial,
-                        "the terminal outcome",
-                        f"after its write failed ({type(exc).__name__}: {exc}) and {detail}",
-                    )
+                    run.unconfirmed_outcome = _trial_recording_error(run, trial, detail)
                     unconfirmed = _TrialLeftRunning(run.unconfirmed_outcome)
                     run.record_fatal(unconfirmed)
                     raise unconfirmed from exc
@@ -520,15 +535,7 @@ def _record_outcome(
             run.stop_launches()
             break
     if write_error is not None:
-        unrecorded = _TrialLeftRunning(
-            _trial_recording_error(
-                run,
-                trial,
-                "the terminal outcome",
-                f"after {_OUTCOME_WRITE_ATTEMPTS} write attempts "
-                f"({type(write_error).__name__}: {write_error})",
-            )
-        )
+        unrecorded = _TrialLeftRunning(_trial_recording_error(run, trial, write_error))
         run.record_fatal(unrecorded)
         raise unrecorded from write_error
 
@@ -548,70 +555,9 @@ def _persist_trial_evidence(run: _PhaseExecution, trial: optuna.Trial) -> Iterat
     try:
         yield
     except Exception as exc:
-        refusal = _trial_recording_error(
-            run,
-            trial,
-            "trial evidence",
-            f"after a ledger operation failed ({type(exc).__name__}: {exc})",
-        )
-        error = _TrialLeftRunning(refusal)
+        error = _TrialLeftRunning(_trial_recording_error(run, trial, exc))
         run.record_fatal(error)
         raise error from exc
-
-
-def _keep_earlier_attempt_files(
-    run: _PhaseExecution,
-    trial_dir: Path,
-    launches: Mapping[str, Sequence[DirectoryLaunch]],
-    attempts: Mapping[str, ProducingAttempt],
-) -> None:
-    """Copy into earlier attempts' retained evidence what a later reading of them reads in a directory a launch reuses.
-
-    The launch rewrites the trainer input and its trainer may rewrite any file here. Each
-    attempt another reading measured keeps its recorded files and the value files of the
-    launching config, the producing reading's observations and the gates that measured it.
-    The launch before this one keeps its trainer input whether or not a reading measured it,
-    since a launch after a move writes other bytes there and a later reading can still re-read
-    that attempt from the files this launch's trainer leaves as they were; a trainer that did
-    not exit 0 left nothing to re-read. An attempt no reading measured keeps no value file: one
-    this launch's trainer rewrites is this launch's result, which stands for the configuration.
-
-    :param _PhaseExecution run: The phase execution about to launch.
-    :param Path trial_dir: The trainer directory the launch reuses.
-    :param Mapping[str, Sequence[DirectoryLaunch]] launches: Recorded launches by directory name.
-    :param Mapping[str, ProducingAttempt] attempts: Producing rows across the phase's studies.
-    :raises TrialPathError: A retained copy is unusable.
-    :raises TrialEvidenceMissingError: A launch baseline needed for attribution is unreadable.
-    :raises OSError: A file could not be inspected or copied.
-    """
-    with run.outcome_lock:
-        if run.shared_measurements is None:
-            run.shared_measurements = _shared_measurements(run.other_studies)
-        shared = run.shared_measurements.get(trial_dir.name, _SharedFiles())
-    recorded = set(shared.measurements)
-    for launch in started_launches(launches.get(trial_dir.name, ()))[-1:]:
-        producing = attempts[launch.attempt_id].trial
-        if _trainer_seconds(producing) is None:
-            continue
-        if (trainer_input := _trainer_input_measurement(producing, launch.attempt_id)) is not None:
-            recorded.add(trainer_input)
-    _preserve_shared_measurements(trial_dir, recorded)
-    values = {
-        path.relative for path in read_paths(run.experiment, run.phase) if path.kind == "value"
-    }
-    for attempt_id, gate_values in sorted(shared.gate_values.items()):
-        paths = values | gate_values
-        later = next_launch_after(launches, trial_dir, attempts, attempt_id)
-        if later is None:
-            producing = attempts[attempt_id].trial
-            if producing.state == optuna.trial.TrialState.COMPLETE:
-                # Only the producing config names the observations its reading made.
-                original = _load_generation_experiment(
-                    _experiment_dir(run.experiment), producing.user_attrs[GENERATION_ID_ATTR]
-                )
-                observed = trial_read_paths(item.extractor for item in original.observe)
-                paths.update(path.relative for path in observed)
-        _preserve_attempt_files(trial_dir, attempt_id, paths, later)
 
 
 def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
@@ -669,6 +615,19 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
             if reusing_directory
             else {}
         )
+        if reusing_directory and (
+            elsewhere := checkpoint_from_elsewhere(
+                run.environment_identity,
+                (
+                    attempts[launch.attempt_id].trial
+                    for launch in started_launches(launches.get(directory.path.name, ()))
+                ),
+            )
+        ):
+            directory = fresh_trial_directory(
+                experiment, phase.name, current, attempt_id, elsewhere
+            )
+            reusing_directory = False
         if reusing_directory:
             earlier_attempts = directory_history(
                 launches,
@@ -676,15 +635,15 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
                 trials,
                 trials[trial.number],
                 attempts,
-            ).earlier
+            )
     except PhaseSweepError as exc:
         run.record_fatal(exc)
         raise _TrialLeftRunning(exc) from exc
     if earlier_attempts and experiment.mlflow is not None:
-        from phasesweep.tracking.session import gone_earlier_runs
+        from phasesweep.tracking.session import gone_runs
 
         with _tracker_preparation(run, trial):
-            gone = gone_earlier_runs(
+            gone = gone_runs(
                 experiment,
                 earlier_attempts,
                 generation_id=run.generation_id,
@@ -699,10 +658,9 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
                 phase.name,
                 current,
                 attempt_id,
-                f"the MLflow run {gone[0]} of an earlier attempt in {directory.path} no longer "
-                "exists in this experiment's MLflow store",
+                f"MLflow run {gone[0]} no longer exists",
             )
-            reusing_directory, earlier_attempts, launches = False, (), {}
+            reusing_directory, earlier_attempts = False, ()
     trial_dir = directory.path
     opened_by = (directory.opener_number, directory.opener_attempt_id)
     attempt_dir = _attempt_dir(_phase_dir(experiment, phase.name), attempt_id)
@@ -711,12 +669,7 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
         attempt_dir.mkdir(parents=True, exist_ok=True)
         write_attempt_lifecycle(attempt_dir, attempt_id=attempt_id, state="allocated")
     except OSError as exc:
-        raise _active_attempt_persistence_error(
-            "persist",
-            f"the allocated lifecycle marker for trial {trial.number} (attempt {attempt_id})",
-            attempt_dir,
-            exc,
-        ) from exc
+        raise _active_attempt_persistence_error(attempt_dir, exc) from exc
     _register_active_attempt(
         experiment,
         attempt_id=attempt_id,
@@ -729,21 +682,20 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
     )
     trial.set_user_attr(GENERATION_ID_ATTR, run.generation_id)
     trial.set_user_attr(ATTEMPT_ID_ATTR, attempt_id)
+    trial.set_user_attr(TRIAL_TARGET_ATTR, phase.n_trials)
     trial.set_user_attr(TRIAL_DIR_ATTR, str(trial_dir))
     if directory.restart_reason is not None:
         log.warning(
             PhaseWarning(
                 phase.name,
-                f"reruns trial {trial.user_attrs.get(RERUN_OF_ATTR)} from step 0 with the same "
-                f"parameters in {trial_dir} because {directory.restart_reason}.",
+                f"reruns trial {trial.user_attrs.get(RERUN_OF_ATTR)} in a new directory: "
+                f"{directory.restart_reason}.",
                 trial=trial.number,
             )
         )
     trial.set_user_attr(OVERRIDES_ATTR, json.dumps(overrides, default=str, sort_keys=True))
     try:
         _refuse_launch_after_deadline(run)
-        if reusing_directory:
-            _keep_earlier_attempt_files(run, trial_dir, launches, attempts)
         prepared_input = prepare_trainer_input(
             experiment=experiment,
             phase_name=phase.name,
@@ -783,6 +735,8 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
                 gpu=gpu_assignment.visible_devices,
                 opened_by=directory.opener_number if reusing_directory else None,
             )
+            # The directory and attempt attributes are set, so the row shows the running trial.
+            _refresh_trials_csv(run, run.study)
             try:
                 executed = launch_trial(
                     experiment=experiment,
@@ -806,16 +760,16 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
 
             if not executed.process.cleanup_confirmed:
                 cleanup_error = UnsafeProcessCleanupError(
-                    f"Trial {trial.number} cleanup could not be confirmed: "
-                    f"{executed.process.failure_reason or 'no reason was recorded'} "
-                    f"(attempt_dir={attempt_dir}, pid={executed.process.pid})."
+                    f"Trial {trial.number} of phase {phase.name!r}: process group "
+                    f"{executed.process.pid} could not be confirmed gone."
                 )
                 run.record_fatal(cleanup_error)
 
                 with contextlib.suppress(Exception):
                     trial.set_user_attr(
                         FAILURE_REASON_ATTR,
-                        executed.process.failure_reason or "process cleanup could not be confirmed",
+                        executed.process.failure_reason
+                        or "its process group could not be confirmed gone",
                     )
 
                 raise cleanup_error
@@ -884,13 +838,13 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
         run.record_fatal(left_running)
         raise left_running from exc
     check_shutdown_after_trainer_exit()
-    verdict = result_verdict(result, can_wait=experiment.persistent)
+    verdict = result_verdict(result, run.study, can_wait=experiment.persistent)
     if verdict is None:
-        _warn_deferred_extraction(attempt_id, phase.name, trial.number, persistent=True)
         left_running = _TrialLeftRunning(
             tracker_unreadable(
-                f"Trial {trial.number} in phase {phase.name!r} finished training, but the "
-                f"tracker could not be read: {(result.failure_reason or '').rstrip('.')}."
+                f"Trial {trial.number} of phase {phase.name!r} finished training, but its result "
+                f"could not be read: {(result.failure_reason or '').rstrip('.')}. The next run "
+                "reads it without retraining."
             )
         )
         run.record_fatal(left_running)
@@ -901,11 +855,11 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
             _warn_deferred_extraction(attempt_id, phase.name, trial.number, persistent=True)
             left_running = _TrialLeftRunning(
                 phase_timeout(
-                    f"Phase {phase.name!r} timed out via {run.timeout_source} "
-                    f"guard while reading the evidence of trial {trial.number}, which finished "
-                    "training.",
+                    f"while reading the result of trial {trial.number}, which finished training",
                     scope=run.timeout_source,
                     experiment=experiment,
+                    phase=phase,
+                    finished=True,
                 )
             )
             run.record_fatal(left_running)
@@ -949,6 +903,18 @@ def _snapshot_trials_csv(experiment: Experiment, phase: Phase, study: optuna.Stu
         experiment,
         repeats=study_repeat_axis(study, phase),
     )
+
+
+def _refresh_trials_csv(run: _PhaseExecution, study: optuna.Study) -> None:
+    """Rewrite the phase's ``trials.csv`` from the study; a failed write leaves the last file.
+
+    The lock keeps two workers' trial starts and finishes from writing the file at once.
+
+    :param _PhaseExecution run: Phase execution owning the CSV lock.
+    :param optuna.Study study: Study whose trials are captured.
+    """
+    with run.csv_lock, contextlib.suppress(Exception):
+        _snapshot_trials_csv(run.experiment, run.phase, study)
 
 
 def _objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
@@ -1009,6 +975,7 @@ def _objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
             if isinstance(exc, UnsafeProcessCleanupError):
                 with contextlib.suppress(Exception):
                     trial.set_user_attr(CLEANUP_CONFIRMED_ATTR, False)
+                cause = f"a process group of trial {trial.number} could not be confirmed gone"
                 policy = "unsafe_process_cleanup"
             elif isinstance(exc, ActiveAttemptPersistenceError):
                 policy = "active_attempt_persistence"
@@ -1036,28 +1003,17 @@ def _after_trial(
             with contextlib.suppress(Exception):
                 study.stop()
         trials = study.get_trials(deepcopy=False)
-        finished = len(_finished_trials(trials))
-        ordinal = run.finished_ordinals.get(trial.number, finished)
-        target = _trial_target(phase, trials)
+        draws = DrawHistory(trials)
+        finished = len(draws.finished)
+        target = draws.target(phase)
+        # A first measurement can release an earlier failure this ordinal still counts.
+        ordinal = min(run.finished_ordinals.get(trial.number, finished), target)
         log_trial_line(experiment, phase, trial, trials, ordinal, recovered=False, target=target)
-        outcome = _parsed_trial_outcome(trial.user_attrs.get(TRIAL_OUTCOME_ATTR))
-        if outcome is not None and outcome.abort is not None:
-            log.info("phase=%s ABORTED: %s", phase.name, outcome.abort["cause"])
         cleaned = not _trial_requires_cleanup_recovery(trial)
         attempt_id = trial.user_attrs.get(ATTEMPT_ID_ATTR)
         if isinstance(attempt_id, str) and attempt_id and cleaned:
             _retire_active_attempt(experiment, attempt_id)
-        with run.csv_lock:
-            now = time.monotonic()
-            last_finished, last_write_at = run.csv_snapshot
-            if (
-                not experiment.persistent
-                or finished - last_finished >= 10
-                or now - last_write_at >= 30
-            ):
-                with contextlib.suppress(Exception):
-                    _snapshot_trials_csv(experiment, phase, study)
-                    run.csv_snapshot = (finished, now)
+        _refresh_trials_csv(run, study)
         complete = trial.state == optuna.trial.TrialState.COMPLETE
         if experiment.mlflow is not None and (complete or cleaned):
             from phasesweep.tracking.publication import publish_trial
@@ -1090,72 +1046,62 @@ def _finish_phase(run: _PhaseExecution, *, phase_fingerprint: str) -> Winner:
     phase = run.phase
     study = run.study
     trials_after = study.get_trials(deepcopy=False)
-    finished_after = len(_finished_trials(trials_after))
+    draws = DrawHistory(trials_after)
+    finished_after = len(draws.finished)
     measured_after = _measured_trial_count(trials_after)
-    incomplete = finished_after < _trial_target(phase, trials_after)
+    ended = run.aborted and retries_ended(study, experiment, phase)
+    unspent = finished_after < draws.target(phase)
+    incomplete = unspent and not ended
     if incomplete and run.optimize_deadline is not None:
         run.deadline_exhausted |= time.monotonic() >= run.optimize_deadline
     timed_out_incomplete = run.deadline_exhausted and incomplete
     accepted_partial_timeout = phase.allow_incomplete_on_timeout and timed_out_incomplete
-    if run.aborted and not timed_out_incomplete:
-        aborted_state = _load_phase_policy_state(study, experiment)
-        abort = aborted_state.abort
+    if run.aborted and not timed_out_incomplete and not ended:
+        abort = _load_phase_policy_state(study, experiment).abort
         assert abort is not None  # an aborted run recorded its abort with the tripping outcome
-        advice = (
-            _recovery_advice(experiment, phase, study, abort)
-            if experiment.persistent
-            else ABORT_START_AGAIN_STEP
+        raise (
+            PhaseTrialsInfeasibleError
+            if _streak_outside_bounds(experiment, study, abort)
+            else PhaseTrialsFailedError
+        )(
+            with_next_launch(
+                f"Phase {phase.name!r} stopped after {finished_after} of {phase.n_trials} trials: "
+                f"{as_sentence(abort['cause'])}",
+                experiment,
+                phase,
+                study,
+                abort,
+            )
         )
-        all_infeasible = _streak_trials_all_infeasible(study, aborted_state)
-        evidence = (
-            "The tripping trials were INFEASIBLE: outside the metric bounds or constraints."
-            if all_infeasible
-            else f"Inspect {_phase_dir(experiment, phase.name) / 'attempts'} for stderr logs."
-        )
-        abort_error = PhaseTrialsInfeasibleError if all_infeasible else PhaseTrialsFailedError
-        policy = abort["policy"]
-        assert isinstance(policy, str)  # the outcome reader refuses an abort without a policy
-        # Without storage a rerun starts over, so no raise retires anything.
-        answer = _raise_answer(phase, trials_after, abort)
-        persistent = experiment.persistent
-        raise abort_error(
-            f"Phase {phase.name!r} aborted: {as_sentence(abort['cause'])} {evidence}",
-            action=(
-                _recovery_action(study, abort)
-                if experiment.persistent
-                else OperatorAction.INSPECT_LOGS
-            ),
-            remediation=advice,
-            phase=phase.name,
-            abort_policy=policy,
-            retiring_raise=answer.retiring_raise if persistent else None,
-            exhausted_target=answer.exhausted_target,
-            raised_n_trials=answer.raised_n_trials if persistent else None,
+    if ended and unspent:
+        log.warning(
+            PhaseWarning(
+                phase.name,
+                f"max_consecutive_failures={phase.max_consecutive_failures} ended the retries of "
+                "the trials that failed.",
+            )
         )
     if incomplete and not timed_out_incomplete:
-        interrupted = _pending_rerun_count(study, None)
+        interrupted = len(_rerun_slots(study.get_trials(deepcopy=False), None))
         if interrupted:
             raise PhaseSweepError(
                 f"Phase {phase.name!r} stopped after {finished_after}/{phase.n_trials} "
                 f"finished trials with {plural(interrupted, 'interrupted trial')} left to rerun.",
                 action=OperatorAction.RETRY,
-                remediation=(
-                    f"Inspect {_phase_dir(experiment, phase.name) / 'attempts'} and run.log, "
-                    "then run the same command again; the interrupted trials rerun in place."
-                ),
+                remediation="Run the same command again.",
             )
         raise RuntimeError(
             f"Phase {phase.name!r} stopped after {finished_after}/{phase.n_trials} "
-            "finished trials without an accepted timeout; refusing to publish "
-            "an incomplete winner."
+            "finished trials without a timeout or abort."
         )
     current_policy_state = _load_phase_policy_state(study, experiment)
     recorded_abort = current_policy_state.abort
-    if accepted_partial_timeout:
+    has_partial = timed_out_incomplete and has_partial_result(study, experiment, phase)
+    if accepted_partial_timeout and has_partial:
         assert run.timeout_source is not None  # Only a deadline accepts a partial result.
         _record_accepted_partial_decision(
             study,
-            phase.n_trials,
+            phase,
             outcome_sequence=current_policy_state.max_sequence,
             finished_trials=finished_after,
             measured_trials=measured_after,
@@ -1163,19 +1109,18 @@ def _finish_phase(run: _PhaseExecution, *, phase_fingerprint: str) -> Winner:
         )
     if recorded_abort is not None and timed_out_incomplete:
         _record_recovery_boundary(study, phase)
-    if timed_out_incomplete and not phase.allow_incomplete_on_timeout:
-        completed_after = sum(
-            _trial_count_state(trial, experiment) == "COMPLETE" for trial in trials_after
+    if accepted_partial_timeout and not has_partial:
+        # Nothing was recorded as accepted, so the phase stays open for a later run.
+        raise no_result_timeout(
+            experiment, phase, run.timeout_source, finished=run.finished_within_budget()
         )
+    if timed_out_incomplete and not phase.allow_incomplete_on_timeout:
         raise phase_timeout(
-            f"Phase {phase.name!r} timed out via {run.timeout_source} guard "
-            f"after {finished_after}/{phase.n_trials} finished trials "
-            f"({completed_after} completed).",
+            f"after {finished_after} of {phase.n_trials} trials",
             scope=run.timeout_source,
             experiment=experiment,
-            # The opt-in selects as select_winner ranks; with nothing ranked it ends in the
-            # no-feasible-trial timeout instead, so it is offered only when something ranks.
-            partial_selection=bool(rank_study(study, experiment, phase).members),
+            phase=phase,
+            finished=run.finished_within_budget(),
         )
     return _select_phase_winner(
         experiment,
@@ -1194,6 +1139,16 @@ def _finish_phase(run: _PhaseExecution, *, phase_fingerprint: str) -> Winner:
         study_outcome_sequence=current_policy_state.max_sequence,
         deadline_scope=run.timeout_source if run.deadline_exhausted else None,
     )
+
+
+def _record_target(study: optuna.Study, phase: Phase) -> None:
+    """Record the ``n_trials`` of a run on its study, also when nothing is left to launch: a raise with no use there stays used up in the study a later edit starts.
+
+    :param optuna.Study study: The phase's live study.
+    :param Phase phase: The phase.
+    """
+    if phase.n_trials != study.user_attrs.get(TRIAL_TARGET_ATTR):
+        study.set_user_attr(TRIAL_TARGET_ATTR, phase.n_trials)
 
 
 def _run_phase(
@@ -1229,10 +1184,11 @@ def _run_phase(
     :raises RuntimeError: Optuna returned short of the target without a timeout or abort.
     :return Winner: The selected phase winner.
     """
-    deadline = _phase_deadline(phase, run_deadline)
+    # A run claims its generation when its first trial launches.
+    deadline = _phase_deadline(phase, run_deadline, trained=generation.claimed)
     inherited = _inherited_override_payload(phase, inherited_winners)
     study_name = phase_study_name(experiment, phase, inherited)
-    others = [
+    siblings = [
         other for other in ledger.studies.get(phase.name, ()) if other.study_name != study_name
     ]
     study = open_phase_study(ledger, phase, study_name)
@@ -1240,22 +1196,41 @@ def _run_phase(
     _validate_study_schema(study)
     if study.user_attrs.get(STUDY_SCHEMA_ATTR) is None:
         study.set_user_attr(STUDY_SCHEMA_ATTR, STUDY_SCHEMA_VERSION)
-    # A stopped first read can leave a stamped identity without rows.
+    others, environment = reusable_studies(experiment, phase, inherited, study, siblings)
     if not study.get_trials(deepcopy=False):
-        chosen = adoption_identity(experiment, phase, inherited, others)
-        if chosen is not None and chosen != _recorded_identity(study):
-            _stamp_identity(study, chosen)
+        refuse_changed_training(experiment, phase, inherited, others)
     _load_phase_policy_state(study, experiment)
     phase_fingerprint = _verify_fingerprint(study, experiment, phase, inherited_winners)
-    adopt_kept_attempts(
+    # The pool is read from storage, since the claim-time snapshot misses what earlier phases
+    # trained in this invocation.
+    lending = (
+        lend(
+            experiment,
+            phase,
+            inherited,
+            training_pool(experiment, experiment_studies_for(study)),
+            environment,
+            first=winning_attempts(inherited_winners.values()),
+        )
+        if next_slot(study, experiment, phase) is not None
+        else NOTHING_LENT
+    )
+    plan = None
+    if lending.attempts or others:
+        # Rows taken or kept before a refused target would count against the one the user restores.
+        plan = _validate_recorded_adoption_target(
+            experiment, phase, inherited, study, others, lending
+        )
+    takes = adopt_kept_attempts(
         experiment,
         phase,
         study,
         others,
         deadline,
         generation.generation_id,
+        lending=lending,
         launched_under=None,
-    )
+    ).taken
     resumed = _judge_recorded_phase(
         experiment,
         phase,
@@ -1265,36 +1240,56 @@ def _run_phase(
         phase_fingerprint=phase_fingerprint,
         verify_evidence=True,
     )
-    if not study.get_trials(deepcopy=False):
-        note = new_study_note(experiment, phase, inherited, others)
+    # A study that holds only the rows just taken is as new as an empty one, unless it continues
+    # the trials of a study that trained the same input, now or between launches.
+    adopts = plan is not None and (plan.whole_run.total > 0 or plan.partial)
+    if not adopts and len(study.get_trials(deepcopy=False)) == len(takes):
+        note = study_start_note(experiment, phase, inherited, siblings)
         if note is not None:
-            report.info("%s  %s", phase.name, note)
+            report.info(progress_line(experiment, phase, (), note=note, note_label=""))
     # Every phase checks the study it selects from once adoption has added its candidates; the
-    # run's preflight checked root studies before that, so only this check notes pruned trials.
-    _validate_selection_evidence(experiment, {phase.name: study}, note_pruned=True)
-    if others:
+    # run's preflight checked root studies before that.
+    _validate_selection_evidence(experiment, {phase.name: study})
+    # An edit of the phase that trained a taken row can have renumbered the trial the table names.
+    if siblings or taken_rows(study):
         with contextlib.suppress(Exception):
             _snapshot_trials_csv(experiment, phase, study)
     if isinstance(resumed, Winner):
+        log_takes(experiment, phase, study, takes)
         return resumed
     resume = resumed
 
     trials = study.get_trials(deepcopy=False)
     finished = len(_finished_trials(trials))
-    remaining = max(0, _trial_target(phase, trials) - finished)
-    reruns = _pending_rerun_count(study, phase, named_in=_experiment_dir(experiment))
+    remaining = trials_left(study, experiment, phase)
+    later = () if plan is None else plan.later
+    reruns = len(_pending_reruns(study, phase, _experiment_dir(experiment), later))
+    taken = counted_takes(study)
     report.info(
         phase_start(
-            experiment, phase, finished=finished, remaining=remaining, reruns=reruns, study=None
+            experiment,
+            phase,
+            finished=finished - sum(taken.values()),
+            # Kept trials the run reads only after its first launch fill slots without training.
+            remaining=plan.launches[0] if plan is not None and later else remaining,
+            reruns=reruns,
+            taken=taken,
         )
     )
+    log_takes(experiment, phase, study, takes)
 
     if remaining == 0:
+        _record_target(study, phase)
         return _replay_met_target(
             experiment, phase, inherited_winners, study, resume, verify_evidence=True
         )
+    if lending.left_out is not None:
+        report.info(progress_line(experiment, phase, (), note=lending.left_out, note_label=""))
 
-    environment_identity = _launch_preflight(experiment, phase.name, study)
+    environment_identity = _launch_preflight(
+        experiment, phase.name, study, later=() if plan is None else plan.later
+    )
+    warn_unset_listed(experiment, environment_identity)
 
     from phasesweep.evidence.models import compile_wandb_query
     from phasesweep.evidence.wandb import require_wandb_sdk
@@ -1340,25 +1335,22 @@ def _run_phase(
         gpu_pool=gpu_pool,
         optimize_deadline=optimize_deadline,
         timeout_source=None if deadline is None else deadline.scope,
-        other_studies=others,
+        trained_before=deadline is not None and deadline.finished,
+        other_studies=siblings,
         finished_trials=finished,
     )
     run.resume_from(resume.policy_state)
-    if resume.recovery_abort is not None:
+    if resume.recovery_abort is not None or raised_after_crashes(phase, study, resume.policy_state):
         _record_recovery_boundary(study, phase)
         run.resume_from(_load_phase_policy_state(study, experiment))
-    if phase.n_trials != study.user_attrs.get(TRIAL_TARGET_ATTR):
-        study.set_user_attr(TRIAL_TARGET_ATTR, phase.n_trials)
-    if resume.partial_decision is not None:
-        study.set_user_attr(PHASE_DECISION_ATTR, None)
+    _record_target(study, phase)
+    _retire_partial_decision(study)
     try:
         try:
-            _record_allocation_context(
-                study,
-                generation_id=generation_id,
-                trainer_environment=environment_identity.digest,
-            )
+            _record_allocation_context(study, generation_id=generation_id)
             recorded_reruns = _record_reruns(study, phase)
+            # A retry settled there holds the next completion sequence.
+            run.resume_from(_load_phase_policy_state(study, experiment))
             explain_reruns = True
             timeout = (
                 None
@@ -1367,9 +1359,16 @@ def _run_phase(
             )
             try:
                 while True:
-                    _log_reruns(experiment, phase, study, recorded_reruns, explain=explain_reruns)
+                    _log_reruns(
+                        experiment,
+                        phase,
+                        study,
+                        recorded_reruns,
+                        identity=environment_identity,
+                        explain=explain_reruns,
+                    )
                     settled_before = _settled_trial_count(study)
-                    batch = launch_batch(experiment, phase, study, others)
+                    batch = launch_batch(experiment, phase, study, others, lending)
                     bounded = batch < remaining
                     with defer_parallel_shutdown_exit(phase.n_jobs):
                         study.optimize(
@@ -1381,10 +1380,9 @@ def _run_phase(
                             callbacks=[functools.partial(_after_trial, run)],
                             catch=(TrialExecutionError,),
                         )
-                    trials_after = study.get_trials(deepcopy=False)
-                    remaining = _trial_target(phase, trials_after) - len(
-                        _finished_trials(trials_after)
-                    )
+                    draws = DrawHistory(study.get_trials(deepcopy=False))
+                    run.finished_trials = len(draws.finished)
+                    remaining = draws.target(phase) - run.finished_trials
                     if (
                         remaining <= 0
                         or _settled_trial_count(study) == settled_before
@@ -1403,23 +1401,23 @@ def _run_phase(
                             phase,
                             study,
                             others,
-                            deadline,
+                            deadline and deadline._replace(finished=run.finished_within_budget()),
                             generation_id,
+                            lending=lending,
                             launched_under=run.environment_identity,
                         )
-                        if between.total:
-                            _validate_selection_evidence(
-                                experiment, {phase.name: study}, note_pruned=False
-                            )
+                        log_takes(experiment, phase, study, between.taken)
+                        if between.total or between.taken:
+                            _validate_selection_evidence(experiment, {phase.name: study})
                             state = _load_phase_policy_state(study, experiment)
                             run.resume_from(state)
-                            adopted_trials = study.get_trials(deepcopy=False)
-                            run.finished_trials = len(_finished_trials(adopted_trials))
+                            draws = DrawHistory(study.get_trials(deepcopy=False))
+                            run.finished_trials = len(draws.finished)
                             if state.abort is not None:
                                 run.abort_recorded = True
                                 run.stop_launches()
                                 break
-                            remaining = _trial_target(phase, adopted_trials) - run.finished_trials
+                            remaining = draws.target(phase) - run.finished_trials
                             if remaining <= 0:
                                 break
                         if optimize_deadline is not None:

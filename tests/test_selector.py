@@ -201,47 +201,35 @@ def test_repeats_tie_goes_to_the_group_with_the_lowest_member_draw_position() ->
     assert winner.confound["checks"]["tie"]["detail"]["tied_trials"] == [3]
 
 
-def test_seeded_random_duplicate_configs_rank_as_separate_slots() -> None:
-    """Two slots that drew the same params are two groups, never one oversized group, and with no other configuration the tie check is not run."""
-    study = _make_study()
-    _add_group(study, 1, [0.4, 0.4, 0.4])
-    _add_group(study, 1, [0.3, 0.3, 0.3])
-
-    slotted = select_winner(study, _repeats(_make_exp(), sampler="random"), phase_name="p")
-
-    assert slotted.trial_number == 5
-    assert slotted.metric == pytest.approx(0.3)
-    assert slotted.confound["ranked_groups"] == [[0, 1, 2], [3, 4, 5]]
-    assert slotted.confound["checks"]["tie"] == {
-        "verdict": "n/a",
-        "reason": "only one configuration was ranked",
-    }
-    with pytest.raises(NoFeasibleTrialError, match="1 group was incomplete"):
-        select_winner(study, _repeats(_make_exp()), phase_name="p")
-
-
-@pytest.mark.parametrize(
-    ("feasible", "required", "excluded"),
-    [
-        pytest.param(True, "raise phases[p].n_trials above 3", "re-judges", id="crashed-member"),
-        pytest.param(False, "re-judges", "raise phases[p].n_trials", id="infeasible-members"),
-    ],
-)
-def test_incomplete_repeats_remedy_uses_judged_feasibility(
-    tmp_path: Path, feasible: bool, required: str, excluded: str
+@pytest.mark.parametrize("bounded", [False, True], ids=["inside", "outside"])
+def test_a_group_short_of_its_crashed_member_names_the_target_that_retries_it(
+    tmp_path: Path, bounded: bool
 ) -> None:
-    """Successful repeat members do not turn a crashed group into an infeasible one."""
+    """A crashed member leaves the phase a trial to retry, whether its group's results are inside the bounds or not. Outside them, the group also needs a corrected bound, which the text names."""
     experiment = make_experiment(persistent=tmp_path, n_trials=3)
-    if not feasible:
+    if bounded:
         experiment = _with_bounds(experiment, max=0.1)
     study = _make_study()
     _add_group(study, 1, [0.5, 0.6])
     add_synthetic_trial(study, params={"x": 1, "seed": 2})
 
     with pytest.raises(NoFeasibleTrialError) as refused:
-        select_winner(study, _repeats(experiment), phase_name="p")
+        select_winner(study, _repeats(experiment, sampler="random"), phase_name="p")
 
-    remedy = refused.value.remediation
-    assert remedy is not None
-    assert required in remedy
-    assert excluded not in remedy
+    bound = "A corrected bound judges the 2 outside it again without retraining. "
+    assert str(refused.value) == (
+        "Phase 'p' has no winner: no repeat group is complete; each needs all 3 trials inside the "
+        f"bounds. {bound if bounded else ''}It runs again once phases[p].n_trials is at least 4."
+    )
+
+
+def test_a_crashed_group_beside_an_infeasible_one_is_offered_its_retry(tmp_path: Path) -> None:
+    """The bounds rule out one configuration; the other lacks only the member that crashed."""
+    experiment = _with_bounds(make_experiment(persistent=tmp_path, n_trials=6), max=0.1)
+    study = _make_study()
+    _add_group(study, 1, [0.5, 0.6, 0.7])
+    _add_group(study, 2, [0.05, 0.06])
+    add_synthetic_trial(study, params={"x": 2, "seed": 2})
+
+    with pytest.raises(NoFeasibleTrialError, match=r"n_trials is at least 7\.$"):
+        select_winner(study, _repeats(experiment, sampler="random"), phase_name="p")

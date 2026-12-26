@@ -41,7 +41,6 @@ from phasesweep.engine.paths import (
     _experiment_dir,
 )
 from phasesweep.engine.prune import prune_trial_directories
-from phasesweep.engine.read import read_status
 from phasesweep.engine.state import (
     ARTIFACT_ROOT_ATTR,
     STUDY_SCHEMA_ATTR,
@@ -62,6 +61,7 @@ from tests.conftest import (
     make_experiment,
     mark_current_format,
     phase_study,
+    read_status,
     requires_nonroot,
     study_name,
     write_constant_trainer,
@@ -123,7 +123,7 @@ def test_artifact_root_format_refusal_names_a_step_that_is_accepted(
 
     assert refused.value.remediation == OTHER_FORMAT_STEP
     if explicit:
-        with pytest.raises(StudySchemaMismatchError, match="unsupported PhaseSweep study state"):
+        with pytest.raises(StudySchemaMismatchError, match="holds studies this PhaseSweep cannot"):
             run_experiment(old.model_copy(update={"experiment": "fresh"}))
     followed = {"experiment": "fresh"}
     if explicit:
@@ -643,7 +643,11 @@ def test_repair_refuses_a_journal_lock_that_is_never_released(
         assert len(raised) == 1
         assert isinstance(raised[0], IncompleteJournalRecordError)
         assert raised[0].action == OperatorAction.RETRY
-        assert "Retry when the writer finishes" in str(raised[0])
+        assert str(raised[0]) == (
+            f"Journal {journal} ends with an incomplete record, and another process held its lock "
+            f"for {engine_ledger._JOURNAL_LOCK_WAIT_SECONDS:g} seconds, so the record was not "
+            "repaired."
+        )
         assert journal.read_bytes() == damaged
         assert holder.held()
     finally:
@@ -670,7 +674,7 @@ def test_journal_kernel_lock_is_released_when_its_owner_dies(tmp_path: Path) -> 
             assert owner.stdout is not None
             assert select.select([owner.stdout], [], [], 10.0)[0]
             assert owner.stdout.readline().strip() == "locked"
-            with pytest.raises(IncompleteJournalRecordError, match="still held"):
+            with pytest.raises(IncompleteJournalRecordError, match="another process held its lock"):
                 engine_ledger._JournalLock(journal, timeout=0).acquire()
             owner.kill()
             owner.wait(timeout=10.0)
@@ -696,7 +700,7 @@ def test_journal_hard_link_names_share_lock_and_repair(
     holder.acquire()
     _manual_lock_clock(monkeypatch)
     try:
-        with pytest.raises(IncompleteJournalRecordError, match="still held"):
+        with pytest.raises(IncompleteJournalRecordError, match="another process held its lock"):
             repair_incomplete_journal_record(validate_ledger(materialized.experiment))
         assert journal.read_bytes() == damaged
     finally:
@@ -724,6 +728,6 @@ def test_repair_that_cannot_open_the_journal_for_locking_leaves_it_unchanged(
         journal.chmod(mode)
 
     assert excinfo.value.action == OperatorAction.RESTORE_LEDGER
-    assert "could not be repaired" in str(excinfo.value)
+    assert f"Journal {journal} cannot be locked: " in str(excinfo.value)
     assert journal.read_bytes() == damaged
     _assert_journal_unlocked(journal)

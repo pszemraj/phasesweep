@@ -13,7 +13,6 @@ import threading
 import time
 import typing
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import replace
 from pathlib import Path
 from typing import IO, Required, TypedDict, Unpack
 
@@ -447,7 +446,6 @@ def claim_runner_handle(
     config_path: Path,
     started_at: str,
     experiment_id: str = "srv",
-    visible_params_at_launch: VisibleParamsPolicy = "none",
 ) -> None:
     """Create the launch reservation a real MCP server owns before spawning.
 
@@ -462,7 +460,6 @@ def claim_runner_handle(
             config_path=str(config_path),
             started_at=started_at,
             launch_state="launching",
-            visible_params_at_launch=visible_params_at_launch,
         )
     )
 
@@ -526,7 +523,6 @@ def run_claimed_runner(
     *,
     experiment_id: str = "srv",
     config_sha256: str | None = None,
-    started_at: str | None = None,
     cwd: Path | None = None,
 ) -> int:
     """Claim a launch reservation for ``config`` and run the detached runner on it in-process.
@@ -538,20 +534,17 @@ def run_claimed_runner(
         recorded config directory.
     :param str experiment_id: Catalog experiment identifier.
     :param str | None config_sha256: Digest the runner must see, or the digest of ``config`` when ``None``.
-    :param str | None started_at: Claimed launch timestamp, or the current time when ``None``.
     :param Path | None cwd: Runner working directory, or the current directory.
     :return int: Runner process exit code.
     """
     if config_sha256 is None:
         config_sha256 = hashlib.sha256(config.read_bytes()).hexdigest()
-    if started_at is None:
-        started_at = utc_now_iso()
     claim_runner_handle(
         store,
         run_id=run_id,
         config_sha256=config_sha256,
         config_path=config.resolve(),
-        started_at=started_at,
+        started_at=utc_now_iso(),
         experiment_id=experiment_id,
     )
     store.config_snapshot_path(run_id).write_bytes(config.read_bytes())
@@ -717,12 +710,10 @@ def patch_popen_capture(monkeypatch: pytest.MonkeyPatch) -> PopenCapture:
         pending = pending_store.get(run_id)
         assert pending is not None
         pending_store.update(
-            replace(
-                pending,
+            pending.spawned(
                 pid=DummyProc.pid,
                 pgid=DummyProc.pid,
                 pid_starttime=read_proc_starttime(DummyProc.pid),
-                launch_state="spawned",
                 boot_id=read_boot_id(),
                 pid_namespace=read_pid_namespace(),
             )
@@ -749,15 +740,11 @@ def patch_popen_capture(monkeypatch: pytest.MonkeyPatch) -> PopenCapture:
 
 
 def record_runner_cleanup(
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    confirmed: bool = True,
-    module: str = "phasesweep.mcp.tools",
+    monkeypatch: pytest.MonkeyPatch, *, module: str = "phasesweep.mcp.tools"
 ) -> list[tuple[int | None, int | None, int | None]]:
     """Replace ``kill_stale_group`` with a stub that records the identity it is asked to clean up.
 
     :param pytest.MonkeyPatch monkeypatch: Fixture that undoes the replacement at teardown.
-    :param bool confirmed: Cleanup outcome the stub reports.
     :param str module: Dotted path of the module whose ``kill_stale_group`` is replaced.
     :return list[tuple[int | None, int | None, int | None]]: ``(pid, starttime, pgid)`` per call, in call order.
     """
@@ -771,7 +758,7 @@ def record_runner_cleanup(
         grace_seconds: float | None = None,
     ) -> bool:
         calls.append((pid, saved_starttime, pgid))
-        return confirmed
+        return True
 
     monkeypatch.setattr(f"{module}.kill_stale_group", fake_kill_stale_group)
     return calls
@@ -802,16 +789,13 @@ def write_srv_catalog(
     )
 
 
-def side_effect_app(
-    tmp_path: Path, *, phases: str | None = None
-) -> tuple[Path, PhaseSweepMCP, Registry, RunStore]:
+def side_effect_app(tmp_path: Path) -> tuple[Path, PhaseSweepMCP, Registry, RunStore]:
     """Write the standard ``srv`` experiment and serve it with launch, cancel, and from-phase allowed.
 
     :param Path tmp_path: Directory receiving the config, catalog, and state.
-    :param str | None phases: Phases block for the config, or the default one-phase search.
     :return tuple[Path, PhaseSweepMCP, Registry, RunStore]: Config path, server, registry, and run store.
     """
-    config = write_srv_config(tmp_path, phases=phases)
+    config = write_srv_config(tmp_path)
     app, registry, store = make_mcp_app(
         write_srv_catalog(tmp_path, config, allow=ALLOW_SIDE_EFFECTS)
     )
@@ -822,16 +806,14 @@ def drift_experiment(
     tmp_path: Path,
     trainer: Path,
     *,
-    name: str = "srv",
     metric_name: str = "x",
     goal: str = "minimize",
-    extractor: object | None = None,
     phase_name: str = "p",
     phases: list[Phase] | None = None,
 ) -> Experiment:
     """Build the runnable experiment the tests publish and then edit: one phase unless ``phases``."""
     return make_experiment(
-        experiment=name,
+        experiment="srv",
         storage=f"journal:///{tmp_path / 'drift.journal'}",
         workdir=str(tmp_path / "runs"),
         execution=ExecutionContext(cwd=str(tmp_path)),
@@ -839,8 +821,7 @@ def drift_experiment(
         metric=Metric(
             name=metric_name,
             goal=goal,
-            extractor=extractor
-            or LogRegexExtractor(type="log_regex", pattern=r"x=(?P<value>[0-9.eE+-]+)"),
+            extractor=LogRegexExtractor(type="log_regex", pattern=r"x=(?P<value>[0-9.eE+-]+)"),
         ),
         phases=phases
         or [

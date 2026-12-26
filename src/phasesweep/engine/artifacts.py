@@ -15,6 +15,7 @@ import yaml
 import phasesweep.engine.paths as path_ops
 from phasesweep.config.models import Experiment
 from phasesweep.engine.fingerprints import capped_listing
+from phasesweep.engine.launch_environment import _environment_entries
 from phasesweep.engine.optuna import _study_phase, _trial_count_state, study_named
 from phasesweep.engine.progress import _warn_once
 from phasesweep.engine.repeats import (
@@ -23,18 +24,14 @@ from phasesweep.engine.repeats import (
     study_repeat_axis,
 )
 from phasesweep.engine.state import (
+    TAKEN_FROM_ATTR,
     TRAINER_ENV_ATTR,
     Winner,
     _trial_attempt_dir,
 )
-from phasesweep.engine.study_policy import _environment_entries
 from phasesweep.engine.trial import _environment_identity
-from phasesweep.errors import (
-    PhaseSweepError,
-    operator_step,
-    short_digest,
-    with_fix,
-)
+from phasesweep.engine.trial_dirs import removed_directory_notes
+from phasesweep.errors import PhaseSweepError, with_fix
 from phasesweep.runtime.console import LOG_FORMAT
 from phasesweep.runtime.files import atomic_text_writer
 from phasesweep.runtime.terminal import PhaseWarning
@@ -55,13 +52,15 @@ def read_yaml_or_none(path: Path) -> object:
         return None
 
 
-def _write_yaml_atomic(path: Path, payload: object) -> None:
+def _write_yaml_atomic(path: Path, payload: object, *, comments: Iterable[str] = ()) -> None:
     """Atomically write a YAML document to ``path``.
 
     :param Path path: Destination YAML path to replace.
     :param object payload: YAML-serializable value to write.
+    :param Iterable[str] comments: Comment lines above the document, defaults to none.
     """
-    text = yaml.safe_dump(payload, sort_keys=False)
+    text = "".join(f"# {comment}\n" for comment in comments)
+    text += yaml.safe_dump(payload, sort_keys=False)
     with atomic_text_writer(path, newline="") as handle:
         handle.write(text)
 
@@ -96,7 +95,7 @@ def _file_log_handler(path: Path) -> Iterator[None]:
         error_info = (
             (type(exc), exc, exc.__traceback__) if logger.isEnabledFor(logging.DEBUG) else None
         )
-        text = with_fix(exc, operator_step(exc))
+        text = with_fix(exc, exc.remediation)
         handler.handle(
             logger.makeRecord(logger.name, logging.ERROR, __file__, 0, "%s", (text,), error_info)
         )
@@ -114,21 +113,26 @@ def _write_trials_csv(
     *,
     repeats: RepeatAxis | None = None,
 ) -> None:
-    """Snapshot every trial in ``study`` to ``path`` as stdlib CSV, with run-log state labels and every user attribute but the environment.
+    """Snapshot every trial in ``study`` to ``path`` as stdlib CSV, with run-log state labels and every user attribute but the environment and a take's source, which the ``taken_from`` column names.
 
     :param optuna.Study study: Study whose trials are serialized.
     :param Path path: Destination CSV path.
     :param Experiment experiment: Config whose bounds judge each measured trial.
     :param RepeatAxis | None repeats: The phase's repeat axis, or ``None`` without repeats.
     """
+    from phasesweep.engine.read import source_labels
+
     trials = study.get_trials(deepcopy=False)
     if not trials:
         return
     param_names = sorted({n for t in trials for n in t.params})
     # The tracked environment is ledger provenance; its PATH and HOME are noise in a results table.
-    attr_names = sorted({n for t in trials for n in t.user_attrs} - {TRAINER_ENV_ATTR})
+    attr_names = sorted(
+        {n for t in trials for n in t.user_attrs} - {TRAINER_ENV_ATTR, TAKEN_FROM_ATTR}
+    )
     # The highest trial number in each trial's repeat group so far, grouped as selection groups.
     labels = group_labels_for(trials, repeats)
+    taken = source_labels(experiment, study)
     fieldnames = [
         "number",
         "state",
@@ -138,6 +142,7 @@ def _write_trials_csv(
         "duration",
         "attempt_dir",
         *(["repeat_group"] if repeats is not None else []),
+        *(["taken_from"] if taken else []),
         *[f"param:{n}" for n in param_names],
         *[f"user_attr:{n}" for n in attr_names],
     ]
@@ -157,6 +162,8 @@ def _write_trials_csv(
             }
             if repeats is not None:
                 row["repeat_group"] = labels.get(t.number)
+            if taken:
+                row["taken_from"] = taken.get(t.number)
             for n in param_names:
                 row[f"param:{n}"] = t.params.get(n)
             for n in attr_names:
@@ -178,17 +185,20 @@ def _refresh_recovered_trials_csv(
     :param Iterable[optuna.Study] settled: Studies the attempt registry settled a trial in,
         whichever phase they belong to, defaults to none.
     """
-    from phasesweep.engine.read import addressed_study_names
+    from phasesweep.engine.read import study_addresses
 
     projected: dict[str, optuna.Study] = {}
     if studies:
         try:
-            addressed, _ = addressed_study_names(experiment, studies)
+            addressed = study_addresses(experiment, studies).addresses
         except Exception as exc:
-            log.warning("Could not address recovered studies for trials.csv: %s", exc)
+            log.warning("Could not refresh trials.csv: %s", exc)
         else:
             for phase in experiment.phases:
-                study = study_named(studies.get(phase.name, ()), addressed.get(phase.name))
+                address = addressed.get(phase.name)
+                if address is None:
+                    continue
+                study = study_named(studies.get(phase.name, ()), address.name)
                 if study is not None:
                     projected[phase.name] = study
     configured = {phase.name: phase for phase in experiment.phases}
@@ -207,12 +217,7 @@ def _refresh_recovered_trials_csv(
                 repeats=study_repeat_axis(study, configured.get(phase_name)),
             )
         except Exception as exc:
-            log.warning(
-                PhaseWarning(
-                    phase_name,
-                    f"Could not refresh trials.csv for study {study.study_name!r}: {exc}",
-                )
-            )
+            log.warning(PhaseWarning(phase_name, f"Could not refresh trials.csv: {exc}"))
 
 
 def _save_winner(
@@ -232,7 +237,8 @@ def _save_winner(
     """
     path = path_ops._generation_winner_path(experiment, generation_id, phase_name)
     path.parent.mkdir(parents=True, exist_ok=True)
-    _write_yaml_atomic(path, _winner_payload(experiment, phase_name, winner))
+    notes = removed_directory_notes(winner, path_ops._experiment_dir(experiment))
+    _write_yaml_atomic(path, _winner_payload(experiment, phase_name, winner), comments=notes)
 
 
 def _winner_payload(experiment: Experiment, phase_name: str, winner: Winner) -> dict[str, object]:
@@ -278,11 +284,11 @@ def _warn_environment_drift(
     stored_digest: str,
     stored_environment: dict[str, str] | None,
 ) -> None:
-    """Warn once when reusing a result without allocating crosses environment cohorts, naming the changes or the digests.
+    """Warn once when reusing a result without allocating crosses environment cohorts, naming the changes.
 
     The recorded mapping is compared as the cohort check compares it, without the names the
-    current config passes through. Only the digests can be compared when no study holds the
-    winning trial any more, as for an in-memory study after its run.
+    current config passes through. No change can be named when no study holds the winning trial
+    any more, as for an in-memory study after its run.
 
     :param Experiment experiment: Parsed experiment supplying the current contract.
     :param str phase_name: Phase whose winner was reused, used in the warn-once key.
@@ -295,31 +301,16 @@ def _warn_environment_drift(
         phase_name,
         require_wandb_online=False,
     )
-    compared = (
-        stored_digest
-        if stored_environment is None
-        else current.comparable_digest(stored_environment)
-    )
-    if compared == current.digest:
+    changes: dict[str, str] = {}
+    if stored_environment is not None:
+        changes = _environment_entries(current.comparable(stored_environment), current.tracked)
+        if not changes:
+            return
+    elif stored_digest == current.digest:
         return
-    differences = (
-        capped_listing(
-            list(
-                _environment_entries(
-                    current.comparable(stored_environment), current.tracked
-                ).values()
-            )
-        )
-        if stored_environment is not None
-        else ""
-    )
-    changed = differences or f"{short_digest(stored_digest)} -> {short_digest(current.digest)}"
+    named = f": {capped_listing(list(changes.values()))}" if changes else ""
     _warn_once(
         log,
         ("environment-drift", experiment.experiment, phase_name, stored_digest),
-        PhaseWarning(
-            phase_name,
-            f"reused winner ran under a different trainer environment: {changed} "
-            f"(execution.inherit_env={experiment.execution.inherit_env!r}).",
-        ),
+        PhaseWarning(phase_name, f"reused winner ran under another trainer environment{named}."),
     )

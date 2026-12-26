@@ -49,8 +49,8 @@ def _refusal(relative: str, trial_dir: Path, target: Path) -> str:
     :return str: The full refusal text.
     """
     return (
-        f"`{relative}` in trial directory {trial_dir} resolves to {target.resolve()}, outside "
-        "the trial. Have the trainer write it under PHASESWEEP_TRIAL_DIR."
+        f"`{relative}` in trial directory {trial_dir} is a link to {target.resolve()}, outside "
+        "the trial."
     )
 
 
@@ -333,13 +333,13 @@ def test_verification_refuses_evidence_replaced_by_an_outside_link_with_identica
     study = phase_study(experiment)
     refusal = (
         f"Captured stream `stdout.log` resolves to {outside.resolve()}, outside its attempt "
-        f"directory {directory}. Restore the attempt's captured stream."
+        f"directory {directory}."
         if filename == "stdout.log"
         else _refusal(filename, directory, outside)
     )
 
     with pytest.raises(TrialEvidenceMissingError) as selection:
-        evidence_ops._validate_selection_evidence(experiment, {"p": study}, note_pruned=False)
+        evidence_ops._validate_selection_evidence(experiment, {"p": study})
     with pytest.raises(TrialEvidenceMissingError) as winner:
         evidence_ops._verify_winner_evidence(
             experiment, experiment.phases[0], select_winner(study, experiment, phase_name="p")
@@ -348,4 +348,4 @@ def test_verification_refuses_evidence_replaced_by_an_outside_link_with_identica
         run_experiment(experiment)
 
     for refused in (selection, winner, resumed):
-        assert str(refused.value).endswith("but " + refusal)
+        assert str(refused.value) == f"Phase 'p' trial 0: {refusal}"

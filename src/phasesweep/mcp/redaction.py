@@ -9,6 +9,7 @@ from phasesweep.config.common import VisibleParamsPolicy
 from phasesweep.engine.state import FINISHED_TRIAL_STATES, TRIAL_STATE_NAMES
 from phasesweep.mcp.snapshots import StatusSnapshot, WinnerSnapshot
 from phasesweep.runtime.json import JsonObject, JsonValue, json_object
+from phasesweep.runtime.terminal import plural
 
 if TYPE_CHECKING:
     from phasesweep.tracking.publication import DeliveryCounts
@@ -157,8 +158,7 @@ def winners_payload(
                 "cost_advisory": (
                     view.cost_advisory
                     if visible_params == "all" or view.cost_advisory is None
-                    else "A cheaper configuration is within one standard error of the winner; "
-                    "the operator can inspect show-winners for its parameters."
+                    else "A cheaper configuration is within one standard error of the winner."
                 ),
                 "cost_advisory_status": view.cost_advisory_status,
                 "tie_groups": (
@@ -175,8 +175,7 @@ def winners_payload(
                 "edge_advisory": (
                     view.edge_advisory
                     if visible_params == "all" or view.edge_advisory is None
-                    else "No trial ran beyond the winner's value of a searched parameter; the "
-                    "operator can inspect show-winners for which one."
+                    else "No trial ran beyond the winner's value of a searched parameter."
                 ),
                 "edge_advisory_status": view.edge_advisory_status,
                 # Value-free under every policy, as run_result_snapshot stores it.
@@ -238,7 +237,11 @@ def status_payload(
         }
         finished_trials_total = sum(phase.trials.get(state, 0) for state in FINISHED_TRIAL_STATES)
         finished_trials_this_run = sum(generation_counts[state] for state in FINISHED_TRIAL_STATES)
-        finished_trials_before_run = max(0, finished_trials_total - finished_trials_this_run)
+        # A taken row trained nothing in any run, so it is counted in taken_trials alone, as the
+        # CLI summary counts it (PhaseCounts.taken); the three counts sum to the total.
+        finished_trials_before_run = max(
+            0, finished_trials_total - finished_trials_this_run - phase.taken_trials
+        )
         target_finished_trials = phase.n_trials
         phases.append(
             {
@@ -253,12 +256,15 @@ def status_payload(
                     max(0, target_finished_trials - finished_trials_total) if available else None
                 ),
                 "target_already_satisfied": (
-                    finished_trials_before_run >= target_finished_trials if available else None
+                    finished_trials_before_run + phase.taken_trials >= target_finished_trials
+                    if available
+                    else None
                 ),
                 "interrupted_reruns": phase.interrupted_reruns if available else None,
                 "interrupted_reruns_earlier_attempt": (
                     phase.interrupted_reruns_earlier_attempt if available else None
                 ),
+                "taken_trials": phase.taken_trials if available else None,
                 "winner_present": phase.winner_present,
                 "trial_data_available": available,
                 "published_study_unavailable": phase.published_study_unavailable,
@@ -275,17 +281,14 @@ def status_payload(
     run_id = run["run_id"]
     delivery: JsonObject = {}
     if tracking_delivery is not None:
-        from phasesweep.tracking.session import count_text, sync_tracking_command
+        from phasesweep.tracking.session import sync_tracking_command
 
         pending = tracking_delivery.pending
         remedy = None
         if pending and run["state"] != "running":
             remedy = (
-                "MLflow: "
-                f"{count_text(tracking_delivery.records, tracking_delivery.creations)} pending "
-                "for this run; its scores and winners are unaffected. The operator can send "
-                f"{'it' if pending == 1 else 'them'} with "
-                f"`{sync_tracking_command(str(run_id))}` (the config this run launched with)."
+                f"MLflow: {plural(pending, 'result')} pending; "
+                f"`{sync_tracking_command(str(run_id))}` retries them."
             )
         delivery["tracking_delivery"] = {
             "pending": pending,

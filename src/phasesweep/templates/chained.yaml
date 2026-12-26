@@ -1,13 +1,12 @@
 # phasesweep template: a random lr search, then a phase that searches a key the first only fixed
 # Details on any key: phasesweep explain <key>, e.g. phasesweep explain 'phases[].sampler'
 #
-# The first phase fixes model.n_layers at a cheap value and searches the learning rate. The second
-# inherits the winning learning rate and searches model.n_layers, the key the first phase only
-# fixed: the sampled value replaces the inherited one. A child cannot search a key its parent
-# sampled, only one its parent fixed. Details: phasesweep explain 'phases[].inherits'.
+# The first phase searches learning rates at a fixed depth of four layers.
+# The second inherits the winning rate and searches depth. It reuses the four-layer result and trains the six- and eight-layer models.
+# A child can search new keys and keys inherited as fixed. It cannot search a key inherited as sampled. See phasesweep explain 'phases[].inherits'.
 #
-# It runs as written on the packaged toy trainer. For your own trainer, replace trial_command, the
-# trainer_config keys, the metric extractor and the keys the phases fix and search.
+# It runs as written on the packaged toy trainer.
+# For your own trainer, replace the command, the metric and every trainer key, the searched ones included.
 experiment: phasesweep_chained
 storage: auto
 provenance:
@@ -15,8 +14,7 @@ provenance:
 # Relative paths here resolve against this file's directory, not the shell's.
 workdir: ./runs
 execution:
-  # Pins the trainer's cwd to this file's directory: a run from another directory resumes
-  # the same study. Unset, the cwd follows the invocation directory and is fingerprinted.
+  # Pins the trainer's cwd to this file's directory.
   cwd: .
   # none: the trainer sees only a minimal environment. See phasesweep explain execution.inherit_env.
   inherit_env: none
@@ -49,7 +47,6 @@ phases:
     gpu_policy: none
     comment: "Search the learning rate on a shallow model, which is cheap to train."
     n_trials: 4
-    # Each draw derives from this seed and the draw position, so a resumed phase draws the same set as an uninterrupted one.
     sampler: { type: random, seed: 0 }
     fixed_overrides:
       model.n_layers: 4

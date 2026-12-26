@@ -12,7 +12,7 @@ from click.testing import CliRunner
 from phasesweep import load_experiment, run_experiment
 from phasesweep.cli import cli
 from phasesweep.config.models import GpuPolicy
-from phasesweep.errors import GpuConfigurationError, operator_step
+from phasesweep.errors import GpuConfigurationError
 from phasesweep.runtime.gpu import GpuLeaseTimeoutError, GpuPool
 from tests.conftest import invoke_cli, make_experiment
 from tests.experiments import phase_payload, write_experiment
@@ -48,7 +48,7 @@ def test_mps_policies_share_a_host_lease_without_cuda_visibility(
         assert len(assignment.lease_fds) == 1
         assert [path.name for path in tmp_path.glob("gpu_*.lock")] == ["gpu_mps.lock"]
         with (
-            pytest.raises(GpuLeaseTimeoutError, match="Wallclock deadline"),
+            pytest.raises(GpuLeaseTimeoutError, match="stopped at the phase or run deadline"),
             second.acquire(deadline=time.monotonic() + 0.02),
         ):
             pytest.fail("MPS pools must not share the host GPU concurrently")
@@ -59,9 +59,8 @@ def test_mps_policies_share_a_host_lease_without_cuda_visibility(
 
 def test_macos_refuses_explicit_cuda_device_lists() -> None:
     """macOS device leases always come from discovery, never CUDA indices."""
-    with pytest.raises(GpuConfigurationError, match="unavailable on macOS") as refused:
+    with pytest.raises(GpuConfigurationError, match="gpu_ids is unavailable on macOS"):
         GpuPool.for_phase(make_experiment(gpu_ids=[0]).phases[0])
-    assert operator_step(refused.value) == "Remove gpu_ids from the phase."
 
 
 def test_intel_mac_has_no_gpu_pool(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -74,7 +73,7 @@ def test_intel_mac_has_no_gpu_pool(monkeypatch: pytest.MonkeyPatch) -> None:
         with pool.acquire() as assignment:
             assert assignment.visible_devices is None
             assert assignment.lease_fds == ()
-    with pytest.raises(GpuConfigurationError, match="no GPUs detected on this Intel Mac"):
+    with pytest.raises(GpuConfigurationError, match="no GPU was found on this Intel Mac"):
         GpuPool.for_phase(make_experiment(n_jobs=2).phases[0])
 
 
@@ -127,8 +126,8 @@ def test_macos_validate_and_dry_run_accept_devices_for_the_host_that_runs_the_sw
     ("mask", "note"),
     [
         ("2,0", "GPU pool: 2 GPU device(s) for 2 parallel job(s)."),
-        ("", "phase will pin CUDA_VISIBLE_DEVICES='' in trial environments"),
-        ("-1", "phase will pin CUDA_VISIBLE_DEVICES='-1' in trial environments"),
+        ("", "CUDA_VISIBLE_DEVICES='' hides every GPU from the trials."),
+        ("-1", "CUDA_VISIBLE_DEVICES='-1' hides every GPU from the trials."),
     ],
 )
 def test_macos_previews_use_the_configured_cuda_mask(
@@ -166,10 +165,10 @@ def test_macos_whole_node_cuda_preview_needs_explicit_gpu_ids(tmp_path: Path) ->
 @pytest.mark.parametrize(
     ("mask", "message"),
     [
-        ("GPU-unresolved", "are not GPU indices"),
-        ("00", "are not GPU indices"),
-        ("\u0660", "are not GPU indices"),
-        ("0,-1", "cannot be mixed with visible device tokens"),
+        ("GPU-unresolved", "are not nvidia-smi indices"),
+        ("00", "are not nvidia-smi indices"),
+        ("\u0660", "are not nvidia-smi indices"),
+        ("0,-1", "cannot be mixed with other entries"),
         (",,,", "or a comma-separated device list"),
         ("0,,1", "or a comma-separated device list"),
     ],

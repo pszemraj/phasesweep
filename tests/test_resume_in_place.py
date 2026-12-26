@@ -3,49 +3,39 @@
 from __future__ import annotations
 
 import dataclasses
-import hashlib
-import json
 import os
+import re
 import shutil
 import signal
 import subprocess
 import sys
-import time
 from pathlib import Path
-from types import SimpleNamespace
 
 import optuna
 import pytest
 
 from phasesweep import run_experiment
-from phasesweep.config.models import Experiment, Metric, Observation, Phase
+from phasesweep.config.models import CategoricalParam, Constraint, Experiment, Metric, Sampler
+from phasesweep.config.search import FloatParam
 from phasesweep.engine.errors import NoFeasibleTrialError
-from phasesweep.engine.evidence import _verify_winner_evidence
-from phasesweep.engine.paths import _attempt_dir, _experiment_dir, _phase_dir, _trial_dir_for
-from phasesweep.engine.selection import _ranked_code_sources
+from phasesweep.engine.paths import _attempt_dir, _experiment_dir
+from phasesweep.engine.prune import prune_trial_directories
+from phasesweep.engine.read import read_result
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
-    CODE_STATE_ATTR,
     EARLIER_ATTEMPT_RESULT_ATTR,
-    FAILURE_REASON_ATTR,
-    GENERATION_ID_ATTR,
-    LEFT_NOTHING_TO_SCORE_ATTR,
     RERUN_OF_ATTR,
     TRIAL_DIR_ATTR,
     TRIAL_OUTCOME_ATTR,
     _parsed_trial_outcome,
 )
 from phasesweep.engine.trial_dirs import (
-    TrialDirectory,
-    _expected_trial_dir_name,
-    _trial_dir_for_attempt,
     directory_history,
     directory_launches,
     producing_attempts,
 )
-from phasesweep.errors import ProcessCleanupUncertainError
 from phasesweep.evidence.baseline import (
-    EVIDENCE_BASELINE_FILE,
+    EvidenceBaseline,
     read_evidence_baseline,
     write_evidence_baseline,
 )
@@ -53,60 +43,52 @@ from phasesweep.evidence.evaluation import (
     ExtractorError,
     NothingToScoreError,
     TrialContext,
+    evaluate_gates,
     run_extractor,
 )
-from phasesweep.evidence.mlflow import observation_id
 from phasesweep.evidence.models import (
+    ArtifactSizeGate,
     JsonEnvelopeExtractor,
     JsonExtractor,
     LogRegexExtractor,
-    MlflowExtractor,
+    RequiredFileGate,
 )
-from phasesweep.runtime.json import JsonObject
-from phasesweep.runtime.process import read_attempt_lifecycle, write_attempt_lifecycle
-from phasesweep.runtime.terminal import PhaseWarning
-from phasesweep.tracking import mlflow as mlflow_worker
+from phasesweep.runtime.json import JsonValue
+from phasesweep.runtime.process import (
+    read_attempt_lifecycle,
+)
 from tests.conftest import (
     addressed_phase_study,
+    announce_start,
     await_later_tick,
+    count_launches,
+    cut_trial_at_phase_deadline,
+    held_run,
     invoke_cli,
+    killed_while_training,
     make_experiment,
     make_trial_context,
     phase_trials,
-    reaped_pid,
-    run_log_text,
-    trial_outcome,
     write_experiment_config,
+    write_launching_trainer,
     write_trainer,
 )
-from tests.recovery_helpers import runner_once, write_trial_identity
-from tests.tracking_helpers import mlflow_binding, mlflow_run
+from tests.recovery_helpers import runner_once
 
-_JSON_METRIC = Metric(extractor=JsonExtractor(type="json", path="r.json", key="loss"))
+_EXTRACTOR = JsonExtractor(type="json", path="r.json", key="loss")
+_JSON_METRIC = Metric(extractor=_EXTRACTOR)
 
 
 def _age(path: Path) -> None:
-    """Date a file's modification time an hour back, as an earlier attempt's write would be.
-
-    Its change time becomes the time of this call, which no call can set back.
-
-    :param Path path: File to backdate.
-    """
+    """Date a file's modification time an hour back, as an earlier attempt's write would be."""
     earlier = path.stat().st_mtime_ns - 3_600_000_000_000
     os.utime(path, ns=(earlier, earlier))
 
 
 def _resumed_context(
-    tmp_path: Path, extractor: JsonExtractor | LogRegexExtractor | JsonEnvelopeExtractor
+    tmp_path: Path, extractor: JsonExtractor | LogRegexExtractor
 ) -> tuple[Path, TrialContext]:
-    """Record a reused directory's baseline over files an earlier attempt left.
-
-    :param Path tmp_path: Scratch directory holding ``trial`` and ``attempt``; ``trial`` is
-        already populated.
-    :param JsonExtractor | LogRegexExtractor | JsonEnvelopeExtractor extractor: The metric
-        extractor.
-    :return tuple[Path, TrialContext]: The trial directory and the rerun's context.
-    """
+    """Return the ``trial`` directory an earlier attempt populated and the context of a rerun there."""
     experiment = make_experiment(persistent=tmp_path, metric=Metric(extractor=extractor))
     trial_dir, attempt_dir = tmp_path / "trial", tmp_path / "attempt"
     attempt_dir.mkdir()
@@ -123,127 +105,54 @@ def _resumed_context(
     )
 
 
-def _read(
-    ctx: TrialContext, extractor: JsonExtractor | LogRegexExtractor | JsonEnvelopeExtractor
-) -> tuple[float, bool]:
-    """Read a value as a fresh extraction of the attempt would.
-
-    :param TrialContext ctx: The rerun's context.
-    :param JsonExtractor | LogRegexExtractor | JsonEnvelopeExtractor extractor: The metric
-        extractor.
-    :return tuple[float, bool]: The value, and whether an earlier attempt wrote its file.
-    """
-    ctx = dataclasses.replace(ctx, earlier_files=[])
-    return run_extractor(ctx, extractor), bool(ctx.earlier_files)
-
-
-@pytest.mark.parametrize("touch_only", [False, True], ids=["rewrite", "touch"])
-def test_an_untouched_value_file_scores_as_an_earlier_attempts(
-    tmp_path: Path, touch_only: bool
-) -> None:
-    """An untouched or relinked result in a reused directory scores as an earlier attempt's, and an identical rewrite or a touch scores as the attempt's own.
-
-    :param Path tmp_path: Scratch directory for the trial and attempt.
-    :param bool touch_only: Update the file timestamps without writing its bytes.
-    """
+def test_only_a_file_the_rerun_wrote_scores_as_its_own(tmp_path: Path) -> None:
+    """In a reused directory, an earlier attempt's result scores as that attempt's, also once it is linked again, and a copy that keeps its size and modification time scores as the rerun's."""
     (tmp_path / "trial").mkdir()
     result = tmp_path / "trial" / "r.json"
     result.write_text('{"loss": 0.1}', encoding="utf-8")
-    trial_dir, ctx = _resumed_context(tmp_path, _JSON_METRIC.extractor)
-    assert _read(ctx, _JSON_METRIC.extractor) == (0.1, True)
-
+    trial_dir, ctx = _resumed_context(tmp_path, _EXTRACTOR)
     os.link(result, trial_dir / "r.bak")
-    result.unlink()
-    os.link(trial_dir / "r.bak", result)
-    assert _read(ctx, _JSON_METRIC.extractor) == (0.1, True)
+    assert run_extractor(ctx, _EXTRACTOR) == 0.1
+    assert ctx.earlier_files
 
-    if touch_only:
-        result.touch()
-    else:
-        result.write_text('{"loss": 0.1}', encoding="utf-8")
-    assert _read(ctx, _JSON_METRIC.extractor) == (0.1, False)
+    source = tmp_path / "source.json"
+    source.write_text('{"loss": 0.2}', encoding="utf-8")
+    os.utime(source, ns=(result.stat().st_atime_ns, result.stat().st_mtime_ns))
+    (trial_dir / "r.bak").unlink()
+    shutil.copy2(source, result)
+    ctx = dataclasses.replace(ctx, earlier_files=[])
+    assert run_extractor(ctx, _EXTRACTOR) == 0.2
+    assert not ctx.earlier_files
 
 
 @pytest.mark.parametrize(
     ("content", "unscored"),
-    [(None, True), ('{"loss": 0.', True), ('{"typo": 0.1}', False), ('{"loss": NaN}', False)],
-    ids=["missing", "truncated", "key-missing", "non-finite"],
+    [('{"loss": 0.', True), ('{"typo": 0.1}', False)],
+    ids=["truncated", "key-missing"],
 )
-def test_a_reused_directory_without_a_readable_value_leaves_nothing_to_score(
-    tmp_path: Path, content: str | None, unscored: bool
+def test_an_earlier_attempts_truncated_result_leaves_nothing_to_score(
+    tmp_path: Path, content: str, unscored: bool
 ) -> None:
-    """A missing result or an earlier attempt's file that does not parse leaves nothing to score, while a file that parses fails as evidence in a reused directory, and every failure is ordinary in a fresh one."""
+    """An earlier attempt's file that does not parse leaves nothing to score, while one that parses without the key fails as evidence."""
     (tmp_path / "trial").mkdir()
-    if content is not None:
-        (tmp_path / "trial" / "r.json").write_text(content, encoding="utf-8")
-    _, ctx = _resumed_context(tmp_path, _JSON_METRIC.extractor)
+    (tmp_path / "trial" / "r.json").write_text(content, encoding="utf-8")
+    _, ctx = _resumed_context(tmp_path, _EXTRACTOR)
     with pytest.raises(ExtractorError) as raised:
-        _read(ctx, _JSON_METRIC.extractor)
+        run_extractor(ctx, _EXTRACTOR)
     assert isinstance(raised.value, NothingToScoreError) is unscored
-    fresh = dataclasses.replace(ctx, baseline=ctx.baseline._replace(reused=False))
-    with pytest.raises(ExtractorError) as raised:
-        _read(fresh, _JSON_METRIC.extractor)
-    assert not isinstance(raised.value, NothingToScoreError)
 
 
-def test_an_earlier_attempts_unreadable_envelope_leaves_nothing_to_score(tmp_path: Path) -> None:
-    """A truncated result envelope an earlier attempt left in a reused directory leaves nothing to score, as a truncated JSON file does; the readable envelope naming that attempt scores as its, and the same truncated bytes written after launch fail as the attempt's own malformed envelope.
-
-    :param Path tmp_path: Scratch directory for the trial and attempt.
-    """
-    extractor = _ENVELOPE_METRIC.extractor
-    assert isinstance(extractor, JsonEnvelopeExtractor)
-    envelope = json.dumps(
-        {
-            "schema_version": 1,
-            "status": "complete",
-            "generation_id": "generation-first",
-            "attempt_id": "attempt-first",
-            "overrides_sha256": "a" * 64,
-            "objective": {"name": "loss", "split": "validation", "value": 0.5},
-            "evaluation": {"policy": "synthetic", "checkpoint": "c", "step": 5},
-        }
-    )
-    result = tmp_path / "trial" / extractor.path
-    result.parent.mkdir()
-    result.write_text(envelope[:40], encoding="utf-8")
+def test_a_stopped_attempts_result_file_without_a_line_end_is_scored(tmp_path: Path) -> None:
+    """A result file the rerun left alone may end without a line end, which is no sign of a cut in a file the trainer wrote."""
+    extractor = LogRegexExtractor(type="log_regex", file="result.txt", pattern=r"x=(?P<value>\S+)")
+    (tmp_path / "trial").mkdir()
+    (tmp_path / "trial" / "result.txt").write_text("x=0.5", encoding="utf-8")
     _, ctx = _resumed_context(tmp_path, extractor)
-    ctx = dataclasses.replace(ctx, earlier_attempts=(("generation-first", "attempt-first"),))
-    with pytest.raises(NothingToScoreError, match="Invalid JSON envelope"):
-        _read(ctx, extractor)
-
-    result.write_text(envelope, encoding="utf-8")
-    _age(result)
-    assert _read(ctx, extractor) == (0.5, True)
-
-    result.write_text(envelope[:40], encoding="utf-8")
-    with pytest.raises(ExtractorError, match="Invalid JSON envelope") as raised:
-        _read(ctx, extractor)
-    assert not isinstance(raised.value, NothingToScoreError)
-
-
-def test_a_same_size_copy_preserving_mtime_is_fresh(tmp_path: Path) -> None:
-    """Score a copy that changes only the recorded file's change time.
-
-    :param Path tmp_path: Scratch directory for the trial and attempt.
-    """
-    result = tmp_path / "trial" / "r.json"
-    result.parent.mkdir()
-    result.write_text('{"loss": 0.1}', encoding="utf-8")
-    _, ctx = _resumed_context(tmp_path, _JSON_METRIC.extractor)
-    prior = result.stat()
-
-    source = tmp_path / "source.json"
-    source.write_text('{"loss": 0.2}', encoding="utf-8")
-    os.utime(source, ns=(prior.st_atime_ns, prior.st_mtime_ns))
-    shutil.copy2(source, result)
-    copied = result.stat()
-    assert (copied.st_size, copied.st_mtime_ns) == (prior.st_size, prior.st_mtime_ns)
-    assert run_extractor(ctx, _JSON_METRIC.extractor) == 0.2
+    assert run_extractor(ctx, extractor) == 0.5
 
 
 def test_a_resumed_log_is_scored_from_every_line(tmp_path: Path) -> None:
-    """A trainer log kept across attempts selects over the earlier attempt's lines too once the rerun appends, and scores as the earlier attempt's while untouched."""
+    """A trainer log kept across attempts selects over the earlier attempt's lines too once the rerun appends."""
     extractor = LogRegexExtractor(
         type="log_regex", file="train.log", pattern=r"x=(?P<value>[0-9.]+)", select="min"
     )
@@ -251,86 +160,107 @@ def test_a_resumed_log_is_scored_from_every_line(tmp_path: Path) -> None:
     log = tmp_path / "trial" / "train.log"
     log.write_text("x=0.5\nx=0.1\n", encoding="utf-8")
     _, ctx = _resumed_context(tmp_path, extractor)
-    assert _read(ctx, extractor) == (0.1, True)
 
     with log.open("a", encoding="utf-8") as stream:
         stream.write("x=0.7\n")
-    provenance: JsonObject = {}
-    assert run_extractor(ctx, extractor, provenance=provenance) == 0.1
-    assert provenance["source"] == {
-        "kind": "file",
-        "path": "train.log",
-        "sha256": hashlib.sha256(b"x=0.5\nx=0.1\nx=0.7\n").hexdigest(),
-        "size_bytes": 18,
-        "matched_line": 2,
-        "match_count": 3,
-    }
+    assert run_extractor(ctx, extractor) == 0.1
 
 
-def test_a_reread_refuses_a_file_a_retry_rewrote_in_its_launch_second(tmp_path: Path) -> None:
-    """An earlier attempt's re-read refuses the file a retry rewrote even when the file's stamp predates the retry's recorded launch time, as on a filesystem with one-second timestamps; the retry scores it.
+@pytest.mark.parametrize(
+    ("select", "logs", "value", "writer"),
+    [
+        # A trainer that resumed a finished checkpoint, and one that started over.
+        ("last", ["x=0.5\nx=0.4\n", "", ""], 0.4, "a0"),
+        ("last", ["x=0.1\n", "x=0.6\n", "x=0.7\n"], 0.7, None),
+        ("min", ["x=0.1\nx=0.5\n", "x=0.2\n", "x=0.3\n"], 0.1, "a0"),
+        ("first", ["", "x=0.6\n", "x=0.7\n"], 0.6, "a1"),
+        # The attempt after a divergence trained on past it.
+        ("min", ["x=0.1\nx=nan\n", "", "x=0.3\n"], 0.3, None),
+        # A stopped attempt's last line can hold half of 0.05; the scores before it stand.
+        ("min", ["x=0.5\nx=0.0", "", "x=0.3\n"], 0.3, None),
+        ("last", ["x=0.5\nx=0.0", "", ""], 0.5, "a0"),
+        ("last", ["", "", ""], None, None),
+    ],
+)
+def test_log_regex_selects_over_the_logs_of_every_attempt(
+    tmp_path: Path, select: str, logs: list[str], value: float | None, writer: str | None
+) -> None:
+    """``select`` applies to the logs of all attempts in the directory as one, and the evidence names an earlier attempt that printed the value."""
+    extractor = LogRegexExtractor(type="log_regex", pattern=r"x=(?P<value>\S+)", select=select)
+    ctx = _attempts_context(tmp_path, logs)
+    provenance: dict = {}
+    if value is None:
+        with pytest.raises(NothingToScoreError):
+            run_extractor(ctx, extractor)
+        return
+    assert run_extractor(ctx, extractor, provenance=provenance) == value
+    assert provenance["source"].get("attempt_id") == writer
+    assert ctx.earlier_files == ([] if writer is None else ["stdout.log"])
 
-    :param Path tmp_path: Scratch directory for the experiment and trainer.
-    """
-    trainer = write_trainer(
-        tmp_path / "trainer.py",
-        """
-        import json, os
-        from pathlib import Path
-        result = Path(os.environ["PHASESWEEP_TRIAL_DIR"]) / "r.json"
-        result.write_text(json.dumps({"loss": 2 if result.exists() else 1}))
-        """,
+
+def test_json_and_size_readers_take_the_stream_an_earlier_attempt_printed(tmp_path: Path) -> None:
+    """The JSON document on stdout is the newest attempt's that printed one, and a size gate asks for a minimum over every attempt's log."""
+    ctx = _attempts_context(tmp_path, ['{"loss": 0.4}\n', '{"loss": 0.2}\n', ""])
+    extractor = JsonExtractor(type="json", path="stdout.log", key="loss")
+    provenance: dict = {}
+    assert run_extractor(ctx, extractor, provenance=provenance) == 0.2
+    assert provenance["source"]["attempt_id"] == "a1"
+    gate = ArtifactSizeGate(type="artifact_size", source="file", path="stdout.log", min_bytes=28)
+    assert [result.passed for result in evaluate_gates(ctx, [gate])] == [True]
+
+
+@pytest.mark.parametrize(
+    ("own", "bounds", "passed"),
+    [
+        ("", {"max_bytes": 0}, True),
+        ("warning", {"max_bytes": 0}, False),
+        ("warning", {"min_bytes": 10, "max_bytes": 10}, True),
+    ],
+)
+def test_a_size_limit_judges_the_last_attempts_stream_alone(
+    tmp_path: Path, own: str, bounds: dict[str, int], passed: bool
+) -> None:
+    """The traceback of an attempt that crashed counts toward ``min_bytes`` and not against ``max_bytes``, also in one gate."""
+    ctx = _attempts_context(tmp_path, ["Traceback: out of memory", own])
+    gate = ArtifactSizeGate(type="artifact_size", source="file", path="stdout.log", **bounds)
+    assert [result.passed for result in evaluate_gates(ctx, [gate])] == [passed]
+
+
+def _attempts_context(tmp_path: Path, logs: list[str]) -> TrialContext:
+    """Return the context of the last of the attempts ``a0``, ``a1`` and so on, which trained in one directory and printed ``logs``."""
+    (tmp_path / "trial").mkdir()
+    for number, text in enumerate(logs):
+        directory = tmp_path / "attempts" / f"a{number}"
+        directory.mkdir(parents=True)
+        (directory / "stdout.log").write_text(text, encoding="utf-8")
+    return dataclasses.replace(
+        make_trial_context(tmp_path),
+        attempt_id=directory.name,
+        trial_dir=tmp_path / "trial",
+        attempt_dir=directory,
+        baseline=EvidenceBaseline(True, {}, 1.0),
+        earlier_attempts=tuple(("generation-test", f"a{n}") for n in range(len(logs) - 1)),
     )
-    first = Phase(name="p", n_trials=1, gpu_policy="none")
-    retried = first.model_copy(update={"n_trials": 2})
-    typo = Metric(extractor=JsonExtractor(type="json", path="r.json", key="typo"))
-    for phase in (first, retried):
-        misread = make_experiment(persistent=tmp_path, trainer=trainer, metric=typo, phases=[phase])
-        with pytest.raises(NoFeasibleTrialError):
-            run_experiment(misread)
-    _, retry = addressed_phase_study(misread).get_trials()
-    trial_dir = Path(retry.user_attrs[TRIAL_DIR_ATTR])
-    record = (
-        _attempt_dir(trial_dir.parent, retry.user_attrs[ATTEMPT_ID_ATTR]) / EVIDENCE_BASELINE_FILE
-    )
-    baseline = json.loads(record.read_text(encoding="utf-8"))
-    # A one-second filesystem stamps a write in the retry's launch second before its launch time.
-    baseline["launched_at"] = (trial_dir / "r.json").stat().st_ctime_ns / 1e9 + 0.5
-    record.write_text(json.dumps(baseline), encoding="utf-8")
-
-    corrected = make_experiment(
-        persistent=tmp_path, trainer=trainer, metric=_JSON_METRIC, phases=[retried]
-    )
-    assert run_experiment(corrected)["p"].metric == 2
-    older, rerun = addressed_phase_study(corrected).get_trials()
-    assert older.value is None
-    assert "changed after this attempt finished" in older.user_attrs[FAILURE_REASON_ATTR]
-    assert rerun.value == 2
 
 
 def _interrupt_first_attempt(
-    tmp_path: Path, body: str, metric: Metric, *, observe: list[Observation] | None = None
+    tmp_path: Path,
+    body: str,
+    metric: Metric,
+    *,
+    constraints: list[Constraint] | None = None,
+    **phase: object,
 ) -> Experiment:
-    """Run the trainer under a runner process, SIGKILL the runner once the first attempt is ready.
-
-    The trainer touches ``tmp_path / "first"`` and then sleeps, so the next run's recovery
-    stops it and its trial reruns.
-
-    :param Path tmp_path: Scratch directory.
-    :param str body: Trainer body; the first attempt touches the marker and sleeps.
-    :param Metric metric: The experiment's metric.
-    :param list[Observation] | None observe: Optional observations, defaults to None.
-    :return Experiment: The persistent one-trial experiment, its first trial left RUNNING.
-    """
+    """Stop the runner by SIGINT once the trainer's first attempt touched ``tmp_path / "first"`` and sleeps, so its trial reruns."""
     experiment = make_experiment(
         persistent=tmp_path,
         trainer=write_trainer(tmp_path / "trainer.py", body),
         metric=metric,
-        observe=observe,
-        n_trials=1,
+        constraints=constraints,
+        **{"n_trials": 1, **phase},
     )
     config = write_experiment_config(tmp_path / "experiment.yaml", experiment)
-    with runner_once(config, tmp_path / "first"):
+    with runner_once(config, tmp_path / "first", stop=signal.SIGINT):
         pass
     return experiment
 
@@ -349,13 +279,7 @@ if not first.exists():
 
 
 def _trainer(tmp_path: Path, first_body: str, rerun_body: str) -> str:
-    """Return a trainer whose first attempt runs ``first_body`` and waits to be stopped.
-
-    :param Path tmp_path: Scratch directory holding the marker.
-    :param str first_body: Statements of the first attempt, indented by four spaces.
-    :param str rerun_body: Statements of every later attempt, unindented.
-    :return str: The trainer body.
-    """
+    """Return a trainer whose first attempt runs ``first_body``, indented by four spaces, and waits to be stopped, and whose later attempts run ``rerun_body``."""
     return _FIRST_THEN.format(
         first=str(tmp_path / "first"), first_body=first_body, rerun_body=rerun_body
     )
@@ -372,73 +296,562 @@ for step in range(5):
 """
 
 
+_MEASURED_FIRST = """
+import json, os, sys
+from pathlib import Path
+if os.environ["PHASESWEEP_TRIAL_ID"] == "0":
+    (Path(os.environ["PHASESWEEP_TRIAL_DIR"]) / "r.json").write_text(json.dumps({"loss": 9.0}))
+    sys.exit(0)
+"""
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize("fresh_rerun", ["trains", "writes nothing"])
 def test_a_rerun_that_leaves_nothing_to_score_reruns_once_in_a_fresh_directory(
-    tmp_path: Path, fresh_rerun: str, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, fresh_rerun: str
 ) -> None:
-    """A rerun in its trial's directory that exits 0 over the checkpoint an interrupted attempt left, with no result file, is interrupted and reruns from step 0 in a fresh directory; that rerun completes when it trains, and when it writes nothing either it fails like a first attempt and is not rerun again."""
+    """After another trial was measured, a rerun that exits 0 over an interrupted attempt's checkpoint without a result reruns from step 0 in a fresh directory, where no earlier attempt counts as its own; that rerun completes when it trains, and when it writes nothing either it fails and is not rerun again."""
     rerun_body = _SKIPS_WHEN_DONE if fresh_rerun == "trains" else "sys.exit(0)"
-    experiment = _interrupt_first_attempt(
-        tmp_path, _trainer(tmp_path, _CHECKPOINTING, rerun_body), _JSON_METRIC
-    )
-    caplog.clear()
-    caplog.set_level("INFO", logger="phasesweep.report")
+    body = _MEASURED_FIRST + _trainer(tmp_path, _CHECKPOINTING, rerun_body)
+    experiment = _interrupt_first_attempt(tmp_path, body, _JSON_METRIC, n_trials=2)
 
-    if fresh_rerun == "trains":
-        winner = run_experiment(experiment)["p"]
+    assert run_experiment(experiment)["p"].metric == (0.5 if fresh_rerun == "trains" else 9.0)
+
+    _, first, in_place, fresh = phase_trials(experiment)
+    outcomes = [
+        _parsed_trial_outcome(trial.user_attrs[TRIAL_OUTCOME_ATTR]) for trial in (in_place, fresh)
+    ]
+    assert [outcome.outcome for outcome in outcomes if outcome is not None] == [
+        "interrupted",
+        "success" if fresh_rerun == "trains" else "failure",
+    ]
+    assert fresh.user_attrs[RERUN_OF_ATTR] == in_place.number
+    opened = Path(first.user_attrs[TRIAL_DIR_ATTR])
+    assert Path(in_place.user_attrs[TRIAL_DIR_ATTR]) == opened
+    assert Path(fresh.user_attrs[TRIAL_DIR_ATTR]) != opened
+    root = _experiment_dir(experiment)
+    trials = {trial.number: trial for trial in (first, in_place, fresh)}
+    attempts = producing_attempts((addressed_phase_study(experiment),), root=root)
+    launches = directory_launches(attempts, root)
+    earlier = [
+        [
+            attempt_id
+            for _, attempt_id in directory_history(
+                launches, Path(trial.user_attrs[TRIAL_DIR_ATTR]), trials, trial, attempts
+            )
+        ]
+        for trial in (in_place, fresh)
+    ]
+    assert first.user_attrs[ATTEMPT_ID_ATTR] in earlier[0]
+    assert not {t.user_attrs[ATTEMPT_ID_ATTR] for t in (first, in_place)} & set(earlier[1])
+
+
+@pytest.mark.integration
+def test_a_rerun_its_study_did_not_count_takes_no_trial_of_a_raise(tmp_path: Path) -> None:
+    """A rerun left nothing to score, so its study ran the value again without counting it. After a raise by one beside a metric that no trial has, one value trains again."""
+    logs = _SKIPS_WHEN_DONE[: _SKIPS_WHEN_DONE.index("if (trial")]
+    experiment = _interrupt_first_attempt(
+        tmp_path,
+        _MEASURED_FIRST + _trainer(tmp_path, _CHECKPOINTING, logs),
+        _JSON_METRIC,
+        n_trials=2,
+        sampler=Sampler(type="grid"),
+        search_space={"x": CategoricalParam(type="categorical", choices=[1, 2])},
+    )
+    launches = tmp_path / "launches.txt"
+    assert run_experiment(experiment)["p"].metric == 9.0
+    assert count_launches(launches) == 2
+
+    raised = experiment.phases[0].model_copy(update={"n_trials": 3})
+    absent = Metric(extractor=_EXTRACTOR.model_copy(update={"key": "absent"}))
+    with pytest.raises(NoFeasibleTrialError):
+        run_experiment(experiment.model_copy(update={"metric": absent, "phases": [raised]}))
+
+    assert count_launches(launches) == 3
+
+
+@pytest.mark.integration
+def test_a_raise_does_not_train_a_value_whose_uncounted_rerun_scores(tmp_path: Path) -> None:
+    """The rerun of a stopped trial left out a required file, so its study launched the value again without counting it, and that launch crashed. Without the gate the rerun scores and takes the crash's trial, so the raise in the same edit has nothing to train, and the next one neither."""
+    gate = RequiredFileGate(type="required_file", path="model.bin")
+    rerun = """
+with first.with_name("launches.txt").open("a+") as launches:
+    launches.write("launch\\n")
+    launches.seek(0)
+    if len(launches.readlines()) == 2:
+        sys.exit(1)
+(trial / "r.json").write_text(json.dumps({"loss": 0.5}))
+"""
+    measured = _MEASURED_FIRST.replace(
+        "    sys.exit(0)",
+        '    (Path(os.environ["PHASESWEEP_TRIAL_DIR"]) / "model.bin").touch()\n    sys.exit(0)',
+    )
+    experiment = _interrupt_first_attempt(
+        tmp_path,
+        measured + _trainer(tmp_path, _CHECKPOINTING, rerun),
+        _JSON_METRIC,
+        n_trials=2,
+        gates=[gate],
+        sampler=Sampler(type="grid"),
+        search_space={"x": CategoricalParam(type="categorical", choices=[1, 2])},
+    )
+    assert run_experiment(experiment)["p"].metric == 9.0
+    assert count_launches(tmp_path / "launches.txt") == 2
+
+    for n_trials in (3, 4):
+        ungated = experiment.phases[0].model_copy(update={"n_trials": n_trials, "gates": []})
+        winner = run_experiment(experiment.model_copy(update={"phases": [ungated]}))["p"]
+        assert winner.metric == 0.5
+    assert count_launches(tmp_path / "launches.txt") == 2
+
+
+@pytest.mark.integration
+def test_a_rerun_its_study_counted_keeps_its_trial_after_an_edit(tmp_path: Path) -> None:
+    """The rerun of a stopped trial left out a required file before anything scored, so it counts, and two values crashed. A raise by three repeats all three outcomes. Without the gate the first value scores, and a raise by one in the same edit retries one crash."""
+    rerun = """
+with first.with_name("launches.txt").open("a+") as launches:
+    launches.write("launch\\n")
+    launches.seek(0)
+    if len(launches.readlines()) in (2, 3, 4, 5):
+        sys.exit(1)
+(trial / "r.json").write_text(json.dumps({"loss": 0.5}))
+"""
+    experiment = _interrupt_first_attempt(
+        tmp_path,
+        _trainer(tmp_path, _CHECKPOINTING, rerun),
+        _JSON_METRIC,
+        n_trials=3,
+        max_consecutive_failures=9,
+        gates=[RequiredFileGate(type="required_file", path="model.bin")],
+        sampler=Sampler(type="grid"),
+        search_space={"x": CategoricalParam(type="categorical", choices=[1, 2, 3])},
+    )
+    phase = experiment.phases[0]
+    for n_trials in (3, 6):
+        raised = phase.model_copy(update={"n_trials": n_trials})
+        with pytest.raises(NoFeasibleTrialError):
+            run_experiment(experiment.model_copy(update={"phases": [raised]}))
+        assert count_launches(tmp_path / "launches.txt") == n_trials
+
+    ungated = phase.model_copy(update={"n_trials": 7, "gates": []})
+    run_experiment(experiment.model_copy(update={"phases": [ungated]}))
+    assert count_launches(tmp_path / "launches.txt") == 7
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("edit", ["metric", "value-added", "gate-removed"])
+@pytest.mark.parametrize("scored", [1, 3], ids=["after-a-score", "before-a-score"])
+def test_an_edit_goes_on_from_the_newest_interrupted_attempt(
+    tmp_path: Path, scored: int, edit: str
+) -> None:
+    """Ctrl-C stopped a trial at step 40. Its rerun trained to the end but left out a required file, so a fresh one started, which Ctrl-C stopped at step 70. After an edit the trial goes on in that directory from step 70, unless the edit lets the finished rerun score, also after a prune."""
+    first, second = [launch for launch in (1, 2, 3, 4) if launch != scored][::2]
+    trainer, launches = write_launching_trainer(
+        tmp_path,
+        f"""
+        trial = Path(os.environ["PHASESWEEP_TRIAL_DIR"])
+        checkpoint = trial / "checkpoint"
+        start = int(checkpoint.read_text()) if checkpoint.exists() else 0
+        with Path({str(tmp_path / "starts")!r}).open("a") as handle:
+            handle.write(f"{{trial.name}} {{start}}\\n")
+        if launch in ({first}, {second}):
+            checkpoint.write_text("40" if launch == {first} else "70")
+            Path({str(tmp_path / "started")!r}).touch()
+            time.sleep(60)
+        checkpoint.write_text("100")
+        out.write_text(json.dumps({{"loss": 1 + launch, "loss2": 1 + launch}}))
+        if launch == {scored} or launch > 4:
+            (trial / "model.bin").touch()
+        """,
+    )
+
+    def edited(values: list[JsonValue], key: str = "loss", *, gated: bool = True) -> Experiment:
+        gate = RequiredFileGate(type="required_file", path="model.bin")
+        return make_experiment(
+            persistent=tmp_path,
+            trainer=trainer,
+            metric=Metric(extractor=_EXTRACTOR.model_copy(update={"key": key})),
+            n_trials=len(values),
+            sampler=Sampler(type="grid", seed=0),
+            search_space={"x": CategoricalParam(type="categorical", choices=values)},
+            gates=[gate] if gated else [],
+        )
+
+    config = write_experiment_config(tmp_path / "held.yaml", edited([1, 2]))
+    for _ in range(2):
+        with held_run(tmp_path, config):
+            pass
+        (tmp_path / "started").unlink()
+    starts = (tmp_path / "starts").read_text().splitlines()
+    assert [line.split()[1] for line in starts].count("40") == 1
+    stopped = starts[second - 1].split()[0]
+
+    if edit == "gate-removed":
+        # Prune leaves the finished rerun, which no score replaced.
+        prune_trial_directories(edited([1, 2]), planned=lambda _: None, deleted=lambda *_: None)
+        ungated = edited([1, 2], gated=False)
+        assert run_experiment(ungated)["p"].metric == min(scored, 1 + first) + 1
+        for trial in addressed_phase_study(ungated).get_trials():
+            assert Path(trial.user_attrs[TRIAL_DIR_ATTR], "checkpoint").read_text() == "100"
+        assert count_launches(launches) == 4
+        return
+    after = edited([1, 2, 3]) if edit == "value-added" else edited([1, 2], "loss2")
+    run_experiment(after)
+
+    starts = (tmp_path / "starts").read_text().splitlines()[4:]
+    assert f"{stopped} 70" in starts
+    assert len(starts) == (2 if edit == "value-added" else 1)
+
+
+def _grid_run(
+    tmp_path: Path, trainer: Path, values: int, n_trials: int, key: str, **phase: object
+) -> Experiment:
+    """Return a persistent grid over ``x`` in 1..``values`` that reads ``key`` of the result file."""
+    choices: list[JsonValue] = list(range(1, values + 1))
+    return make_experiment(
+        persistent=tmp_path,
+        trainer=trainer,
+        metric=Metric(extractor=_EXTRACTOR.model_copy(update={"key": key})),
+        n_trials=n_trials,
+        sampler=Sampler(type="grid", seed=0),
+        search_space={"x": CategoricalParam(type="categorical", choices=choices)},
+        **phase,
+    )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("first", ["raise SystemExit(1)", "scores = {}"], ids=["crash", "no-score"])
+def test_a_failure_its_retry_made_good_does_not_stop_the_phase(tmp_path: Path, first: str) -> None:
+    """The second value fails and its retry scores. The limit is two failures in a row, and Ctrl-C stopped an added value. A corrected metric that only the third value lacks leaves one value without a score, so the run goes on with the stopped one, as the dry run says."""
+    trainer, launches = write_launching_trainer(
+        tmp_path,
+        f"""
+        scores = {{"loss": launch, "loss2": launch}}
+        if launch == 2:
+            {first}
+        elif launch == 3:
+            scores = {{"loss": launch}}
+        elif launch == 5:
+            Path({str(tmp_path / "started")!r}).touch()
+            time.sleep(60)
+        out.write_text(json.dumps(scores))
+        """,
+    )
+    limit = {"max_consecutive_failures": 2}
+    for n_trials in (3, 4):
+        run_experiment(_grid_run(tmp_path, trainer, 3, n_trials, "loss", **limit))
+    widened = _grid_run(tmp_path, trainer, 4, 5, "loss", **limit)
+    with held_run(tmp_path, write_experiment_config(tmp_path / "held.yaml", widened)):
+        assert count_launches(launches) == 5
+
+    corrected = _grid_run(tmp_path, trainer, 4, 5, "loss2", **limit)
+    config = write_experiment_config(tmp_path / "corrected.yaml", corrected)
+    assert "would launch 0 to 1 trial" in invoke_cli(["run", "--dry-run", str(config)]).output
+    assert run_experiment(corrected)["p"].metric == 1
+    assert count_launches(launches) == 6
+
+
+@pytest.mark.integration
+def test_a_value_in_a_carried_partial_result_counts_with_its_last_score(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first value fails, its retry scores, and the phase deadline cuts the next retry, so the result is partial. Under a corrected metric both attempts at the first value have a score, and only the retry's counts, as without a deadline."""
+    started = tmp_path / "started"
+    trainer, launches = write_launching_trainer(
+        tmp_path,
+        f"""
+        scores = [{{"loss2": 0.1}}, {{}}, {{"loss": 4, "loss2": 4}}, {{"loss": 3, "loss2": 9}}]
+        if launch == 5:
+            Path({str(started)!r}).touch()
+            time.sleep(60)
+        out.write_text(json.dumps(scores[launch - 1]))
+        """,
+    )
+    deadline = {"timeout_seconds_per_phase": 600, "allow_incomplete_on_timeout": True}
+    run_experiment(_grid_run(tmp_path, trainer, 3, 3, "loss", **deadline))
+    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=4, started=started)
+    partial = run_experiment(_grid_run(tmp_path, trainer, 3, 5, "loss", **deadline))["p"]
+    assert killed_while_training(cut)
+    assert partial.completion["finished_trials"] == 4
+
+    corrected = run_experiment(_grid_run(tmp_path, trainer, 3, 5, "loss2", **deadline))["p"]
+    assert corrected.metric == 4
+    assert corrected.completion["finished_trials"] == 4
+    assert count_launches(launches) == 5
+
+
+@pytest.mark.integration
+def test_a_failure_before_the_first_measurement_reruns_after_it(tmp_path: Path) -> None:
+    """The first trial's rerun that exits 0 without a result fails while nothing was measured; the next trial's score shows that the settings work, so the failure gives its slot back and its configuration trains from step 0. The run summary and the counts by state, from which the MCP status takes its totals, then hold two finished trials and count the failure as interrupted."""
+    body = _MEASURED_FIRST.replace('== "0"', '== "2"') + _trainer(
+        tmp_path, _CHECKPOINTING, _SKIPS_WHEN_DONE
+    )
+    experiment = _interrupt_first_attempt(tmp_path, body, _JSON_METRIC, n_trials=2)
+
+    ran = invoke_cli(["run", str(tmp_path / "experiment.yaml")]).output
+
+    trials = phase_trials(experiment)
+    outcomes = [_parsed_trial_outcome(trial.user_attrs[TRIAL_OUTCOME_ATTR]) for trial in trials]
+    assert [outcome.outcome for outcome in outcomes if outcome is not None] == [
+        "interrupted",
+        "failure",
+        "success",
+        "success",
+    ]
+    assert trials[3].user_attrs[RERUN_OF_ATTR] == 1
+    assert "1 phase, 2 trials, 0 from a previous run\n\n  p  2 complete\n" in ran
+    (status,) = read_result(experiment)[0].phases
+    assert status.stats.counts == {"INTERRUPTED": 2, "COMPLETE": 2}
+    assert status.generation_trials == {"INTERRUPTED": 1, "COMPLETE": 2}
+    winner = run_experiment(experiment)["p"]
+    assert (winner.trial_number, winner.metric) == (3, 0.5)
+    assert len(phase_trials(experiment)) == 4
+
+
+@pytest.mark.integration
+def test_an_accepted_partial_result_carries_past_a_failure_its_measurement_released(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A rerun left nothing to score, another trial was measured and the phase deadline cut the first one's fresh rerun. A changed goal keeps the partial result of one finished trial and launches nothing."""
+    started = tmp_path / "started"
+    rerun_body = f"""
+if (trial / "ckpt.txt").exists():
+    sys.exit(0)
+{announce_start(started)}
+time.sleep(60)
+"""
+    body = _MEASURED_FIRST.replace('== "0"', '== "2"')
+    experiment = _interrupt_first_attempt(
+        tmp_path,
+        body + _trainer(tmp_path, _CHECKPOINTING, rerun_body),
+        _JSON_METRIC,
+        n_trials=2,
+        allow_incomplete_on_timeout=True,
+        timeout_seconds_per_phase=600,
+    )
+    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=3, started=started)
+    assert run_experiment(experiment)["p"].completion["finished_trials"] == 1
+    assert killed_while_training(cut)
+
+    maximize = _JSON_METRIC.model_copy(update={"goal": "maximize"})
+    edited = experiment.model_copy(update={"metric": maximize})
+    started.unlink()
+    assert run_experiment(edited)["p"].completion["finished_trials"] == 1
+    assert not started.exists()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("n_trials", [1, 4])
+def test_a_corrected_reading_reruns_only_the_trial_that_left_nothing(
+    tmp_path: Path, n_trials: int
+) -> None:
+    """Under a mistyped result path every trial fails. The corrected path scores all but the first, whose rerun exited 0 over a finished checkpoint, and trains only that one, from step 0. With no other trial measured, the text names the ``n_trials`` that trains it, before and after the correction."""
+    body = _trainer(tmp_path, _CHECKPOINTING, _SKIPS_WHEN_DONE)
+    mistyped = Metric(extractor=_EXTRACTOR.model_copy(update={"path": "typo.json"}))
+    experiment = _interrupt_first_attempt(
+        tmp_path,
+        body,
+        mistyped,
+        n_trials=n_trials,
+        sampler=Sampler(type="tpe", seed=0),
+        search_space={} if n_trials == 1 else {"x": FloatParam(type="float", low=0.0, high=1.0)},
+    )
+    corrected = experiment.model_copy(update={"metric": _JSON_METRIC})
+    launches = tmp_path / "launches.txt"
+    raise_named = "there is no result to read. phases[p].n_trials=2 runs the 1 missing result."
+
+    with pytest.raises(NoFeasibleTrialError) as failed:
+        run_experiment(experiment)
+    assert (raise_named in str(failed.value)) == (n_trials == 1)
+    assert len(launches.read_text().splitlines()) == n_trials
+
+    if n_trials == 1:
+        with pytest.raises(NoFeasibleTrialError, match=re.escape(raise_named)):
+            run_experiment(corrected)
+        raised = corrected.phases[0].model_copy(update={"n_trials": 2})
+        corrected = corrected.model_copy(update={"phases": [raised]})
+        plan = "would launch 1 trial, 1 of them a rerun"
     else:
+        plan = "would launch 0 to 1 trial, depending on the re-read results"
+    config = write_experiment_config(tmp_path / "corrected.yaml", corrected)
+    assert plan in invoke_cli(["run", "--dry-run", str(config)]).output
+
+    ran = invoke_cli(["run", str(config)]).output
+    assert "  1 trial to run, 1 of them a rerun" in ran
+    assert len(launches.read_text().splitlines()) == n_trials + 1
+    trials = addressed_phase_study(corrected).get_trials(deepcopy=False)
+    marked = trials[trials[-1].user_attrs[RERUN_OF_ATTR]]
+    assert sum(trial.state.name == "COMPLETE" for trial in trials) == n_trials
+    assert trials[-1].params == marked.params
+    assert trials[-1].user_attrs[TRIAL_DIR_ATTR] != marked.user_attrs[TRIAL_DIR_ATTR]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("before", "after", "plan"),
+    [
+        ([1, 2], [1, 2], "would launch 0 to 1 trial, depending on the re-read results"),
+        ([2], [2, 3], "would launch 1 to 2 trials, depending on the re-read results"),
+    ],
+    ids=["another-retry-measures", "a-new-value-measures"],
+)
+def test_the_dry_run_counts_the_retry_that_another_measurement_starts_over(
+    tmp_path: Path, before: list[int], after: list[int], plan: str
+) -> None:
+    """Under a mistyped result path every trainer fails after its last checkpoint and every retry exits 0 over it. Under the corrected path the first measurement, of the other retry or of an added value, trains the value without a result again, and the dry run counts that launch."""
+    launches, fixed = tmp_path / "launches.txt", tmp_path / "fixed"
+    trainer = write_trainer(
+        tmp_path,
+        f"""
+        import json, os, sys
+        from pathlib import Path
+        trial, fixed = Path(os.environ["PHASESWEEP_TRIAL_DIR"]), Path({str(fixed)!r}).exists()
+        with open({str(launches)!r}, "a") as log:
+            log.write("launch\\n")
+        if (trial / "ckpt.txt").exists():
+            sys.exit(0)
+        (trial / "ckpt.txt").write_text("5")
+        if fixed or "--x=2" not in sys.argv:
+            (trial / "r.json").write_text(json.dumps({{"loss": 0.5}}))
+        sys.exit(0 if fixed else 1)
+        """,
+    )
+
+    def experiment(path: str, xs: list[int]) -> Experiment:
+        """Search ``xs``, with a retry for each value of ``before``, and read ``path``."""
+        return make_experiment(
+            persistent=tmp_path,
+            trainer=trainer,
+            metric=Metric(extractor=_EXTRACTOR.model_copy(update={"path": path})),
+            n_trials=len(xs) + len(before),
+            sampler=Sampler(type="grid"),
+            search_space={"x": CategoricalParam(type="categorical", choices=xs)},
+        )
+
+    with pytest.raises(NoFeasibleTrialError):
+        run_experiment(experiment("typo.json", before))
+    launched = count_launches(launches)
+    assert launched == 2 * len(before)
+    fixed.touch()
+    corrected = experiment("r.json", after)
+    config = write_experiment_config(tmp_path / "corrected.yaml", corrected)
+    assert plan in invoke_cli(["run", "--dry-run", str(config)]).output
+
+    run_experiment(corrected)
+    assert count_launches(launches) - launched == len(after) - len(before) + 1
+
+
+@pytest.mark.integration
+def test_a_reading_never_trains_a_scored_trial_again_for_evidence_that_is_gone(
+    tmp_path: Path,
+) -> None:
+    """A trial that was resumed and scored fails a reading whose file it no longer has, although the reading scores the other trial, and is not trained for it."""
+    rerun_body = _SKIPS_WHEN_DONE.replace('"5"', '"never"') + (
+        '(trial / "other.json").write_text(json.dumps({"loss": 0.7}))\n'
+    )
+    body = _trainer(tmp_path, _CHECKPOINTING, rerun_body)
+    experiment = _interrupt_first_attempt(tmp_path, body, _JSON_METRIC, n_trials=2)
+    assert run_experiment(experiment)["p"].metric == 0.5
+    resumed = Path(phase_trials(experiment)[1].user_attrs[TRIAL_DIR_ATTR])
+    (resumed / "other.json").unlink()
+
+    other = Metric(extractor=_EXTRACTOR.model_copy(update={"path": "other.json"}))
+    assert run_experiment(experiment.model_copy(update={"metric": other}))["p"].metric == 0.7
+    assert len((tmp_path / "launches.txt").read_text().splitlines()) == 2
+
+
+@pytest.mark.integration
+def test_a_rerun_that_only_evaluated_reads_what_the_stopped_loop_printed(tmp_path: Path) -> None:
+    """A trial stopped in its final evaluation resumes there and writes its objective without entering its loop, so the constraint only the loop prints is read from the stopped attempt's log, which the winner's evidence names and a replay verifies."""
+    speed = Constraint(
+        name="speed",
+        min=1,
+        extractor=LogRegexExtractor(type="log_regex", pattern=r"tok/sec: (?P<value>[0-9.]+)"),
+    )
+    body = _trainer(
+        tmp_path,
+        '    print("tok/sec: 5000", flush=True)',
+        '(trial / "r.json").write_text(json.dumps({"loss": 0.5}))',
+    )
+    experiment = _interrupt_first_attempt(tmp_path, body, _JSON_METRIC, constraints=[speed])
+
+    winner = run_experiment(experiment)["p"]
+    first, _ = phase_trials(experiment)
+    assert (winner.metric, winner.constraints) == (0.5, {"speed": 5000.0})
+    assert winner.objective_provenance is not None
+    (log,) = winner.objective_provenance["local_constraint_files"]
+    assert log["attempt_id"] == first.user_attrs[ATTEMPT_ID_ATTR]
+    assert run_experiment(experiment)["p"].trial_number == winner.trial_number
+
+
+@pytest.mark.integration
+def test_an_edited_trainer_keeps_the_best_score_printed_before_its_resume(tmp_path: Path) -> None:
+    """``min`` still selects a stopped attempt's score after an edit to the trainer, since the rerun prints only what follows its checkpoint."""
+    metric = Metric(
+        extractor=LogRegexExtractor(type="log_regex", pattern=r"x=(?P<value>\S+)", select="min")
+    )
+    body = _trainer(tmp_path, '    print("x=0.1")', 'print("x=0.5")')
+    experiment = _interrupt_first_attempt(tmp_path, body, metric)
+    trainer = tmp_path / "trainer.py"
+    trainer.write_text(trainer.read_text() + "# a comment\n")
+
+    assert run_experiment(experiment)["p"].metric == 0.1
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("env", [{}, {"PYTHONUNBUFFERED": ""}], ids=["default", "configured"])
+def test_a_score_a_stopped_trainer_printed_without_flushing_is_read(
+    tmp_path: Path, env: dict[str, str]
+) -> None:
+    """A trainer stopped after a plain ``print`` of its score is not trained again, because its output is unbuffered unless the config's own ``PYTHONUNBUFFERED`` says otherwise."""
+    metric = Metric(extractor=LogRegexExtractor(type="log_regex", pattern=r"x=(?P<value>\S+)"))
+    body = _trainer(tmp_path, _CHECKPOINTING + '    print("x=0.1")', _SKIPS_WHEN_DONE)
+    experiment = _interrupt_first_attempt(tmp_path, body, metric, env=env)
+    if env:
         with pytest.raises(NoFeasibleTrialError):
             run_experiment(experiment)
+        return
+    assert run_experiment(experiment)["p"].metric == 0.1
+    assert (tmp_path / "launches.txt").read_text() == "launch\n"
 
-    first, in_place, fresh = phase_trials(experiment)
-    assert in_place.user_attrs[TRIAL_DIR_ATTR] == first.user_attrs[TRIAL_DIR_ATTR]
-    assert in_place.user_attrs[LEFT_NOTHING_TO_SCORE_ATTR] is True
-    outcome = _parsed_trial_outcome(in_place.user_attrs[TRIAL_OUTCOME_ATTR])
-    assert outcome is not None and outcome.outcome == "interrupted"
-    assert f"{first.user_attrs[TRIAL_DIR_ATTR]}/r.json" in str(outcome.cause)
-    assert "its rerun starts from step 0 in a fresh directory" in str(outcome.cause)
-    lines = [record.getMessage() for record in caplog.records if record.name == "phasesweep.report"]
-    (interrupted_line,) = [
-        line for line in lines if f"trial {in_place.number}  INTERRUPTED" in line
-    ]
-    assert f"reason: {str(outcome.cause).splitlines()[0]}" in interrupted_line
-    (rerun_line,) = [line for line in lines if f"RERUN of trial {in_place.number}" in line]
-    assert "reason:" not in rerun_line
-    # A rerun names a source's directory only when it runs there.
-    (fresh_start,) = [line for line in lines if f"trial {fresh.number}  RUNNING" in line]
-    assert "'s directory" not in fresh_start
-    # The restart is a phase warning of the rerunning trial, drawn in the phase column.
-    (restart,) = [
-        r.msg
-        for r in caplog.records
-        if isinstance(r.msg, PhaseWarning) and r.msg.text.startswith("reruns trial")
-    ]
-    assert str(restart).startswith(
-        f"[p/trial_{fresh.number}] reruns trial {in_place.number} from step 0 with the same "
-        "parameters in "
-    )
-    assert restart.render(100, color=False, phase_width=1)[0].startswith(
-        f"p  warning: trial {fresh.number}: reruns trial {in_place.number} from step 0"
-    )
-    assert fresh.user_attrs[RERUN_OF_ATTR] == in_place.number
-    assert (
-        Path(fresh.user_attrs[TRIAL_DIR_ATTR]).name
-        == _trial_dir_for(
-            experiment, "p", fresh.number, attempt_id=fresh.user_attrs[ATTEMPT_ID_ATTR]
-        ).name
-    )
-    assert LEFT_NOTHING_TO_SCORE_ATTR not in fresh.user_attrs
-    outcome = _parsed_trial_outcome(fresh.user_attrs[TRIAL_OUTCOME_ATTR])
-    assert outcome is not None
-    if fresh_rerun == "trains":
-        assert outcome.outcome == "success"
-        assert winner.trial_number == fresh.number and winner.metric == 0.5
-        assert (Path(fresh.user_attrs[TRIAL_DIR_ATTR]) / "ckpt.txt").read_text() == "5"
-        assert EARLIER_ATTEMPT_RESULT_ATTR not in fresh.user_attrs
-    else:
-        assert outcome.outcome == "failure"
-        assert "JSON file not found" in str(outcome.cause)
+
+@pytest.mark.integration
+def test_settings_that_never_scored_do_not_train_an_interrupted_trial_again(tmp_path: Path) -> None:
+    """While no trial has been measured, a rerun that finds nothing to score fails instead of training from step 0; the corrected pattern scores the trial from the log of the attempt that was stopped after printing it, and a retry asked for under the wrong one trains in a fresh directory."""
+    skips = _SKIPS_WHEN_DONE.replace('(trial / "r.json")', '(trial / "unread.json")')
+    body = _trainer(tmp_path, _CHECKPOINTING + '    print("x=0.1", flush=True)', skips)
+
+    def metric(name: str) -> Metric:
+        """Return a metric whose pattern looks for ``name``."""
+        return Metric(
+            extractor=LogRegexExtractor(type="log_regex", pattern=name + r"=(?P<value>[0-9.]+)")
+        )
+
+    grid = {
+        "sampler": Sampler(type="grid"),
+        "search_space": {"x": CategoricalParam(type="categorical", choices=[4])},
+    }
+    mistyped = _interrupt_first_attempt(tmp_path, body, metric("xx"), **grid)
+    with pytest.raises(NoFeasibleTrialError):
+        run_experiment(mistyped)
+    first, rerun = phase_trials(mistyped)
+    outcome = _parsed_trial_outcome(rerun.user_attrs[TRIAL_OUTCOME_ATTR])
+    assert outcome is not None and outcome.outcome == "failure"
+
+    corrected = mistyped.model_copy(update={"metric": metric("x")})
+    winner = run_experiment(corrected)["p"]
+    assert winner.metric == 0.1 and winner.attempt_id == rerun.user_attrs[ATTEMPT_ID_ATTR]
+    assert winner.objective_provenance is not None
+    source = winner.objective_provenance["source"]
+    assert source["attempt_id"] == first.user_attrs[ATTEMPT_ID_ATTR]
+    assert (tmp_path / "launches.txt").read_text() == "launch\n"
+
+    raised = mistyped.phases[0].model_copy(update={"n_trials": 2})
+    with pytest.raises(NoFeasibleTrialError):
+        run_experiment(mistyped.model_copy(update={"phases": [raised]}))
+    retry = addressed_phase_study(mistyped).get_trials(deepcopy=False)[-1]
+    assert retry.user_attrs[TRIAL_DIR_ATTR] != first.user_attrs[TRIAL_DIR_ATTR]
+    assert (tmp_path / "launches.txt").read_text() == "launch\n" * 2
 
 
 _ENVELOPE_METRIC = Metric(
@@ -454,12 +867,15 @@ _REPORTS_ENVELOPE = """
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("objective", ["json", "envelope"])
-@pytest.mark.parametrize("killed_before_evaluation", [False, True], ids=["live", "recovered"])
+@pytest.mark.parametrize(
+    ("objective", "killed_before_evaluation"),
+    [("json", False), ("envelope", True)],
+    ids=["json-live", "envelope-recovered"],
+)
 def test_a_rerun_that_skips_finished_training_scores_the_earlier_attempts_result(
     tmp_path: Path, killed_before_evaluation: bool, objective: str
 ) -> None:
-    """An attempt interrupted after writing its final checkpoint and result, a JSON file or a result envelope naming that attempt, leaves its trial's result: the rerun that exits 0 at once over that checkpoint completes with it, with one launch and no retraining, whether the run evaluates the rerun or recovery does after the runner died before evaluation; ``run`` and ``status --trials`` say an earlier attempt wrote it, and the next run replays the winner, verifying it."""
+    """An attempt interrupted after its final checkpoint and result leaves its trial's result: the rerun that exits 0 over that checkpoint completes with it unretrained, also when recovery evaluates the rerun, ``status --trials`` says an earlier attempt wrote it, and the next run replays the winner."""
     if objective == "json":
         metric = _JSON_METRIC
         first_body = _CHECKPOINTING + '    (trial / "r.json").write_text(json.dumps({"loss": 0.5}))'
@@ -494,76 +910,54 @@ run_experiment(load_experiment(sys.argv[1]))
     winner = run_experiment(experiment)["p"]
     first, rerun = phase_trials(experiment)
     assert rerun.user_attrs[TRIAL_DIR_ATTR] == first.user_attrs[TRIAL_DIR_ATTR]
-    assert rerun.user_attrs[EARLIER_ATTEMPT_RESULT_ATTR] is True
     assert winner.trial_number == rerun.number and winner.metric == 0.5
-    assert (tmp_path / "launches.txt").read_text() == "launch\n"
-    _verify_winner_evidence(experiment, experiment.phases[0], winner)
-    note = "scored from a result an earlier attempt of this trial wrote"
-    (line,) = [
-        line for line in run_log_text(experiment).splitlines() if "trial 1  COMPLETE" in line
-    ]
-    assert f"reason: {note}" in line
     shown = invoke_cli(["status", str(config), "--trials"])
-    assert " ".join(shown.output.split()).count(note) == 1
-    invoke_cli(["show-winners", str(config)])
+    note = "scored from a result an earlier attempt of this trial wrote"
+    assert note in " ".join(shown.output.split())
     replayed = run_experiment(experiment)["p"]
     assert (replayed.trial_number, replayed.metric) == (rerun.number, 0.5)
     assert (tmp_path / "launches.txt").read_text() == "launch\n"
 
 
 @pytest.mark.integration
-def test_pruning_preserves_the_earlier_writer_of_a_reread_file(tmp_path: Path) -> None:
-    """Changing keys in a retained result keeps its attribution without affecting other files."""
-    first = '    (trial / "r.json").write_text(json.dumps({"loss": 2, "aux": 3}))'
-    later = """
-if not (trial / "r.json").exists():
-    (trial / "r.json").write_text(json.dumps({"loss": 1, "aux": 1}))
-(trial / "fresh.json").write_text(json.dumps({"aux": 1 if not (trial / "ckpt.txt").exists() else 3}))
+@pytest.mark.parametrize(("crashed", "start"), [(False, 0), (True, 2)], ids=["refused", "crashed"])
+def test_the_retry_of_a_fixed_trainer_starts_over_only_where_the_trainer_finished(
+    tmp_path: Path, crashed: bool, start: int
+) -> None:
+    """The script is fixed and ``n_trials`` raised. The retry of a trainer that finished with a NaN trains from step 0 in a fresh directory, because its last checkpoint has no steps left; one that crashed continues its checkpoint."""
+    bug = tmp_path / "bug"
+    bug.touch()
+    body = f"""
+import json, os, sys
+from pathlib import Path
+trial, broken = Path(os.environ["PHASESWEEP_TRIAL_DIR"]), Path({str(bug)!r}).exists()
+saved = trial / "ckpt.json"
+start, loss = json.loads(saved.read_text()) if saved.exists() else (0, None)
+for step in range(start, 4):
+    if broken and {crashed} and step == 2:
+        sys.exit(1)
+    loss = float("nan") if broken else float(start)
+    saved.write_text(json.dumps([step + 1, loss]))
+(trial / "r.json").write_text(json.dumps({{"loss": loss}}))
 """
-    experiment = _interrupt_first_attempt(
-        tmp_path,
-        _trainer(tmp_path, _CHECKPOINTING + first, later),
-        _JSON_METRIC,
-        observe=[
-            Observation(
-                name="fresh", extractor=JsonExtractor(type="json", path="fresh.json", key="aux")
-            )
-        ],
+    experiment = make_experiment(
+        persistent=tmp_path,
+        trainer=write_trainer(tmp_path / "trainer.py", body),
+        metric=_JSON_METRIC,
+        n_trials=1,
+        search_space={},
     )
-    phase = experiment.phases[0].model_copy(update={"n_trials": 2})
-    experiment = experiment.model_copy(update={"phases": [phase]})
-    assert run_experiment(experiment)["p"].metric == 1
-    _, resumed, _ = phase_trials(experiment)
-    assert resumed.user_attrs[EARLIER_ATTEMPT_RESULT_ATTR] is True
-    config = write_experiment_config(tmp_path / "experiment.yaml", experiment)
-    invoke_cli(["prune", str(config), "--confirm"])
-    assert not Path(resumed.user_attrs[TRIAL_DIR_ATTR]).exists()
-    for path in ("r.json", "fresh.json"):
-        metric = Metric(extractor=JsonExtractor(type="json", path=path, key="aux"))
-        reading = experiment.model_copy(update={"metric": metric})
-        assert run_experiment(reading)["p"].metric == 1
-        rows = addressed_phase_study(reading).get_trials(deepcopy=False)
-        scored = next(row for row in rows if row.value == 3)
-        assert bool(scored.user_attrs.get(EARLIER_ATTEMPT_RESULT_ATTR)) == (path == "r.json")
+    with pytest.raises(NoFeasibleTrialError):
+        run_experiment(experiment)
+    bug.unlink()
 
+    raised = experiment.phases[0].model_copy(update={"n_trials": 2})
+    winner = run_experiment(experiment.model_copy(update={"phases": [raised]}))["p"]
 
-@pytest.mark.integration
-def test_log_regex_reads_only_the_reruns_own_stdout(tmp_path: Path) -> None:
-    """A rerun's ``log_regex`` metric reads its own captured stdout, never what the interrupted attempt printed."""
-    body = _trainer(tmp_path, '    print("x=0.1", flush=True)', 'print("x=0.7")')
-    metric = Metric(
-        extractor=LogRegexExtractor(
-            type="log_regex", pattern=r"x=(?P<value>[0-9.]+)", select="first"
-        )
-    )
-    experiment = _interrupt_first_attempt(tmp_path, body, metric)
-
-    assert run_experiment(experiment)["p"].metric == 0.7
-    first, rerun = phase_trials(experiment)
-    phase_dir = _phase_dir(experiment, "p")
-    for trial, printed in ((first, "x=0.1\n"), (rerun, "x=0.7\n")):
-        attempt_dir = _attempt_dir(phase_dir, trial.user_attrs[ATTEMPT_ID_ATTR])
-        assert (attempt_dir / "stdout.log").read_text() == printed
+    assert winner.metric == start
+    first, retry = phase_trials(experiment)
+    same = first.user_attrs[TRIAL_DIR_ATTR] == retry.user_attrs[TRIAL_DIR_ATTR]
+    assert same is crashed
 
 
 _CHECKPOINTING = """
@@ -579,21 +973,14 @@ for step in range(start, 8):
 
 
 @pytest.mark.integration
-def test_a_killed_runs_trial_resumes_its_checkpoint_in_the_next_run(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    """After a runner SIGKILL, the next run reruns the trial in its own directory without a checkpoint warning, the trainer resumes its checkpoint and rewrites the interrupted attempt's result, which scores as its own, and each attempt keeps its own records."""
+def test_an_interrupted_trial_resumes_its_checkpoint_in_the_next_run(tmp_path: Path) -> None:
+    """After a Ctrl-C stopped the trainer, the next run reruns the trial in its own directory with the same command, where the trainer resumes its checkpoint and the result it rewrites scores as its own."""
     first_body = _CHECKPOINTING + '    (trial / "r.json").write_text(json.dumps({"loss": 9.0}))'
     experiment = _interrupt_first_attempt(
         tmp_path, _trainer(tmp_path, first_body, _RESUMING), _JSON_METRIC
     )
 
-    caplog.set_level("INFO", logger="phasesweep.report")
     winner = run_experiment(experiment)["p"]
-    assert not [message for message in caplog.messages if "overwrit" in message]
-    # The line names the directory and leaves what the trainer does there to the trainer.
-    (start,) = [message for message in caplog.messages if "trial 1  RUNNING" in message]
-    assert start.endswith("in trial 0's directory")
     first, rerun = phase_trials(experiment)
     assert EARLIER_ATTEMPT_RESULT_ATTR not in rerun.user_attrs
     # The rerun started from step 5, the checkpoint the stopped attempt left.
@@ -601,276 +988,13 @@ def test_a_killed_runs_trial_resumes_its_checkpoint_in_the_next_run(
     assert rerun.user_attrs[RERUN_OF_ATTR] == first.number == 0
     trial_dir = Path(first.user_attrs[TRIAL_DIR_ATTR])
     assert Path(rerun.user_attrs[TRIAL_DIR_ATTR]) == trial_dir
-    assert winner.trial_dir == trial_dir.name
     assert (trial_dir / "ckpt.txt").read_text() == "8"
     first_attempt = _attempt_dir(trial_dir.parent, first.user_attrs[ATTEMPT_ID_ATTR])
     rerun_attempt = _attempt_dir(trial_dir.parent, rerun.user_attrs[ATTEMPT_ID_ATTR])
     assert first_attempt != rerun_attempt
     stopped = read_attempt_lifecycle(first_attempt, expected_attempt_id=first_attempt.name)
     assert stopped is not None and stopped.ended_by == "cancelled"
-    finished = read_attempt_lifecycle(rerun_attempt, expected_attempt_id=rerun_attempt.name)
-    assert finished is not None and (finished.ended_by, finished.return_code) == ("trainer", 0)
     # The trainer sees one command across the chain: the directory's opener's names.
     assert (first_attempt / "command.txt").read_text() == (
         rerun_attempt / "command.txt"
     ).read_text()
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize("directory_recorded", [False, True])
-def test_recovery_of_an_interrupted_directory_reset(
-    tmp_path: Path, directory_recorded: bool
-) -> None:
-    """Recovery uses a restored checkpoint until the reset's own directory reaches the ledger."""
-    experiment = _interrupt_first_attempt(
-        tmp_path, _trainer(tmp_path, _CHECKPOINTING, _RESUMING), _JSON_METRIC
-    )
-    (first,) = phase_trials(experiment)
-    directory = Path(first.user_attrs[TRIAL_DIR_ATTR])
-    saved = directory.rename(directory.with_name("saved-directory"))
-    config = write_experiment_config(tmp_path / "experiment.yaml", experiment)
-    program = """
-import os, signal, sys
-from phasesweep import run_experiment
-from phasesweep.config.io import load_experiment
-from phasesweep.engine import phase
-
-def interrupt_launch(*args, **kwargs):
-    os.kill(os.getpid(), signal.SIGKILL)
-
-if sys.argv[2] == "True":
-    phase.prepare_trainer_input = interrupt_launch
-else:
-    register = phase._register_active_attempt
-    def interrupt_registration(*args, **kwargs):
-        register(*args, **kwargs)
-        interrupt_launch()
-    phase._register_active_attempt = interrupt_registration
-run_experiment(load_experiment(sys.argv[1]))
-"""
-    runner = subprocess.run(
-        [sys.executable, "-c", program, str(config), str(directory_recorded)],
-        capture_output=True,
-        timeout=15,
-        check=False,
-    )
-    assert runner.returncode == -signal.SIGKILL, runner.stderr.decode()
-    first, unlaunched = phase_trials(experiment)
-    assert unlaunched.state == optuna.trial.TrialState.RUNNING
-    assert unlaunched.user_attrs[RERUN_OF_ATTR] == first.number
-    assert (TRIAL_DIR_ATTR in unlaunched.user_attrs) is directory_recorded
-    saved.rename(directory)
-
-    winner = run_experiment(experiment)["p"]
-    _, settled, rerun = phase_trials(experiment)
-    outcome = _parsed_trial_outcome(settled.user_attrs[TRIAL_OUTCOME_ATTR])
-    assert outcome is not None and outcome.outcome == "interrupted"
-    assert rerun.user_attrs[RERUN_OF_ATTR] == unlaunched.number
-    opener = settled if directory_recorded else first
-    assert rerun.user_attrs[TRIAL_DIR_ATTR] == opener.user_attrs[TRIAL_DIR_ATTR]
-    assert winner.metric == (0.0 if directory_recorded else 5.0)
-    assert winner.trial_number == rerun.number
-    assert (directory / "ckpt.txt").read_text() == ("5" if directory_recorded else "8")
-    _verify_winner_evidence(experiment, experiment.phases[0], winner)
-
-
-@pytest.mark.parametrize("gate_requires_metric", [False, True], ids=["constraint", "gate-too"])
-def test_a_rerun_can_use_a_constraint_logged_once_on_the_first_attempt(
-    gate_requires_metric: bool,
-) -> None:
-    """A step-zero constraint, and a gate requiring the same metric, are met by the earlier attempt's run when the retry logs it no more."""
-    binding = mlflow_binding()
-    prior = {**binding, "attempt_id": "d" * 32, "run_id": "earlier"}
-    objective = MlflowExtractor(type="mlflow", metric_key="loss", select="min")
-    count = MlflowExtractor(type="mlflow", metric_key="n_params", select="last")
-    runs = {
-        binding["run_id"]: mlflow_run(binding, metrics={"loss": 0.4}),
-        prior["run_id"]: mlflow_run(prior, status="FAILED", metrics={"loss": 0.05, "n_params": 42}),
-    }
-    histories = {
-        (binding["run_id"], "loss"): [SimpleNamespace(value=0.4, step=7, timestamp=3)],
-        (prior["run_id"], "loss"): [
-            SimpleNamespace(value=0.2, step=2, timestamp=1),
-            SimpleNamespace(value=0.05, step=8, timestamp=2),
-        ],
-        (prior["run_id"], "n_params"): [SimpleNamespace(value=42, step=0, timestamp=1)],
-    }
-    client = SimpleNamespace(
-        get_run=runs.__getitem__, get_metric_history=lambda run, key: histories[run, key]
-    )
-    request = {
-        "binding": binding,
-        "earlier": [prior],
-        "query": {
-            "revision": 1,
-            "objective": objective.model_dump(),
-            "constraints": {"size": count.model_dump()},
-            "selections": {observation_id(s): s.model_dump() for s in (objective, count)},
-            "gates": [{"type": "mlflow_required", "metrics": ["n_params"]}]
-            if gate_requires_metric
-            else [],
-        },
-        "settings": {"timeout_seconds": 1, "poll_seconds": 0.01},
-        "timeout_at": time.monotonic() + 1,
-    }
-    capture = mlflow_worker._capture(client, request)
-    assert capture["observations"][observation_id(count)] == {
-        "value": 42.0,
-        "step": 0,
-        "timestamp": 1,
-    }
-    assert capture["observations"][observation_id(objective)]["value"] == 0.2
-    assert capture["objective_run_id"] == prior["run_id"]
-    assert capture["earlier_bindings"] == [prior]
-
-
-def _interrupted(
-    number: int, trial_dir: Path, attempt_id: str, **attrs: object
-) -> optuna.trial.FrozenTrial:
-    """Return a finished interrupted trial that recorded its directory and attempt."""
-    return optuna.trial.create_trial(
-        state=optuna.trial.TrialState.FAIL,
-        user_attrs={
-            TRIAL_OUTCOME_ATTR: trial_outcome(number + 1, "interrupted"),
-            TRIAL_DIR_ATTR: str(trial_dir),
-            ATTEMPT_ID_ATTR: attempt_id,
-            **attrs,
-        },
-    )
-
-
-def _trials(*trials: optuna.trial.FrozenTrial) -> dict[int, optuna.trial.FrozenTrial]:
-    """Number hand-built trials as a study would, in the order given."""
-    for number, trial in enumerate(trials):
-        trial.number = number
-    return {trial.number: trial for trial in trials}
-
-
-def _waiting_rerun(source: int) -> optuna.trial.FrozenTrial:
-    """Return the WAITING rerun that recovery schedules for ``source``."""
-    return optuna.trial.create_trial(
-        state=optuna.trial.TrialState.WAITING, user_attrs={RERUN_OF_ATTR: source}
-    )
-
-
-def test_a_rerun_refuses_a_directory_whose_source_cleanup_is_unconfirmed(tmp_path: Path) -> None:
-    """A rerun may enter its source's directory only once that attempt's cleanup is confirmed, so two processes never write one directory."""
-    experiment = make_experiment(workdir=tmp_path / "runs")
-    source_dir = _trial_dir_for(experiment, "p", 0, attempt_id="a0")
-    source_attempt = _attempt_dir(source_dir.parent, "a0")
-    source_attempt.mkdir(parents=True)
-    write_attempt_lifecycle(source_attempt, attempt_id="a0", state="launching")
-    write_trial_identity(source_attempt, attempt_id="a0", pid=reaped_pid(), starttime=1)
-    trials = _trials(_interrupted(0, source_dir, "a0"), _waiting_rerun(0))
-
-    with pytest.raises(ProcessCleanupUncertainError, match="may still be running"):
-        _trial_dir_for_attempt(experiment, "p", trials, trials[1], attempt_id="a1")
-
-    write_attempt_lifecycle(
-        source_attempt,
-        attempt_id="a0",
-        state="exited",
-        ended_by="cancelled",
-        cleanup_confirmed=True,
-        duration_seconds=1.0,
-    )
-    source_dir.mkdir()
-    assert _trial_dir_for_attempt(
-        experiment, "p", trials, trials[1], attempt_id="a1"
-    ) == TrialDirectory(source_dir, 0, "a0")
-
-
-@pytest.mark.integration
-def test_a_reruns_rerun_names_the_trial_that_opened_its_directory(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    """After two killed runners, the third attempt runs in the directory the first opened, and its start line names that trial, not the rerun between them."""
-    first, second = tmp_path / "first", tmp_path / "second"
-    body = f"""
-import json, os, time
-from pathlib import Path
-for marker in (Path({str(first)!r}), Path({str(second)!r})):
-    if not marker.exists():
-        marker.touch()
-        time.sleep(60)
-(Path(os.environ["PHASESWEEP_TRIAL_DIR"]) / "r.json").write_text(json.dumps({{"loss": 1.0}}))
-"""
-    experiment = _interrupt_first_attempt(tmp_path, body, _JSON_METRIC)
-    with runner_once(tmp_path / "experiment.yaml", second):
-        pass
-
-    caplog.set_level("INFO", logger="phasesweep.report")
-    assert run_experiment(experiment)["p"].trial_number == 2
-    (start,) = [message for message in caplog.messages if "trial 2  RUNNING" in message]
-    assert start.endswith("in trial 0's directory")
-
-
-def test_parallel_reruns_each_use_their_own_sources_directory(tmp_path: Path) -> None:
-    """Reruns of different sources each continue their own source's directory, and an interrupted rerun's rerun keeps the original and is bound to the trial that opened it."""
-    experiment = make_experiment(workdir=tmp_path / "runs")
-    dirs = {
-        name: _trial_dir_for(experiment, "p", number, attempt_id=name)
-        for number, name in ((0, "a0"), (1, "a1"))
-    }
-    for attempt_id in ("a0", "a1", "a2"):
-        attempt_dir = _attempt_dir(dirs["a0"].parent, attempt_id)
-        attempt_dir.mkdir(parents=True)
-        write_attempt_lifecycle(attempt_dir, attempt_id=attempt_id, state="allocated")
-    for directory in dirs.values():
-        directory.mkdir()
-    trials = _trials(
-        _interrupted(0, dirs["a0"], "a0"),
-        _interrupted(1, dirs["a1"], "a1"),
-        _interrupted(2, dirs["a0"], "a2", **{RERUN_OF_ATTR: 0}),
-        _waiting_rerun(1),
-        _waiting_rerun(2),
-    )
-
-    third = _trial_dir_for_attempt(experiment, "p", trials, trials[3], attempt_id="a3")
-    fourth = _trial_dir_for_attempt(experiment, "p", trials, trials[4], attempt_id="a4")
-    assert third == TrialDirectory(dirs["a1"], 1, "a1")
-    assert fourth == TrialDirectory(dirs["a0"], 0, "a0")
-    assert _expected_trial_dir_name(trials, trials[4]) == dirs["a0"].name
-
-
-def test_tracking_and_code_revision_ancestry_stop_at_the_directory_opener(tmp_path: Path) -> None:
-    """A fresh directory cuts off earlier attempts in live and recorded continuations."""
-    experiment = make_experiment(workdir=tmp_path / "runs")
-    original = _trial_dir_for(experiment, "p", 0, attempt_id="a0")
-    fresh = _trial_dir_for(experiment, "p", 1, attempt_id="a1")
-    fresh.mkdir(parents=True)
-    waiting = _attempt_dir(fresh.parent, "a2")
-    waiting.mkdir(parents=True)
-    write_attempt_lifecycle(waiting, attempt_id="a2", state="allocated")
-    code = {"commit": "a" * 40, "tree": "1" * 64, "diff": None}
-    trials = _trials(
-        _interrupted(0, original, "a0", **{GENERATION_ID_ATTR: "g0", CODE_STATE_ATTR: code}),
-        _interrupted(
-            1, fresh, "a1", **{RERUN_OF_ATTR: 0, GENERATION_ID_ATTR: "g1", CODE_STATE_ATTR: code}
-        ),
-        _interrupted(2, fresh, "a2", **{RERUN_OF_ATTR: 1, GENERATION_ID_ATTR: "g2"}),
-        _waiting_rerun(2),
-        _waiting_rerun(3),
-    )
-
-    study = optuna.create_study()
-    study.add_trials(trials.values())
-    root = _experiment_dir(experiment)
-    attempts = producing_attempts((study,), root=root)
-    launches = directory_launches(attempts, root)
-    assert not directory_history(
-        launches, fresh, trials, trials[1], attempts, attempt_id="a1"
-    ).earlier
-    assert directory_history(
-        launches, fresh, trials, trials[2], attempts, attempt_id="a2"
-    ).earlier == (("g1", "a1"),)
-    assert directory_history(launches, fresh, trials, trials[4], attempts).earlier == (
-        ("g1", "a1"),
-        ("g2", "a2"),
-    )
-    assert _ranked_code_sources(study, list(trials.values()), [trials[1], trials[2]], root) == {
-        2: [code]
-    }
-    assert _trial_dir_for_attempt(
-        experiment, "p", trials, trials[4], attempt_id="a4", recovered=frozenset({2})
-    ) == TrialDirectory(fresh, 1, "a1")

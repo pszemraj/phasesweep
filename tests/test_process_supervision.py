@@ -325,7 +325,7 @@ with open(os.devnull, "w") as output:
 
         os.kill(parent.pid, signal.SIGKILL)
         parent.wait(timeout=5)
-        assert cleanup_stale_trial_process(identity) is True
+        assert cleanup_stale_trial_process(identity, subject="Trial 0 of phase 'p'") is True
     finally:
         if parent.poll() is None:
             parent.kill()
@@ -516,7 +516,7 @@ def test_unexpected_status_read_failure_preserves_cleanup_evidence(
     message = (
         "injected execution status read failure"
         if cleanup_confirmed
-        else "cleanup could not be confirmed"
+        else "could not be confirmed gone"
     )
     with pytest.raises(error_type, match=message) as excinfo:
         _run_supervised(
@@ -598,7 +598,7 @@ def test_phase_deadline_expiring_before_payload_prevents_trainer_start(
 
     monkeypatch.setattr(module, name, delayed_call)
 
-    with pytest.raises(TimeoutError, match="timed out via (phase|run) guard after 0/1"):
+    with pytest.raises(TimeoutError, match=r"timeout_seconds_per_phase=0\.2 before it finished a"):
         run_experiment(experiment)
     assert not marker.exists(), "trainer started after the phase deadline expired"
 

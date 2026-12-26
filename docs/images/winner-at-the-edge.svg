@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 410" role="img" aria-labelledby="t d">
+  <title id="t">Did the search go far enough?</title>
+  <desc id="d">Left: the best learning rate is the highest one tried, so a better one may lie further right; PhaseSweep warns. Right: trials on both sides of the best one did worse, so the best value is near it.</desc>
+  <style>
+    svg { --bg: #fdfbf6; --card: #ffffff; --line: #d8d2c4; --ink: #22262b; --soft: #636a72; --run: #b9500a; --keep: #0d7168; --tint: #d5ece8; --warm: #f9e3d0; --stop: #b3261e; }
+    @media (prefers-color-scheme: dark) { svg { --bg: #121315; --card: #1c1e21; --line: #3b3f45; --ink: #efe9dd; --soft: #a8a297; --run: #f59a4a; --keep: #58c4b6; --tint: #1b3d39; --warm: #432a16; --stop: #ff8a7d; } }
+    text { font-family: system-ui, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; fill: var(--ink); font-size: 16px; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 15px; }
+    .title { font-size: 25px; font-weight: 650; }
+    .big { font-size: 18px; font-weight: 650; }
+    .head { font-size: 14px; font-weight: 650; fill: var(--soft); }
+    .tag { font-size: 14px; font-weight: 650; }
+    .small { font-size: 14px; }
+    .soft { fill: var(--soft); }
+    .run { fill: var(--run); }
+    .keep { fill: var(--keep); }
+    .stop { fill: var(--stop); }
+    .mid { text-anchor: middle; }
+    .end { text-anchor: end; }
+    .card { fill: var(--card); stroke: var(--line); stroke-width: 1.5; }
+    .rule { stroke: var(--line); stroke-width: 1.5; }
+    .arrow { fill: none; stroke: var(--soft); stroke-width: 2.5; }
+    .icon { fill: none; stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; }
+  </style>
+  <rect width="960" height="410" rx="14" fill="var(--bg)"/>
+  <text x="32" y="48" class="title">Did the search go far enough?</text>
+  <rect x="32" y="92" width="432" height="290" rx="10" class="card"/>
+  <text x="52" y="124" class="big run">Winner at the edge</text>
+  <path d="M76 144 V296 H440" fill="none" class="rule"/>
+  <text x="52" y="222" class="small soft mid" transform="rotate(-90 52 222)">eval_loss</text><text x="258" y="318" class="small soft mid">learning rate</text>
+  <path d="M102 168 L156 194 L210 222 L264 246 L318 266" fill="none" stroke="var(--soft)" stroke-width="2" opacity="0.6"/><path d="M318 266 C350 280 370 282 392 268" fill="none" stroke="var(--run)" stroke-width="2.5" stroke-dasharray="6 6"/><text x="374" y="252" class="big run mid">?</text><circle cx="102" cy="168" r="6" fill="var(--soft)"/><circle cx="156" cy="194" r="6" fill="var(--soft)"/><circle cx="210" cy="222" r="6" fill="var(--soft)"/><circle cx="264" cy="246" r="6" fill="var(--soft)"/><circle cx="318" cy="266" r="9" fill="var(--run)"/>
+  <text x="52" y="348">Nothing was tried beyond the best value,</text><text x="52" y="369">so a better one may be further along.</text>
+  <rect x="496" y="92" width="432" height="290" rx="10" class="card"/>
+  <text x="516" y="124" class="big keep">Winner inside the range</text>
+  <path d="M540 144 V296 H904" fill="none" class="rule"/>
+  <text x="516" y="222" class="small soft mid" transform="rotate(-90 516 222)">eval_loss</text><text x="722" y="318" class="small soft mid">learning rate</text>
+  <path d="M566 176 L630 222 L694 264 L758 272 L822 236 L882 172" fill="none" stroke="var(--soft)" stroke-width="2" opacity="0.6"/><circle cx="566" cy="176" r="6" fill="var(--soft)"/><circle cx="630" cy="222" r="6" fill="var(--soft)"/><circle cx="694" cy="264" r="6" fill="var(--soft)"/><circle cx="758" cy="272" r="9" fill="var(--keep)"/><circle cx="822" cy="236" r="6" fill="var(--soft)"/><circle cx="882" cy="172" r="6" fill="var(--soft)"/>
+  <text x="516" y="348">Trials on both sides did worse, so the</text><text x="516" y="369">best value is somewhere near here.</text>
+</svg>

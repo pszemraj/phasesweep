@@ -25,7 +25,6 @@ from phasesweep.runtime.json import json_text, number_or_none, strict_json_loads
 from phasesweep.runtime.reaper import (
     _KILL_GRACE_SECONDS,
     PROCESS_IDENTITY_FILE,
-    READABLE_PID_NAMESPACE_STEP,
     StaleProcessIdentity,
     _terminate_process_groups,
     guardian_exit_timeout,
@@ -53,6 +52,8 @@ TIMEOUT_REASON_PREFIX = "timeout after "
 
 _DIRECT_CHILD_REAP_TIMEOUT_SECONDS = 5.0
 _SUPERVISOR_READY_TIMEOUT_SECONDS = 10.0
+#: The supervisor runs a trial's trainer or a tracker request, so the text names neither.
+_SUPERVISOR_SILENT = "the supervising process did not answer, so nothing was started"
 # poll() takes its timeout as a C int of milliseconds, about 24.8 days, and a
 # trial timeout may be longer.
 _POLL_MAX_MILLISECONDS = 2**31 - 1
@@ -81,12 +82,7 @@ def _kill_group(
     try:
         proc.wait(timeout=_DIRECT_CHILD_REAP_TIMEOUT_SECONDS)
     except subprocess.TimeoutExpired:
-        log.error(
-            "Guardian PID %d of group %d was not reaped within %.1fs; cleanup is unconfirmed",
-            proc.pid,
-            target,
-            _DIRECT_CHILD_REAP_TIMEOUT_SECONDS,
-        )
+        log.info("process group %d could not be confirmed gone", target)
         cleanup_confirmed = False
     except ChildProcessError:
         pass  # Already reaped by a concurrent wait().
@@ -104,16 +100,9 @@ def _wait_for_guardian_exit(proc: subprocess.Popen[bytes]) -> bool:
     :param subprocess.Popen[bytes] proc: Guardian whose trainer-status pipe became ready or closed.
     :return bool: Whether the guardian exited inside its cleanup allowance.
     """
-    timeout = guardian_exit_timeout()
     try:
-        proc.wait(timeout=timeout)
+        proc.wait(timeout=guardian_exit_timeout())
     except subprocess.TimeoutExpired:
-        log.error(
-            "Lease guardian PID %d did not finish descendant cleanup within %.1fs; "
-            "returning cleanup uncertainty while it retains the GPU lease",
-            proc.pid,
-            timeout,
-        )
         return False
     return True
 
@@ -146,29 +135,20 @@ class ProcessResult:
     failure_reason: str | None = None
     cleanup_confirmed: bool = True
     timeout_capped_by_wallclock: bool = False
-    #: What the supervisor found worth a warning, for the caller that knows the trial to report.
-    notices: tuple[str, ...] = ()
 
 
 class _LaunchDeadlineExpired(Exception):
     """The launch deadline expired before the trainer payload was delivered."""
 
-    def __init__(
-        self,
-        message: str,
-        *,
-        cleanup_confirmed: bool = True,
-        pid: int = -1,
-    ) -> None:
-        """Record which launch stage expired and the cleanup already done.
+    def __init__(self, pid: int) -> None:
+        """Name the process the launch reports, whose group the launch aborts.
 
-        :param str message: Which launch stage expired.
-        :param bool cleanup_confirmed: Whether the aborted supervisor's group is confirmed gone.
-        :param int pid: PID of the aborted supervisor, or ``-1`` when unknown.
+        :param int pid: PID of the trainer's supervisor, or of its guardian before that is known.
         """
-        super().__init__(message)
-        self.cleanup_confirmed = cleanup_confirmed
+        super().__init__()
         self.pid = pid
+        #: Whether the aborted group is confirmed gone.
+        self.cleanup_confirmed = False
 
 
 def _write_process_identity(path: Path, identity: StaleProcessIdentity) -> None:
@@ -270,28 +250,28 @@ def read_attempt_lifecycle(
             record="the record",
             version=ATTEMPT_LIFECYCLE_SCHEMA_VERSION,
         )
+        if payload.get("attempt_id") != expected_attempt_id:
+            raise ValueError("belongs to another attempt")
+        state = payload.get("state")
+        if not isinstance(state, str) or state not in _ATTEMPT_LIFECYCLE_STATES:
+            raise ValueError(f"unknown state {state!r}")
+        ended_by = payload.get("ended_by")
+        if ended_by is not None and not _is_attempt_end(ended_by):
+            raise ValueError("field 'ended_by' is invalid")
+        return_code = payload.get("return_code")
+        if return_code is not None and (type(return_code) is not int or ended_by != "trainer"):
+            raise ValueError("field 'return_code' is invalid")
+        cleanup_confirmed = payload.get("cleanup_confirmed")
+        if cleanup_confirmed is not None and not isinstance(cleanup_confirmed, bool):
+            raise ValueError("field 'cleanup_confirmed' is invalid")
+        recorded_duration = payload.get("duration_seconds")
+        duration = number_or_none(recorded_duration, nonnegative=True)
+        if recorded_duration is not None and duration is None:
+            raise ValueError("field 'duration_seconds' is invalid")
     except FileNotFoundError:
         return None
     except (OSError, ValueError) as exc:
-        raise ValueError(f"Attempt lifecycle record at {path} cannot be read: {exc}") from exc
-    if payload.get("attempt_id") != expected_attempt_id:
-        raise ValueError(f"Attempt lifecycle record at {path} belongs to another attempt.")
-    state = payload.get("state")
-    if not isinstance(state, str) or state not in _ATTEMPT_LIFECYCLE_STATES:
-        raise ValueError(f"Unknown attempt lifecycle state at {path}: {state!r}.")
-    ended_by = payload.get("ended_by")
-    if ended_by is not None and not _is_attempt_end(ended_by):
-        raise ValueError(f"Attempt lifecycle field 'ended_by' is invalid at {path}.")
-    return_code = payload.get("return_code")
-    if return_code is not None and (type(return_code) is not int or ended_by != "trainer"):
-        raise ValueError(f"Attempt lifecycle field 'return_code' is invalid at {path}.")
-    cleanup_confirmed = payload.get("cleanup_confirmed")
-    if cleanup_confirmed is not None and not isinstance(cleanup_confirmed, bool):
-        raise ValueError(f"Attempt lifecycle field 'cleanup_confirmed' is invalid at {path}.")
-    recorded_duration = payload.get("duration_seconds")
-    duration = number_or_none(recorded_duration, nonnegative=True)
-    if recorded_duration is not None and duration is None:
-        raise ValueError(f"Attempt lifecycle field 'duration_seconds' is invalid at {path}.")
+        raise ValueError(f"{path} cannot be read: {exc}") from exc
     return AttemptLifecycle(
         state=state,
         ended_by=ended_by,
@@ -301,19 +281,16 @@ def read_attempt_lifecycle(
     )
 
 
-def _record_attempt_exited(
-    attempt_dir: Path, *, attempt_id: str, ended_by: AttemptEnd
-) -> str | None:
+def _record_attempt_exited(attempt_dir: Path, *, attempt_id: str, ended_by: AttemptEnd) -> None:
     """Best-effort persistence of confirmed process cleanup.
 
     The guardian's own recorded verdict outranks the controller's inference, which never
-    carries a trainer's code. A write failure is returned as a notice, not raised, so the
-    primary error survives.
+    carries a trainer's code. A write failure is logged, not raised, so the primary error
+    survives; recovery then checks the kept process identity.
 
     :param Path attempt_dir: Attempt directory holding the lifecycle record.
     :param str attempt_id: Immutable attempt identity binding the record.
     :param AttemptEnd ended_by: The controller's account of the ending, used when none is recorded.
-    :return str | None: What to warn when the record could not be written, else ``None``.
     """
     try:
         lifecycle = read_attempt_lifecycle(attempt_dir, expected_attempt_id=attempt_id)
@@ -323,7 +300,7 @@ def _record_attempt_exited(
             and lifecycle.cleanup_confirmed
             and lifecycle.duration_seconds is not None
         ):
-            return None
+            return
         recorded = (
             lifecycle
             if lifecycle is not None
@@ -341,11 +318,11 @@ def _record_attempt_exited(
             duration_seconds=None if lifecycle is None else lifecycle.duration_seconds,
         )
     except (OSError, ValueError):
-        return (
-            f"Could not persist the 'exited' lifecycle transition for attempt {attempt_id}; "
-            "recovery will fall back to verifying the retained process identity."
+        log.debug(
+            "Could not persist the 'exited' lifecycle transition for attempt %s; "
+            "recovery will fall back to verifying the retained process identity.",
+            attempt_id,
         )
-    return None
 
 
 def fd_ready(fd: int, *, timeout: float, write: bool = False) -> bool:
@@ -395,9 +372,7 @@ def _write_all(
             not fd_ready(fd, timeout=deadline - time.monotonic(), write=True)
             or time.monotonic() >= deadline
         ):
-            raise _LaunchDeadlineExpired(
-                "trial launch deadline expired while delivering the trainer payload", pid=pid
-            )
+            raise _LaunchDeadlineExpired(pid)
         try:
             written = os.write(fd, view)
         except BlockingIOError:
@@ -422,7 +397,7 @@ def _spawn_blocked_supervisor(
     :param IO[str] stdout: Already-open file handle that receives the subprocess stdout.
     :param IO[str] stderr: Already-open file handle that receives the subprocess stderr.
     :param float | None deadline: Absolute ``time.monotonic()`` launch deadline, or ``None``.
-    :param Collection[int] held_lock_fds: Lock descriptors inherited only by the guardian.
+    :param Collection[int] held_lock_fds: Lock descriptors the guardian and the trainer inherit.
     :param tuple[str, str, str] lifecycle_args: Attempt directory, identity, and start time.
     :param str label: What the interrupt line calls the registered group.
     :raises _LaunchDeadlineExpired: When readiness exceeds the deadline; the group is aborted.
@@ -470,18 +445,15 @@ def _spawn_blocked_supervisor(
             else None
         )
         if ready_tag is None and deadline is not None and time.monotonic() >= deadline:
-            raise _LaunchDeadlineExpired(
-                "trial launch deadline expired while waiting for the supervisor",
-                pid=proc.pid,
-            )
+            raise _LaunchDeadlineExpired(proc.pid)
         if ready_tag != _supervisor._READY_TAG:
-            raise RuntimeError("trial supervisor did not become ready before launch")
+            raise RuntimeError(_SUPERVISOR_SILENT)
         # The status pipe can carry an exit tag before readiness, but the readiness tag
         # and PID are written atomically. Only read the PID after seeing the readiness tag.
         pid_field = _supervisor.read_exact(ready_read, _supervisor._READY_PID_WIDTH)
         trainer_pid = int(pid_field) if pid_field is not None and pid_field.isdigit() else 0
         if trainer_pid <= 0:
-            raise RuntimeError("trial supervisor reported an invalid trainer PID")
+            raise RuntimeError(_SUPERVISOR_SILENT)
         pgid = trainer_pid
         _register(proc, label=label, pgid=pgid)
         status_read = ready_read
@@ -498,8 +470,8 @@ def _spawn_blocked_supervisor(
                 exc.cleanup_confirmed = confirmed
             elif not confirmed:
                 raise UnsafeProcessCleanupError(
-                    "Trial supervisor launch was interrupted after Popen, and cleanup "
-                    "could not be confirmed."
+                    f"Process group {proc.pid if pgid is None else pgid} could not be confirmed "
+                    "gone."
                 ) from exc
         raise
     finally:
@@ -536,7 +508,7 @@ def run_supervised(
     :param str attempt_id: Attempt identity already persisted in Optuna.
     :param float | None wallclock_deadline: Absolute ``time.monotonic()`` phase/run deadline.
     :param str | None cwd: Trainer working directory; ``None`` retains invocation cwd.
-    :param Collection[int] held_lock_fds: Lock descriptors inherited by the guardian alone, which holds them until the trainer's process group is gone: a trial's GPU leases and its sweep's marker.
+    :param Collection[int] held_lock_fds: Lock descriptors, a trial's GPU leases and its sweep's marker. The guardian holds them until the trainer's process group is gone, and the trainer itself holds them if the guardian is killed first.
     :param str label: What the interrupt line calls this process while it runs.
     :raises PhaseSweepError: When the PID namespace is unreadable; nothing is launched.
     :raises ShutdownLaunchRefusedError: When shutdown blocks launch; the attempt is recorded exited.
@@ -553,7 +525,7 @@ def run_supervised(
     if timeout_capped_by_wallclock:
         deadline = wallclock_deadline
     timeout_reason = (
-        "phase/run wallclock deadline exceeded"
+        "stopped at the phase or run deadline"
         if timeout_capped_by_wallclock
         else f"{TIMEOUT_REASON_PREFIX}{timeout}s"
     )
@@ -570,10 +542,8 @@ def run_supervised(
     pid_namespace = read_pid_namespace()
     if pid_namespace is None:
         raise PhaseSweepError(
-            "cannot launch a trial: this process's PID namespace cannot be read, so its "
-            "processes could not be told apart from others later.",
+            "This process's PID namespace cannot be read, so nothing is launched.",
             action=OperatorAction.FIX_CONFIG,
-            remediation=READABLE_PID_NAMESPACE_STEP,
         )
 
     try:
@@ -614,10 +584,7 @@ def run_supervised(
             _write_process_identity(identity_path, identity)
             if deadline is not None and time.monotonic() >= deadline:
                 # No payload was delivered; abort the blocked supervisor before execution.
-                raise _LaunchDeadlineExpired(
-                    "trial launch deadline expired before the trainer payload was delivered",
-                    pid=pgid,
-                )
+                raise _LaunchDeadlineExpired(pgid)
             # Deliver the trainer payload only after _write_process_identity commits.
             _write_all(
                 ack_write,
@@ -634,30 +601,22 @@ def run_supervised(
             os.close(status_read)
             status_read = None
         cleanup_confirmed = exc.cleanup_confirmed
-        pid = exc.pid
         return_code = -9
         if proc is not None:
             # Raised at the pre-payload recheck or while the payload is written:
             # the supervisor is still blocked on its ack pipe; kill and reap it here.
             cleanup_confirmed = _kill_group(proc, pgid)
-            pid = pgid if pgid is not None else proc.pid
             return_code = _guardian_return_code(proc)
-        expired = [f"launch deadline expired before the trainer started (pid {pid}): {exc}"]
-        if cleanup_confirmed and (
-            unwritten := _record_attempt_exited(
-                attempt_dir, attempt_id=attempt_id, ended_by="not_started"
-            )
-        ):
-            expired.append(unwritten)
+        if cleanup_confirmed:
+            _record_attempt_exited(attempt_dir, attempt_id=attempt_id, ended_by="not_started")
         return ProcessResult(
             return_code=return_code,
             timed_out=True,
-            pid=pid,
+            pid=exc.pid,
             duration_seconds=time.monotonic() - started,
-            failure_reason=f"{timeout_reason} before trainer launch",
+            failure_reason=f"{timeout_reason} before the trainer started",
             cleanup_confirmed=cleanup_confirmed,
             timeout_capped_by_wallclock=timeout_capped_by_wallclock,
-            notices=tuple(expired),
         )
     except BaseException as exc:
         if ack_write is not None:
@@ -692,43 +651,25 @@ def run_supervised(
             if pgid is not None:
                 _unregister(pgid)
             raise
-        control_flow_exception = not isinstance(exc, Exception)
         target_pgid = pgid if pgid is not None else proc.pid
-        launch_failure_reason = (
-            f"failed to persist process identity or deliver launch payload: {exc}"
-        )
-        log.exception(
-            "Process PID %d (pgid %d) launched but identity persistence or launch payload "
-            "delivery failed; terminating group",
-            proc.pid,
-            target_pgid,
-        )
         cleanup_confirmed = _kill_group(proc, pgid)
-        unwritten = (
+        if cleanup_confirmed:
             _record_attempt_exited(attempt_dir, attempt_id=attempt_id, ended_by="not_started")
-            if cleanup_confirmed
-            else None
-        )
-        if control_flow_exception:
-            if unwritten is not None:
-                # No result carries it past the raise below.
-                log.warning(unwritten)
+        if not isinstance(exc, Exception):
             if not cleanup_confirmed:
                 raise UnsafeProcessCleanupError(
-                    f"Trial launch was interrupted after starting process group "
-                    f"{target_pgid}, and cleanup could not be confirmed."
+                    f"Process group {target_pgid} could not be confirmed gone."
                 ) from exc
             raise
         duration = time.monotonic() - started
         return ProcessResult(
             return_code=_guardian_return_code(proc),
             timed_out=False,
-            pid=pgid if pgid is not None else proc.pid,
+            pid=target_pgid,
             duration_seconds=duration,
-            failure_reason=launch_failure_reason,
+            failure_reason=f"the trainer could not be started: {exc}",
             cleanup_confirmed=cleanup_confirmed,
             timeout_capped_by_wallclock=timeout_capped_by_wallclock,
-            notices=() if unwritten is None else (unwritten,),
         )
 
     assert proc is not None
@@ -740,7 +681,6 @@ def run_supervised(
     # The guardian's verdict when it differs from its own exit status, which is the root's.
     verdict_code: int | None = None
     cleanup_confirmed = True
-    notices: list[str] = []
     # How the attempt ended when the guardian left no verdict of its own.
     controller_ending: AttemptEnd = "guardian_lost"
     # The root-exit byte ends the trial's time. The guardian sends it as soon as a root exits
@@ -796,45 +736,31 @@ def run_supervised(
                 status_read = None
             else:
                 cleanup_confirmed = False
-                failure_reason = (
-                    f"trainer root exited, but lease guardian {proc.pid} could not "
-                    "confirm descendant cleanup within its bounded allowance"
-                )
+                failure_reason = f"process group {pgid} could not be confirmed gone"
+                log.info(failure_reason)
             if guardian_status is not None and guardian_status.startswith(
                 _supervisor._DESCENDANTS_REAPED
             ):
                 settle = _supervisor._HELPER_SETTLE_SECONDS
                 survivors = guardian_status[1:].decode("ascii", "replace")
-                # run.log keeps the names. After a crash the trial reports the crash
-                # itself; after exit 0 the trial line carries the names as its reason.
-                log.info(
-                    "Trainer root PID %d exited with code %s but the trainer still had "
-                    "live descendants %gs later (%s); the lease guardian terminated them",
-                    pgid,
-                    proc.returncode,
-                    settle,
-                    survivors or "members could not be named",
+                left_running = (
+                    f"but left processes running {settle:g}s later"
+                    f"{f' ({survivors})' if survivors else ''}; they were terminated"
                 )
                 if proc.returncode == 0:
                     # The result carries the code the guardian's lifecycle record holds, so
                     # nothing that reads the exit code alone, such as a re-read, sees a clean
                     # exit; the root's zero survives only in the reason.
                     verdict_code = _supervisor.LEFTOVER_DESCENDANTS_RETURN_CODE
-                    named = f": {survivors}" if survivors else ""
-                    failure_reason = (
-                        "trainer root exited with code 0, but the trainer still had live "
-                        f"descendants {settle:g}s later{named}. They were terminated. Make "
-                        "the trainer wait for its children before exiting."
-                    )
+                    failure_reason = f"the trainer exited 0 {left_running}"
+                # run.log keeps the names. After a crash the trial reports the crash
+                # itself; after exit 0 the trial line carries the names as its reason.
+                log.info("the trainer exited with code %s %s", proc.returncode, left_running)
             # Root exit is insufficient: surviving descendants still require group cleanup.
             if failure_reason is None and _supervisor.group_alive(pgid):
                 failure_reason = (
-                    f"lease guardian {proc.pid} exited with code {proc.returncode}, "
-                    f"but trainer process group {pgid} remained alive"
-                )
-                notices.append(
-                    f"Lease guardian PID {proc.pid} exited with code {proc.returncode} but "
-                    f"trainer process group {pgid} remained alive — terminating group"
+                    f"the trainer's supervising process {proc.pid} ended with exit code "
+                    f"{proc.returncode} while the trainer was running"
                 )
                 write_attempt_lifecycle(
                     attempt_dir,
@@ -858,32 +784,14 @@ def run_supervised(
         except PhaseSweepShutdown:
             raise
         except BaseException:
-            log.exception(
-                "Unexpected failure while waiting for trial process group %d, followed by "
-                "an exception during cleanup",
-                pgid,
-            )
-            raise UnsafeProcessCleanupError(
-                f"Unexpected failure while waiting for trial process group {pgid}; "
-                "cleanup could not be confirmed."
-            ) from exc
+            cleanup_confirmed = False
         if not cleanup_confirmed:
             raise UnsafeProcessCleanupError(
-                f"Unexpected failure while waiting for trial process group {pgid}; "
-                "cleanup could not be confirmed."
+                f"Process group {pgid} could not be confirmed gone."
             ) from exc
-        try:
-            if unwritten := _record_attempt_exited(
-                attempt_dir, attempt_id=attempt_id, ended_by="cancelled"
-            ):
-                # No result carries it past the raise below.
-                log.warning(unwritten)
-        except Exception:
-            log.exception(
-                "Trial process group %d was cleaned after an unexpected wait failure, but "
-                "its exited lifecycle could not be persisted",
-                pgid,
-            )
+        # The failure that ended the wait outranks one of this record.
+        with contextlib.suppress(Exception):
+            _record_attempt_exited(attempt_dir, attempt_id=attempt_id, ended_by="cancelled")
         raise
     finally:
         if status_read is not None:
@@ -894,12 +802,8 @@ def run_supervised(
     # Retain identity through the Optuna commit crash window. Persist exited only
     # after confirming the whole group is gone.
     # The guardian's own verdict, written before it exited, outranks this account.
-    if cleanup_confirmed and (
-        unwritten := _record_attempt_exited(
-            attempt_dir, attempt_id=attempt_id, ended_by=controller_ending
-        )
-    ):
-        notices.append(unwritten)
+    if cleanup_confirmed:
+        _record_attempt_exited(attempt_dir, attempt_id=attempt_id, ended_by=controller_ending)
 
     duration = (time.monotonic() if root_exited is None else root_exited) - started
     return ProcessResult(
@@ -910,5 +814,4 @@ def run_supervised(
         failure_reason=failure_reason,
         cleanup_confirmed=cleanup_confirmed,
         timeout_capped_by_wallclock=timeout_capped_by_wallclock,
-        notices=tuple(notices),
     )

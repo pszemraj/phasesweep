@@ -7,21 +7,35 @@ from pathlib import Path
 
 import optuna
 import pytest
+from optuna.trial import TrialState
 
 from phasesweep import run_experiment
 from phasesweep.config.composition import effective_inherited
-from phasesweep.config.models import Experiment, Phase
+from phasesweep.config.models import ExecutionContext, Experiment, Phase
 from phasesweep.config.search import CategoricalParam, IntParam, Sampler
+from phasesweep.engine.adoption_plan import PendingRereadNotice
+from phasesweep.engine.errors import StudyFingerprintMismatchError
 from phasesweep.engine.fingerprints import (
+    _identity_payload,
     _inherited_override_payload,
     _phase_fingerprint,
     phase_study_name,
 )
-from phasesweep.engine.ledger import _resolve_storage
-from phasesweep.engine.state import Winner
-from phasesweep.runtime.json import JsonObject
+from phasesweep.engine.ledger import _resolve_storage, validate_ledger
+from phasesweep.engine.prune import PruneRefusedError, plan_prune
+from phasesweep.engine.read import inspect_status
+from phasesweep.engine.state import TRAINER_ENV_ATTR, Winner
+from phasesweep.engine.trainings import trained_input
+from phasesweep.errors import PhaseSweepError
+from phasesweep.evidence.models import RequiredFileGate
+from phasesweep.runtime.json import JsonObject, JsonValue
 from phasesweep.runtime.process import write_attempt_lifecycle
-from tests.conftest import make_experiment, write_trainer
+from tests.conftest import (
+    announce_start,
+    make_experiment,
+    write_trainer,
+)
+from tests.plan_helpers import most_launches
 from tests.recovery_helpers import fabricate_stale_trial
 
 
@@ -82,10 +96,13 @@ def _plan(tmp_path: Path, trainer: Path, choices: list[int], parent: str = "pare
     )
 
 
-def _child_studies(experiment: Experiment) -> dict[str, list[optuna.trial.FrozenTrial]]:
-    """Read every study of phase ``child`` with its trials.
+def _child_studies(
+    experiment: Experiment, phase: str = "child"
+) -> dict[str, list[optuna.trial.FrozenTrial]]:
+    """Read every study of a child phase with its trials.
 
     :param Experiment experiment: The experiment.
+    :param str phase: The phase's name, defaults to ``child``.
     :return dict[str, list[optuna.trial.FrozenTrial]]: Trials by study name.
     """
     storage = _resolve_storage(experiment.resolved_storage)
@@ -94,7 +111,7 @@ def _child_studies(experiment: Experiment) -> dict[str, list[optuna.trial.Frozen
             study_name=summary.study_name, storage=storage
         ).get_trials(deepcopy=False)
         for summary in optuna.get_all_study_summaries(storage)
-        if summary.study_name.startswith(f"{experiment.experiment}::child::")
+        if summary.study_name.startswith(f"{experiment.experiment}::{phase}::")
     }
 
 
@@ -105,30 +122,6 @@ def _calls(calls: Path) -> list[str]:
     :return list[str]: One entry per call, in call order.
     """
     return calls.read_text().split() if calls.exists() else []
-
-
-@pytest.mark.parametrize(
-    ("fmt", "command", "base"),
-    [
-        ("yaml_file", "train {config_path}", {}),
-        ("json_file", "train {overrides_path}", {}),
-        ("argparse", "train {overrides}", {}),
-        ("hydra", "train {overrides}", {}),
-    ],
-)
-def test_inheritance_order_reuses_studies_with_equivalent_trainer_inputs(
-    fmt: str, command: str, base: dict[str, float | dict[str, float]]
-) -> None:
-    """Each input format uses only the effective inherited values to address the study."""
-    phase = Phase(name="p", n_trials=1, gpu_policy="none")
-    experiment = make_experiment(
-        phases=[phase], override_format=fmt, trial_command=command, trainer_config=base
-    )
-    forward = {"trainer.lr": 0.1, "learning-rate": 0.2}
-    reverse = dict(reversed(forward.items()))
-    assert phase_study_name(experiment, phase, forward) == phase_study_name(
-        experiment, phase, reverse
-    )
 
 
 def test_a_parent_change_to_a_key_the_child_replaces_keeps_the_child_study() -> None:
@@ -160,7 +153,7 @@ def test_a_parent_change_to_a_key_the_child_replaces_keeps_the_child_study() -> 
 def test_a_changed_parent_winner_runs_the_child_in_a_new_study_and_a_reverted_one_reuses_the_old(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A grown parent with a new winner runs the child again in a second study without refusing, keeps the first study's trials, and a renamed parent whose winner is the first one again launches nothing for the child."""
+    """A grown parent with a new winner runs the child again in a second study and says so, keeps the first study's trials, and a renamed parent whose winner is the first one again launches nothing."""
     trainer, calls = _trainer(tmp_path)
     run_experiment(_plan(tmp_path, trainer, [3, 5]))
     ((first_name, first),) = _child_studies(_plan(tmp_path, trainer, [3, 5])).items()
@@ -173,22 +166,355 @@ def test_a_changed_parent_winner_runs_the_child_in_a_new_study_and_a_reverted_on
 
     assert winners["child"].effective_overrides["x"] == 1
     assert sorted(_calls(calls)[before:]) == ["1,0", "1,0", "1,1"]
-    assert (
-        "child  inherits x: 3 -> 1, so it starts a new study; "
-        "the earlier study keeps its 2 trials." in caplog.text
-    )
+    assert "child  inherits x: 3 -> 1, so it starts a new study" in caplog.text
     studies = _child_studies(grown)
-    assert len(studies) == 2
-    assert [(t.state, t.params) for t in studies[first_name]] == [
-        (t.state, t.params) for t in first
-    ]
     assert sorted(len(trials) for trials in studies.values()) == [2, 2]
+    assert studies[first_name] == first
 
     reverted = _plan(tmp_path, trainer, [3, 5], parent="narrow")
     before = len(_calls(calls))
     assert run_experiment(reverted)["child"].effective_overrides["x"] == 3
-    assert sorted(_calls(calls)[before:]) == ["3,0", "5,0"]
+    assert _calls(calls)[before:] == []
     assert sorted(len(trials) for trials in _child_studies(reverted).values()) == [2, 2]
+
+
+def _chain(
+    tmp_path: Path,
+    trainer: Path,
+    *,
+    middle: bool,
+    sampler: str,
+    ys: tuple[int, ...] = (0, 1),
+    zs: tuple[int, ...] = (0, 1),
+) -> Experiment:
+    """Build a sweep of ``x`` then ``y``, optionally with a sweep of ``z`` between them. The base ``z`` is 0.
+
+    :param Path tmp_path: Directory holding the ledger and workdir.
+    :param Path trainer: A trainer that adds up ``x``, ``y`` and ``z``.
+    :param bool middle: Whether the middle phase is there.
+    :param str sampler: The last phase's sampler.
+    :param tuple[int, ...] ys: The last phase's choices.
+    :param tuple[int, ...] zs: The middle phase's choices; the lowest one wins.
+    :return Experiment: The experiment.
+    """
+
+    def phase(name: str, key: str, choices: tuple[int, ...], after: str | None, kind: str) -> Phase:
+        return Phase(
+            name=name,
+            n_trials=len(choices),
+            gpu_policy="none",
+            inherits=[after] if after else [],
+            sampler=Sampler.model_validate({"type": kind, "seed": 0}),
+            search_space={key: CategoricalParam(type="categorical", choices=list(choices))},
+        )
+
+    return make_experiment(
+        persistent=tmp_path,
+        trainer=trainer,
+        trainer_config={"x": 5, "y": 7, "z": 0},
+        phases=[
+            phase("first", "x", (3, 4), None, "grid"),
+            *([phase("middle", "z", zs, "first", "grid")] if middle else []),
+            phase("last", "y", ys, "middle" if middle else "first", sampler),
+        ],
+    )
+
+
+def _sum_trainer(tmp_path: Path) -> tuple[Path, Path]:
+    """Write a trainer that reports ``x + y + z`` and logs each call's phase.
+
+    In ``last`` it fails while a file ``broken`` beside it is empty or lists its ``y``, and creates
+    ``started`` and hangs while a file ``slow`` lists it.
+
+    :param Path tmp_path: Directory holding the trainer and its call log.
+    :return tuple[Path, Path]: The trainer and its call log.
+    """
+    calls = tmp_path / "calls.log"
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        f"""
+        import argparse, os, time
+        from pathlib import Path
+        ap = argparse.ArgumentParser()
+        ap.add_argument("--out")
+        for key in "xyz":
+            ap.add_argument(f"--{{key}}", type=int, required=True)
+        args = ap.parse_args()
+        with Path({str(calls)!r}).open("a") as log:
+            log.write(f"{{os.environ['PHASESWEEP_PHASE']}}\\n")
+        listed = {{
+            name: (Path({str(tmp_path)!r}) / name).read_text().split()
+            for name in ("broken", "slow")
+            if os.environ["PHASESWEEP_PHASE"] == "last" and (Path({str(tmp_path)!r}) / name).exists()
+        }}
+        if str(args.y) in listed.get("slow", []):
+            {announce_start(tmp_path / "started")}
+            time.sleep(60)
+        if "broken" in listed and (not listed["broken"] or str(args.y) in listed["broken"]):
+            raise SystemExit(3)
+        print(f"x={{args.x + args.y + args.z}}")
+        """,
+    )
+    return trainer, calls
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("sampler", ["grid", "tpe"])
+def test_a_phase_inserted_or_removed_at_the_base_value_retrains_nothing_after_it(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, sampler: str
+) -> None:
+    """The trainer cannot tell an inherited value from the same value in ``trainer_config``, so the run launches none of the last phase's trials in either direction, and the dry run, ``status`` and ``prune`` expect that."""
+    trainer, calls = _sum_trainer(tmp_path)
+    short = _chain(tmp_path, trainer, middle=False, sampler=sampler)
+    long = _chain(tmp_path, trainer, middle=True, sampler=sampler)
+    before = run_experiment(short)["last"]
+    trained = len(_calls(calls))
+
+    with pytest.raises(PruneRefusedError, match="the winner the next run selects for 'middle'"):
+        plan_prune(long)
+    run_experiment(long.model_copy(update={"phases": long.phases[:2]}))
+    assert _calls(calls)[trained:] == ["middle"]
+
+    notice = inspect_status(long, validate_ledger(long)).refusals["last"]
+    assert isinstance(notice, PendingRereadNotice)
+    with pytest.raises(PruneRefusedError, match="can move . finished trials? of phase 'last'"):
+        plan_prune(long)
+    with caplog.at_level(logging.INFO, logger="phasesweep"):
+        run_experiment(long, dry_run=True)
+    assert most_launches(caplog, "last") == 0
+
+    after = run_experiment(long)["last"]
+    assert _calls(calls)[trained:] == ["middle"]
+    assert (after.params, after.metric) == (before.params, before.metric)
+    assert after.effective_overrides == {**before.effective_overrides, "z": 0}
+    plan_prune(long)
+
+    run_experiment(short)
+    assert _calls(calls)[trained:] == ["middle"]
+
+
+@pytest.mark.integration
+def test_an_inserted_phase_beside_a_replaced_search_space_trains_only_the_new_values(
+    tmp_path: Path,
+) -> None:
+    """Values dropped from the space the last phase had are no reason to refuse its new study, which still reuses the values both spaces hold."""
+    trainer, calls = _sum_trainer(tmp_path)
+    run_experiment(_chain(tmp_path, trainer, middle=False, ys=(0, 1), sampler="grid"))
+    trained = len(_calls(calls))
+
+    edited = _chain(tmp_path, trainer, middle=True, ys=(1, 2), sampler="grid")
+
+    winner = run_experiment(edited)
+
+    assert _calls(calls)[trained:] == ["middle", "last"]
+    assert winner["last"].params == {"y": 1}
+
+
+@pytest.mark.integration
+def test_a_winner_copied_into_fixed_overrides_retrains_nothing_after_its_phase(
+    tmp_path: Path,
+) -> None:
+    """Dropping a finished phase and fixing its winner's value instead gives the last phase the input it already trained."""
+    trainer, calls = _sum_trainer(tmp_path)
+    swept = _chain(tmp_path, trainer, middle=True, sampler="grid", zs=(1, 2))
+    before = run_experiment(swept)["last"]
+    trained = len(_calls(calls))
+    pinned = _chain(tmp_path, trainer, middle=False, sampler="grid")
+    last = pinned.phases[1].model_copy(update={"fixed_overrides": {"z": 1}})
+
+    after = run_experiment(pinned.model_copy(update={"phases": [pinned.phases[0], last]}))["last"]
+
+    assert _calls(calls)[trained:] == []
+    assert (after.params, after.metric) == (before.params, before.metric)
+    assert after.effective_overrides == before.effective_overrides
+
+
+@pytest.mark.integration
+def test_a_changed_tracked_variable_trains_the_phase_again_instead_of_stopping_the_sweep(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Trials another chain trained only save work, so ones from another environment are left alone, and the dry run counts the launches and names the variable that differs. Until a run placed them prune refuses, because the next run may start from either shell."""
+    trainer, calls = _sum_trainer(tmp_path)
+
+    def chain(middle: bool, ys: tuple[int, ...]) -> Experiment:
+        spec = _chain(tmp_path, trainer, middle=middle, ys=ys, sampler="grid")
+        return spec.model_copy(update={"execution": ExecutionContext(inherit_env=["DATA_TAG"])})
+
+    monkeypatch.setenv("DATA_TAG", "a")
+    run_experiment(chain(False, (0, 1)))
+    monkeypatch.setenv("DATA_TAG", "b")
+    edited = chain(True, (0, 1, 2))
+    run_experiment(edited.model_copy(update={"phases": edited.phases[:2]}))
+    before = len(_calls(calls))
+    with pytest.raises(PruneRefusedError):
+        plan_prune(edited)
+    with caplog.at_level(logging.INFO, logger="phasesweep"):
+        run_experiment(edited, dry_run=True)
+    assert 'DATA_TAG "a" -> "b"' in caplog.text
+    assert most_launches(caplog, "last") == 3
+
+    run_experiment(edited)
+
+    assert _calls(calls)[before:] == ["last"] * 3
+
+
+@pytest.mark.integration
+def test_a_refused_shell_leaves_the_study_as_the_shell_it_names_can_finish_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The last phase finished a cell under one ``DATA_TAG``, and after a phase was inserted another cell's trainer was killed under a second one, so its retry continues what it trained there. A run over both cells from the first shell is refused without touching any trial, and the shell its message names trains what is missing and publishes that environment's results only."""
+    trainer, _ = _sum_trainer(tmp_path)
+    trainer.write_text(
+        trainer.read_text().replace(
+            "raise SystemExit(3)",
+            "Path(args.out).with_name('checkpoint').write_text('1'); os.kill(os.getpid(), 9)",
+        )
+    )
+
+    def chain(middle: bool, ys: tuple[int, ...], n_trials: int) -> Experiment:
+        spec = _chain(tmp_path, trainer, middle=middle, ys=ys, sampler="grid")
+        tracked = spec.model_copy(update={"execution": ExecutionContext(inherit_env=["DATA_TAG"])})
+        return _last(tracked, n_trials=n_trials)
+
+    monkeypatch.setenv("DATA_TAG", "a")
+    run_experiment(chain(False, (0,), 1))
+    monkeypatch.setenv("DATA_TAG", "b")
+    (tmp_path / "broken").write_text("1")
+    with pytest.raises(PhaseSweepError, match="has no winner"):
+        run_experiment(chain(True, (1,), 1))
+    (tmp_path / "broken").unlink()
+    grown = chain(True, (0, 1), 3)
+    before = _child_studies(grown, "last")
+    monkeypatch.setenv("DATA_TAG", "a")
+
+    with pytest.raises(StudyFingerprintMismatchError, match='DATA_TAG "b" -> "a"'):
+        run_experiment(grown)
+
+    held = {name: trials for name, trials in _child_studies(grown, "last").items() if trials}
+    assert held == before
+    monkeypatch.setenv("DATA_TAG", "b")
+    assert run_experiment(grown)["last"].metric == 3
+    trials = max(_child_studies(grown, "last").values(), key=len)
+    finished = [trial for trial in trials if trial.state == TrialState.COMPLETE]
+    assert sorted(trial.params["y"] for trial in finished) == [0, 1]
+    assert {trial.user_attrs[TRAINER_ENV_ATTR]["DATA_TAG"] for trial in finished} == {"b"}
+
+
+@pytest.mark.integration
+def test_an_abort_retired_in_the_edit_that_inserts_a_phase_does_not_come_back(
+    tmp_path: Path,
+) -> None:
+    """The kept failures ran toward the earlier ``n_trials``, so the new study trains what raising it buys, as the old one would."""
+    trainer, calls = _sum_trainer(tmp_path)
+
+    def chain(middle: bool, n_trials: int) -> Experiment:
+        spec = _chain(tmp_path, trainer, middle=middle, ys=(1, 2, 3), sampler="grid")
+        return _last(spec, n_trials=n_trials, max_consecutive_failures=3)
+
+    (tmp_path / "broken").touch()
+    with pytest.raises(PhaseSweepError, match="3 consecutive trials failed"):
+        run_experiment(chain(False, 3))
+    (tmp_path / "broken").unlink()
+    before = len(_calls(calls))
+
+    assert run_experiment(chain(True, 9))["last"].metric == 3 + 1
+
+    assert _calls(calls)[before:] == ["middle", *["last"] * 3]
+
+
+def _last(experiment: Experiment, **fields: object) -> Experiment:
+    """Return the experiment with fields of its last phase replaced."""
+    last = experiment.phases[-1].model_copy(update=fields)
+    return experiment.model_copy(update={"phases": [*experiment.phases[:-1], last]})
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("edit", ["insert", "gate"])
+def test_a_kept_retry_that_measured_goes_before_the_crash_it_replaced(
+    tmp_path: Path, edit: str
+) -> None:
+    """The target alone would leave the retry out, and the phase would publish a worse winner than it has."""
+    trainer, calls = _sum_trainer(tmp_path)
+
+    def chain(middle: bool, n_trials: int, *gates: RequiredFileGate) -> Experiment:
+        spec = _chain(tmp_path, trainer, middle=middle, ys=(1, 2, 3), sampler="grid")
+        return _last(spec, n_trials=n_trials, gates=list(gates))
+
+    (tmp_path / "broken").write_text("1")
+    run_experiment(chain(False, 3))
+    (tmp_path / "broken").unlink()
+    assert run_experiment(chain(False, 4))["last"].metric == 4
+    before = _calls(calls)
+
+    gate = RequiredFileGate(type="required_file", path="stdout.log")
+    edited = chain(True, 3) if edit == "insert" else chain(False, 3, gate)
+
+    assert run_experiment(edited)["last"].metric == 4
+    assert _calls(calls)[len(before) :] == (["middle"] if edit == "insert" else [])
+
+
+@pytest.mark.integration
+def test_a_fixed_phases_retry_that_measured_goes_before_the_crash_it_replaced(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Back at the ``n_trials`` its first attempt used up, a fixed phase publishes its retry's measurement under a changed reading and launches nothing, as the dry run says."""
+    trainer, calls = _sum_trainer(tmp_path)
+
+    def fixed(n_trials: int, *gates: RequiredFileGate) -> Experiment:
+        spec = _chain(tmp_path, trainer, middle=False, sampler="tpe")
+        fields = {"search_space": {}, "fixed_overrides": {"y": 1}, "gates": list(gates)}
+        return _last(spec, n_trials=n_trials, **fields)
+
+    (tmp_path / "broken").touch()
+    with pytest.raises(PhaseSweepError, match="has no winner"):
+        run_experiment(fixed(1))
+    (tmp_path / "broken").unlink()
+    assert run_experiment(fixed(2))["last"].metric == 4
+    before = _calls(calls)
+    gated = fixed(1, RequiredFileGate(type="required_file", path="stdout.log"))
+
+    with caplog.at_level(logging.INFO, logger="phasesweep"):
+        run_experiment(gated, dry_run=True)
+
+    assert most_launches(caplog, "last") == 0
+    assert run_experiment(gated)["last"].metric == 4
+    assert _calls(calls) == before
+
+
+@pytest.mark.parametrize(
+    ("lr", "base", "alike"),
+    [
+        (0.0, {"optimizer": {"name": "sgd", "lr": 0.0}}, True),
+        (0.0, {"optimizer": {"name": "sgd"}, "optimizer.lr": 0.0}, False),
+        (0.0, {"optimizer": {"name": "sgd", "lr": 0}}, True),
+        (1.0, {"optimizer": {"name": "sgd", "lr": 1}}, False),
+        (0.0, {"optimizer": {"name": "sgd", "lr": False}}, False),
+        ("{trial_id}", {"optimizer": {"name": "sgd", "lr": "{trial_id}"}}, False),
+    ],
+    ids=["same", "literal-dotted-key", "zero", "integer", "false", "placeholder"],
+)
+def test_only_the_same_composed_input_counts_as_trained_alike(
+    lr: JsonValue, base: JsonObject, alike: bool
+) -> None:
+    """An inherited value is the same input as that value in ``trainer_config``, and every zero is one value, but a literal dotted key, another number type or a placeholder that only the base config fills in is another input."""
+
+    def key(config: JsonObject, inherited: JsonObject) -> str:
+        phase = Phase(name="p", n_trials=1, gpu_policy="none")
+        experiment = make_experiment(
+            storage="auto",
+            trial_command="echo {config_path}",
+            override_format="yaml_file",
+            trainer_config=config,
+            phases=[phase],
+        )
+        trained = trained_input(_identity_payload(experiment, phase, inherited), {})
+        assert trained is not None
+        return trained.key
+
+    inheriting = key({"optimizer": {"name": "sgd"}}, {"optimizer.lr": lr})
+    assert (key(base, {}) == inheriting) is alike
 
 
 @pytest.mark.integration

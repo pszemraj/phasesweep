@@ -10,7 +10,7 @@ import json
 import logging
 import os
 from collections.abc import Iterator, Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import (
@@ -144,6 +144,7 @@ def ends_like_minted_run_id(value: str) -> bool:
 FRESH_STATE_DIR_STEP = "Point the catalog's `state_dir` at a new directory."
 _STATE_FORMAT_MARKER_NAME = ".phasesweep-format.json"
 _STATE_FORMAT_MARKER_PAYLOAD = {"schema_version": MCP_STATE_FORMAT_VERSION}
+_UNMARKED_RUNS = "it holds runs but no format marker"
 
 
 @dataclass(frozen=True)
@@ -322,6 +323,37 @@ class RunHandle:
     # safe id: a sweep on disk supersedes this run only with a generation written later.
     prior_generation_id: StrictStr | None = None
 
+    def spawned(
+        self,
+        pid: int,
+        pid_starttime: int | None,
+        boot_id: str | None,
+        pid_namespace: str | None,
+        *,
+        pgid: int,
+    ) -> RunHandle:
+        """Bind the runner identity observed during launch to this handle.
+
+        The runner persists only a complete identity. The server also needs a handle
+        for cleanup if reading that identity failed partway through launch.
+
+        :param int pid: Runner PID.
+        :param int | None pid_starttime: Process start time, if read.
+        :param str | None boot_id: Host boot ID, if read.
+        :param str | None pid_namespace: PID namespace, if read.
+        :param int pgid: Runner process group, its PID when starting a new session.
+        :return RunHandle: The spawned handle.
+        """
+        return replace(
+            self,
+            pid=pid,
+            pgid=pgid,
+            pid_starttime=pid_starttime,
+            launch_state="spawned",
+            boot_id=boot_id,
+            pid_namespace=pid_namespace,
+        )
+
     @property
     def process_identity(self) -> ProcessIdentity:
         """Return the recorded runner identity, including unset pre-spawn fields."""
@@ -428,7 +460,7 @@ class RunStore:
         if not fresh:
             self._require_current_marker()
         elif self._has_durable_state_evidence():
-            raise UnsupportedStateFormatError(state_dir, "durable run data has no format marker")
+            raise UnsupportedStateFormatError(state_dir, _UNMARKED_RUNS)
         for directory in (state_dir, self._runs_dir, self._logs_dir):
             ensure_private_dir(directory)
         if fresh:
@@ -454,9 +486,7 @@ class RunStore:
             os.lstat(self._format_marker_path)
         except (FileNotFoundError, NotADirectoryError):
             if self._has_durable_state_evidence():
-                raise UnsupportedStateFormatError(
-                    state_dir, "durable run data has no format marker"
-                ) from None
+                raise UnsupportedStateFormatError(state_dir, _UNMARKED_RUNS) from None
             # A missing state directory already says its subdirectories are missing.
             layout = (self._runs_dir, self._logs_dir) if state_dir.is_dir() else (state_dir,)
             missing = [str(path) for path in layout if not path.is_dir()]
@@ -475,8 +505,7 @@ class RunStore:
         if missing:
             raise DamagedStateError(
                 f"MCP state directory {state_dir} has its format marker but is missing "
-                f"{', '.join(missing)}.",
-                remediation="restore the state directory from a backup",
+                f"{', '.join(missing)}."
             )
         self._require_current_marker()
 
@@ -491,8 +520,7 @@ class RunStore:
             raw = marker.read_text(encoding="utf-8")
         except (OSError, UnicodeError) as exc:
             raise DamagedStateError(
-                f"MCP state format marker {marker} cannot be read: {exc}.",
-                remediation="restore the marker and this account's access to it",
+                f"MCP state format marker {marker} cannot be read: {exc}."
             ) from exc
         try:
             payload = versioned_object(
@@ -503,10 +531,7 @@ class RunStore:
         except ValueError:
             payload = None
         if payload != _STATE_FORMAT_MARKER_PAYLOAD:
-            raise DamagedStateError(
-                f"MCP state format marker {marker} is malformed.",
-                remediation="restore the marker from a backup of the state directory",
-            )
+            raise DamagedStateError(f"MCP state format marker {marker} is damaged.")
 
     def _has_durable_state_evidence(self) -> bool:
         """Return whether the layout holds any run or log entry.
@@ -627,8 +652,7 @@ class RunStore:
         if not handle_in_tree(handle, root):
             raise ValueError(
                 f"the run's config resolves to {root} instead of its launch artifact root "
-                f"{handle.artifact_root}. Restore the original workdir or experiment symlink "
-                "before recovery"
+                f"{handle.artifact_root}"
             )
         return experiment
 
@@ -953,9 +977,9 @@ class RunStore:
         """Read and classify one run without mutating its persisted evidence.
 
         A dead or unverifiable runner without terminal evidence stays running until recovery
-        reconciles its cleanup: its trials may still run after its locks and sweep marker are
-        gone, so it keeps blocking a launch of its experiment and, through the sweep guard,
-        of any other whose config does not set ``allow_concurrent_sweeps``.
+        reconciles its cleanup: its trials may still run after its locks are gone, so it keeps
+        blocking a launch of its experiment. Another experiment waits only for its trainers,
+        which hold its sweep marker.
 
         :param RunHandle handle: Run whose state and recovery facts are needed.
         :param RunnerView | None view: Runner visibility already derived for this decision.

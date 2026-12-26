@@ -1,13 +1,18 @@
 """Delete trial directories that no later run, rerun, retry, recovery or selection needs.
 
 A trial directory holds the trainer's checkpoints and can be the largest thing a sweep writes.
-Once a trial is measured and cannot win, and no row of any study of its phase owes work in its
-directory, the directory is dead weight: the trial keeps its recorded value and rank without it
-(invariant 37). Every rule here that says a directory is still needed is the run's own, read from
-the ledger rather than from the current config's schedule, which an edit after the prune can
-change: an interrupted draw no finished row measured
+Once a trial is measured and cannot win, and no row of any study owes work in its directory, the
+directory is dead weight: the trial keeps its recorded value and rank without it (invariant 37).
+While a phase has no winner, a trial outside the bounds can still win once a bound is corrected,
+in any phase, since the bounds are the experiment's.
+A child phase can hold a row its parent trained, whose directory stays under the parent, so every
+phase's reasons to keep a directory are gathered, by ``<phase>/<name>``, before any phase's
+directories are judged. Whatever the reason, a kept directory then keeps what it needs in turn
+(:func:`_keep_reached`). Every rule here that says a directory is still needed is the run's own,
+read from the ledger rather than from the current config's schedule, which an edit after the
+prune can change: an interrupted draw no finished row measured
 (:func:`phasesweep.engine.study_policy._scheduled_reruns`), a failure no rerun replaced
-(:func:`phasesweep.engine.state._unreplaced_attempts`), the directory a launch continues (:func:`phasesweep.engine.trial_dirs._expected_trial_dir_name`), and
+(:func:`phasesweep.engine.state._unreplaced_attempts`), a refused result whose draw has no score, the directory a launch continues (:func:`phasesweep.engine.trial_dirs._rerun_directory_sources`), and
 the trial selection picks (:func:`phasesweep.engine.selection.rank_study`).
 
 A confirmed prune holds the experiment lock, copies the files a reading reads into the scoring
@@ -22,17 +27,19 @@ import contextlib
 import os
 import shutil
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from functools import cache, partial
 from pathlib import Path
 from stat import S_ISDIR, S_ISLNK
-from typing import NamedTuple
 
 import optuna
 from pydantic import ValidationError
 
+from phasesweep.config.composition import effective_inherited, parent_layer, winner_overrides
 from phasesweep.config.io import describe_validation_error, load_experiment_bytes
 from phasesweep.config.models import Experiment, Phase
+from phasesweep.config.search import SearchParam
+from phasesweep.engine.adoption_plan import addressed_adoption
 from phasesweep.engine.artifact_roots import refuse_copy_sharing_original
 from phasesweep.engine.artifacts import read_yaml_or_none
 from phasesweep.engine.bounds import selection_bounds
@@ -46,8 +53,8 @@ from phasesweep.engine.evidence import (
     _SharedMeasurement,
 )
 from phasesweep.engine.fingerprints import (
+    _identity_payload,
     _recorded_inheritance,
-    format_changed_keys,
     phase_study_name,
     reading_settings,
     recorded_gates,
@@ -63,7 +70,13 @@ from phasesweep.engine.ledger import (
     validate_ledger,
 )
 from phasesweep.engine.locking import _experiment_lock
-from phasesweep.engine.optuna import _trial_count_state, _trial_run_state
+from phasesweep.engine.optuna import (
+    DrawHistory,
+    _trial_count_state,
+    _trial_run_state,
+    study_named,
+    taken_rows,
+)
 from phasesweep.engine.paths import (
     _experiment_dir,
     _generation_record_path,
@@ -72,10 +85,13 @@ from phasesweep.engine.paths import (
     _generations_dir,
     _parse_trial_dir_name,
     _phase_dir,
+    _trial_dir_reference,
     _winner_paths,
 )
+from phasesweep.engine.preview import StudyAddresses
 from phasesweep.engine.provenance import _load_generation_experiment
 from phasesweep.engine.publication import (
+    ValidatedPublication,
     _read_pointer_target,
     _validate_generation,
     winner_trial_dirs,
@@ -83,37 +99,52 @@ from phasesweep.engine.publication import (
 from phasesweep.engine.read import (
     _identity_judge,
     _read_generation_selection,
-    addressed_study_names,
+    study_addresses,
 )
-from phasesweep.engine.reread import addressed_adoption
-from phasesweep.engine.selection import StudyRanking, rank_study
+from phasesweep.engine.reread import kept_attempts, next_slot, reusable_studies
+from phasesweep.engine.selection import (
+    StudyRanking,
+    _only_taken_is_left,
+    rank_study,
+    retries_ended,
+)
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
+    GENERATION_ID_ATTR,
     _finished_trials,
     _recorded_identity,
     _recorded_trial_dir,
+    _required_trial_dir,
+    _trainer_seconds,
     _unreplaced_attempts,
 )
-from phasesweep.engine.study_policy import _accepted_trial_target, _scheduled_reruns
-from phasesweep.engine.trial_dirs import (
-    DirectoryLaunch,
-    ProducingAttempt,
-    _expected_trial_dir_name,
-    directory_launches,
-    next_launch_after,
-    producing_attempts,
-    started_launches,
+from phasesweep.engine.study_policy import (
+    _load_phase_policy_state,
+    _scheduled_reruns,
+    _standing_abort,
+    _tripped_streak,
 )
-from phasesweep.errors import STORAGE_NULL_KEEPS_NOTHING, OperatorAction, PhaseSweepError
+from phasesweep.engine.taking import lend, possible_takes
+from phasesweep.engine.trainings import (
+    ExperimentAttempt,
+    TrainingPool,
+    may_draw,
+    training_pool,
+)
+from phasesweep.engine.trial_dirs import (
+    ProducingAttempt,
+    _rerun_directory_sources,
+    producing_attempts,
+)
+from phasesweep.errors import OperatorAction, PhaseSweepError
 from phasesweep.evidence.baseline import (
-    EvidenceBaseline,
     ReadPath,
     read_paths,
     trial_read_paths,
     walk_directory,
 )
 from phasesweep.runtime.files import entry_exists, fsync_directory
-from phasesweep.runtime.json import json_text
+from phasesweep.runtime.json import JsonObject, json_text
 from phasesweep.runtime.terminal import plural
 
 #: Where a confirmed prune moves a trial directory before removing it, inside its phase directory.
@@ -124,27 +155,6 @@ class PruneRefusedError(PhaseSweepError):
     """The experiment's records do not say which trial directories a later run needs."""
 
     default_action = OperatorAction.RESTORE_TREE
-
-
-class PruneReadingChangedError(PruneRefusedError):
-    """Only the next run of the config says which finished trials it reads, and how.
-
-    The config reads them differently from the reading that scored them, or a parent winner that
-    run selects first chooses the study a phase reads. Its step is to run the config first, so the
-    CLI follows it with the exact run command.
-    """
-
-
-class MeasuredLaunch(NamedTuple):
-    """A measured attempt that trained in a directory prune deletes, and what it read there."""
-
-    launch: DirectoryLaunch
-    #: What the next launch in the directory recorded, which decides which files are still the
-    #: attempt's (:func:`phasesweep.engine.trial_dirs.next_launch_after`).
-    next_launch: EvidenceBaseline | str | None
-    #: Value files a reading of the phase reads: those of every saved config, whose observations
-    #: no ledger record names, and those of the JSON gates the attempt passed in recorded studies.
-    read_values: frozenset[str]
 
 
 @dataclass(frozen=True)
@@ -163,10 +173,13 @@ class PruneEntry:
     params: Mapping[str, object] = field(default_factory=dict)
     #: That trial's number, which differs from ``trial`` after a rerun in the directory.
     scored: int | None = None
-    #: Measured files the ledger records for attempts that trained here.
+    #: Measured files the ledger records for the attempt that finished here.
     recorded: tuple[_SharedMeasurement, ...] = ()
-    #: The measured launches here in launch order, whose value files are copied.
-    measured: tuple[MeasuredLaunch, ...] = ()
+    #: The producing row of an attempt measured by any phase, whose value files are copied.
+    measured: optuna.trial.FrozenTrial | None = None
+    #: Value files a reading of the phase reads: those of every saved config, whose observations
+    #: no ledger record names, and those of the JSON gates the attempt passed in recorded studies.
+    read_values: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -215,10 +228,7 @@ def _refuse_unlisted(error: OSError) -> None:
     """
     if isinstance(error, FileNotFoundError):
         return
-    raise PruneRefusedError(
-        f"Cannot list {error.filename}: {error.strerror}.",
-        remediation="Restore access to that directory, then rerun prune.",
-    ) from error
+    raise PruneRefusedError(f"Cannot list {error.filename}: {error.strerror}.") from error
 
 
 def _tree_size(path: Path, links: set[Path] | None = None, *, trial_root: bool = False) -> int:
@@ -261,22 +271,26 @@ def _tree_size(path: Path, links: set[Path] | None = None, *, trial_root: bool =
 
 
 def _recorded_winner_directories(
-    experiment: Experiment, configs: list[Experiment]
+    experiment: Experiment, configs: list[Experiment], current: ValidatedPublication | None
 ) -> dict[str, str]:
     """Name every trial directory a winner record of any generation names.
 
     :param Experiment experiment: Config locating the generations.
     :param list[Experiment] configs: Collect generation configs, including interrupted readings.
+    :param ValidatedPublication | None current: The validated last success, if available.
     :raises PruneRefusedError: The winner scan is incomplete, a record cannot be read, an earlier
         generation with a summary or published state fails validation, or a generation's config
         snapshot does not validate as this version's config.
     :raises PublicationAccessError: Publication records are unreadable as this user.
     :raises PublicationIntegrityError: The last-success pointer's generation fails validation.
-    :return dict[str, str]: The generation of the first record naming each directory, by name.
+    :return dict[str, str]: The generation of the first record naming each directory, by its
+        ``<phase>/<name>`` reference (:func:`phasesweep.engine.paths._trial_dir_reference`).
     """
     root = _experiment_dir(experiment)
     generations = _generations_dir(root)
-    pointer = _read_pointer_target(experiment)
+    # Status tolerates a damaged publication. Without a validated copy, check the pointer
+    # directly so a named generation that fails validation still refuses the prune.
+    pointer = current or _read_pointer_target(experiment)
     generation_ids = {pointer.generation_id} if pointer is not None else set()
     try:
         paths = list(_winner_paths(generations / "*"))
@@ -294,21 +308,15 @@ def _recorded_winner_directories(
                 == "published"
             ):
                 try:
-                    published = _validate_generation(experiment, generation, anchor=anchor)
+                    published = (
+                        anchor
+                        if isinstance(anchor, ValidatedPublication)
+                        else _validate_generation(experiment, generation, anchor=anchor)
+                    )
                 except PublicationIntegrityError as exc:
                     if anchor is not None:
                         raise
-                    # Re-reads of the trials this generation ran load its config snapshot and
-                    # reproducibility record; only its publication records name winners.
-                    raise PruneRefusedError(
-                        str(exc),
-                        remediation=(
-                            "Restore it, or move summary.yaml, generation.yaml and phases/ out of "
-                            f"{generations / generation}, keeping config.snapshot.yaml and "
-                            "reproducibility.json, and rerun prune; trial directories only its "
-                            "winners named become deletable."
-                        ),
-                    ) from exc
+                    raise PruneRefusedError(str(exc)) from exc
                 try:
                     config = load_experiment_bytes(
                         published.config_snapshot, config_dir=root.parent.parent
@@ -316,11 +324,7 @@ def _recorded_winner_directories(
                 except ValidationError as exc:
                     raise PruneRefusedError(
                         f"Generation {generation!r} config snapshot does not load as this "
-                        f"phasesweep's config:\n{describe_validation_error(exc, hints=False)}",
-                        remediation=(
-                            "Run prune with the phasesweep version recorded in "
-                            f"{_generation_record_path(experiment, generation)}."
-                        ),
+                        f"phasesweep's config:\n{describe_validation_error(exc, hints=False)}"
                     ) from exc
                 configs.append(config)
             elif entry_exists(_generation_reproducibility_path(root, generation)):
@@ -328,8 +332,7 @@ def _recorded_winner_directories(
                 configs.append(_load_generation_experiment(root, generation))
     except OSError as exc:
         raise PruneRefusedError(
-            f"Cannot list historical winner records under {generations}: {exc}",
-            remediation="Restore access to the generation and phase directories, then rerun prune.",
+            f"Cannot list historical winner records under {generations}: {exc}"
         ) from exc
     named: dict[str, str] = {}
     for generation, _, path in paths:
@@ -338,14 +341,10 @@ def _recorded_winner_directories(
         except ValueError as exc:
             raise PruneRefusedError(
                 f"Winner record {path} cannot be read, so prune cannot tell which trial "
-                f"directory it names ({exc}).",
-                remediation=(
-                    "Restore it, or move it out of the experiment directory and rerun prune; "
-                    "trial directories only it named become deletable."
-                ),
+                f"directory it names ({exc})."
             ) from exc
-        for name in directories:
-            named.setdefault(name, generation)
+        for reference in directories:
+            named.setdefault(reference, generation)
     return named
 
 
@@ -355,73 +354,121 @@ def _owed_work(trial: optuna.trial.FrozenTrial, unmeasured: bool, unreplaced: bo
     :param optuna.trial.FrozenTrial trial: A row of a study of the phase.
     :param bool unmeasured: Whether it is interrupted and no finished row measured its draw
         (:func:`phasesweep.engine.study_policy._scheduled_reruns`), so its rerun uses that directory.
-    :param bool unreplaced: Whether no rerun names it. Such a failure is continued in place by a
-        raised target's or a sibling reading's retry, or read there again by a corrected reading
-        setting; a replaced one never is, since only a cell's latest failure is retried and its
-        retry continues in the same directory.
+    :param bool unreplaced: Whether the study the next run reads has no score for its attempt and
+        nothing replaced it: no rerun or, once its trainer finished, no score of its draw. A crash
+        is continued in place by the retry of its cell's latest failure. A finished trainer's result
+        is read there again by a corrected setting, also when a retry in a fresh directory failed.
     :return str | None: The reason its directory is kept, or ``None`` when the row is finished.
     """
     state = _trial_run_state(trial)
     if state == "COMPLETE":
         return None
     if state == "INTERRUPTED":
-        return (
-            "INTERRUPTED: its draw is unmeasured, and its rerun uses this directory"
-            if unmeasured
-            else None
-        )
+        return "INTERRUPTED: its rerun continues here" if unmeasured else None
     if state == "FAIL":
+        if unreplaced and _trainer_seconds(trial) is not None:
+            return "FAIL: corrected settings can read its result"
         return "FAIL: a retry or a corrected reading continues there" if unreplaced else None
-    if state == "RUNNING":
-        return "RUNNING: its run, or the next run's recovery, settles it there"
-    if state == "WAITING":
-        return "WAITING: a queued rerun continues it"
-    return f"{state}: not finished"
+    return "RUNNING" if state == "RUNNING" else "WAITING: a queued rerun continues it"
 
 
 @dataclass
 class _PhaseRows:
-    """What the rows of every study of one phase say about its trial directories."""
+    """What the rows of every study of one phase say about the trial directories they name.
+
+    Directories are named by their ``<phase>/<name>`` reference
+    (:func:`phasesweep.engine.paths._trial_dir_reference`): a row the phase took from its parent's
+    winner names a directory under the parent.
+    """
 
     #: The phase's producing rows by attempt ID, from the same capture.
     attempts: Mapping[str, ProducingAttempt]
-    #: Why each directory is kept, by name; the first reason found stands.
+    #: Why each directory is kept, by reference; the first reason found stands.
     kept: dict[str, str] = field(default_factory=dict)
-    #: The rows that name each directory, by name.
+    #: The rows that name each directory, by reference.
     rows: dict[str, list[optuna.trial.FrozenTrial]] = field(default_factory=dict)
-    #: Why no directory of the phase can be judged, if a row's directory record is unusable.
-    unresolved: str | None = None
+    #: The directories of trials outside the current bounds, by reference.
+    infeasible: set[str] = field(default_factory=set)
+    #: Whether the study the next run reads waits for a bound that gives it a winner.
+    awaits_bound: bool = False
+    #: Whether a row's directory record cannot be read, so no directory of the phase can be judged.
+    unresolved: bool = False
 
-    def keep(self, name: str | None, reason: str) -> None:
+    def record(self, trial: optuna.trial.FrozenTrial) -> str | None:
+        """Index a trial under its original directory, which may belong to a parent.
+
+        :param optuna.trial.FrozenTrial trial: A row of this phase's study.
+        :raises ValueError: The recorded directory is unusable.
+        :return str | None: Its directory reference, or None for a row with no directory.
+        """
+        directory = _recorded_trial_dir(trial)
+        if directory is None:
+            return None
+        reference = _trial_dir_reference(directory)
+        self.rows.setdefault(reference, []).append(trial)
+        return reference
+
+    def keep(self, reference: str | None, reason: str) -> None:
         """Keep a directory for a reason unless an earlier reason keeps it.
 
-        :param str | None name: The directory's name, or ``None`` when a launch opens a fresh one.
+        :param str | None reference: The directory's reference, or ``None`` when a launch opens a
+            fresh one.
         :param str reason: Why it is kept.
         """
-        if name is not None:
-            self.kept.setdefault(name, reason)
+        if reference is not None:
+            self.kept.setdefault(reference, reason)
 
-    def keep_selection(
-        self,
-        ranking: StudyRanking,
-        names: Mapping[int, str],
-        label: str,
-        group_label: str = "member of the winning repeat group",
-    ) -> None:
+    def keep_selection(self, ranking: StudyRanking, names: Mapping[int, str], label: str) -> None:
         """Protect a study's selected trials and any repeat group still awaiting members.
 
-        :param StudyRanking ranking: Recorded or projected selection.
-        :param Mapping[int, str] names: Directory names by trial number in this ranking.
+        A group short of a result keeps its members outside the bounds too: a run trains the rest
+        first and can only then select the group, under a bound corrected since.
+
+        :param StudyRanking ranking: The study's selection.
+        :param Mapping[int, str] names: Directory references by trial number in this ranking.
         :param str label: Reason to keep a single winner.
-        :param str group_label: Reason to keep a selected repeat group's members, defaults to
-            the winning group's.
         """
         if ranking.groups is not None:
-            label = group_label
-            for number in ranking.groups.incomplete_group:
+            label = "member of the winning repeat group"
+            awaited = set(ranking.groups.incomplete_group)
+            for members in ranking.groups.standing.values():
+                measured = {
+                    trial.number
+                    for trial in members
+                    if trial.state == optuna.trial.TrialState.COMPLETE
+                }
+                if len(measured) < len(ranking.groups.axis.values):
+                    awaited |= measured
+            for number in sorted(awaited):
                 self.keep(names.get(number), "member of an incomplete repeat group")
         for member, _ in ranking.members:
             self.keep(names.get(member.number), label)
+
+
+def _awaits_corrected_bound(
+    study: optuna.Study, experiment: Experiment, phase: Phase, ranking: StudyRanking
+) -> bool:
+    """Say whether a phase has no winner that a corrected bound could give it from its measured trials.
+
+    Prune then keeps their directories, so that the winner has its checkpoint. A phase stopped by its
+    failure limit publishes no winner either, even if one of its trials ranks. An interrupted
+    phase, or one stopped on an error, goes on whatever the bounds, so it keeps its best trial only.
+
+    :param optuna.Study study: The study the next run reads, as its recovery leaves it.
+    :param Experiment experiment: Current config.
+    :param Phase phase: The phase.
+    :param StudyRanking ranking: The study's selection.
+    :return bool: Whether nothing ranks or a failure streak stops the phase.
+    """
+    if not ranking.members:
+        return True
+    abort, retired = _standing_abort(phase, study, _load_phase_policy_state(study, experiment))
+    return (
+        abort is not None
+        and not retired
+        and _tripped_streak(abort) is not None
+        and not retries_ended(study, experiment, phase, standing_abort=abort)
+    )
 
 
 def _read_rows(
@@ -430,6 +477,8 @@ def _read_rows(
     studies: Sequence[optuna.Study],
     recovered: Sequence[optuna.Study],
     configs: Sequence[Experiment],
+    *,
+    addressed: str | None,
 ) -> _PhaseRows:
     """Collect which directories each study's rows name, owe work in, or select.
 
@@ -439,6 +488,8 @@ def _read_rows(
     :param Sequence[optuna.Study] recovered: The same studies, in the same order, as the next
         run's recovery leaves them, which its selection reads.
     :param Sequence[Experiment] configs: Recorded configurations containing this phase.
+    :param str | None addressed: The study the next run reads, or ``None`` when no parent value
+        settles it.
     :return _PhaseRows: The producing rows, the kept directories and the rows naming each
         directory.
     """
@@ -462,68 +513,117 @@ def _read_rows(
             reducer = None if saved_phase.repeats is None else saved_phase.repeats.reduce
             siblings.setdefault(settings, {})[json_text((bounds, reducer))] = config
     readings = [recorded_reading(study) for study in studies]
-    # Several measured studies share the current reading once an inherited value has changed,
-    # and only one of them is the current one, so each winner is named by its study instead.
-    one_current = (
-        sum(
-            (reading is None or json_text(reading) == current)
-            and any(
-                trial.state == optuna.trial.TrialState.COMPLETE
-                for trial in study.get_trials(deepcopy=False)
-            )
-            for study, reading in zip(studies, readings, strict=True)
-        )
-        <= 1
-    )
-    for study, settled, reading in zip(studies, recovered, readings, strict=True):
+    scored: set[object] = set()
+    # The first reason recorded for a directory stands, so the study the next run reads speaks first.
+    for study, settled, reading in sorted(
+        zip(studies, recovered, readings, strict=True),
+        key=lambda each: each[0].study_name != addressed,
+    ):
         key = current if reading is None else json_text(reading)
         # An interrupted re-read can commit rows before claiming a generation.
         # A shorter snapshot cannot supply the bounds for an interrupted extension.
+        trials = study.get_trials(deepcopy=False)
         rank_with: tuple[Experiment, ...]
         if key == current:
             rank_with = (experiment,)
-        elif key in siblings and saved_targets[key] >= _accepted_trial_target(study):
+        elif key in siblings and saved_targets[key] >= len(_finished_trials(trials)):
             carried = same_extraction(reading, settings_now)
             rank_with = (*((experiment,) if carried else ()), *siblings[key].values())
         else:
             rank_with = ()
-        trials = study.get_trials(deepcopy=False)
         numbered = {trial.number: trial for trial in trials}
         names: dict[int, str] = {}
         for trial in trials:
             try:
-                recorded = _recorded_trial_dir(trial)
-            except ValueError as exc:
-                found.unresolved = f"study {study.study_name!r} trial {trial.number}: {exc}"
+                reference = found.record(trial)
+            except ValueError:
+                found.unresolved = True
                 return found
-            if recorded is not None:
-                names[trial.number] = recorded.name
-                found.rows.setdefault(recorded.name, []).append(trial)
+            if reference is not None:
+                names[trial.number] = reference
                 if not rank_with and trial.state == optuna.trial.TrialState.COMPLETE:
-                    found.keep(recorded.name, "an interrupted reading has no saved bounds")
+                    found.keep(reference, "an interrupted reading has no saved bounds")
+        outside = {
+            names[trial.number]
+            for trial in trials
+            if trial.number in names and _trial_count_state(trial, experiment) == "INFEASIBLE"
+        }
+        if key == current:
+            found.infeasible |= outside
         for config in rank_with:
             ranking = rank_study(settled, config, config.phase(phase.name))
-            if key == current:
-                label = "current winner" if one_current else f"winner of study {study.study_name}"
-            elif config is experiment:
+            if study.study_name == addressed:
+                label = "current winner"
+                found.awaits_bound = bool(outside) and _awaits_corrected_bound(
+                    settled, experiment, phase, ranking
+                )
+            elif key != current and config is experiment:
                 label = "winner under the current config"
             else:
-                label = "winner of another reading"
+                # Another reading, or the current one under other inherited values.
+                label = "winner under other settings"
             found.keep_selection(ranking, names, label)
-        unmeasured = {trial.number for trial in _scheduled_reruns(trials, None)}
-        unreplaced = {trial.number for trial in _unreplaced_attempts(trials, interrupted=False)}
+        judged = settled.get_trials(deepcopy=False)
+        if _only_taken_is_left(judged, taken_rows(settled), phase):
+            # Nothing ranks until a trainer of the phase's own finishes, and the taken trial can win then.
+            for trial in judged:
+                if trial.state == optuna.trial.TrialState.COMPLETE:
+                    found.keep(names.get(trial.number), "taken; ranks once its own trial finishes")
+        draws = DrawHistory(trials)
+        unmeasured = {trial.number for trial in _scheduled_reruns(draws, None)}
+        if study.study_name == addressed:
+            scored = {
+                trial.user_attrs.get(ATTEMPT_ID_ATTR)
+                for trial in trials
+                if trial.state == optuna.trial.TrialState.COMPLETE
+            }
+        standing = {trial.number for trial in _unreplaced_attempts(trials, interrupted=False)}
+        unreplaced = {
+            trial.number
+            for trial in trials
+            if (
+                trial.number in standing
+                or (
+                    _trainer_seconds(trial) is not None
+                    and draws.positions[trial.number] not in draws.measured
+                )
+            )
+            and trial.user_attrs.get(ATTEMPT_ID_ATTR) not in scored
+        }
         for trial in trials:
             reason = _owed_work(trial, trial.number in unmeasured, trial.number in unreplaced)
             if reason is None:
                 continue
             found.keep(names.get(trial.number), reason)
             try:
-                continued = _expected_trial_dir_name(numbered, trial, attempts=found.attempts)
-            except PhaseSweepError as exc:
-                found.unresolved = f"study {study.study_name!r} trial {trial.number}: {exc}"
+                for source in _rerun_directory_sources(numbered, trial, attempts=found.attempts):
+                    found.keep(_trial_dir_reference(_required_trial_dir(source)), reason)
+            except PhaseSweepError:
+                found.unresolved = True
                 return found
-            found.keep(continued, reason)
     return found
+
+
+def _kept_directories(rows: Mapping[str, _PhaseRows], winners: Mapping[str, str]) -> dict[str, str]:
+    """Merge every phase's reasons to keep a directory, wherever the directory lives.
+
+    A directory's own phase's reason stands; a reason from another phase says which phase
+    has taken or can still take the trial.
+
+    :param Mapping[str, _PhaseRows] rows: What each phase's rows say, by phase name.
+    :param Mapping[str, str] winners: Generation naming each winning directory, used when no row protects it.
+    :return dict[str, str]: Why each directory is kept, by ``<phase>/<name>`` reference.
+    """
+    kept: dict[str, str] = {}
+    for holder, found in rows.items():
+        for reference, reason in found.kept.items():
+            if reference.startswith(f"{holder}/"):
+                kept[reference] = reason
+            else:
+                kept.setdefault(reference, f"for phase {holder}: {reason}")
+    for reference, generation in winners.items():
+        kept.setdefault(reference, f"winner in generation {generation}")
+    return kept
 
 
 def _trial_directories(phase_dir: Path) -> Iterator[tuple[Path, int]]:
@@ -545,122 +645,56 @@ def _trial_directories(phase_dir: Path) -> Iterator[tuple[Path, int]]:
         yield path, opener
 
 
-def _phase_plan(
-    experiment: Experiment,
-    phase: Phase,
-    studies: Sequence[optuna.Study],
-    recovered: Sequence[optuna.Study],
-    winners: Mapping[str, str],
-    kept_links: set[Path],
-    configs: Sequence[Experiment],
-    *,
-    adopted: Sequence[optuna.Study] = (),
-) -> PhasePrune:
-    """Judge each trial directory of one phase.
+def _list_directories(
+    experiment: Experiment, rows: Mapping[str, _PhaseRows], kept: dict[str, str]
+) -> dict[str, list[tuple[Path, int]]]:
+    """List every configured phase's trial directories, and keep each one on disk that prune cannot judge by its trials.
 
     :param Experiment experiment: Current config.
-    :param Phase phase: The phase.
-    :param Sequence[optuna.Study] studies: Every study of the phase from one ledger capture.
-    :param Sequence[optuna.Study] recovered: Those studies as the next run's recovery leaves them.
-    :param Mapping[str, str] winners: Generation of a winner record naming each directory.
-    :param set[Path] kept_links: Links whose targets must survive deletions in every phase.
-    :param Sequence[Experiment] configs: Recorded configurations containing this phase.
-    :param Sequence[optuna.Study] adopted: The addressed study at each point where the next run
-        can check the trial it would select while carrying recorded trials, the whole walk last
-        (``AdoptionPlan.checked``), defaults to none.
-    :return PhasePrune: The phase's entries and leftovers.
+    :param Mapping[str, _PhaseRows] rows: What each phase's rows say, by phase name.
+    :param dict[str, str] kept: Why each directory is kept, by reference, extended in place.
+    :return dict[str, list[tuple[Path, int]]]: Each configured phase's entries (:func:`_trial_directories`).
     """
-    phase_dir = _phase_dir(experiment, phase.name)
-    found = _read_rows(experiment, phase, studies, recovered, configs)
-    if found.unresolved is None:
-        # The run refuses at any check whose selection has no directory, even one a trial it
-        # carries later would overtake. It checks after the trials it carries between two launch
-        # batches, wherever those batches fall, so the leader after every carried trial is kept,
-        # the final one first.
-        for index, study in enumerate(reversed(adopted)):
-            ranking = rank_study(study, experiment, phase)
-            # The projection renumbers the rows it takes from each source study.
-            names = {
-                row.number: directory.name
-                for row in ranking.trials
-                if (directory := _recorded_trial_dir(row)) is not None
-            }
-            if index == 0:
-                found.keep_selection(ranking, names, "winner after carrying recorded trials")
+    listed: dict[str, list[tuple[Path, int]]] = {phase.name: [] for phase in experiment.phases}
+    try:
+        phase_dirs = [path for path in _experiment_dir(experiment).iterdir() if path.is_dir()]
+    except FileNotFoundError:
+        return listed
+    for phase_dir in phase_dirs:
+        name = phase_dir.name
+        for path, opener in _trial_directories(phase_dir):
+            try:
+                mode = path.lstat().st_mode
+            except FileNotFoundError:
+                # This reading holds no lock, so a confirmed prune may remove an entry it listed.
                 continue
-            found.keep_selection(
-                ranking,
-                names,
-                "leads part-way through carrying recorded trials",
-                "member of a repeat group that leads part-way through carrying recorded trials",
-            )
-    measurements = _shared_measurements(studies)
-    launches_by_directory = directory_launches(found.attempts, _experiment_dir(experiment))
-    saved_values = {
-        path.relative
-        for config in (experiment, *configs)
-        for path in read_paths(config, config.phase(phase.name))
-        if path.kind == "value"
-    }
-    entries: list[PruneEntry] = []
-    for path, opener in _trial_directories(phase_dir):
-        name = path.name
-        try:
-            mode = path.lstat().st_mode
-        except FileNotFoundError:
-            # This reading holds no lock, so a confirmed prune may remove an entry it listed.
-            continue
-        rows = found.rows.get(name, [])
-        if S_ISLNK(mode):
-            kept: str | None = "a symlink, which prune never deletes"
-        elif name in found.kept:
-            kept = found.kept[name]
-        elif name in winners:
-            kept = f"winner in generation {winners[name]}"
-        elif found.unresolved is not None:
-            kept = f"a trial's directory record is unusable ({found.unresolved})"
-        elif not rows:
-            kept = "no trial in the ledger names it"
-        elif not S_ISDIR(mode):
-            kept = "not a directory"
-        else:
-            kept = None
-        size = _tree_size(path, kept_links if kept is not None else None, trial_root=bool(rows))
-        if kept is not None:
-            entries.append(PruneEntry(path, opener, size, kept))
-            continue
-        complete = [row for row in rows if row.state == optuna.trial.TrialState.COMPLETE]
-        shown = complete[-1] if complete else rows[-1]
-        shared = measurements.get(name, _SharedFiles())
-        measured = {row.user_attrs.get(ATTEMPT_ID_ATTR) for row in complete}
-        # A later launch here may have rewritten an earlier measured attempt's files, so each
-        # attempt keeps those its re-read would still take as its own.
-        retained = tuple(
-            MeasuredLaunch(
-                launch,
-                next_launch_after(launches_by_directory, path, found.attempts, launch.attempt_id),
-                frozenset(saved_values.union(shared.gate_values.get(launch.attempt_id, ()))),
-            )
-            for launch in started_launches(launches_by_directory.get(name, ()))
-            if launch.attempt_id in measured
-        )
-        entries.append(
-            PruneEntry(
-                path,
-                opener,
-                size,
-                None,
-                state=_trial_count_state(shown, experiment),
-                params=dict(shown.params),
-                scored=shown.number,
-                recorded=tuple(
-                    sorted(shared.measurements, key=lambda item: (item.attempt_id, item.path))
-                ),
-                measured=retained,
-            )
-        )
+            if name in listed:
+                listed[name].append((path, opener))
+            reference = _trial_dir_reference(path)
+            if S_ISLNK(mode):
+                kept[reference] = "a symlink, which prune never deletes"
+            elif reference in kept:
+                continue
+            elif name not in listed:
+                kept[reference] = "phase omitted from the config"
+            elif rows[name].unresolved:
+                kept[reference] = "unreadable directory record"
+            elif reference not in rows[name].rows:
+                kept[reference] = "no trial in the ledger names it"
+            elif not S_ISDIR(mode):
+                kept[reference] = "not a directory"
+    return listed
+
+
+def _stopped_prune(phase_dir: Path, found: _PhaseRows) -> tuple[tuple[Path, int], ...]:
+    """List what a stopped prune moved into a phase's ``.pruning/`` and did not remove.
+
+    :param Path phase_dir: The phase directory.
+    :param _PhaseRows found: This phase's rows and their directory references.
+    :raises PruneRefusedError: ``.pruning`` is not a directory, or holds something no prune moved there.
+    :return tuple[tuple[Path, int], ...]: The leftovers with their sizes, by name.
+    """
     pruning = phase_dir / PRUNING_DIR
-    leftovers: tuple[tuple[Path, int], ...] = ()
     # Absent, or removed by a confirmed prune that finished since this reading began.
     with contextlib.suppress(FileNotFoundError):
         if not S_ISDIR(pruning.lstat().st_mode):
@@ -668,24 +702,82 @@ def _phase_plan(
             # would be another directory's entries.
             raise PruneRefusedError(
                 f"{pruning} is not a directory, and prune moves each trial directory into a "
-                "directory of that name before removing it.",
-                remediation=f"Move {pruning} away, then rerun prune.",
+                "directory of that name before removing it."
             )
         staged: list[tuple[Path, int]] = []
         for path in sorted(pruning.iterdir()):
             # The recorded names already passed the trial-directory parser. An interrupted
             # prune leaves a directory whose live path was removed by the rename.
             if (
-                path.name not in found.rows
+                _trial_dir_reference(phase_dir / path.name) not in found.rows
                 or not S_ISDIR(path.lstat().st_mode)
                 or entry_exists(phase_dir / path.name)
             ):
-                raise PruneRefusedError(
-                    f"Prune found an unrecognized staging entry at {path}.",
-                    remediation=f"Move {path} away, then rerun prune.",
-                )
+                raise PruneRefusedError(f"Prune found an unrecognized staging entry at {path}.")
             staged.append((path, _tree_size(path)))
-        leftovers = tuple(staged)
+        return tuple(staged)
+    return ()
+
+
+def _phase_plan(
+    experiment: Experiment,
+    phase: Phase,
+    measurements: Mapping[str, _SharedFiles],
+    found: _PhaseRows,
+    listed: Sequence[tuple[Path, int]],
+    kept: Mapping[str, str],
+    kept_sizes: Mapping[str, int],
+    leftovers: tuple[tuple[Path, int], ...],
+    saved_values: frozenset[str],
+) -> PhasePrune:
+    """Describe each trial directory of one phase, once every directory to keep is known.
+
+    :param Experiment experiment: Current config.
+    :param Phase phase: The phase.
+    :param Mapping[str, _SharedFiles] measurements: What every phase read from each directory.
+    :param _PhaseRows found: This phase's rows and their directory references.
+    :param Sequence[tuple[Path, int]] listed: The phase's trial directories (:func:`_list_directories`).
+    :param Mapping[str, str] kept: Why each directory of any phase is kept, by reference.
+    :param Mapping[str, int] kept_sizes: The size of each kept directory (:func:`_keep_reached`).
+    :param tuple[tuple[Path, int], ...] leftovers: What a stopped prune left (:func:`_stopped_prune`).
+    :param frozenset[str] saved_values: Every value file a phase reads.
+    :return PhasePrune: The phase's entries and leftovers.
+    """
+    entries: list[PruneEntry] = []
+    for path, opener in listed:
+        reference = _trial_dir_reference(path)
+        if (reason := kept.get(reference)) is not None:
+            entries.append(PruneEntry(path, opener, kept_sizes[reference], reason))
+            continue
+        named = found.rows[reference]
+        complete = [row for row in named if row.state == optuna.trial.TrialState.COMPLETE]
+        shown = complete[-1] if complete else named[-1]
+        shared = measurements.get(reference, _SharedFiles())
+        # A borrower can measure an attempt that failed the producing phase's gates.
+        measured = next(
+            (
+                row
+                for row in reversed(named)
+                if row.user_attrs.get(ATTEMPT_ID_ATTR) in shared.gate_values
+            ),
+            None,
+        )
+        entries.append(
+            PruneEntry(
+                path,
+                opener,
+                _tree_size(path),
+                None,
+                state=_trial_count_state(shown, experiment),
+                params=dict(shown.params),
+                scored=shown.number,
+                recorded=tuple(
+                    sorted(shared.measurements, key=lambda item: (item.attempt_id, item.path))
+                ),
+                measured=measured,
+                read_values=saved_values.union(*shared.gate_values.values()),
+            )
+        )
     return PhasePrune(phase, tuple(sorted(entries, key=lambda entry: entry.trial)), leftovers)
 
 
@@ -703,9 +795,8 @@ def _recovered_studies(
         prune's ledger capture.
     :param bool active: Whether another operation holds the experiment's lock, which then reads
         any finished trainer's result itself.
-    :raises PruneReadingChangedError: A trainer finished and no run has read its result, so
-        only that run knows the score that may win.
-    :raises PhaseSweepError: The same, while the active operation has yet to read it.
+    :raises PhaseSweepError: A trainer finished and no run has read its result, so only that run
+        knows the score that may win.
     :raises ProcessCleanupUncertainError: A stale trial's lifecycle record is unreadable.
     :return dict[str, Sequence[optuna.Study]]: Every phase's studies, the configured phases'
         with their stale rows settled.
@@ -713,52 +804,48 @@ def _recovered_studies(
     recovered = dict(studies)
     for phase in experiment.phases:
         projection = project_stale_trials(experiment, phase.name, studies[phase.name])
-        if projection.evidence_pending and active:
-            raise unread_result_refusal(
-                phase.name, command="prune", unable="cannot tell which trial the next run selects"
-            )
         if projection.evidence_pending:
-            raise PruneReadingChangedError(
-                f"Phase {phase.name!r} has a trial whose training finished and whose result no "
-                "run has read yet, so prune cannot tell which trial the next run selects.",
-                remediation="Run this config first, then prune.",
+            raise unread_result_refusal(
+                phase.name, "prune cannot tell which trial the next run selects", active=active
             )
         recovered[phase.name] = projection.studies
     return recovered
 
 
-def _project_carried_readings(
-    experiment: Experiment, studies: Mapping[str, Sequence[optuna.Study]]
-) -> dict[str, tuple[optuna.Study, ...]]:
-    """Project the trials the next run carries, before its first launch and between launches.
+def _refuse_unplaced_trials(
+    experiment: Experiment, studies: Mapping[str, Sequence[optuna.Study]], replayed: StudyAddresses
+) -> None:
+    """Refuse while the next run still has finished trials to bring into the study it reads.
 
-    A target change can carry only part of a source study, and several source studies can
-    supply the same projection. The rows carried by each point where the run checks its
-    selection decide which trial it selects there.
+    A changed reading starts a new study, as does another parent whose winner gives the trainer
+    the input it already had, and the run's own walk decides which draw each finished trial
+    fills there, beside the results a child takes from its parent's next winner. The
+    directories the winner needs follow from that placement, so prune waits for the run to make it.
 
     :param Experiment experiment: Current config.
     :param Mapping[str, Sequence[optuna.Study]] studies: Every study of each phase as the next
         run's recovery leaves it (:func:`_recovered_studies`).
-    :raises PruneReadingChangedError: A phase would re-read a trial whose score is unknown,
-        before or after a launch, carries trials only if its launches do not trip the failure
-        streak first, or its study depends on a parent winner the next run selects first while
-        another study of the phase holds finished trials or the addressed one would re-read.
-    :return dict[str, tuple[optuna.Study, ...]]: Phases with adopted rows whose scores are
-        known, with the projected study at each of those checks, the whole walk last.
+    :param StudyAddresses replayed: The next run's study addresses and parent selections.
+    :raises PruneRefusedError: A phase would re-read finished trials or carry their scores,
+        before or after a launch, or its study depends on a parent winner the next run selects
+        first while another study of the phase holds finished trials.
     """
-    names, unresolved = addressed_study_names(experiment, studies)
-    carried: dict[str, tuple[optuna.Study, ...]] = {}
     for phase in experiment.phases:
-        name = names.get(phase.name)
+        address = replayed.addresses.get(phase.name)
         phase_studies = studies.get(phase.name, ())
         projected = None
-        if name is not None:
-            # The run refuses a mismatched training identity, so it re-reads nothing.
+        if address is not None:
+            # The run refuses a mismatched training identity, so it reuses nothing.
+            # The shell that starts that run may set other variables than this one.
             with contextlib.suppress(StudyFingerprintMismatchError):
-                projected = addressed_adoption(experiment, phase, name, phase_studies)
-        # The run also adopts between launches, so a re-read anywhere in it is pending.
-        rereads = 0 if projected is None else projected.plan.whole_run.rereads
-        if parents := unresolved.get(phase.name, ()):
+                projected = addressed_adoption(
+                    experiment, phase, address, phase_studies, any_shell=True
+                )
+        # The run also adopts between launches, so a trial it reuses anywhere counts. The changed
+        # settings name what needs a re-read when anything does.
+        adopted = None if projected is None else projected.plan.whole_run
+        reused = 0 if adopted is None else adopted.rereads or adopted.carried
+        if parents := replayed.unresolved.get(phase.name, ()):
             # As status and the dry run say, those parents' next winners choose the study this
             # phase reads. Prune judges only the addressed study and the studies sharing its
             # address, which it adopts from.
@@ -766,41 +853,117 @@ def _project_carried_readings(
                 _finished_trials(study.get_trials(deepcopy=False))
                 and (
                     (record := _recorded_identity(study)) is None
-                    or phase_study_name(experiment, phase, _recorded_inheritance(record)) != name
+                    or address is None
+                    or phase_study_name(experiment, phase, _recorded_inheritance(record))
+                    != address.name
                 )
                 for study in phase_studies
             )
-            if elsewhere or rereads:
-                raise PruneReadingChangedError(
-                    f"The next run selects {'a winner' if len(parents) == 1 else 'winners'} for "
-                    f"{' and '.join(repr(parent) for parent in parents)} first, and that decides "
-                    f"which study of phase {phase.name!r} it reads, so prune cannot tell which "
-                    "trial directories that phase needs.",
-                    remediation="Run this config first, then prune.",
+            if elsewhere or reused:
+                raise PruneRefusedError(
+                    f"Phase {phase.name!r} depends on the "
+                    f"{'winner' if len(parents) == 1 else 'winners'} the next run selects for "
+                    f"{' and '.join(map(repr, parents))}, so prune cannot tell which of its "
+                    "trials that run selects."
                 )
-        if projected is None:
+        if projected is None or not reused:
             continue
-        if not rereads:
-            if projected.plan.launch_dependent:
-                raise PruneReadingChangedError(
-                    f"Phase {phase.name!r} carries some finished trials only if its new trials "
-                    "do not first trip max_consecutive_failures, so prune cannot tell which "
-                    "trial the next run selects.",
-                    remediation="Run this config first, then prune.",
-                )
-            if projected.plan.whole_run.total:
-                # The run checks its selection before its first launch and again after carrying
-                # rows between launches, so the study at each check is judged.
-                carried[phase.name] = projected.plan.checked
-            continue
-        changes = format_changed_keys(projected.changes) or "reading settings"
-        raise PruneReadingChangedError(
-            f"The reading settings of phase {phase.name!r} changed since "
-            f"{plural(rereads, 'finished trial')} {'was' if rereads == 1 else 'were'} scored "
-            f"({changes}), so prune cannot tell which trial the next run selects.",
-            remediation="Run this config first, which re-reads them without retraining, then prune.",
+        trials = plural(reused, "finished trial")
+        changes = projected.changes.text
+        raise PruneRefusedError(
+            f"The reading settings of phase {phase.name!r} changed since {trials} "
+            f"{'was' if reused == 1 else 'were'} scored ({changes}), so prune cannot tell which "
+            "trial the next run selects."
+            if changes
+            else f"The next run can move {trials} of phase {phase.name!r} to a new study, so prune "
+            "cannot tell which trial it selects."
         )
-    return carried
+
+
+def _keep_pending_takes(
+    experiment: Experiment,
+    studies: Mapping[str, Sequence[optuna.Study]],
+    replayed: StudyAddresses,
+    pool: TrainingPool,
+    rows: Mapping[str, _PhaseRows],
+) -> None:
+    """Keep the producing directories of attempts a phase can still take, under a raised target included.
+
+    :param Experiment experiment: The current config, judged in the recorded trainer directory.
+    :param Mapping[str, Sequence[optuna.Study]] studies: The recovered ledger, including unlisted phases.
+    :param StudyAddresses replayed: The studies and parent selections the next run would use.
+    :param TrainingPool pool: Every settled attempt in that ledger.
+    :param Mapping[str, _PhaseRows] rows: The evidence each phase protects.
+    """
+    payloads: dict[str, JsonObject] = {}
+    exports: dict[str, JsonObject] = {}
+    # The searched parameter each mark stands for a value of.
+    marks: dict[str, SearchParam] = {}
+    above: dict[str, set[str]] = {}
+    for phase in experiment.phases:
+        above[phase.name] = set(phase.inherits).union(*(above[name] for name in phase.inherits))
+        layer = parent_layer(phase, exports)
+        payloads[phase.name] = _identity_payload(experiment, phase, layer)
+        if (winner := replayed.winners.get(phase.name)) is not None:
+            exports[phase.name] = winner.effective_overrides
+            if winner.placeholder_keys:
+                # A value the phase only passes on keeps the mark of the phase that selects it.
+                selected = {key: f"<{key} selected by {phase.name}>" for key in phase.search_space}
+                marks.update((mark, phase.search_space[key]) for key, mark in selected.items())
+                exports[phase.name] = winner_overrides(
+                    phase, layer, phase.fixed_overrides, selected
+                )
+        address = replayed.addresses.get(phase.name)
+        siblings = studies[phase.name]
+        if address is None or phase.name in replayed.unresolved:
+            # Where every value a phase above leaves open reaches this phase, a trial that phase
+            # draws too fits only at the input of its next winner, where every attempt is kept
+            # (:func:`_keep_reached`). Where this phase or one between them sets such a value, a
+            # trial that loses there may be the one drawn here.
+            reaching = effective_inherited(phase, layer)
+            deciding = [
+                name
+                for name in above[phase.name]
+                if (open_keys := replayed.winners[name].placeholder_keys)
+                and all(reaching.get(key) == exports[name][key] for key in open_keys)
+            ]
+            owners = [
+                attempt.owner
+                for attempt, _ in possible_takes(
+                    experiment, phase, payloads[phase.name], pool.attempts, pool.studies, marks
+                )
+                if all(
+                    may_draw(payloads[name], experiment.phase(name), attempt.trained, marks) is None
+                    for name in deciding
+                )
+            ]
+        else:
+            inherited = address.inherited
+            study = study_named(siblings, address.name)
+            _, environment = reusable_studies(
+                experiment, phase, inherited, study, siblings, any_shell=True
+            )
+            lending = lend(experiment, phase, inherited, pool, environment)
+            if study is None:
+                owners = [attempt.owner for attempt in lending.attempts]
+            else:
+                offered = kept_attempts(experiment, phase, study, (), lending)
+                owners = [candidate.owner for candidate in offered]
+                if (
+                    next_slot(study, experiment, phase) is None
+                    and rank_study(study, experiment, phase).members
+                ):
+                    # A raise makes room only for inputs the phase has not measured. One without a winner goes on after the edit its error names.
+                    trials = study.get_trials(deepcopy=False)
+                    measured = [
+                        row.params
+                        for row in trials
+                        if row.state == optuna.trial.TrialState.COMPLETE
+                    ]
+                    owners = [owner for owner in owners if owner.trial.params not in measured]
+        for owner in owners:
+            if (directory := _recorded_trial_dir(owner.trial)) is not None:
+                rows[phase.name].keep(_trial_dir_reference(directory), "can still take this trial")
 
 
 def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
@@ -808,16 +971,13 @@ def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
 
     :param Experiment experiment: Current config.
     :param bool active: Whether another operation holds the experiment's lock, as a preview
-        probes it, defaults to False. That run may be the one a refusal would ask for, so every
-        refusal that waits on a run then says to prune again after it.
+        probes it, defaults to False. That run may settle what a refusal waits on, so the refusal
+        then asks for the same command again.
     :raises PruneRefusedError: The experiment keeps no ledger, the historical winner scan cannot
         complete, a phase's ``.pruning`` is not a directory, a kept link depends on a stopped
-        prune's leftover, a deletion holds the study journal, or with ``active`` the next run
-        must re-read finished trials or select a parent winner first.
-    :raises PruneReadingChangedError: Without ``active``, the next run of this config re-reads
-        finished trials, or reads a finished trainer's result first.
-    :raises PhaseSweepError: With ``active``, the active operation has yet to read a finished
-        trainer's result.
+        prune's leftover, a deletion holds the study journal, or the next run re-reads finished
+        trials, carries their scores or selects a parent winner first.
+    :raises PhaseSweepError: No run has read a finished trainer's result yet.
     :raises ArtifactRootConflictError: The tree is a copy sharing what it writes or signals with
         its standing original, or a copied tree's study publishes into another tree, as a
         confirmed prune refuses them.
@@ -827,13 +987,9 @@ def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
     """
     if not experiment.persistent:
         raise PruneRefusedError(
-            f"storage: null keeps no ledger ({STORAGE_NULL_KEEPS_NOTHING}), so prune cannot tell "
-            "which trial directories a later run needs.",
+            "storage: null records no trials, so prune cannot tell which directories a later run "
+            "needs.",
             action=OperatorAction.FIX_CONFIG,
-            remediation=(
-                "Delete by hand the directories of trials that did not win; a `--from-phase` "
-                "run reads each published winner's."
-            ),
         )
     ledger = validate_ledger(experiment)
     # A confirmed prune first records a moved tree (:func:`record_moves`), refusing a copy that
@@ -842,67 +998,95 @@ def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
     # command that then fails.
     refuse_copy_sharing_original(experiment, ledger.recorded_root)
     configs = [experiment]
-    winners = _recorded_winner_directories(experiment, configs)
-    artifact_paths: dict[str, set[ReadPath]] = {}
+    selection = _read_generation_selection(experiment)
+    winners = _recorded_winner_directories(experiment, configs, selection.publication.validated)
+    gate_paths: set[ReadPath] = set()
     by_phase: dict[str, list[Experiment]] = {}
     for config in configs:
         for phase in config.phases:
             by_phase.setdefault(phase.name, []).append(config)
-            artifact_paths.setdefault(phase.name, set()).update(
-                path for path in read_paths(config, phase) if path.kind in {"artifact", "tree"}
-            )
-    # An interrupted re-read may have only a ledger, including its gate paths.
-    studies = read_every_phase_study(ledger, by_phase)
+            gate_paths |= read_paths(config, phase)
+    # A take or re-read can commit before the run saves a generation's config.
+    studies = read_every_phase_study(ledger, by_phase, include_unlisted=True)
     moved_tree_roots(ledger, studies)
     # Prune starts no trainer, so it judges the studies as status does, in the trainer
     # directory they record rather than the one prune was started in.
-    judge = _identity_judge(experiment, _read_generation_selection(experiment).latest_id, studies)
+    judge = _identity_judge(experiment, selection.latest_id, studies)
     # What the next run selects is judged after its recovery; which directories rows name and
     # owe work in is read from the rows as recorded.
     recovered = _recovered_studies(experiment, studies, active=active)
     try:
-        carried = _project_carried_readings(judge, recovered)
-    except PruneReadingChangedError as exc:
+        replayed = study_addresses(judge, recovered, selection=selection)
+        _refuse_unplaced_trials(judge, recovered, replayed)
+    except (PruneRefusedError, StudyFingerprintMismatchError) as exc:
         if not active:
             raise
-        # A run of this config started now is refused while one holds the lock, and the one in
-        # progress may be the run that re-reads or selects first.
-        raise PruneRefusedError(
-            str(exc),
-            action=OperatorAction.RETRY,
-            remediation="Run prune again once the active run ends.",
-        ) from exc
-    for phase_name, readings in studies.items():
+        # The run in progress may be the one that re-reads or selects first.
+        raise PruneRefusedError(str(exc), action=OperatorAction.RETRY) from exc
+    for readings in studies.values():
         for study in readings:
-            paths = trial_read_paths(recorded_gates(recorded_reading(study)))
-            artifact_paths[phase_name].update(
-                path for path in paths if path.kind in {"artifact", "tree"}
-            )
-    kept_links: set[Path] = set()
-    phases = tuple(
-        _phase_plan(
+            gate_paths |= trial_read_paths(recorded_gates(recorded_reading(study)))
+    # A child's study can select a row whose directory is under its parent, so every phase's
+    # reasons are read before any phase's directories are judged.
+    rows = {
+        phase.name: _read_rows(
             experiment,
             phase,
             studies[phase.name],
             recovered[phase.name],
-            winners,
-            kept_links,
             by_phase[phase.name],
-            adopted=carried.get(phase.name, ()),
+            addressed=address.name if (address := replayed.addresses.get(phase.name)) else None,
         )
         for phase in experiment.phases
+    }
+    pool = training_pool(judge, [study for every in recovered.values() for study in every])
+    _keep_pending_takes(judge, recovered, replayed, pool, rows)
+    # Removed phases keep their trials, including ones trained in another phase's directory.
+    # Without the child's config we cannot tell which of those rows it will select.
+    for name in sorted(studies.keys() - rows.keys()):
+        rows[name] = _PhaseRows(attempts={})
+        for study in studies[name]:
+            for trial in study.get_trials(deepcopy=False):
+                rows[name].keep(rows[name].record(trial), "phase omitted from the config")
+    # The bounds are the experiment's, so the one corrected for a phase that waits for it judges
+    # the trials of every phase again, and a parent with a winner can select another of its own.
+    if any(found.awaits_bound for found in rows.values()):
+        for found in rows.values():
+            for reference in found.infeasible:
+                found.keep(reference, "INFEASIBLE: a corrected bound judges it again")
+    measurements = _shared_measurements(
+        study for readings in studies.values() for study in readings
     )
+    # A phase that takes a trial reads its own gates' files in the directory of the phase that trained it.
+    saved_values = frozenset(path.relative for path in gate_paths if path.kind == "value")
+    kept = _kept_directories(rows, winners)
+    listed = _list_directories(experiment, rows, kept)
+    leftovers = {
+        phase.name: _stopped_prune(_phase_dir(experiment, phase.name), rows[phase.name])
+        for phase in experiment.phases
+    }
+    kept_sizes = _keep_reached(experiment, kept, rows, listed, leftovers, pool.attempts, gate_paths)
     plan = PrunePlan(
-        _keep_linked_directories(experiment, phases, artifact_paths, kept_links, studies)
+        tuple(
+            _phase_plan(
+                experiment,
+                phase,
+                measurements,
+                rows[phase.name],
+                listed[phase.name],
+                kept,
+                kept_sizes,
+                leftovers[phase.name],
+                saved_values,
+            )
+            for phase in experiment.phases
+        )
     )
     journal = resolved_ledger_path(experiment)
     removed = {entry.path.resolve() for entry in plan.deletions}
     removed.update(path.resolve() for phase in plan.phases for path, _ in phase.leftovers)
     if journal is not None and any(path in removed for path in (journal, *journal.parents)):
-        raise PruneRefusedError(
-            f"Prune would remove the study journal {journal}.",
-            remediation="Keep the journal outside directories that prune removes.",
-        )
+        raise PruneRefusedError(f"Prune would remove the study journal {journal}.")
     return plan
 
 
@@ -912,7 +1096,7 @@ def _gate_links(
     """Collect the paths a kept directory's artifact gates test, and the file links of a gate tree it reaches elsewhere.
 
     :param Path directory: A kept trial directory.
-    :param Iterable[ReadPath] readers: Its phase's ``artifact`` and ``tree`` gate paths.
+    :param Iterable[ReadPath] readers: The ``artifact`` and ``tree`` gates of every phase, since any phase can have taken the directory's trial.
     :param set[Path] links: Collects the gate paths and the file links found.
     :param set[Path] inspected_trees: Gate trees already walked, shared across directories.
     """
@@ -932,106 +1116,97 @@ def _gate_links(
         inspected_trees.add(tree)
 
 
-def _keep_linked_directories(
-    experiment: Experiment,
-    phases: tuple[PhasePrune, ...],
-    artifact_paths: dict[str, set[ReadPath]],
-    kept_links: set[Path],
-    studies: Mapping[str, Sequence[optuna.Study]],
-) -> tuple[PhasePrune, ...]:
-    """Keep each directory a kept link points into, until no kept link reaches a deletion.
+def _link_route(link: Path, followed: set[Path]) -> Iterator[Path]:
+    """Name every path a link needs in order to be read, following each symlink on the way.
 
-    A directory kept for a link has links and gate paths of its own, which count in turn. Each link
-    is followed through every symlink on its path without walking a linked directory, since an
-    intermediate link can sit inside a deletion even when the final checkpoint is elsewhere.
+    No linked directory is walked. An intermediate link can sit inside a trial directory even when the final checkpoint is elsewhere.
 
-    :param Experiment experiment: Current config.
-    :param tuple[PhasePrune, ...] phases: Every configured phase's judged entries and leftovers.
-    :param dict[str, set[ReadPath]] artifact_paths: Gate paths by phase, including removed phases.
-    :param set[Path] kept_links: Links found in kept directories while their sizes were measured.
-    :param Mapping[str, Sequence[optuna.Study]] studies: Ledger rows identifying removed phases' trial roots.
-    :raises PruneRefusedError: A kept link depends on a stopped prune's leftover, which cannot
-        be kept, or a directory could not be listed.
-    :return tuple[PhasePrune, ...]: The phases, each linked-into directory kept with the link
-        that reaches it.
+    :param Path link: A symlink, or a path that may lead through one.
+    :param set[Path] followed: Paths already followed, extended in place.
+    :return Iterator[Path]: The paths, each with its parent resolved. A broken link needs none.
     """
-    deletions = {
-        entry.path.resolve(): (phase.phase.name, entry)
-        for phase in phases
-        for entry in phase.entries
-        if entry.kept is None
-    }
-    leftovers = {path.resolve() for phase in phases for path, _ in phase.leftovers}
-    if not deletions and not leftovers:
-        return phases
-    experiment_dir = _experiment_dir(experiment)
-    kept = {
-        phase.phase.name: [entry.path for entry in phase.entries if entry.kept is not None]
-        for phase in phases
-    }
-    inspected_trees: set[Path] = set()
-    with contextlib.suppress(FileNotFoundError):
-        for entry in experiment_dir.iterdir():
-            if entry.is_dir():
-                artifact_paths.setdefault(entry.name, set())
-    for phase_name, readers in artifact_paths.items():
-        if phase_name not in kept:
-            recorded = {
-                path.name
-                for study in studies.get(phase_name, ())
-                for trial in study.get_trials(deepcopy=False)
-                if (path := _recorded_trial_dir(trial)) is not None
-            }
-            kept[phase_name] = [
-                path for path, _ in _trial_directories(_phase_dir(experiment, phase_name))
-            ]
-            for directory in kept[phase_name]:
-                _tree_size(directory, kept_links, trial_root=directory.name in recorded)
-        for directory in kept[phase_name]:
-            _gate_links(directory, readers, kept_links, inspected_trees)
-    reasons: dict[Path, str] = {}
-    # In path order, so that the same tree always reports the same link as the reason.
-    pending = {path: path for path in sorted(kept_links)}
-    inspected: set[Path] = set()
+    pending = [link]
     while pending:
-        target, origin = pending.popitem()
-        if target in inspected or not target.exists():
+        target = pending.pop()
+        if target in followed or not target.exists():
             continue
-        inspected.add(target)
+        followed.add(target)
         for component in (target, *target.parents):
             location = component.parent.resolve() / component.name
-            if location in leftovers:
-                raise PruneRefusedError(
-                    f"A kept link at {origin} depends on {location}, which a stopped prune moved "
-                    f"into {PRUNING_DIR}/ to remove.",
-                    remediation=f"Move the linked file out of {location} and update the link.",
-                )
-            if location in deletions:
-                phase_name, linked = deletions.pop(location)
-                shown = (
-                    origin.relative_to(experiment_dir)
-                    if origin.is_relative_to(experiment_dir)
-                    else origin
-                )
-                reasons[linked.path] = f"{shown} links into it"
-                links: set[Path] = set()
-                _tree_size(linked.path, links)
-                _gate_links(linked.path, artifact_paths.get(phase_name, ()), links, inspected_trees)
-                pending.update((link, link) for link in sorted(links) if link not in pending)
+            yield location
             if location.is_symlink():
-                pending.setdefault(location.parent / location.readlink(), origin)
-    return tuple(
-        replace(
-            phase,
-            entries=tuple(
-                PruneEntry(entry.path, entry.trial, entry.size, reasons[entry.path])
-                if entry.path in reasons
-                else entry
-                for entry in phase.entries
-            ),
-        )
-        for phase in phases
-    )
+                pending.append(location.parent / location.readlink())
+
+
+def _keep_reached(
+    experiment: Experiment,
+    kept: dict[str, str],
+    rows: Mapping[str, _PhaseRows],
+    listed: Mapping[str, Sequence[tuple[Path, int]]],
+    leftovers: Mapping[str, Sequence[tuple[Path, int]]],
+    attempts: Sequence[ExperimentAttempt],
+    gate_paths: Iterable[ReadPath],
+) -> dict[str, int]:
+    """Keep every directory a kept one needs, whatever keeps that one, until none adds another.
+
+    A phase that draws a kept attempt's input takes whichever attempt there passes the phase's own gates, and each may have saved other files. So a kept retry does not stand for the attempt it replaced, neither for a phase in the config nor for one added later, and every finished attempt at the input stays. A link in a kept directory can also hold its checkpoint in another one.
+
+    :param Experiment experiment: Current config.
+    :param dict[str, str] kept: Why each directory is kept, by reference, extended in place.
+    :param Mapping[str, _PhaseRows] rows: What each phase's rows say, whose directories are read even when moved behind a symlink.
+    :param Mapping[str, Sequence[tuple[Path, int]]] listed: Every configured phase's trial directories.
+    :param Mapping[str, Sequence[tuple[Path, int]]] leftovers: What a stopped prune left, by phase name, which cannot be kept.
+    :param Sequence[ExperimentAttempt] attempts: Every settled attempt of the experiment.
+    :param Iterable[ReadPath] gate_paths: What the readers and gates of every phase read.
+    :raises PruneRefusedError: A kept link depends on a leftover, or a directory could not be listed.
+    :return dict[str, int]: The size of each kept directory, measured by the walk that finds its links.
+    """
+    inputs: dict[str, list[str]] = {}
+    finished: dict[str, list[str]] = {}
+    for attempt in attempts:
+        if (directory := _recorded_trial_dir(attempt.owner.trial)) is not None:
+            reference = _trial_dir_reference(directory)
+            inputs.setdefault(reference, []).append(attempt.trained.key)
+            if attempt.finished:
+                finished.setdefault(attempt.trained.key, []).append(reference)
+    root = _experiment_dir(experiment)
+    references = {
+        path.resolve(): _trial_dir_reference(path) for paths in listed.values() for path, _ in paths
+    }
+    removed = {path.resolve() for paths in leftovers.values() for path, _ in paths}
+    named = {reference for found in rows.values() for reference in found.rows}
+    gates = [path for path in gate_paths if path.kind in {"artifact", "tree"}]
+    sizes: dict[str, int] = {}
+    inspected_trees: set[Path] = set()
+    followed: set[Path] = set()
+    # In name order, so that the same tree always reports the same reasons.
+    pending = sorted(kept)
+
+    def keep(reference: str, reason: str) -> None:
+        """Keep a directory that nothing kept so far, and visit it in turn."""
+        if reference not in kept:
+            kept[reference] = reason
+            pending.append(reference)
+
+    # The loop also visits what it appends.
+    for reference in pending:
+        for key in inputs.get(reference, ()):
+            for same in finished.get(key, ()):
+                keep(same, f"same input as {reference.partition('__')[0]}, which is kept")
+        links: set[Path] = set()
+        sizes[reference] = _tree_size(root / reference, links, trial_root=reference in named)
+        _gate_links(root / reference, gates, links, inspected_trees)
+        for link in sorted(links):
+            shown = link.relative_to(root) if link.is_relative_to(root) else link
+            for location in _link_route(link, followed):
+                if location in removed:
+                    raise PruneRefusedError(
+                        f"A kept link at {link} depends on {location}, which a stopped prune "
+                        f"moved into {PRUNING_DIR}/ to remove."
+                    )
+                if location in references:
+                    keep(references[location], f"{shown} links into it")
+    return sizes
 
 
 def _remove_tree(path: Path) -> None:
@@ -1047,7 +1222,7 @@ def _retain_results(
     entry: PruneEntry,
     producing_config: Callable[[str], Experiment],
 ) -> None:
-    """Copy into the attempts' retained evidence what a later reading reads from a directory.
+    """Copy into the attempt's retained evidence what a later reading reads from a directory.
 
     :param Phase phase: The phase, whose name locates it in the producing config.
     :param PruneEntry entry: A directory to delete, with the value files its phase's readings read.
@@ -1057,27 +1232,23 @@ def _retain_results(
     :raises OSError: A file could not be read or copied.
     """
     _preserve_shared_measurements(entry.path, entry.recorded)
-    for measured in entry.measured:
-        launch = measured.launch
-        producing = producing_config(launch.generation)
-        # Gates that test artifacts without reading a value from them stay with the directory.
-        paths = read_paths(producing, producing.phase(phase.name))
-        values = {path.relative for path in paths if path.kind == "value"}
-        values.update(measured.read_values)
-        values.update(
-            item.path
-            for item in entry.recorded
-            if item.attempt_id == launch.attempt_id and not item.trainer_input
+    if entry.measured is None:
+        return
+    producing = producing_config(entry.measured.user_attrs[GENERATION_ID_ATTR])
+    # Gates that test artifacts without reading a value from them stay with the directory.
+    paths = read_paths(producing, producing.phase(phase.name))
+    values = {path.relative for path in paths if path.kind == "value"}
+    values.update(entry.read_values)
+    values.update(item.path for item in entry.recorded if not item.trainer_input)
+    changed = _preserve_attempt_files(
+        entry.path, entry.measured.user_attrs[ATTEMPT_ID_ATTR], values
+    )
+    if changed:
+        raise PruneRefusedError(
+            f"{changed[0]} changed while prune copied it, so trial {entry.trial}'s directory "
+            "was kept.",
+            action=OperatorAction.RETRY,
         )
-        changed = _preserve_attempt_files(
-            entry.path, launch.attempt_id, values, measured.next_launch
-        )
-        if changed:
-            raise PruneRefusedError(
-                f"{changed[0]} changed while prune copied it, so trial {entry.trial}'s directory "
-                "was kept.",
-                action=OperatorAction.RETRY,
-            )
 
 
 def prune_trial_directories(

@@ -13,12 +13,15 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from typing import Literal
 
 from phasesweep.config.common import VisibleParamsPolicy
 from phasesweep.config.models import Experiment
 from phasesweep.engine.artifact_roots import _read_artifact_root_binding
 from phasesweep.engine.errors import (
     ArtifactRootConflictError,
+    BudgetBelowOneTrialError,
+    PhaseTimeoutError,
     StudySchemaMismatchError,
     StudyStorageUnavailableError,
     WinnerIntegrityError,
@@ -42,12 +45,10 @@ from phasesweep.engine.read import (
     generation_config_matches,
     read_result,
 )
-from phasesweep.errors import FRESH_FORMAT_STUDY
 from phasesweep.mcp.errors import (
     CatalogEntryInvalidError,
     JournalLeftBehindByMoveError,
     LockProbeUnavailableError,
-    McpToolError,
     NeverRunError,
     RunPersistentStateUnavailableError,
     UnknownExperimentError,
@@ -64,7 +65,7 @@ from phasesweep.mcp.snapshots import (
     parse_result_snapshot,
     run_result_snapshot,
 )
-from phasesweep.runtime.json import JsonObject, RecordFormatError
+from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.shutdown import PhaseSweepShutdown
 
 log = logging.getLogger("phasesweep.mcp.server")
@@ -78,6 +79,8 @@ _OUTCOME_STATES: dict[OutsideSweepOutcome, RunState] = {
     "running": "running",
     "published": "succeeded",
     "signal": "cancelled",
+    "timeout": "failed",
+    "budget_below_one_trial": "failed",
     "error": "failed",
     "no_outcome": "failed",
 }
@@ -126,6 +129,10 @@ class OutsideSweep:
         if state in ("failed", "publication_failed"):
             if self.selection.current_error_class in _SIGNAL_ERROR_CLASSES:
                 return "signal"
+            if self.selection.current_error_class == PhaseTimeoutError.__name__:
+                return "timeout"
+            if self.selection.current_error_class == BudgetBelowOneTrialError.__name__:
+                return "budget_below_one_trial"
             return "error"
         # A pointer still ``running`` under a free lock: its process ended without a word.
         return "no_outcome"
@@ -164,20 +171,24 @@ def _outside_sweep_is_busy(entry: RegisteredExperiment) -> bool:
         raise LockProbeUnavailableError(entry.id) from None
 
 
-def require_reachable_journal(run_id: str, experiment: Experiment) -> None:
+def require_reachable_journal(
+    kind: Literal["run", "experiment"], name: str, experiment: Experiment
+) -> None:
     """Refuse a live read of a journal that cannot be reached, which CLI ``status`` refuses too.
 
     Read anyway, a journal behind a dangling link or missing from a started tree holds no
     trials (:func:`phasesweep.engine.locking.unreachable_launch_path`).
 
-    :param str run_id: The run id, or the experiment id naming a sweep on disk.
+    :param Literal["run", "experiment"] kind: Whether the read named an MCP run or an
+        experiment's sweep on disk.
+    :param str name: The run id or the experiment id.
     :param Experiment experiment: The config whose journal the read uses.
     :raises RunPersistentStateUnavailableError: The journal cannot be reached.
     """
     unreachable = unreachable_launch_path(experiment)
     if unreachable is not None:
-        log.info("persistent state read failed for run=%s: %s", run_id, unreachable)
-        raise RunPersistentStateUnavailableError(run_id)
+        log.info("persistent state read failed for %s=%s: %s", kind, name, unreachable)
+        raise RunPersistentStateUnavailableError(kind, name)
 
 
 def probe_outside_sweep(entry: RegisteredExperiment) -> OutsideSweep:
@@ -192,8 +203,8 @@ def probe_outside_sweep(entry: RegisteredExperiment) -> OutsideSweep:
     :param RegisteredExperiment entry: The experiment.
     :raises LockProbeUnavailableError: The experiment's lock file cannot be probed, so a running
         sweep would read as stopped.
-    :raises McpToolError: The artifact root uses another format.
-    :raises RunPersistentStateUnavailableError: The binding is unreadable or malformed.
+    :raises RunPersistentStateUnavailableError: The binding is unreadable, malformed or in
+        another format.
     :return OutsideSweep: The probe and the pointer.
     """
     busy = _outside_sweep_is_busy(entry)
@@ -205,11 +216,9 @@ def probe_outside_sweep(entry: RegisteredExperiment) -> OutsideSweep:
         )
     except FileNotFoundError:
         pass
-    except RecordFormatError as exc:
-        raise McpToolError(f"{exc}. Ask the operator to {FRESH_FORMAT_STUDY}.") from None
     except (OSError, ValueError) as exc:
         log.info("artifact-root binding read failed for experiment=%s: %s", entry.id, exc)
-        raise RunPersistentStateUnavailableError(entry.id) from None
+        raise RunPersistentStateUnavailableError("experiment", entry.id) from None
     selection = _read_generation_selection(entry.experiment)
     return OutsideSweep(entry, _outside_sweep_is_busy(entry) or busy, selection)
 
@@ -303,7 +312,7 @@ def _read_outside_sweep(entry: RegisteredExperiment) -> _OutsideRead:
             ) != resolved_ledger_path(catalog_experiment)
             # The generation's own config names the journal holding its trials, which can
             # differ from the catalog's, as with --set.
-            require_reachable_journal(entry.id, experiment)
+            require_reachable_journal("experiment", entry.id, experiment)
             live_status, views = read_result(
                 experiment,
                 generation_id=current,
@@ -320,7 +329,7 @@ def _read_outside_sweep(entry: RegisteredExperiment) -> _OutsideRead:
             log.info("persistent state read failed for experiment=%s: %s", entry.id, exc)
             if left_behind:
                 raise JournalLeftBehindByMoveError(entry.id) from None
-            raise RunPersistentStateUnavailableError(entry.id) from None
+            raise RunPersistentStateUnavailableError("experiment", entry.id) from None
         snapshot = run_result_snapshot(live_status, views, represented_config_fingerprint=None)
         if snapshot.status.published_config_matches_current is None:
             # Before its summary exists, the generation's own config is the producing one.

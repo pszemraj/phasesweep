@@ -40,7 +40,7 @@ phasesweep run examples/tiny_decoder_enwik8/experiment.yaml
 phasesweep show-winners examples/tiny_decoder_enwik8/experiment.yaml
 ```
 
-The full [`experiment.yaml`](experiment.yaml) runs three trials per phase, 1,000 batches each, and also accepts CPU results. Its journal is `examples/tiny_decoder_enwik8/runs/phases.journal`. Trial directories and [attempt logs](../../docs/runtime.md#output-layout) are under `runs/trials/tiny_decoder_enwik8_hparams/` beside the journal.
+The full [`experiment.yaml`](experiment.yaml) records three trials per phase and trains 1,000 batches for each, except that the second and third phases [take](../../docs/runtime.md#reuse-the-parents-result) the cell their parent's winner already trained, so seven trials train. It also accepts CPU results. Its journal is `examples/tiny_decoder_enwik8/runs/phases.journal`. Trial directories and [attempt logs](../../docs/runtime.md#output-layout) are under `runs/trials/tiny_decoder_enwik8_hparams/` beside the journal.
 
 The example sweeps only supported trainer controls. The upstream template does not expose warmup ratio or grouped-query attention, and its SwiGLU feedforward rounds hidden width to a multiple of 256. At `dim: 128`, `ffn_dim_multiplier` values up to 2.0 therefore build the same 256-wide feedforward layer.
 

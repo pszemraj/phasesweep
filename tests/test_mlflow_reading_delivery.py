@@ -12,14 +12,14 @@ import pytest
 
 from phasesweep.config.models import Experiment
 from phasesweep.engine.errors import TrackingTargetUnavailableError
-from phasesweep.engine.read import read_status
 from phasesweep.engine.run import TerminalReport, run_experiment
 from phasesweep.runtime.json import JsonObject
 from phasesweep.tracking import mlflow as worker
 from phasesweep.tracking import publication, session
 from phasesweep.tracking.mlflow import OperationRejectedError, OperationUnavailableError, _publish
+from phasesweep.tracking.records import RunBinding
 from phasesweep.tracking.session import summary_binding_path
-from tests.conftest import write_experiment_config
+from tests.conftest import read_status, write_experiment_config
 from tests.mcp_helpers import make_mcp_app, stage_dead_run, write_run_status, write_srv_catalog
 from tests.tracking_helpers import mlflow_run, remote_mlflow_example
 
@@ -32,20 +32,8 @@ def _reread_setup(
     :return tuple[dict[str, object], list[JsonObject], str]: The rereading config, the uploads
         list and the published attempt's ID.
     """
-    config, uploads = remote_mlflow_example(tmp_path, monkeypatch)
+    config, uploads = remote_mlflow_example(tmp_path, monkeypatch, metrics=lambda _: {"cost": 3.0})
     config.update(storage="auto", phases=config["phases"][:1])
-    respond = worker.request_operation
-
-    def capture_cost(request: JsonObject, **kwargs: object) -> JsonObject:
-        result = respond(request, **kwargs)
-        if request["action"] == "capture":
-            for key, observation in result["observations"].items():
-                if "cost" in key:
-                    observation["value"] = 3.0
-        return result
-
-    monkeypatch.setattr(worker, "request_operation", capture_cost)
-    monkeypatch.setattr(session, "request_operation", capture_cost)
     winner = run_experiment(Experiment.model_validate(config))["depth"]
     assert winner.attempt_id is not None and winner.metric == 1.0
     reread = deepcopy(config)
@@ -103,7 +91,8 @@ def test_scoped_sync_delivers_an_equivalent_older_pending_attempt(tmp_path, monk
     assert session.read_record(later_path)["state"] == "delivered"
     assert _run_shows(uploads, attempt) == ("FINISHED", 1.0, 1.0)
     scoped = publication.delivery_counts(newest, newer, shared=True)
-    assert scoped.records == 3
+    # Its attempt, the older upload it shares, the winner, and a summary run still to create.
+    assert scoped.pending == 4
     path = write_experiment_config(tmp_path / "newest.yaml", newest)
     app, registry, store = make_mcp_app(write_srv_catalog(tmp_path, path))
     stage_dead_run(store, newer, path, registry.get("srv").id, cleanup_uncertain=False)
@@ -131,11 +120,17 @@ def test_the_winner_tag_moves_with_the_newest_reading(
 ):
     """The latest reading owns the winner tag and artifact even when an older upload retries."""
     pytest.importorskip("mlflow")
-    config, uploads = remote_mlflow_example(tmp_path, monkeypatch)
-    config.update(storage="auto", phases=config["phases"][:1])
-    respond = worker.request_operation
     readings = iter([(1.0, 1.0), (2.0, 2.0)] if same_values else [(1.0, 3.0), (2.0, 2.0)])
     values: dict[str, tuple[float, float]] = {}
+
+    def metrics(binding: RunBinding) -> dict[str, float]:
+        """Keep each attempt's loss and cost across re-reads."""
+        loss, cost = values.setdefault(binding["attempt_id"], next(readings, (5.0, 5.0)))
+        return {"eval/loss": loss, "cost": cost}
+
+    config, uploads = remote_mlflow_example(tmp_path, monkeypatch, metrics=metrics)
+    config.update(storage="auto", phases=config["phases"][:1])
+    respond = worker.request_operation
     runs: dict[str, SimpleNamespace] = {}
     artifacts: dict[tuple[str, str], object] = {}
 
@@ -157,13 +152,7 @@ def test_the_winner_tag_moves_with_the_newest_reading(
         if request["action"] == "publish":
             uploads.append(request)
             return _publish(client(request["binding"]), request)
-        result = respond(request, **kwargs)
-        if request["action"] == "capture":
-            attempt = request["binding"]["attempt_id"]
-            loss, cost = values.setdefault(attempt, next(readings, (5.0, 5.0)))
-            for key, observation in result["observations"].items():
-                observation["value"] = cost if "cost" in key else loss
-        return result
+        return respond(request, **kwargs)
 
     monkeypatch.setattr(worker, "request_operation", tracker)
     monkeypatch.setattr(session, "request_operation", tracker)
@@ -294,14 +283,12 @@ def test_sync_checks_the_target_before_binding_a_summary(
             assert tally.unanswered is not None and "MLflow did not answer" in tally.unanswered
         else:
             match = (
-                "experiment is missing or deleted"
+                "cannot be used: .* This sweep's runs are in MLflow experiment 1"
                 if failure == "missing-selector"
-                else "resolves to experiment 2"
+                else "names MLflow experiment 2, but this sweep's runs are in MLflow experiment 1"
             )
-            with pytest.raises(TrackingTargetUnavailableError, match=match) as refused:
+            with pytest.raises(TrackingTargetUnavailableError, match=match):
                 publication.sync_tracking(other, generation, tally=tally)
-            assert refused.value.remediation is not None
-            assert "mlflow.experiment_id: '1'" in refused.value.remediation
 
     assert actions == ["resolve"]
     assert uploads == []

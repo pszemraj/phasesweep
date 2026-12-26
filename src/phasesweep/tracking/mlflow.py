@@ -58,6 +58,7 @@ _REPORT_SECONDS = 5.0
 # "unknown" a creation that may have taken effect, and "objective_missing" a finished managed
 # run without the configured objective metric.
 _STATUSES = frozenset({"ok", "error", "unavailable", "unknown", "objective_missing"})
+_MLFLOW_MISSING = 'MLflow is not installed: pip install "phasesweep[mlflow]"'
 # Server error codes that answer the request about its subject: the experiment or run is gone,
 # or a value was rejected. Every other code says the tracker could not serve the request.
 _ANSWERED_CODES = frozenset({"RESOURCE_DOES_NOT_EXIST", "NOT_FOUND", "INVALID_PARAMETER_VALUE"})
@@ -315,11 +316,7 @@ def require_mlflow_sdk() -> None:
     if importlib.util.find_spec("mlflow") is None:
         from phasesweep.errors import OperatorAction, PhaseSweepError
 
-        raise PhaseSweepError(
-            "The MLflow SDK is not installed in the PhaseSweep environment: "
-            'pip install "phasesweep[mlflow]".',
-            action=OperatorAction.FIX_CONFIG,
-        )
+        raise PhaseSweepError(_MLFLOW_MISSING, action=OperatorAction.FIX_CONFIG)
 
 
 def request_operation(
@@ -361,16 +358,13 @@ def request_operation(
         )
     except (OSError, ValueError) as exc:
         # The worker has usually run to completion by now, so an unreadable response says nothing.
-        raise OperationOutcomeUnknownError(
-            f"MLflow worker response could not be read ({_failure_cause(exc)}); "
-            "its outcome is unconfirmed."
-        ) from exc
+        raise OperationOutcomeUnknownError(_unreadable_answer(exc)) from exc
     if result.timed_out:
-        raise TimeoutError("MLflow operation exceeded its deadline.")
+        raise TimeoutError("MLflow did not answer in time.")
     if result.return_code != 0 or response.get("status") not in _STATUSES:
-        diagnostic = f" Diagnostic preserved at {diagnostic_path}." if diagnostic_path else ""
+        kept = f"; its output is in {diagnostic_path}" if diagnostic_path else ""
         raise OperationOutcomeUnknownError(
-            f"MLflow worker failed (exit {result.return_code}).{diagnostic}"
+            f"The MLflow worker process failed (exit {result.return_code}){kept}."
         )
     status = response["status"]
     try:
@@ -378,10 +372,7 @@ def request_operation(
             return json_object(response["result"])
         message = json_required(response["message"], str, label="message")
     except (KeyError, ValueError) as exc:
-        raise OperationOutcomeUnknownError(
-            f"MLflow worker response is malformed ({_failure_cause(exc)}); "
-            "its outcome is unconfirmed."
-        ) from exc
+        raise OperationOutcomeUnknownError(_unreadable_answer(exc)) from exc
     if status == "error":
         raise OperationRejectedError(message)
     if status == "objective_missing":
@@ -389,6 +380,15 @@ def request_operation(
     if status == "unavailable":
         raise OperationUnavailableError(message)
     raise OperationOutcomeUnknownError(message)
+
+
+def _unreadable_answer(exc: BaseException) -> str:
+    """Say that a worker's answer is lost, which leaves its request's outcome unknown.
+
+    :param BaseException exc: Why the response file could not be read or trusted.
+    :return str: The sentence.
+    """
+    return f"The MLflow worker process left no readable answer ({_failure_cause(exc)})."
 
 
 def identity_tags(binding: Mapping[str, object]) -> dict[str, str]:
@@ -410,13 +410,12 @@ def verify_remote(run: _SdkRun, binding: RunBinding) -> None:
     :param RunBinding binding: Locally recorded identity.
     :raises ValueError: Remote identity contradicts the binding, or the run is deleted.
     """
-    if run.info.run_id != binding["run_id"] or run.info.experiment_id != binding["experiment_id"]:
-        raise ValueError("MLflow run does not match the bound experiment/run identity.")
-    if run.info.lifecycle_stage != "active":
-        # Deleting an experiment deletes its runs too; restoring it restores them.
-        raise ValueError("MLflow run is deleted; restore it, or its experiment, in MLflow.")
-    if not _carries_identity(run, binding):
-        raise ValueError("MLflow run has conflicting PhaseSweep identity tags.")
+    run_id = binding["run_id"]
+    recorded = run.info.run_id == run_id and run.info.experiment_id == binding["experiment_id"]
+    if recorded and run.info.lifecycle_stage != "active":
+        raise ValueError(f"MLflow run {run_id} is deleted.")
+    if not recorded or not _carries_identity(run, binding):
+        raise ValueError(f"MLflow run {run_id} is not the run PhaseSweep recorded.")
 
 
 def _carries_identity(run: _SdkRun, binding: RunBinding) -> bool:
@@ -473,7 +472,8 @@ def _resolve(client: _SdkClient, settings: MlflowTarget) -> str:
         experiment = None
     if experiment is None or experiment.lifecycle_stage != "active":
         raise ValueError(
-            "MLflow experiment is missing or deleted; provision an existing experiment first."
+            f"MLflow experiment {experiment_id or experiment_name!r} does not exist or is "
+            "deleted, and PhaseSweep does not create it."
         )
     return str(experiment.experiment_id)
 
@@ -523,7 +523,7 @@ def _identity_run(client: _SdkClient, identity: RunIdentity) -> _SdkRun | None:
         if not token:
             break
     if len(matches) > 1:
-        raise ValueError("Multiple MLflow runs carry this attempt identity; binding is ambiguous.")
+        raise ValueError("Several MLflow runs carry the tags of this attempt.")
     return matches[0] if matches else None
 
 
@@ -556,7 +556,10 @@ def _creation_identity(client: _SdkClient, request: CreateRequest | FindRequest)
     """
     identity = request["binding"]
     if _resolve(client, request["settings"]) != identity["experiment_id"]:
-        raise ValueError("MLflow experiment resolves differently from the creation intent.")
+        raise ValueError(
+            "The `mlflow` block now names another MLflow experiment than when this run was "
+            "requested."
+        )
     return identity
 
 
@@ -592,8 +595,7 @@ def _create(client: _SdkClient, request: CreateRequest) -> RunBinding | None:
             if isinstance(exc, MlflowException) and exc.error_code in _REJECTED_CREATION:
                 raise
             raise OperationOutcomeUnknownError(
-                f"MLflow create may have taken effect ({_failure_cause(exc)}); "
-                "its outcome is unconfirmed."
+                f"the create request got no answer ({_failure_cause(exc)})"
             ) from exc
     binding: RunBinding = {**identity, "run_id": run.info.run_id}
     try:
@@ -602,7 +604,7 @@ def _create(client: _SdkClient, request: CreateRequest) -> RunBinding | None:
         if not created:
             raise
         raise OperationOutcomeUnknownError(
-            f"MLflow created a run that failed verification ({str(exc).rstrip('.')}); it is not bound."
+            f"the created run failed its check ({str(exc).rstrip('.')})"
         ) from exc
     return binding
 
@@ -630,30 +632,28 @@ def _find(client: _SdkClient, request: FindRequest) -> FindResult:
         time.sleep(min(request["settings"]["poll_seconds"], max(0, stop - time.monotonic())))
 
 
-#: How a capture error opens: for the attempt's own run, and for a rerun read from an earlier one.
-_RUN_FINISHED = "MLflow run finished"
-_NO_RUN_BOUND = "The rerun bound no MLflow run"
+#: How a capture error opens for a rerun read from its trial's earlier runs.
+_NO_RUN_BOUND = "This attempt bound no MLflow run"
 
 
 def _finished_without(
     data: _SdkRunData,
     *,
+    subject: str,
     metrics: Iterable[str],
     params: Iterable[str],
     tags: Iterable[str],
     earlier: tuple[Iterable[str], Iterable[str], Iterable[str]],
-    borrowed: bool = False,
 ) -> str | None:
     """Name the required metrics, params and tags a finished run lacks, and the keys it has.
 
     :param _SdkRunData data: Logged data of the finished run.
+    :param str subject: How the text opens, up to the names that are missing.
     :param Iterable[str] metrics: Required metric names.
     :param Iterable[str] params: Required param names.
     :param Iterable[str] tags: Required tag names.
     :param tuple[Iterable[str], Iterable[str], Iterable[str]] earlier: Metric, param and tag
         keys the trial's earlier runs logged, which count as present.
-    :param bool borrowed: Whether ``data`` is an earlier run standing in for a rerun that bound
-        none, defaults to False.
     :return str | None: The failure text, or ``None`` when the run has everything required.
     """
     lacking: list[str] = []
@@ -669,17 +669,18 @@ def _finished_without(
             available.append(f"{kind} keys: {sorted(present)!r}")
     if not lacking:
         return None
-    subject = f"{_NO_RUN_BOUND}, and its trial's earlier runs are" if borrowed else _RUN_FINISHED
-    return f"{subject} without {', '.join(lacking)}; available {'; '.join(available)}."
+    return f"{subject} {', '.join(lacking)}; available {'; '.join(available)}."
 
 
 def _trainer_metrics(data: _SdkRunData) -> list[str]:
-    """Name the metrics a run's trainer logged, leaving out the ``phasesweep.*`` ones delivered.
+    """Name the metrics a run's trainer logged, not PhaseSweep's or MLflow's system metrics.
+
+    MLflow samples ``system/*`` in any open run, one that trained nothing included.
 
     :param _SdkRunData data: Logged data of the run.
     :return list[str]: The trainer's metric keys, sorted.
     """
-    return sorted(key for key in data.metrics if not key.startswith("phasesweep."))
+    return sorted(key for key in data.metrics if not key.startswith(("phasesweep.", "system/")))
 
 
 def _metric_records(client: _SdkClient, run_id: str, key: str) -> list[Mapping[str, object]]:
@@ -780,13 +781,19 @@ def _capture(client: _SdkClient, request: CaptureRequest) -> JsonObject:
                 earlier_metrics.update(prior_run.data.metrics)
                 params.update((k, v) for k, v in prior_run.data.params.items() if k in gate_params)
                 tags.update((k, v) for k, v in prior_run.data.tags.items() if k in gate_tags)
+            # The run's ID shows a trainer that logged to another run that this one was read.
+            finished = f"MLflow run {binding['run_id']} finished"
             lacking = _finished_without(
                 run.data,
+                subject=(
+                    f"{_NO_RUN_BOUND}, and the trial's earlier runs have no"
+                    if borrowed
+                    else f"{finished} without"
+                ),
                 metrics=keys,
                 params=gate_params,
                 tags=gate_tags,
                 earlier=(earlier_metrics, params, tags),
-                borrowed=borrowed,
             )
             if lacking is not None:
                 if objective_key not in earlier_metrics.union(run.data.metrics):
@@ -801,13 +808,12 @@ def _capture(client: _SdkClient, request: CaptureRequest) -> JsonObject:
                 # newer run that trained, or a mid-training value would publish as the
                 # trial's final score (docs/invariants.md, invariant 39).
                 subject = (
-                    f"{_NO_RUN_BOUND}, and its trial's newest earlier run is"
+                    f"{_NO_RUN_BOUND}, and the trial's earlier run {binding['run_id']} has no"
                     if borrowed
-                    else _RUN_FINISHED
+                    else f"{finished} without"
                 )
                 raise ObjectiveMissingError(
-                    f"{subject} without metric {objective_key!r} though its trainer logged "
-                    f"{', '.join(logged)}, so its trial's earlier runs do not score it."
+                    f"{subject} metric {objective_key!r}; its trainer logged {', '.join(logged)}."
                 )
             observations: dict[str, Observation] = {}
             for key in keys:
@@ -815,9 +821,7 @@ def _capture(client: _SdkClient, request: CaptureRequest) -> JsonObject:
                 if key in run.data.metrics:
                     history = _metric_records(client, binding["run_id"], key)
                     if not history:
-                        raise ValueError(
-                            f"MLflow run finished with metric {key!r} but no history for it."
-                        )
+                        raise ValueError(f"{finished} with metric {key!r} but no history for it.")
                 attempts = [*(_metric_records(client, p["run_id"], key) for p in earlier), history]
                 records = merge_attempt_histories(
                     [[(history_position(r)[0], r) for r in attempt] for attempt in attempts]
@@ -839,13 +843,10 @@ def _capture(client: _SdkClient, request: CaptureRequest) -> JsonObject:
                         )
                         if (borrowed or not history) and missing:
                             rerun = (
-                                _NO_RUN_BOUND
-                                if borrowed
-                                else f"{_RUN_FINISHED} without metric {key!r}"
+                                _NO_RUN_BOUND if borrowed else f"{finished} without metric {key!r}"
                             )
                             raise ObjectiveMissingError(
-                                f"{rerun}, and its trial's earlier runs lack the selected "
-                                f"point: {exc}"
+                                f"{rerun}; in the trial's earlier runs, {exc}"
                             ) from exc
                         raise
                     observations[identity] = point
@@ -865,7 +866,9 @@ def _capture(client: _SdkClient, request: CaptureRequest) -> JsonObject:
             if final.info.status != status or not readable_run_state(
                 status, binding["run_mode"], final.data.tags, borrowed=borrowed
             ):
-                raise ValueError("MLflow run restarted during evidence capture.")
+                raise ValueError(
+                    f"MLflow run {binding['run_id']} was started again while it was read."
+                )
             if not borrowed:
                 params.update(final.data.params)
                 tags.update(final.data.tags)
@@ -885,7 +888,10 @@ def _capture(client: _SdkClient, request: CaptureRequest) -> JsonObject:
             }
             return {**json_object(capture), "objective_run_id": objective_run}
         if status in {"FAILED", "KILLED"}:
-            raise ValueError("MLflow run ended unsuccessfully; remote metrics cannot rescue it.")
+            raise ValueError(
+                f"MLflow run {binding['run_id']} ended in {status!r}; only finished runs can "
+                "provide evidence."
+            )
         if time.monotonic() >= stop:
             raise TimeoutError(
                 f"MLflow run was still {run.info.status} when timeout_seconds ran out."
@@ -922,7 +928,9 @@ def _publish(client: _SdkClient, request: PublishRequest) -> JsonObject:
         and status != "RUNNING"
         and not readable_run_state(status, binding["run_mode"], run.data.tags)
     ):
-        raise ValueError("MLflow run ended unsuccessfully; it cannot be finished.")
+        raise ValueError(
+            f"MLflow run {binding['run_id']} ended in {status!r}, so it cannot be marked finished."
+        )
     tags = dict(projection["tags"])
     current_winner = request.get("current_winner")
     if current_winner is True:
@@ -969,8 +977,8 @@ def _publish(client: _SdkClient, request: PublishRequest) -> JsonObject:
     return {}
 
 
-def _projection(value: object) -> Projection:
-    """Narrow a decoded retry projection to the shape the upload reads.
+def read_projection(value: object) -> Projection:
+    """Narrow a decoded projection to the shape an upload reads.
 
     :param object value: Decoded projection from a delivery record.
     :raises ValueError: A field is absent or has the wrong type.
@@ -1022,8 +1030,7 @@ def _dispatch(request: JsonObject) -> JsonObject:
                 resolved["experiment_id"] = _resolve(client, settings)
             except ValueError:
                 # A store without the tree's runs is refused unless it was given up; the answer
-                # still says whether the experiment resolves, which the refusal's step and a
-                # give-up need.
+                # still says whether the experiment resolves, which a give-up needs.
                 if held:
                     raise
         if probe:
@@ -1078,7 +1085,7 @@ def _dispatch(request: JsonObject) -> JsonObject:
                 "settings": settings,
                 "name": json_required(request["name"], str, label="name"),
                 "binding": validate_binding(request["binding"]),
-                "projection": _projection(request["projection"]),
+                "projection": read_projection(request["projection"]),
                 "finish": json_required(request["finish"], str, type(None), label="finish"),
                 "historical": request.get("historical") is True,
                 "current_winner": current_winner if isinstance(current_winner, bool) else None,
@@ -1087,21 +1094,20 @@ def _dispatch(request: JsonObject) -> JsonObject:
     raise ValueError("Unknown internal MLflow operation.")
 
 
-def _recorded_elsewhere(request: JsonObject) -> tuple[str, str] | None:
+def _recorded_elsewhere(request: JsonObject, configured: object) -> str | None:
     """Find a run the request reads that the tree recorded at another address than the configured one.
 
     :param JsonObject request: Trusted controller operation.
-    :return tuple[str, str] | None: The recorded and configured addresses, or ``None`` when every
-        run the request names was recorded at the configured address.
+    :param object configured: The configured address.
+    :return str | None: The recorded address, or ``None`` when every run the request names was
+        recorded at the configured one.
     """
-    settings = request.get("settings")
-    configured = settings.get("tracking_uri") if isinstance(settings, dict) else None
     earlier = request.get("earlier")
     runs = [request.get("binding"), *(earlier if isinstance(earlier, list) else [])]
     for run in runs:
         recorded = run.get("tracking_uri") if isinstance(run, dict) else None
-        if isinstance(recorded, str) and isinstance(configured, str) and recorded != configured:
-            return recorded, configured
+        if isinstance(recorded, str) and recorded != configured:
+            return recorded
     return None
 
 
@@ -1115,12 +1121,12 @@ def respond(request_path: Path) -> JsonObject:
     try:
         return {"status": "ok", "result": _dispatch(request)}
     except ImportError as exc:
-        missing = exc.name or "an optional dependency"
+        missing = exc.name or "mlflow"
         return {
             "status": "unavailable",
-            "message": "MLflow requires phasesweep[mlflow] in the controller environment."
+            "message": _MLFLOW_MISSING
             if missing.partition(".")[0] == "mlflow"
-            else f"MLflow {request['action']} needs Python module {missing!r}, which is not installed in the controller environment.",
+            else f"Python module {missing!r}, which MLflow needs, is not installed.",
         }
     except OperationOutcomeUnknownError as exc:
         return {"status": "unknown", "message": str(exc)}
@@ -1140,34 +1146,34 @@ def respond(request_path: Path) -> JsonObject:
         cause = _failure_cause(exc)
         refused = next((e for e in error_chain(exc) if isinstance(e, ConnectionRefusedError)), None)
         not_found = code in {"RESOURCE_DOES_NOT_EXIST", "NOT_FOUND", 404}
-        elsewhere = _recorded_elsewhere(request) if not_found else None
+        settings = request.get("settings")
+        configured = settings.get("tracking_uri") if isinstance(settings, dict) else None
+        elsewhere = _recorded_elsewhere(request, configured) if not_found else None
         missing_capture = not_found and request["action"] == "capture"
-        advice: str | None
+        detail: str | None
         if refused is not None:
             cause = _failure_cause(refused)
-            advice = "check tracking_uri"
+            detail = None
         elif elsewhere is not None:
             # A recorded run missing from another address says the address names another
             # store, not that the run is gone, so the attempt is kept for that address.
-            recorded, configured = elsewhere
-            advice = (
-                f"a run recorded at {recorded!r} is not on the server at {configured!r}; "
-                f"set `mlflow.tracking_uri` back to {recorded!r}"
+            detail = (
+                f"MLflow at {configured!r} does not hold a run this sweep recorded at {elsewhere!r}"
             )
         elif missing_capture:
             # A server restarted on the same port can be serving another database.
             # An explicitly deleted run is a separate verdict in verify_remote.
-            advice = "serve the MLflow store that holds this experiment's recorded runs"
+            detail = f"MLflow at {configured!r} does not hold a run this trial logged to"
         elif not_found:
-            advice = "the experiment or run no longer exists"
+            detail = "the experiment or run does not exist"
         elif code in {"INVALID_PARAMETER_VALUE", 400}:
-            advice = (
+            detail = (
                 "MLflow rejected the configured experiment"
                 if request["action"] == "resolve"
                 else "MLflow rejected a logged name or value"
             )
         else:
-            advice = None
+            detail = None
         # A refused connection, a request that got no response, or a server error that is not
         # a verdict on the experiment, run or value leaves the request unanswered.
         unanswered = (
@@ -1180,7 +1186,7 @@ def respond(request_path: Path) -> JsonObject:
         return {
             "status": "unavailable" if unanswered else "error",
             "message": f"MLflow {request['action']} failed ({cause})"
-            + (f"; {advice}." if advice else "."),
+            + (f": {detail}." if detail else "."),
         }
 
 
