@@ -895,7 +895,7 @@ def _keep_pending_takes(
     pool: TrainingPool,
     rows: Mapping[str, _PhaseRows],
 ) -> None:
-    """Keep the producing directories of attempts a phase still has room to take.
+    """Keep the producing directories of attempts a phase can still take, under a raised target included.
 
     :param Experiment experiment: The current config, judged in the recorded trainer directory.
     :param Mapping[str, Sequence[optuna.Study]] studies: The recovered ledger, including unlisted phases.
@@ -948,25 +948,27 @@ def _keep_pending_takes(
         else:
             inherited = address.inherited
             study = study_named(siblings, address.name)
-            # A phase without a winner goes on after the edit its error names, even where it is full or stopped now.
-            if (
-                study is not None
-                and next_slot(study, experiment, phase) is None
-                and rank_study(study, experiment, phase).members
-            ):
-                continue
             _, environment = reusable_studies(
                 experiment, phase, inherited, study, siblings, any_shell=True
             )
             lending = lend(experiment, phase, inherited, pool, environment)
-            owners = (
-                [attempt.owner for attempt in lending.attempts]
-                if study is None
-                else [
-                    candidate.owner
-                    for candidate in kept_attempts(experiment, phase, study, (), lending)
-                ]
-            )
+            if study is None:
+                owners = [attempt.owner for attempt in lending.attempts]
+            else:
+                offered = kept_attempts(experiment, phase, study, (), lending)
+                owners = [candidate.owner for candidate in offered]
+                if (
+                    next_slot(study, experiment, phase) is None
+                    and rank_study(study, experiment, phase).members
+                ):
+                    # A raise makes room only for inputs the phase has not measured. One without a winner goes on after the edit its error names.
+                    trials = study.get_trials(deepcopy=False)
+                    measured = [
+                        row.params
+                        for row in trials
+                        if row.state == optuna.trial.TrialState.COMPLETE
+                    ]
+                    owners = [owner for owner in owners if owner.trial.params not in measured]
         for owner in owners:
             if (directory := _recorded_trial_dir(owner.trial)) is not None:
                 rows[phase.name].keep(_trial_dir_reference(directory), "can still take this trial")

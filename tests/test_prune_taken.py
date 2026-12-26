@@ -684,6 +684,41 @@ def test_a_corrected_metric_after_prune_reads_the_gate_file_only_the_child_requi
     assert count_launches(launches) == before + 1
 
 
+def test_prune_keeps_what_a_raise_lets_a_full_phase_take(tmp_path: Path) -> None:
+    """Two phases search the same ``x``, the second only part of it. Prune keeps the first one's trials at the values the second has not drawn, and a raise takes them with their checkpoints instead of training them."""
+    trainer, launches = _write_saving_trainer(tmp_path)
+
+    def sweep(target: int) -> Experiment:
+        def search(name: str, trials: int, **extra: object) -> Phase:
+            space = {"x": {"type": "categorical", "choices": [1, 2, 3, 4]}}
+            fields = {"name": name, "n_trials": trials, "search_space": space, **extra}
+            return Phase.model_validate({**fields, "gpu_policy": "none"})
+
+        gate = {"type": "required_file", "path": "best.ckpt"}
+        return make_experiment(
+            persistent=tmp_path,
+            trial_command=f"python {trainer} --out {{trial_dir}}/r.json {{overrides}}",
+            metric=json_key_metric("loss"),
+            trainer_config={"mode": 0},
+            phases=[
+                search("all", 4, sampler={"type": "grid"}),
+                search(
+                    "some", target, sampler={"type": "grid"}, allow_partial_grid=True, gates=[gate]
+                ),
+            ],
+        )
+
+    run_experiment(sweep(2))
+    before = count_launches(launches)
+    config = write_experiment_config(tmp_path / "exp.yaml", sweep(2))
+    invoke_cli(["prune", str(config), "--confirm"])
+
+    winner = run_experiment(sweep(4))["some"]
+
+    assert count_launches(launches) == before
+    assert (_experiment_dir(sweep(4)) / str(winner.trial_dir) / "best.ckpt").is_file()
+
+
 def test_prune_keeps_the_directory_an_unpublished_child_took(tmp_path: Path) -> None:
     """A child that took the parent's x=2 row and aborted on its other cell publishes nothing; prune keeps x=2's directory and the child's failed one, and deletes the parent's x=1. With the parent's grid grown and not run, prune waits for the run that carries its trials."""
     trainer, launches = write_xy_trainer(tmp_path, fail_y=1.0)
