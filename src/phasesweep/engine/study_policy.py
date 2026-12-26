@@ -876,7 +876,7 @@ class _RaisedTarget(NamedTuple):
     """The raised ``n_trials`` that a text about a stopped or finished phase names."""
 
     n_trials: int
-    #: The results the phase lacks of those its target asked for, all of which a run at it launches.
+    #: How many of the results the phase lacks a run at it launches.
     missing: int
 
 
@@ -967,7 +967,8 @@ def _raised_target(
     covering = _covering_target(phase, draws, measured)
     if covering is not None:
         named = _retrying_target(phase, draws, abort, measured, covering)
-        return _RaisedTarget(named, covering - finished)
+        raised = phase.model_copy(update={"n_trials": named})
+        return _RaisedTarget(named, draws.target(raised) - finished)
     cells = drawn_cells(phase, retried=0)
     if cells is not None and len(measured) >= cells:
         return None

@@ -820,6 +820,23 @@ def _shaped(
 
 
 @pytest.mark.integration
+def test_a_lowered_target_still_names_the_trials_a_raise_launches(tmp_path: Path) -> None:
+    """A raise has to pass the target the abort stopped at, so after a lowered ``n_trials`` it also draws values that one no longer asked for, and the text counts them."""
+    trainer, calls = _scripted_trainer(tmp_path, "IIF")
+
+    def shaped(target: int) -> Experiment:
+        return _shaped(tmp_path, trainer, target, limit=3, sampler="random", high=6)
+
+    with pytest.raises(NoFeasibleTrialError):
+        run_experiment(shaped(5))
+    with pytest.raises(PhaseAbortRefusedError, match=r"n_trials=6 runs the 3 missing results\.$"):
+        run_experiment(shaped(4))
+
+    run_experiment(shaped(6))
+    assert len(calls.read_text().splitlines()) == 6
+
+
+@pytest.mark.integration
 def test_raised_failure_limit_runs_the_members_a_streak_left_unrun(tmp_path: Path) -> None:
     """A streak outside the bounds that trips with trials still left stops at that count, and a higher limit runs exactly those trials."""
     trainer, calls = _scripted_trainer(tmp_path, "III")
