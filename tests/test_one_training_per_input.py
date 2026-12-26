@@ -27,6 +27,7 @@ from phasesweep.runtime.json import JsonObject, JsonValue, json_object
 from phasesweep.runtime.shutdown import PhaseSweepShutdown, ShutdownCleanupReport
 from tests.conftest import (
     announce_start,
+    count_launches,
     held_run,
     json_key_metric,
     make_experiment,
@@ -912,6 +913,83 @@ def test_a_corrected_reading_ranks_the_retry_whatever_the_first_attempt_scored(
         assert (winner.params["x"], winner.metric) == (1, 10)
 
     assert _launched(tmp_path) == launched
+
+
+@pytest.mark.integration
+def test_an_added_value_leaves_a_recorded_score_standing(tmp_path: Path) -> None:
+    """The best value has no score under another key, and its retry scores worse under both. Back under the first key its recorded score wins again, and still does once a value is added."""
+    _late_loss_trainer(tmp_path)
+    steps = [
+        Step([_p(4, 1)], 2, key="loss2"),
+        Step([_p(4, 1, n_trials=3)], 1),
+        Step([_p(4, 1, n_trials=3)], 0, key="loss2"),
+        Step([_p(4, 1, 7, n_trials=4)], 1, key="loss2"),
+    ]
+    winners = []
+    for step in steps:
+        before = len(_launched(tmp_path))
+        winner = run_experiment(_experiment(tmp_path, step))["p"]
+        winners.append((winner.params["x"], winner.metric))
+        assert len(_launched(tmp_path)) - before == step.needed
+
+    assert winners == [(4, 0), (1, 10), (4, 0), (4, 0)]
+
+
+@pytest.mark.integration
+def test_a_raise_trains_a_value_whose_attempts_were_all_read(tmp_path: Path) -> None:
+    """Both attempts at a value left no score under either key. Once the trainer is fixed, a raise by one trains it, instead of reading the older attempt again."""
+    _, launches = write_launching_trainer(
+        tmp_path,
+        f"""
+        broken = args.y == 2 and not Path({str(tmp_path / "fixed")!r}).exists()
+        loss = 0 if args.y == 2 else args.y
+        out.write_text(json.dumps({{}} if broken else {{"loss": loss, "loss2": loss}}))
+        """,
+    )
+    run_experiment(_experiment(tmp_path, Step([_grid("p", "y", 1, 2, 3)], 3)))
+    run_experiment(_experiment(tmp_path, Step([_grid("p", "y", 1, 2, 3, n_trials=4)], 1)))
+    wider = Step([_grid("p", "y", 1, 2, 3, 4)], 1, key="loss2")
+    run_experiment(_experiment(tmp_path, wider))
+    assert count_launches(launches) == 5
+
+    (tmp_path / "fixed").touch()
+    raised = Step([_grid("p", "y", 1, 2, 3, 4, n_trials=5)], 1, key="loss2")
+    assert run_experiment(_experiment(tmp_path, raised))["p"].params["y"] == 2
+    assert count_launches(launches) == 6
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("edit", ["value-added", "key-changed"])
+def test_an_edit_continues_the_interrupted_retry_of_an_unscored_result(
+    tmp_path: Path, edit: str
+) -> None:
+    """A trainer finished without a score, and Ctrl-C stopped its retry after a checkpoint. A new study keeps both, so the next retry goes on from that checkpoint."""
+    _, launches = write_launching_trainer(
+        tmp_path,
+        f"""
+        started = Path({str(tmp_path / "started")!r})
+        checkpoint = out.parent / "checkpoint"
+        if launch == 4:
+            checkpoint.touch()
+            started.touch()
+            time.sleep(60)
+        loss = args.y if args.y != 2 else 0 if checkpoint.exists() else 100
+        out.write_text(json.dumps({{"loss": loss, "loss2": loss}} if args.y != 2 or launch > 3 else {{}}))
+        """,
+    )
+    run_experiment(_experiment(tmp_path, Step([_grid("p", "y", 1, 2, 3)], 3)))
+    raised = _experiment(tmp_path, Step([_grid("p", "y", 1, 2, 3, n_trials=4)], 1))
+    with held_run(tmp_path, write_experiment_config(tmp_path / "held.yaml", raised)):
+        assert count_launches(launches) == 4
+
+    if edit == "value-added":
+        edited = Step([_grid("p", "y", 1, 2, 3, 4, n_trials=5)], 2)
+    else:
+        edited = Step([_grid("p", "y", 1, 2, 3, n_trials=4)], 1, key="loss2")
+    winner = run_experiment(_experiment(tmp_path, edited))["p"]
+
+    assert (winner.params["y"], winner.metric) == (2, 0)
+    assert count_launches(launches) == 4 + edited.needed
 
 
 @pytest.mark.integration

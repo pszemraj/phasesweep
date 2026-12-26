@@ -821,7 +821,7 @@ def walk(
 ) -> Iterator[Adopt | Launch]:
     """Walk a study's next slots, filling each with the best kept attempt that trained it (:func:`_next_kept`, :func:`_by_fit`, :func:`_read_one`).
 
-    An interrupted attempt fills only a new draw, so the ordinary rerun continues its checkpoint.
+    An interrupted attempt fills a new draw, or a retry that no finished one fills, so the ordinary rerun continues its checkpoint.
     The unfilled rerun of an interrupted trial holds its trial of the target and the walk goes
     on; every other unfilled slot ends it.
 
@@ -904,7 +904,10 @@ def walk(
         asked: optuna.trial.FrozenTrial | None = None
         if slot.rerun is not None:
             draw = configuration_id(phase.search_space, slot.rerun.params)
-            fits = [kept for kept in candidates if kept.terminal and kept.draw == draw]
+            alike = [kept for kept in candidates if kept.draw == draw]
+            fits = [kept for kept in alike if kept.terminal]
+            if not fits and replay is None and not owed:
+                fits = alike[-1:]
         else:
             if cells is not None and at >= cells:
                 return
@@ -992,9 +995,10 @@ def walk(
             _finish_asked(mirror, asked._trial_id, row.state, row.value, row.user_attrs)
         else:
             mirror.add_trial(row)
-        # Remove the other measurements competing for this slot.
+        # Remove the others competing for this slot. An interrupted retry of a draw that still has no score is left for the slot of its next one.
         for taken in fits if match.measured else (match,):
-            pool.remove(taken)
+            if taken is match or taken.terminal or row.state == _COMPLETE:
+                pool.remove(taken)
         held.add(match.draw)
         if continued:
             _record_recovery_boundary(mirror, phase)
