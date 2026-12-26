@@ -136,7 +136,6 @@ from phasesweep.engine.status_refusals import (
     _pending_study_notices,
     _phase_refusals,
 )
-from phasesweep.engine.trainings import TrainingPool
 from phasesweep.engine.trial_dirs import producing_attempts, removed_directory_notes
 from phasesweep.errors import (
     OperatorAction,
@@ -293,8 +292,8 @@ class StatusCapture:
     pending: Mapping[str, PhaseRefusal] = field(compare=False)
     #: RUNNING trials in every study of the configured phases.
     unsettled: LeftTrials = field(compare=False)
-    #: What the experiment trained, whichever phase launched it.
-    pool: TrainingPool = field(compare=False)
+    #: What the next run's phases stand on.
+    replayed: StudyAddresses = field(compare=False)
     #: Every captured study by phase.
     every: Mapping[str, Sequence[optuna.Study]] = field(compare=False)
     #: Decoded winner records of the represented generation, captured before its trials.
@@ -1081,8 +1080,8 @@ class _AddressedPhases(NamedTuple):
     pending: dict[str, PhaseRefusal]
     #: The trials of the configured phases still recorded RUNNING, in every study.
     unsettled: LeftTrials
-    #: What the experiment trained, whichever phase launched it.
-    pool: TrainingPool
+    #: What the next run's phases stand on.
+    replayed: StudyAddresses
 
 
 def _addressed_phase_studies(
@@ -1109,7 +1108,7 @@ def _addressed_phase_studies(
         for phase in experiment.phases
     ]
     unsettled = LeftTrials(sum(each.running for each in left), sum(each.wanted for each in left))
-    return _AddressedPhases(addressed, pending, unsettled, replayed.pool)
+    return _AddressedPhases(addressed, pending, unsettled, replayed)
 
 
 def _read_status(
@@ -1244,7 +1243,7 @@ def _read_status(
         else {name: [] for name in names}
     )
     judge = _identity_judge(experiment, selection.latest_id, every)
-    addressed, pending, unsettled, pool = _addressed_phase_studies(judge, every, overrides)
+    addressed, pending, unsettled, replayed = _addressed_phase_studies(judge, every, overrides)
 
     latest_winners = (
         {
@@ -1324,7 +1323,7 @@ def _read_status(
         addressed=addressed,
         pending=pending,
         unsettled=unsettled,
-        pool=pool,
+        replayed=replayed,
         every=every,
         represented_winners=represented,
         identity_judge=judge,
@@ -1518,7 +1517,7 @@ def inspect_status(
     )
     studies = dict(capture.addressed)
     refusals = (
-        _phase_refusals(capture.identity_judge, studies, capture.pending, capture.pool)
+        _phase_refusals(capture.identity_judge, capture.pending, capture.replayed)
         if experiment.persistent
         else {}
     )
@@ -1811,14 +1810,13 @@ def read_trial_tables(experiment: Experiment) -> TrialTables:
     latest = _capture_winners(experiment, publication, selection.latest_id, names)
     overrides = _latest_parent_overrides(experiment, publication, latest)
     studies: Mapping[str, optuna.Study] = {}
-    pending: Mapping[str, PhaseRefusal] = {}
+    refusals: Mapping[str, PhaseRefusal] = {}
     unsettled = LeftTrials(0, 0)
-    pool = TrainingPool()
-    judge = experiment
     try:
         every = read_every_phase_study(ledger, names)
         judge = _identity_judge(experiment, selection.latest_id, every)
-        studies, pending, unsettled, pool = _addressed_phase_studies(judge, every, overrides)
+        studies, pending, unsettled, replayed = _addressed_phase_studies(judge, every, overrides)
+        refusals = _phase_refusals(judge, pending, replayed)
     except StudyStorageUnavailableError as exc:
         unreadable = exc
     winners = {
@@ -1833,7 +1831,6 @@ def read_trial_tables(experiment: Experiment) -> TrialTables:
             fallback_published=True,
         )
     }
-    refusals = _phase_refusals(judge, studies, pending, pool)
     for phase in experiment.phases:
         if unreadable is not None:
             log_storage_read_failure(phase, unreadable, logger=log)

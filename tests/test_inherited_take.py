@@ -18,7 +18,11 @@ import pytest
 from phasesweep import load_experiment, run_experiment
 from phasesweep.config.models import ExecutionContext, Experiment, Phase
 from phasesweep.engine import reread as reread_ops
-from phasesweep.engine.errors import PhaseTimeoutError, StudyFingerprintMismatchError
+from phasesweep.engine.errors import (
+    PhaseTimeoutError,
+    ReplayWithoutFeasibleTrialError,
+    StudyFingerprintMismatchError,
+)
 from phasesweep.engine.ledger import _resolve_storage, studies_of_phase, validate_ledger
 from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.read import inspect_status, read_result
@@ -588,10 +592,11 @@ def test_a_phase_of_one_value_wins_with_the_result_it_took(tmp_path: Path) -> No
     assert count_launches(launches) == 1 + 1
 
 
+@pytest.mark.parametrize("drawn", [True, False], ids=["can-draw-it", "cannot"])
 def test_a_crashed_value_waits_for_the_search_of_an_earlier_phase(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, drawn: bool
 ) -> None:
-    """The one value a phase trained crashed, and an earlier phase that is added may draw it. The dry run cannot know whether it will, so it names no refusal, and the run ends as the draw decides."""
+    """The one value a phase trained crashed, and an earlier phase that is added may draw it. The dry run cannot know whether it will, so it names no refusal, and the run ends as the draw decides. If that phase searches other values only, the crash is final."""
     _, launches = _trainer(tmp_path, fail_y=1)
     trainer = tmp_path / "trainer.py"
     alone = _experiment(tmp_path, trainer, child={"inherits": [], **_grid(1)})
@@ -601,21 +606,25 @@ def test_a_crashed_value_waits_for_the_search_of_an_earlier_phase(
     _trainer(tmp_path)
     sampler: JsonObject = {"type": "tpe", "seed": 0}
     earlier = Phase.model_validate(
-        {**_grid(1, 2, 3, n_trials=2, sampler=sampler), "name": "a", "gpu_policy": "none"}
+        {
+            **_grid(*((1, 2, 3) if drawn else (2, 4)), n_trials=2 if drawn else 1, sampler=sampler),
+            "name": "a",
+            "gpu_policy": "none",
+        }
     )
-    wider = child.model_copy(
-        update={"search_space": earlier.search_space, "allow_partial_grid": True}
-    )
+    space = Phase.model_validate({**_grid(1, 2, 3), "name": "c"}).search_space
+    wider = child.model_copy(update={"search_space": space, "allow_partial_grid": True})
     both = alone.model_copy(update={"phases": [earlier, wider]})
     caplog.set_level(logging.INFO)
 
+    if not drawn:
+        with pytest.raises(ReplayWithoutFeasibleTrialError):
+            run_experiment(both, dry_run=True)
+        return
     run_experiment(both, dry_run=True)
     winners = run_experiment(both)
 
-    assert (
-        "c  nothing to run if an earlier phase trains a usable result, 1 trial already finished"
-        in plan_lines(caplog)
-    )
+    assert "c  launch count unresolved until the results it waits for are in" in plan_lines(caplog)
     assert winners["c"].params == {"y": 1}
     assert count_launches(launches) == 1 + 2
 

@@ -9,7 +9,6 @@ from collections.abc import Collection, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from pathlib import Path
-from types import MappingProxyType
 from typing import Literal, NamedTuple
 
 import optuna
@@ -632,7 +631,6 @@ def _validate_recorded_adoption_target(
     study: optuna.Study,
     siblings: Sequence[optuna.Study],
     lending: Lending,
-    running: int = 0,
 ) -> AdoptionPlan | None:
     """Check an addressed study's target after projecting its kept attempts.
 
@@ -642,7 +640,6 @@ def _validate_recorded_adoption_target(
     :param optuna.Study study: The addressed study, after recovery or its projection.
     :param Sequence[optuna.Study] siblings: The phase's studies from the same ledger.
     :param Lending lending: What other phases trained for the phase.
-    :param int running: How many of the launches a surviving trainer makes needless, defaults to 0.
     :raises TrialTargetRefusedError: The target does not fit the projected study.
     :raises StudyFingerprintMismatchError: The projected study mixes two trainer environments.
     :return AdoptionPlan | None: The projection, if the study has compatible kept attempts.
@@ -660,9 +657,7 @@ def _validate_recorded_adoption_target(
     )
     _validate_trial_target(study if plan is None else plan.failed, phase)
     if plan is not None:
-        validate_adopted_environment(
-            experiment, phase, plan, launching=plan.least_launches > running
-        )
+        validate_adopted_environment(experiment, phase, plan, launching=plan.least_launches > 0)
     return plan
 
 
@@ -673,7 +668,6 @@ def validate_recorded_adoption(
     study: optuna.Study,
     siblings: Sequence[optuna.Study],
     pool: TrainingPool,
-    running: int,
 ) -> AdoptionPlan | None:
     """Check a study before its phase starts, with what the phase takes from the others: the one judgement for a run, a dry run and ``status``.
 
@@ -683,7 +677,6 @@ def validate_recorded_adoption(
     :param optuna.Study study: The addressed study, or an empty one.
     :param Sequence[optuna.Study] siblings: Every study of the phase.
     :param TrainingPool pool: What the experiment trained.
-    :param int running: How many of the launches a surviving trainer makes needless.
     :raises TrialTargetRefusedError: The target does not fit the projected study.
     :raises StudyFingerprintMismatchError: The projected study mixes two trainer environments.
     :return AdoptionPlan | None: The projection, if the study has compatible kept attempts.
@@ -694,7 +687,7 @@ def validate_recorded_adoption(
     environment = reusable_studies(experiment, phase, inherited, study, siblings).environment
     lending = lend(experiment, phase, inherited, pool, environment)
     return _validate_recorded_adoption_target(
-        experiment, phase, inherited, study, siblings, lending, running
+        experiment, phase, inherited, study, siblings, lending
     )
 
 
@@ -1255,11 +1248,9 @@ def _reached_study_refusals(
     checked: Mapping[str, Sequence[optuna.Study]],
     *,
     pool: TrainingPool,
-    siblings: Mapping[str, Sequence[optuna.Study]] | None = None,
     from_phase: str | None,
     winners: Mapping[str, Winner] | None = None,
     unresolved: Collection[str] = (),
-    surviving: Mapping[str, int] = MappingProxyType({}),
 ) -> list[Exception]:
     """Check each reached study before any phase runs: identity, target, launch, then evidence.
 
@@ -1269,20 +1260,14 @@ def _reached_study_refusals(
     :param Mapping[str, Sequence[optuna.Study]] checked: Every study of each phase that passed the
         direction and schema checks.
     :param TrainingPool pool: What the experiment trained, for adoption.
-    :param Mapping[str, Sequence[optuna.Study]] | None siblings: Every study each phase holds, for
-        adoption, defaults to ``checked``.
     :param str | None from_phase: Optional first phase a launch would execute.
     :param Mapping[str, Winner] | None winners: The parents' winners or stand-ins before recovery, if resolved.
     :param Collection[str] unresolved: Phases whose study depends on a value yet to be selected, defaults to none.
-    :param Mapping[str, int] surviving: The trainers of each phase that a run would wait for, in a dry run whose studies show their trials as interrupted, defaults to none.
     :return list[Exception]: The refusals in phase order; empty when every study passes.
     """
-    from phasesweep.engine.cleanup import left_trials
     from phasesweep.engine.ledger import open_preview_study
     from phasesweep.engine.selection import trials_left
-    from phasesweep.engine.trainings import ParentLayer
 
-    siblings = checked if siblings is None else siblings
     try:
         reached = _verify_reached_identities(
             experiment,
@@ -1296,7 +1281,7 @@ def _reached_study_refusals(
     errors: list[Exception] = []
     for phase, study in reached:
         try:
-            found = siblings[phase.name]
+            found = checked[phase.name]
             inherited = _inherited_override_payload(phase, winners or {})
             if study is None:
                 if winners is None:
@@ -1306,18 +1291,10 @@ def _reached_study_refusals(
                 study = open_preview_study(
                     experiment, phase, study_name=phase_study_name(experiment, phase, inherited)
                 )
-            # Only a surviving draw the edited phase can use can displace a launch.
-            running = (
-                surviving.get(phase.name, 0)
-                if winners is None
-                else left_trials(experiment, phase, found, ParentLayer(inherited)).wanted
-            )
-            plan = validate_recorded_adoption(
-                experiment, phase, inherited, study, found, pool, running
-            )
+            plan = validate_recorded_adoption(experiment, phase, inherited, study, found, pool)
             judged = study if plan is None else plan.failed
-            needs_new_trials = trials_left(judged, experiment, phase) > running and (
-                plan is None or plan.least_launches > running
+            needs_new_trials = trials_left(judged, experiment, phase) and (
+                plan is None or plan.least_launches
             )
             if needs_new_trials:
                 _launch_preflight(

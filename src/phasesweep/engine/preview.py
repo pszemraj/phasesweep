@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import logging
 from collections import Counter
 from collections.abc import Collection, Mapping, Sequence
@@ -36,10 +37,11 @@ from phasesweep.engine.cleanup import (
     LeftTrials,
     RecoveryProjection,
     left_trials,
+    project_left_trials,
     project_stale_trials,
     stale_running_notice,
     unread_result_refusal,
-    unread_results,
+    work_is_left,
 )
 from phasesweep.engine.errors import (
     PhaseAbortRefusedError,
@@ -56,11 +58,7 @@ from phasesweep.engine.fingerprints import (
     phase_study_name,
     reading_settings,
 )
-from phasesweep.engine.guards import (
-    _checked_studies,
-    _raise_collected_errors,
-    check_recorded_studies,
-)
+from phasesweep.engine.guards import _checked_studies, _raise_collected_errors
 from phasesweep.engine.launch_environment import (
     _launch_preflight,
     checkpoint_from_elsewhere,
@@ -76,6 +74,7 @@ from phasesweep.engine.ledger import (
 from phasesweep.engine.optuna import (
     DrawHistory,
     _phase_namespace,
+    _study_phase,
     _suggest_all,
     study_named,
     taken_rows,
@@ -94,12 +93,12 @@ from phasesweep.engine.resume import (
     _winner_completion,
 )
 from phasesweep.engine.selection import (
-    _only_taken_is_left,
     effective_target,
     rank_study,
     trials_left,
 )
 from phasesweep.engine.state import (
+    ASSUMED_ATTR,
     Winner,
     _finished_trials,
 )
@@ -112,7 +111,7 @@ from phasesweep.engine.study_policy import (
     validate_adopted_environment,
 )
 from phasesweep.engine.taking import NOTHING_LENT, Lending, draws_whole_space
-from phasesweep.engine.trainings import ParentLayer, TrainingPool, training_pool
+from phasesweep.engine.trainings import NO_PARENT, ParentLayer, training_pool
 from phasesweep.engine.trial import EnvironmentIdentity, _environment_identity
 from phasesweep.errors import PhaseSweepError
 from phasesweep.plan_report import PhaseOutlook
@@ -138,6 +137,8 @@ class RecordedStudies:
     skipped: dict[str, Winner] = field(default_factory=dict)
     #: The trainers of each phase that a killed run left running and the next one waits for.
     surviving: Mapping[str, int] = field(default_factory=dict)
+    #: The phases judged on a result no run has yet (:attr:`StudyAddresses.waiting`).
+    waiting: Collection[str] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -268,31 +269,24 @@ def _left_by_phase(
     experiment: Experiment,
     captured: Mapping[str, Sequence[optuna.Study]],
     recovered: Mapping[str, RecoveryProjection],
-    *,
-    from_phase: str | None,
+    layers: Mapping[str, ParentLayer],
 ) -> dict[str, LeftTrials]:
     """Count the trials that a killed run left RUNNING, as the next run judges them before it recovers any.
 
     :param Experiment experiment: Parsed experiment being previewed.
     :param Mapping[str, Sequence[optuna.Study]] captured: Every phase's studies as recorded.
     :param Mapping[str, RecoveryProjection] recovered: What recovery makes of them.
-    :param str | None from_phase: Optional first phase a launch would execute.
-    :raises PhaseSweepError: The run would refuse before it touches a trainer.
+    :param Mapping[str, ParentLayer] layers: What each phase inherits before the run launches anything.
     :return dict[str, LeftTrials]: The counts of each phase with such trials, those the config does not name included.
     """
-    running = {name: sum(each.running.values()) for name, each in recovered.items() if each.running}
-    if not running:
-        return {}
-    layers = replay_before_recovery(
-        experiment, captured, from_phase=from_phase, run_deadline=None
-    ).layers
     phases = {phase.name: phase for phase in experiment.phases}
     return {
         name: left_trials(experiment, phases[name], captured[name], layers[name])
         if name in phases
         # The run reads what a trainer of a renamed phase finished, for whichever phase takes it.
-        else LeftTrials(count, wanted=recovered[name].evidence_pending)
-        for name, count in running.items()
+        else LeftTrials(sum(each.running.values()), wanted=each.evidence_pending)
+        for name, each in recovered.items()
+        if each.running
     }
 
 
@@ -395,30 +389,14 @@ def _preview_ledger(
     resume_ops._preflight_missing_reached_phase_environments(
         experiment, studies, from_phase=from_phase
     )
-    errors: list[Exception] = []
-    checked = _checked_studies(experiment, studies, errors)
-    # An active run may still own them.
-    left = {} if active else _left_by_phase(experiment, captured, recovered, from_phase=from_phase)
+    replayed = replay_before_recovery(
+        experiment, captured, from_phase=from_phase, run_deadline=None
+    )
     for name in configured:
         if recovered[name].evidence_pending:
             raise unread_result_refusal(name, "the dry run cannot count its trials", active=active)
-    trainings = _recorded_trainings(
-        experiment, [study for every in recovered.values() for study in every.studies]
-    )
-    for each in left.values():
-        trainings.expect(experiment, each.unfinished)
-    surviving = {name: each.surviving for name, each in left.items()}
-    errors.extend(
-        _reached_study_refusals(
-            experiment,
-            checked,
-            pool=trainings.pool,
-            siblings=studies,
-            from_phase=from_phase,
-            surviving=surviving,
-        )
-    )
-    _raise_collected_errors(errors)
+    # An active run may still own them.
+    left = {} if active else _left_by_phase(experiment, captured, recovered, replayed.layers)
     skipped = resume_ops._preflight_skipped_winners(
         experiment, from_phase=from_phase, run_deadline=None, studies=studies
     )
@@ -428,7 +406,9 @@ def _preview_ledger(
             log.warning(PhaseWarning(name, notice))
         else:
             log.warning("phase %s: %s", name, notice)
-    return RecordedStudies(studies, trainings, skipped, surviving)
+    surviving = {name: each.surviving for name, each in left.items()}
+    trainings = PlannedTrainings(replayed.recorded.trainings.pool)
+    return RecordedStudies(studies, trainings, skipped, surviving, replayed.waiting)
 
 
 def _preview_phase(
@@ -454,24 +434,21 @@ def _preview_phase(
     addressed = _addressed_study(experiment, phase, inherited_winners, recorded)
     if addressed.start_note is not None:
         out.notes.append(addressed.start_note)
-    if addressed.waits_for is not None:
-        out.verdict = f"launch count unresolved until {addressed.waits_for}"
+    waits_for = addressed.waits_for
+    preview = None
+    if waits_for is None:
+        try:
+            preview = (_preview_recorded if addressed.plan is None else _preview_adoption)(
+                experiment, phase, inherited_winners, addressed, out, reached=reached
+            )
+        except (PhaseAbortRefusedError, ReplayWithoutFeasibleTrialError):
+            if phase.name not in recorded.waiting:
+                raise
+            waits_for = "the results it waits for are in"
+    if preview is None:
+        out.verdict = f"launch count unresolved until {waits_for}"
         winner = _preview_trial_command(experiment, phase, inherited_winners, out)
         preview = PhasePreview(winner=winner, launches=None, reruns=0)
-    elif addressed.plan is not None:
-        preview = _preview_adoption(
-            experiment,
-            phase,
-            inherited_winners,
-            addressed,
-            addressed.plan,
-            out,
-            reached=reached,
-        )
-    else:
-        preview = _preview_recorded(
-            experiment, phase, inherited_winners, addressed, out, reached=reached
-        )
     if preview.launches != 0 and addressed.lending.left_out is not None:
         out.notes.append(addressed.lending.left_out)
     recorded.trainings.add(
@@ -528,23 +505,15 @@ def _preview_recorded(
             else _phase_fingerprint(experiment, phase, inherited_winners)
         )
         reruns = _pending_reruns(study, phase, _experiment_dir(experiment))
-        try:
-            resumed = _judge_recorded_phase(
-                experiment,
-                phase,
-                inherited_winners,
-                study,
-                policy_state=_load_phase_policy_state(study, experiment),
-                phase_fingerprint=phase_fingerprint,
-                verify_evidence=False,
-            )
-        except PhaseAbortRefusedError:
-            if not addressed.surviving:
-                raise
-            # The run reads what the trainer measures first, which can end the phase with a winner.
-            out.verdict = "launch count unresolved until the trainer still running ends"
-            winner = _preview_trial_command(experiment, phase, inherited_winners, out)
-            return PhasePreview(winner=winner, launches=None, reruns=0)
+        resumed = _judge_recorded_phase(
+            experiment,
+            phase,
+            inherited_winners,
+            study,
+            policy_state=_load_phase_policy_state(study, experiment),
+            phase_fingerprint=phase_fingerprint,
+            verify_evidence=False,
+        )
         _validate_selection_evidence(experiment, {phase.name: study})
         if isinstance(resumed, Winner):
             out.verdict = _nothing_to_run(phase, study, finished, partial=True)
@@ -581,8 +550,6 @@ def _preview_recorded(
 
 #: What a verdict without a launch rests on when a re-read outcome refuses the phase.
 _IF_A_WINNER_IS_LEFT = " if the re-read leaves a usable winner"
-#: The same when only a draw that an earlier phase has yet to make can supply a winner.
-_IF_A_RESULT_IS_TAKEN = " if an earlier phase trains a usable result"
 
 
 def _nothing_to_run(
@@ -609,8 +576,6 @@ def _replayed_winner(
     phase: Phase,
     inherited_winners: dict[str, Winner],
     study: optuna.Study,
-    *,
-    pending: bool = False,
 ) -> Winner | None:
     """Select the winner of a study that needs no further trial.
 
@@ -618,9 +583,8 @@ def _replayed_winner(
     :param Phase phase: The phase.
     :param dict[str, Winner] inherited_winners: Winners, or stand-ins, for earlier phases.
     :param optuna.Study study: The phase's study as a run leaves it before its first launch.
-    :param bool pending: Whether a row stands in for a trial that an earlier phase has yet to train, defaults to False.
     :raises PhaseSweepError: A run would refuse the study, or no trial of it can win.
-    :return Winner | None: The winner, or ``None`` while the phase has trials left.
+    :return Winner | None: The winner, or ``None`` while the phase has trials left or a result is assumed, which can win or lose.
     """
     judged = _judge_recorded_phase(
         experiment,
@@ -633,10 +597,8 @@ def _replayed_winner(
     )
     if isinstance(judged, Winner):
         return judged
-    # The stand-in for a trial to come cannot rank, but the trial itself will.
     if trials_left(study, experiment, phase) or (
-        pending
-        and not _only_taken_is_left(study.get_trials(deepcopy=False), taken_rows(study), phase)
+        _assumes_a_result(study) and rank_study(study, experiment, phase).members
     ):
         return None
     return _replay_met_target(
@@ -644,51 +606,13 @@ def _replayed_winner(
     )
 
 
-def _standing_outcomes(
-    experiment: Experiment,
-    phase: Phase,
-    inherited_winners: dict[str, Winner],
-    plan: AdoptionPlan,
-    *,
-    open_takes: int,
-) -> tuple[list[tuple[optuna.Study, int, Winner | None]], list[PhaseSweepError]]:
-    """Judge the study a phase starts from under each outcome of the results it has yet to read or take: the one rule for whether its refusal is final.
+def _assumes_a_result(study: optuna.Study) -> bool:
+    """Say whether a projected study holds a result no run has.
 
-    A refusal that some outcome avoids is not final, so the run goes on to that result.
-
-    :param Experiment experiment: Parsed experiment config.
-    :param Phase phase: The phase.
-    :param dict[str, Winner] inherited_winners: Winners, or stand-ins, for earlier phases.
-    :param AdoptionPlan plan: The study when every re-read measures, and when every one fails.
-    :param int open_takes: The draws that a value yet to be selected or drawn can fill from another phase.
-    :raises PhaseSweepError: The run refuses the phase whatever those results are.
-    :return tuple[list[tuple[optuna.Study, int, Winner | None]], list[PhaseSweepError]]: The outcomes the run goes on from, each with its study, its launches and the winner it replays, if any, and the refusals of the others.
+    :param optuna.Study study: The study.
+    :return bool: Whether a row stands in for one.
     """
-    refusals: list[PhaseSweepError] = []
-    standing: list[tuple[optuna.Study, int, Winner | None]] = []
-    for projected, launches in zip((plan.complete, plan.failed), plan.launches, strict=True):
-        replayed: Winner | None = None
-        try:
-            # A trial this run has yet to launch stands in as a row without a value.
-            replayed = _replayed_winner(
-                experiment, phase, inherited_winners, projected, pending=plan.takes_to_come
-            )
-        except TrialEvidenceMissingError as exc:
-            # A trial whose first reading failed has no evidence record to select by until the
-            # run re-reads it. A trial kept as recorded has its evidence checked by the caller.
-            if not plan.unread or projected is plan.failed:
-                refusals.append(exc)
-                continue
-        except PhaseSweepError as exc:
-            refusals.append(exc)
-            continue
-        standing.append((projected, launches, replayed))
-    if not standing and open_takes and isinstance(refusals[0], ReplayWithoutFeasibleTrialError):
-        # An earlier phase may still draw what failed here.
-        standing.append((plan.complete, plan.launches[0], None))
-    if not standing:
-        raise refusals[0]
-    return standing, refusals
+    return any(ASSUMED_ATTR in row.user_attrs for row in study.get_trials(deepcopy=False))
 
 
 def _preview_adoption(
@@ -696,7 +620,6 @@ def _preview_adoption(
     phase: Phase,
     inherited_winners: dict[str, Winner],
     addressed: _AddressedStudy,
-    plan: AdoptionPlan,
     out: PhaseOutlook,
     *,
     reached: bool,
@@ -706,14 +629,14 @@ def _preview_adoption(
     :param Experiment experiment: Parsed experiment config.
     :param Phase phase: The phase being previewed.
     :param dict[str, Winner] inherited_winners: Winners, or stand-ins, for earlier phases.
-    :param _AddressedStudy addressed: The addressed study, if it already exists.
-    :param AdoptionPlan plan: Adoption projections for the addressed study.
+    :param _AddressedStudy addressed: The addressed study, if it already exists, and its adoption projections.
     :param PhaseOutlook out: Receives the verdict, study, notes and example command.
     :param bool reached: Whether the run reaches the phase whatever the re-reads before it yield.
     :raises PhaseSweepError: A launch would refuse the projected study or its launch preflight.
     :return PhasePreview: The winner or a placeholder, and the launches when they are known.
     """
-    source = addressed.study
+    source, plan = addressed.study, addressed.plan
+    assert plan is not None
     validate_adopted_environment(
         experiment, phase, plan, launching=plan.least_launches > addressed.surviving
     )
@@ -722,20 +645,25 @@ def _preview_adoption(
         # the rows taken from other phases.
         reading = plan.whole_run.changed_reading(reading_settings(experiment, phase))
         out.notes.append(f"{reading}would {reuses}")
-    pending = plan.takes_to_come
-    placeholder = plan.unread
-    standing, refusals = _standing_outcomes(
-        experiment, phase, inherited_winners, plan, open_takes=addressed.open_takes
-    )
+    refusals: list[PhaseSweepError] = []
+    # The outcomes the run goes on from: the study, its launches and the winner it replays, if any.
+    standing: list[tuple[optuna.Study, int, Winner | None]] = []
+    for projected, launches in zip((plan.complete, plan.failed), plan.launches, strict=True):
+        try:
+            replayed = _replayed_winner(experiment, phase, inherited_winners, projected)
+        except PhaseSweepError as exc:
+            refusals.append(exc)
+        else:
+            standing.append((projected, launches, replayed))
+    if not standing:
+        raise refusals[0]
     study = standing[0][0]
     launching = 0 if plan.open_draws else min(launches for _, launches, _ in standing)
     most, retries = plan.most_launches
     trials = study.get_trials(deepcopy=False)
     finished = len(_finished_trials(trials))
     own = finished - len(plan.adoption.taken)
-    if pending:
-        pass  # Which trials the run selects from waits for the phases before.
-    elif plan.adoption.carried or plan.taken:
+    if plan.adoption.carried or plan.taken:
         try:
             _validate_selection_evidence(
                 experiment,
@@ -744,7 +672,7 @@ def _preview_adoption(
             )
         except TrialEvidenceMissingError as exc:
             # What the run selects is known once it has re-read the trials.
-            if not placeholder:
+            if not plan.unread:
                 raise
             refusals.append(exc)
     elif source is not None and source.get_trials(deepcopy=False):
@@ -752,11 +680,9 @@ def _preview_adoption(
     stops = bool(refusals)
     if most == 0:
         winner = standing[0][2]
-        if winner is None or placeholder or pending:
+        if winner is None or plan.unread:
             winner = _placeholder_winner(phase, inherited_winners)
-        condition = ""
-        if stops:
-            condition = _IF_A_WINNER_IS_LEFT if placeholder else _IF_A_RESULT_IS_TAKEN
+        condition = _IF_A_WINNER_IS_LEFT if stops else ""
         taken = {} if plan.partial else plan.taken
         out.verdict = (
             _launch_verdict(0, 0, own, taken) + condition
@@ -810,10 +736,12 @@ class StudyAddresses(NamedTuple):
     winners: dict[str, Winner]
     #: What each phase inherits before the run launches anything.
     layers: dict[str, ParentLayer]
-    #: What the experiment trained, with the results of RUNNING trials the run has before its first phase starts.
-    pool: TrainingPool
-    #: Why the run refuses a phase whatever the work still pending measures.
+    #: Every phase's studies, and what they trained, if all that is pending turns out as well as it can.
+    recorded: RecordedStudies
+    #: Why the run refuses a phase even then, which makes the refusal final.
     refusals: dict[str, PhaseSweepError]
+    #: The phases judged on an assumed result.
+    waiting: set[str]
 
 
 def replay_addresses(
@@ -825,9 +753,9 @@ def replay_addresses(
     reached: Collection[str] | None = None,
     any_shell: bool = False,
 ) -> StudyAddresses:
-    """Resolve the study each phase addresses from the winners its parents stand on before the run launches anything (:func:`_settled_winner`).
+    """Resolve what each phase stands on before the run launches anything: the study it addresses, with its winner or its refusal.
 
-    A phase that is not settled leaves what it has yet to train as pending for the phases after it, as in a dry run.
+    Each phase is projected once, as if all that is pending turned out as well as it can. A left trainer the run waits for and a finished result no run has read measure inside the bounds, and what earlier phases have yet to launch trains what this phase lost to a crash. A refusal that stands even then is final. A winner is settled only if it rests on no such assumption.
 
     :param Experiment experiment: Config the next run would use.
     :param Mapping[str, Sequence[optuna.Study]] every: Phase studies from one journal capture.
@@ -838,9 +766,21 @@ def replay_addresses(
     :return StudyAddresses: Addresses, the known and pending parent selections behind them, and the refusals.
     """
     needed = {parent for phase in experiment.phases for parent in phase.inherits}
-    trainings = _recorded_trainings(experiment, _with_unlisted_studies(every))
-    recorded = RecordedStudies(every, trainings)
+    roots = {phase.name for phase in experiment.phases if not phase.inherits}
+    captured: dict[str, list[optuna.Study]] = {phase.name: [] for phase in experiment.phases}
+    for study in _with_unlisted_studies(every):
+        if (named := _study_phase(study.study_name)) is not None:
+            captured.setdefault(named[1], []).append(study)
+    studies = {
+        name: project_left_trials(experiment, name, found, NO_PARENT if name in roots else None)
+        for name, found in captured.items()
+    }
+    trainings = PlannedTrainings(
+        training_pool(experiment, [*itertools.chain(*studies.values())]), hopeful=True
+    )
+    recorded = RecordedStudies(studies, trainings)
     refusals: dict[str, PhaseSweepError] = {}
+    waiting: set[str] = set()
     winners: dict[str, Winner] = {}
     addresses: dict[str, StudyAddress] = {}
     unresolved: dict[str, tuple[str, ...]] = {}
@@ -849,8 +789,12 @@ def replay_addresses(
     for phase in experiment.phases:
         inherited_winners = {parent: winners[parent] for parent in phase.inherits}
         layer = layers[phase.name] = trainings.layer(phase, inherited_winners)
-        left = left_trials(experiment, phase, every.get(phase.name, ()), layer)
-        trainings.expect(experiment, left.unfinished)
+        if phase.inherits:
+            found = captured[phase.name]
+            studies[phase.name] = project_left_trials(experiment, phase.name, found, layer)
+            if studies[phase.name] is not found:
+                everything = [*itertools.chain(*studies.values())]
+                trainings.pool = training_pool(experiment, everything)
         if phase.name in skipped:
             winners[phase.name] = skipped[phase.name]
             continue
@@ -871,24 +815,33 @@ def replay_addresses(
         winner = None
         try:
             addressed = _addressed_study(experiment, phase, inherited_winners, recorded)
-            if not (stand_ins or left.wanted):
+            plan = addressed.plan
+            judged = addressed.study if plan is None else plan.complete
+            if judged is not None and not stand_ins:
+                if _assumes_a_result(judged):
+                    waiting.add(phase.name)
                 winner = _settled_winner(
                     experiment, phase, inherited_winners, recorded, addressed, any_shell=any_shell
                 )
             if winner is None and (reached is None or phase.name in reached):
+                launches = None if plan is None else plan.certain_launches
+                if judged is None and addressed.waits_for is None:
+                    launches = effective_target(None, experiment, phase)
+                elif plan is None and judged is not None:
+                    launches = trials_left(judged, experiment, phase)
                 trainings.add(
                     experiment,
                     phase,
                     inherited_winners,
                     stand_in,
                     addressed.environment,
-                    _launches_to_come(experiment, phase, addressed, left),
+                    launches,
                     addressed.study,
-                    addressed.plan,
+                    plan,
                     addressed.lending,
                 )
         except PhaseSweepError as exc:
-            if not stand_ins:
+            if not stand_ins and (reached is None or phase.name in reached):
                 refusals[phase.name] = exc
         if winner is not None:
             winners[phase.name] = winner
@@ -896,34 +849,7 @@ def replay_addresses(
             winners[phase.name] = stand_in
             missing[phase.name] = missing_values | (phase.search_space.keys() - observed.keys())
             trainings.leave_open(phase, inherited_winners)
-    return StudyAddresses(addresses, unresolved, winners, layers, trainings.pool, refusals)
-
-
-def _launches_to_come(
-    experiment: Experiment, phase: Phase, addressed: _AddressedStudy, left: LeftTrials
-) -> int | None:
-    """Count what a phase has yet to launch beside the trials a killed run left it.
-
-    :param Experiment experiment: Config the next run would use.
-    :param Phase phase: The phase.
-    :param _AddressedStudy addressed: Its study and what the run adopts into it.
-    :param LeftTrials left: Its trials still recorded RUNNING.
-    :return int | None: The launches, or ``None`` while a value or result to come decides the count.
-    """
-    plan = addressed.plan
-    if (
-        addressed.waits_for is not None
-        or addressed.open_takes
-        or (plan is not None and (plan.open_draws or plan.launches[0] != plan.launches[1]))
-    ):
-        return None
-    if plan is not None:
-        launches = plan.launches[0]
-    elif addressed.study is not None:
-        launches = trials_left(addressed.study, experiment, phase)
-    else:
-        launches = effective_target(None, experiment, phase)
-    return max(0, launches - left.wanted)
+    return StudyAddresses(addresses, unresolved, winners, layers, recorded, refusals, waiting)
 
 
 def replay_before_recovery(
@@ -933,13 +859,15 @@ def replay_before_recovery(
     from_phase: str | None,
     run_deadline: float | None,
 ) -> StudyAddresses:
-    """Refuse what no pending work can change, before a run stops or awaits a trainer that a killed run left, and resolve what its phases inherit. A dry run decides the same here.
+    """Resolve what a run's phases stand on before it stops or awaits a trainer that a killed run left, and refuse what the recorded studies rule out. A dry run decides the same here.
+
+    While such a trainer still runs or its result is unread, a final refusal of any phase comes first. With neither at stake, the phases before the refused one run, and recovery records how the trainers ended.
 
     :param Experiment experiment: The requested run.
     :param Mapping[str, Sequence[optuna.Study]] studies: Every existing study by phase name.
     :param str | None from_phase: First phase the run executes, if specified.
     :param float | None run_deadline: Whole-run monotonic deadline, when configured.
-    :raises PhaseSweepError: A skipped winner cannot be used, a recorded study rules the run out, or a phase it reaches is settled without a winner.
+    :raises PhaseSweepError: A skipped winner cannot be used, or a recorded study rules the run out.
     :return StudyAddresses: The addresses.
     """
     skipped = resume_ops._preflight_skipped_winners(
@@ -947,32 +875,22 @@ def replay_before_recovery(
     )
     reached = [phase.name for _, phase in experiment.phases_from(from_phase)]
     replayed = replay_addresses(experiment, studies, {}, skipped=skipped, reached=reached)
-    check_recorded_studies(
-        experiment,
-        studies,
-        from_phase=from_phase,
-        winners=replayed.winners,
-        unresolved=replayed.unresolved,
-        pool=replayed.pool,
+    errors: list[Exception] = []
+    checked = _checked_studies(experiment, replayed.recorded.studies, errors)
+    errors.extend(
+        _reached_study_refusals(
+            experiment,
+            checked,
+            pool=replayed.recorded.trainings.pool,
+            from_phase=from_phase,
+            winners=replayed.winners,
+            unresolved=replayed.unresolved,
+        )
     )
-    for name in reached:
-        if name in replayed.refusals:
-            raise replayed.refusals[name]
+    _raise_collected_errors(errors)
+    if replayed.refusals and work_is_left(experiment, studies):
+        raise next(iter(replayed.refusals.values()))
     return replayed
-
-
-def _recorded_trainings(
-    experiment: Experiment, studies: Sequence[optuna.Study]
-) -> PlannedTrainings:
-    """Key what the ledger's trials trained, those whose finished trainer no run has read yet among them.
-
-    :param Experiment experiment: Parsed experiment config.
-    :param Sequence[optuna.Study] studies: Every study of every phase name in the ledger.
-    :return PlannedTrainings: The trainings.
-    """
-    trainings = PlannedTrainings(training_pool(experiment, studies))
-    trainings.expect(experiment, unread_results(experiment, studies))
-    return trainings
 
 
 def _with_unlisted_studies(every: Mapping[str, Sequence[optuna.Study]]) -> list[optuna.Study]:
@@ -999,16 +917,16 @@ def _settled_winner(
 ) -> Winner | None:
     """Return the winner a phase stands on before the run launches anything.
 
-    The run first adds the phase's kept attempts and what other phases trained, so the winner comes from the study it then has, as in a dry run. What an earlier phase has yet to train can also fill a slot in place of a trial that crashed, so the phase is open until then, with a winner or without.
+    The run first adds the phase's kept attempts and what other phases trained, so the winner comes from the study it then has, as in a dry run.
 
     :param Experiment experiment: Config the next run would use.
-    :param Phase phase: A phase whose parents all stand on their winners and that has no trial of its own still RUNNING which the run awaits or reads.
+    :param Phase phase: A phase whose parents all stand on their winners.
     :param dict[str, Winner] inherited_winners: Those winners.
-    :param RecordedStudies recorded: The recorded studies, those with RUNNING trials among them.
+    :param RecordedStudies recorded: The studies, with all that is pending assumed to turn out well.
     :param _AddressedStudy addressed: The study the phase addresses.
     :param bool any_shell: Whether the run may start from another shell than this one.
-    :raises PhaseSweepError: The run refuses the phase whatever the results still to come are.
-    :return Winner | None: The winner, or ``None`` while a launch, a cleanup yet to be confirmed or a result yet to be read or taken can change it.
+    :raises PhaseSweepError: The run refuses the phase.
+    :return Winner | None: The winner, or ``None`` while a launch, a cleanup yet to be confirmed or an assumed result can change it.
     """
     study, plan = addressed.study, addressed.plan
     inherited = _inherited_override_payload(phase, inherited_winners)
@@ -1019,13 +937,10 @@ def _settled_winner(
             # Only recovery can confirm the cleanup, after which a raised target goes on.
             return None
     if plan is None:
-        if study is None:
-            return None
+        assert study is not None
         return _replayed_winner(experiment, phase, inherited_winners, study)
-    standing, _ = _standing_outcomes(
-        experiment, phase, inherited_winners, plan, open_takes=addressed.open_takes
-    )
-    if plan.most_launches[0] or plan.unread or plan.takes_to_come:
+    winner = _replayed_winner(experiment, phase, inherited_winners, plan.complete)
+    if winner is None or plan.unread:
         return None
     if any_shell:
         siblings = recorded.studies.get(phase.name, ())
@@ -1033,7 +948,7 @@ def _settled_winner(
         if others.environment is None:
             return None
     validate_adopted_environment(experiment, phase, plan)
-    return standing[0][2]
+    return winner
 
 
 def _preview_launches(

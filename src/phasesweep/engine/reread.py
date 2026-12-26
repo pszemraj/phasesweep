@@ -98,12 +98,15 @@ from phasesweep.engine.provenance import _load_generation_experiment
 from phasesweep.engine.repeats import standing_repeat_attempts
 from phasesweep.engine.selection import accepted_partial, has_partial_result
 from phasesweep.engine.state import (
+    ASSUMED_ATTR,
     ATTEMPT_ID_ATTR,
     CONSTRAINT_PREFIX,
+    DURATION_ATTR,
     FAILURE_REASON_ATTR,
     OVERRIDES_ATTR,
     PASSED_OVER_ATTR,
     RERUN_OF_ATTR,
+    RETURN_CODE_ATTR,
     TRIAL_OUTCOME_ABORT_KEY,
     TRIAL_OUTCOME_ATTR,
     TRIED_UNDER_ATTR,
@@ -812,14 +815,29 @@ def _assumed_verdict(
     sequence = _recorded_outcome_sequence(study) + 1
     if assumed != optuna.trial.TrialState.COMPLETE:
         outcome = _trial_outcome_payload(sequence, "failure", cause="assumed by the projection")
-        return None, {TRIAL_OUTCOME_ATTR: outcome}
+        return None, {TRIAL_OUTCOME_ATTR: outcome, ASSUMED_ATTR: True}
     value = _inside(experiment.metric.min, experiment.metric.max)
     attrs: dict[str, object] = {
         constraint_attr(constraint.name): _inside(constraint.min, constraint.max)
         for constraint in experiment.constraints
     }
     attrs[TRIAL_OUTCOME_ATTR] = _trial_outcome_payload(sequence, "success", metric=value)
+    attrs[ASSUMED_ATTR] = True
     return value, attrs
+
+
+def finish_assumed(
+    experiment: Experiment, study: optuna.Study, trial: optuna.trial.FrozenTrial
+) -> None:
+    """Finish a RUNNING trial of an in-memory copy as if its trainer had measured.
+
+    :param Experiment experiment: Config whose bounds the measurement satisfies.
+    :param optuna.Study study: The copy.
+    :param optuna.trial.FrozenTrial trial: The trial.
+    """
+    value, attrs = _assumed_verdict(experiment, study, _COMPLETE)
+    attrs |= {RETURN_CODE_ATTR: 0, DURATION_ATTR: 0.0}
+    _finish_asked(study, trial._trial_id, _COMPLETE, value, attrs)
 
 
 def walk(

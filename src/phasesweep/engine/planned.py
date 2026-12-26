@@ -5,9 +5,9 @@ A run matches a phase's draws to everything the experiment trained before it (:f
 
 from __future__ import annotations
 
-import contextlib
+import copy
 import itertools
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 import optuna
@@ -30,7 +30,7 @@ from phasesweep.config.search import (
 from phasesweep.engine.adoption_plan import AdoptionPlan
 from phasesweep.engine.fingerprints import _identity_payload, _judge_record
 from phasesweep.engine.launch_environment import _trainer_finished, same_cohort
-from phasesweep.engine.optuna import _phase_namespace, _study_phase
+from phasesweep.engine.optuna import _phase_namespace
 from phasesweep.engine.reread import (
     Launch,
     _assumed_verdict,
@@ -42,6 +42,7 @@ from phasesweep.engine.reread import (
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     DURATION_ATTR,
+    GENERATION_ID_ATTR,
     RETURN_CODE_ATTR,
     TRAINER_ENV_ATTR,
     TRAINER_ENV_DIGEST_ATTR,
@@ -60,13 +61,12 @@ from phasesweep.engine.trainings import (
     ExperimentAttempt,
     ParentLayer,
     TrainingPool,
-    _payload_today,
     drawn_params,
+    may_be_one,
     trained_input,
 )
 from phasesweep.engine.trial import EnvironmentIdentity
 from phasesweep.engine.trial_dirs import ProducingAttempt
-from phasesweep.errors import PhaseSweepError
 from phasesweep.runtime.json import JsonObject, JsonValue, canonical_json_sha256, json_object
 
 _COMPLETE = optuna.trial.TrialState.COMPLETE
@@ -88,28 +88,8 @@ class PlannedTrainings:
     exports: dict[str, JsonObject] = field(default_factory=dict)
     #: The searched parameter each mark stands for a value of.
     marks: dict[str, SearchParam] = field(default_factory=dict)
-
-    def expect(
-        self,
-        experiment: Experiment,
-        trials: Iterable[tuple[optuna.Study, optuna.trial.FrozenTrial]],
-    ) -> None:
-        """Count trials still recorded RUNNING, whose results the run has before its first phase starts, as if they had measured.
-
-        :param Experiment experiment: The config.
-        :param Iterable[tuple[optuna.Study, optuna.trial.FrozenTrial]] trials: The trials, each with its study.
-        """
-        found: list[ExperimentAttempt] = []
-        for study, trial in trials:
-            named, payload = _study_phase(study.study_name), _payload_today(experiment, study)
-            if named is None or payload is None:
-                continue
-            # A damaged record has a refusal of its own.
-            with contextlib.suppress(PhaseSweepError):
-                verdict = _assumed_verdict(experiment, study, _COMPLETE)
-                params = json_object(trial.params)
-                found += _to_come(study, named[1], payload, params, trial.user_attrs, verdict)
-        self.pool = self.pool._replace(attempts=[*self.pool.attempts, *found])
+    #: Whether a phase takes all it may, each draw to come turning out as it needs it, rather than what is certain.
+    hopeful: bool = False
 
     def lend_to(
         self,
@@ -128,6 +108,8 @@ class PlannedTrainings:
         """
         inherited = self._inherited(phase, winners)
         trained = [*self.pool.attempts, *self.certain]
+        if self.hopeful:
+            trained += [*self.chosen, *self._hoped(phase)]
         lending = lend(
             experiment,
             phase,
@@ -136,6 +118,8 @@ class PlannedTrainings:
             environment,
             first=winning_attempts(winners.values()),
         )
+        if self.hopeful:
+            return lending, 0
         open_draws: set[str] = set()
         if (
             not draws_whole_space(phase)
@@ -217,10 +201,15 @@ class PlannedTrainings:
                 None, (), name, experiment, phase, inherited, recorded_root=None
             ).record
         study = mirror_study(experiment, phase, before_launch, study_name=name, record=record)
-        verdict = _assumed_verdict(experiment, study, _COMPLETE)
+        value, verdict = _assumed_verdict(experiment, study, _COMPLETE)
         attrs = {
             TRAINER_ENV_DIGEST_ATTR: environment.digest,
             TRAINER_ENV_ATTR: dict(environment.tracked),
+            RETURN_CODE_ATTR: 0,
+            DURATION_ATTR: 0.0,
+            # Only a trial of some generation ranks.
+            GENERATION_ID_ATTR: "to come",
+            **verdict,
         }
 
         def attempts(params: JsonObject) -> list[ExperimentAttempt]:
@@ -229,7 +218,15 @@ class PlannedTrainings:
             :param JsonObject params: Its params, marks among them.
             :return list[ExperimentAttempt]: The attempt, or none when the trainer input cannot be composed.
             """
-            return _to_come(study, phase.name, payload, params, attrs, verdict)
+            trained = trained_input(payload, params)
+            if trained is None:
+                return []
+            row = optuna.trial.create_trial(
+                value=value, user_attrs={ATTEMPT_ID_ATTR: f"to come: {trained.key}", **attrs}
+            )
+            row.params = dict(params)
+            owner = ProducingAttempt(study, row, {})
+            return [ExperimentAttempt(owner, phase.name, trained, planned=True)]
 
         members: list[JsonObject] = [{}]
         if phase.repeats is not None:
@@ -308,6 +305,29 @@ class PlannedTrainings:
                     trial = study.get_trials(deepcopy=False)[launch.asked]
                 self.certain.extend(attempts(json_object(trial.params)))
 
+    def _hoped(self, phase: Phase) -> list[ExperimentAttempt]:
+        """Let the draws yet to come train what the phase lost to a crash, as many as they can.
+
+        :param Phase phase: The phase.
+        :return list[ExperimentAttempt]: The draws, each at the input of a crash.
+        """
+        finished = {attempt.trained.key for attempt in self.pool.attempts if attempt.finished}
+        lost = {
+            attempt.trained.key: attempt.trained
+            for attempt in self.pool.attempts
+            if attempt.phase == phase.name and attempt.trained.key not in finished
+        }
+        hoped = []
+        for attempt in self.chosen:
+            for key, trained in lost.items():
+                if may_be_one(attempt.trained, trained, self.marks):
+                    row = copy.copy(attempt.owner.trial)
+                    row.user_attrs = {**row.user_attrs, ATTEMPT_ID_ATTR: f"to come: {key}"}
+                    owner = attempt.owner._replace(trial=row)
+                    hoped.append(attempt._replace(owner=owner, trained=lost.pop(key)))
+                    break
+        return hoped
+
     def leave_open(self, phase: Phase, winners: Mapping[str, Winner]) -> JsonObject:
         """Let a phase that has yet to select its winner hand its children marks.
 
@@ -373,38 +393,6 @@ class PlannedTrainings:
         marked = {key: f"<{key} {how} by {phase.name}>" for key in phase.search_space}
         self.marks.update((marked[key], param) for key, param in phase.search_space.items())
         return dict(marked)
-
-
-def _to_come(
-    study: optuna.Study,
-    phase_name: str,
-    payload: JsonObject,
-    params: JsonObject,
-    attrs: Mapping[str, object],
-    verdict: tuple[float | None, Mapping[str, object]],
-) -> list[ExperimentAttempt]:
-    """Assume that a trial without a result in the ledger measures.
-
-    :param optuna.Study study: The study it belongs to, or its copy.
-    :param str phase_name: The phase that launches it.
-    :param JsonObject payload: The study's identity payload.
-    :param JsonObject params: The trial's params, marks among them.
-    :param Mapping[str, object] attrs: What its launch records, its environment among it.
-    :param tuple[float | None, Mapping[str, object]] verdict: The value and attributes it is assumed to end with (:func:`phasesweep.engine.reread._assumed_verdict`).
-    :return list[ExperimentAttempt]: The attempt, or none when the trainer input cannot be composed.
-    """
-    trained = trained_input(payload, params)
-    if trained is None:
-        return []
-    value, ending = verdict
-    finished: dict[str, object] = {RETURN_CODE_ATTR: 0, DURATION_ATTR: 0.0, **ending}
-    row = optuna.trial.create_trial(
-        value=value,
-        user_attrs={ATTEMPT_ID_ATTR: f"to come: {trained.key}", **attrs, **finished},
-    )
-    row.params = dict(params)
-    owner = ProducingAttempt(study, row, {})
-    return [ExperimentAttempt(owner, phase_name, trained, planned=True)]
 
 
 def _digest(params: Mapping[str, object]) -> str:

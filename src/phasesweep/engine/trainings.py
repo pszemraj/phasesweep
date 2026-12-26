@@ -39,7 +39,7 @@ from phasesweep.engine.fingerprints import (
 )
 from phasesweep.engine.launch_environment import _trainer_finished
 from phasesweep.engine.paths import _experiment_dir
-from phasesweep.engine.state import Winner, _recorded_identity
+from phasesweep.engine.state import ASSUMED_ATTR, Winner, _recorded_identity
 from phasesweep.engine.trial_dirs import ProducingAttempt, producing_attempts
 from phasesweep.runtime.commands import compose_trainer_input, flatten_trainer_config
 from phasesweep.runtime.json import (
@@ -198,11 +198,20 @@ def may_draw(
     """
     params = _read_draw(payload, phase, trained, marks)
     own = None if params is None else trained_input(payload, params)
-    if own is None or own.setup != trained.setup:
-        return None
-    mine, theirs = (flatten_trainer_config(each.values) for each in (own, trained))
-    if mine.keys() != theirs.keys():
-        return None
+    return params if own is not None and may_be_one(own, trained, marks) else None
+
+
+def may_be_one(one: TrainedInput, other: TrainedInput, marks: Mapping[str, SearchParam]) -> bool:
+    """Say whether two inputs are one if the values yet to be selected turn out right.
+
+    :param TrainedInput one: An input.
+    :param TrainedInput other: The other.
+    :param Mapping[str, SearchParam] marks: The searched parameter each mark in them stands for a value of.
+    :return bool: Whether some selection makes them equal.
+    """
+    mine, theirs = (flatten_trainer_config(each.values) for each in (one, other))
+    if one.setup != other.setup or mine.keys() != theirs.keys():
+        return False
 
     def selectable(value: JsonValue, other: JsonValue) -> bool:
         """Say whether a value is a mark whose parameter can turn out as the other value."""
@@ -212,14 +221,13 @@ def may_draw(
             _as_drawn(marks[value], other) is not None
         )
 
-    same = all(
+    return all(
         selectable(mine[key], theirs[key])
         or selectable(theirs[key], mine[key])
         or canonical_json_sha256(_comparable(mine[key]))
         == canonical_json_sha256(_comparable(theirs[key]))
         for key in mine
     )
-    return params if same else None
 
 
 def _read_draw(
@@ -285,7 +293,7 @@ class ExperimentAttempt(NamedTuple):
     #: The phase name that launched it, in the config or not.
     phase: str
     trained: TrainedInput
-    #: Whether a dry run plans the launch and assumes its result, so the ledger holds no trial.
+    #: Whether its result is assumed: a dry run plans the launch, or no run has read it.
     planned: bool = False
 
     @property
@@ -318,7 +326,8 @@ def training_pool(experiment: Experiment, studies: Sequence[optuna.Study]) -> Tr
             continue
         trained = trained_input(payload, json_object(owner.trial.params))
         if trained is not None:
-            attempts.append(ExperimentAttempt(owner, owner.phase, trained))
+            assumed = ASSUMED_ATTR in owner.trial.user_attrs
+            attempts.append(ExperimentAttempt(owner, owner.phase, trained, planned=assumed))
     return TrainingPool(
         sorted(attempts, key=lambda attempt: _launched_at(attempt.owner.trial)), studies
     )
@@ -346,6 +355,10 @@ class ParentLayer(NamedTuple):
         return settled | {
             key: ran[key] for key in self.values.keys() - settled.keys() if key in ran
         }
+
+
+#: What a phase without a parent inherits.
+NO_PARENT = ParentLayer({})
 
 
 def redrawn_params(

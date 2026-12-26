@@ -263,11 +263,13 @@ def test_a_refused_chain_leaves_its_child_trainer_running(
     assert _launches(harness) == 4
 
 
-@pytest.mark.parametrize("ended", [False, True], ids=["live", "ended"])
-def test_a_recorded_abort_refuses_before_a_childs_trainer_is_touched(
-    harness: RerunHarness, ended: bool
+@pytest.mark.parametrize("case", ["abort", "abort-ended", "no-winner"])
+def test_a_final_refusal_comes_before_a_childs_trainer_is_touched(
+    harness: RerunHarness, case: str
 ) -> None:
-    """Back under the search that the failure limit stopped, the dry run and the run refuse for that abort at once. The trainer that a child left under the later search runs on, and that search still takes its result."""
+    """Back under a search that settled without a winner, ``status``, the dry run and the run refuse at once, also if another phase trained a value that the search leaves out. The trainer that a child left under the later search runs on, and that search still takes its result."""
+    ended = case == "abort-ended"
+    settled = case == "no-winner"
     child = _PHASE.model_copy(
         update={
             "name": "q",
@@ -279,14 +281,23 @@ def test_a_recorded_abort_refuses_before_a_childs_trainer_is_touched(
 
     def chain(*rates: float) -> Experiment:
         parent = _rates(*rates).model_copy(update={"max_consecutive_failures": 1})
-        return harness.experiment("killed", parent).model_copy(update={"phases": [parent, child]})
+        phases = [parent, child]
+        if settled:
+            sampled = {"n_trials": 1, "sampler": Sampler(type="tpe", seed=0)}
+            parent = _rates(*rates).model_copy(update=sampled)
+            phases = [_rates(1e-3, name="a"), parent, child]
+        return harness.experiment("killed", parent).model_copy(update={"phases": phases})
 
     stopped, viable = chain(1e-5, 1e-4), chain(3e-4)
+    if settled:
+        run_experiment(stopped.model_copy(update={"phases": stopped.phases[:1]}))
     crash = harness.gate / "crash-0"
     crash.touch()
-    with pytest.raises(PhaseTrialsFailedError):
-        run_experiment(stopped)
+    with pytest.raises(PhaseSweepError):
+        run_experiment(chain(1e-5) if settled else stopped)
     crash.unlink()
+    if settled:
+        stopped = chain(1e-5, 1e-3)
     config = harness.config(viable)
     harness.interrupt(config, 2, signal.SIGKILL)
     started = _launches(harness)
@@ -295,8 +306,10 @@ def test_a_recorded_abort_refuses_before_a_childs_trainer_is_touched(
         harness.release()
         _await_end(viable, 2, "q")
 
+    error = ReplayWithoutFeasibleTrialError if settled else PhaseAbortRefusedError
+    assert isinstance(inspect_status(stopped, validate_ledger(stopped)).refusals["p"], error)
     for dry_run in (True, False):
-        with pytest.raises(PhaseAbortRefusedError, match="stopped in an earlier run"):
+        with pytest.raises(error):
             run_experiment(
                 stopped.model_copy(update={"timeout_seconds_per_run": 5.0}), dry_run=dry_run
             )
@@ -351,31 +364,95 @@ def test_a_crash_is_no_final_refusal_while_an_earlier_phase_trains_that_value(
     assert _launches(harness) == started
 
 
-def test_an_abort_is_not_final_while_a_parallel_trainer_runs_on(
-    harness: RerunHarness, caplog: pytest.LogCaptureFixture
+def test_a_child_waits_for_the_value_an_earlier_phase_trains_in_its_parents_place(
+    harness: RerunHarness,
 ) -> None:
-    """One of two parallel trials reaches the failure limit, and the run is killed while it waits for the other, which holds the last value. ``status`` and the dry run name no further launch, since the run that waits for that trainer ends in its winner."""
-    phase = _rates(3e-4, 1e-4).model_copy(
+    """A phase has a winner although its better value crashed, and under that winner the child's only trial crashed. An earlier phase is added that trains the better value again, and the run is killed before it gets there. The next run does not refuse for the child, which starts anew under the winner that the phase then has."""
+    child = _PHASE.model_copy(
+        update={
+            "name": "q",
+            "inherits": ["p"],
+            "n_trials": 1,
+            "search_space": {"model.dropout": FloatParam(type="float", low=0.0, high=0.5)},
+        }
+    )
+    experiment = harness.experiment("killed", _PHASE)
+
+    def chain(*phases: Phase) -> Experiment:
+        return experiment.model_copy(update={"phases": [*phases, child]})
+
+    crash = harness.gate / "crash-0"
+    crash.touch()
+    with pytest.raises(PhaseSweepError, match="'q'"):
+        run_experiment(chain(_rates(1e-4, 3e-4)))
+    crash.unlink()
+    edited = chain(_rates(3e-4, 1e-3, name="a"), _rates(1e-4, 3e-4, 1e-5, n_trials=2))
+    config = harness.config(edited)
+    harness.interrupt(config, 0, signal.SIGKILL)
+    assert phase_trials(edited, "a")[0].params == {"optimizer.lr": 1e-3}
+
+    assert "q" not in inspect_status(edited, validate_ledger(edited)).refusals
+    run_experiment(edited, dry_run=True)
+    _finish_during_the_wait(harness, config, waiting=1)
+
+    assert _launches(harness) == 2 + 1 + 2 + 1
+    assert run_experiment(edited)["q"].effective_overrides["optimizer.lr"] == 3e-4
+    assert _launches(harness) == 6
+
+
+@pytest.mark.parametrize(
+    ("values", "crashed_late"),
+    [(2, False), (3, False), (3, True)],
+    ids=["last-value", "one-value-left", "crash-after-the-kill"],
+)
+def test_a_parallel_trainer_can_undo_an_abort_only_with_the_last_value(
+    harness: RerunHarness, caplog: pytest.LogCaptureFixture, values: int, crashed_late: bool
+) -> None:
+    """One of two parallel trials crashes, which reaches the failure limit, before or after the run is killed, and the other trains on. If that one holds the last value, ``status`` and the dry run name no further launch, since the run that waits for it ends in its winner. If a value is left, all three refuse at once and leave the trainer to the raised ``n_trials`` they name."""
+    phase = _rates(*(3e-4, 1e-4, 1e-5)[:values]).model_copy(
         update={"n_jobs": 2, "allow_no_gpu_isolation": True, "max_consecutive_failures": 1}
     )
     experiment = harness.experiment("killed", phase)
     (harness.gate / "hold-0").touch()
     (harness.gate / "crash-1").touch()
     config = harness.config(experiment)
+    hold = harness.gate / "hold-1"
+    if crashed_late:
+        hold.touch()
     harness.interrupt_when(
         config,
-        lambda: (harness.gate / "reached-0").exists() and "FAIL" in harness.log.read_text(),
+        lambda: (
+            (harness.gate / "reached-0").exists()
+            and ((harness.gate / "reached-1").exists() or "FAIL" in harness.log.read_text())
+        ),
         signal.SIGKILL,
         waiting_for="the crash beside a running trial",
     )
+    if crashed_late:
+        hold.unlink()
+        # Either trial can have launched second.
+        records = [_attempt(experiment, number) / ATTEMPT_LIFECYCLE_FILE for number in (0, 1)]
+        while not any("exited" in record.read_text() for record in records):
+            time.sleep(0.05)
 
-    assert inspect_status(experiment, validate_ledger(experiment)).refusals == {}
-    caplog.set_level(logging.INFO)
-    run_experiment(experiment, dry_run=True)
-    assert plan_lines(caplog)[0].startswith("p  launch count unresolved until the trainer")
+    refusals = inspect_status(experiment, validate_ledger(experiment)).refusals
+    if values == 2:
+        assert refusals == {}
+        caplog.set_level(logging.INFO)
+        run_experiment(experiment, dry_run=True)
+        assert plan_lines(caplog)[0].startswith("p  launch count unresolved until the results")
+    else:
+        bounded = experiment.model_copy(update={"timeout_seconds_per_run": 5.0})
+        for dry_run in (True, False):
+            with pytest.raises(PhaseAbortRefusedError) as refusal:
+                run_experiment(bounded, dry_run=dry_run)
+            assert str(refusal.value) == str(refusals["p"])
+        assert "phases[p].n_trials=4 runs the 2 missing results." in str(refusals["p"])
+        raised = phase.model_copy(update={"n_trials": 4})
+        config = harness.config(experiment.model_copy(update={"phases": [raised]}))
     _finish_during_the_wait(harness, config, waiting=1)
 
-    assert _launches(harness) == 2
+    assert _launches(harness) == (2 if values == 2 else 2 + 2)
 
 
 @pytest.mark.parametrize("refusal", ["changed-seed", "missing-winner", "missing-program"])

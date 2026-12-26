@@ -44,6 +44,7 @@ from phasesweep.engine.reread import (
     walk,
 )
 from phasesweep.engine.state import (
+    ASSUMED_ATTR,
     LEFT_NOTHING_TO_SCORE_ATTR,
     RERUN_OF_ATTR,
     _finished_trials,
@@ -67,8 +68,6 @@ class AdoptionPlan:
 
     #: Rows taken from other phases anywhere in the run, by the phase that trained them.
     taken: Mapping[str, int]
-    #: Whether one of them is a trial this run has yet to launch, so its result is unknown.
-    takes_to_come: bool
     #: Rows adopted before the first launch, by kind.
     adoption: Adoption
     #: Rows adopted anywhere in the run, before or after a launch, by kind, from the projection
@@ -91,6 +90,11 @@ class AdoptionPlan:
     siblings: tuple[optuna.Study, ...]
     #: Whether the run reads a result again, to place it or to choose which ones stay.
     unread: bool
+
+    @property
+    def certain_launches(self) -> int | None:
+        """Return the launches, or ``None`` while a draw or a result to come decides how many."""
+        return None if self.open_draws or len(set(self.launches)) > 1 else self.launches[0]
 
     @property
     def least_launches(self) -> int:
@@ -223,7 +227,6 @@ def plan_adoption(
         most_launches = _most_launches(phase, complete, failed)
     return AdoptionPlan(
         taken=Counter(source.phase for source in complete.whole_run.taken.values()),
-        takes_to_come=any(source.trial < 0 for source in complete.whole_run.taken.values()),
         adoption=complete.adoption,
         # A re-read in either projection is pending.
         whole_run=max(complete.whole_run, failed.whole_run, key=lambda run: run.rereads),
@@ -382,7 +385,7 @@ def _project(
                 and RERUN_OF_ATTR not in step.row.user_attrs
             ):
                 open_draws = True
-            if adaptive and (step.candidate.rereads or step.candidate.owner.trial.number < 0):
+            if adaptive and ASSUMED_ATTR in step.row.user_attrs:
                 unknown_result = True
             whole_run.count(step, experiment, phase)
             _extend_tail(tail, step)

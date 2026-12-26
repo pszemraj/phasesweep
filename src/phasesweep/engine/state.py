@@ -295,6 +295,8 @@ LEFT_NOTHING_TO_SCORE_ATTR = "phasesweep_left_nothing_to_score"
 # ``True`` on a measured trial whose value evidence includes a file or captured stream an earlier
 # attempt of the trial wrote; its reason line says so.
 EARLIER_ATTEMPT_RESULT_ATTR = "phasesweep_earlier_attempt_result"
+# ``True`` on a row that stands for a result no run has, only ever in an in-memory projection.
+ASSUMED_ATTR = "phasesweep_assumed"
 # How the metric extractor names itself in a failed trial's reason: ``<label>: <cause>`` when
 # the objective could not be read. The producer and the remedy that recognizes the reason
 # share this one string.

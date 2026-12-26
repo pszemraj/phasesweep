@@ -23,6 +23,7 @@ from phasesweep.engine.optuna import taken_from
 from phasesweep.engine.paths import _attempt_dir, _experiment_dir, _phase_dir, _trial_dir_reference
 from phasesweep.engine.repeats import evidence_members
 from phasesweep.engine.state import (
+    ASSUMED_ATTR,
     ATTEMPT_ID_ATTR,
     GENERATION_ID_ATTR,
     OBJECTIVE_PROVENANCE_ATTR,
@@ -863,7 +864,7 @@ def _selection_evidence(
     attempts: dict[str, ProducingAttempt] | None = None
     for trial in trials.values():
         identity = _selection_candidate_identity(trial)
-        if identity is None:
+        if identity is None or ASSUMED_ATTR in trial.user_attrs:
             continue
         generation_id, attempt_id = identity
         assert trial.value is not None

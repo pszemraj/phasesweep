@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 
 import optuna
@@ -25,13 +25,12 @@ from phasesweep.engine.ledger import (
     read_every_phase_study,
     validate_ledger,
 )
-from phasesweep.engine.state import Winner
 from phasesweep.engine.study_policy import (
     _reached_study_refusals,
     _validate_study_direction,
     _validate_study_schema,
 )
-from phasesweep.engine.trainings import TrainingPool, training_pool
+from phasesweep.engine.trainings import training_pool
 from phasesweep.errors import (
     ForeignPidNamespaceError,
     OperatorAction,
@@ -157,40 +156,6 @@ def _preflight_existing_studies(
         errors.extend(_study_refusals(experiment, studies, from_phase=from_phase))
     _raise_collected_errors(errors)
     return studies
-
-
-def check_recorded_studies(
-    experiment: Experiment,
-    recorded: Mapping[str, Sequence[optuna.Study]],
-    *,
-    from_phase: str | None,
-    winners: Mapping[str, Winner],
-    unresolved: Collection[str],
-    pool: TrainingPool,
-) -> None:
-    """Refuse what the recorded studies already rule out, before anything recovers them.
-
-    :param Experiment experiment: The requested run.
-    :param Mapping[str, Sequence[optuna.Study]] recorded: Every existing study by phase name, which can hold RUNNING trials.
-    :param str | None from_phase: Optional first phase the run executes.
-    :param Mapping[str, Winner] winners: The parents' winners, or stand-ins for them.
-    :param Collection[str] unresolved: Phases whose study depends on a value yet to be selected.
-    :param TrainingPool pool: What the experiment trained, with the results that recovery adds.
-    :raises Exception: The refusals :func:`_preflight_existing_studies` raises for them.
-    """
-    errors: list[Exception] = []
-    studies = _checked_studies(experiment, recorded, errors)
-    errors.extend(
-        _reached_study_refusals(
-            experiment,
-            studies,
-            pool=pool,
-            from_phase=from_phase,
-            winners=winners,
-            unresolved=unresolved,
-        )
-    )
-    _raise_collected_errors(errors)
 
 
 def _study_refusals(
