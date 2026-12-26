@@ -656,6 +656,34 @@ def test_prune_keeps_a_gate_file_only_the_borrower_measured(tmp_path: Path) -> N
     assert count_launches(launches) == 4
 
 
+def test_a_corrected_metric_after_prune_reads_the_gate_file_only_the_child_requires(
+    tmp_path: Path,
+) -> None:
+    """A corrected metric makes a pruned trial of the parent its winner. The child takes that result by its own JSON gate, which the parent does not have, from the retained file, and trains only its new value."""
+    trainer, launches = write_launching_trainer(
+        tmp_path,
+        """
+        out.write_text(json.dumps({"loss": launch, "other": -launch}))
+        (out.parent / "quality.json").write_text(json.dumps({"ok": True}))
+        """,
+    )
+    gate: JsonObject = {"type": "json_equals", "path": "quality.json", "key": "ok", "value": True}
+
+    def sweep(key: str) -> Experiment:
+        return parent_child_experiment(tmp_path, trainer, child={"gates": [gate]}, key=key)
+
+    first = sweep("loss")
+    run_experiment(first)
+    before = count_launches(launches)
+    config = write_experiment_config(tmp_path / "exp.yaml", first)
+    invoke_cli(["prune", str(config), "--confirm"])
+
+    winners = run_experiment(sweep("other"))
+
+    assert not (_experiment_dir(first) / str(winners["p"].trial_dir)).exists()
+    assert count_launches(launches) == before + 1
+
+
 def test_prune_keeps_the_directory_an_unpublished_child_took(tmp_path: Path) -> None:
     """A child that took the parent's x=2 row and aborted on its other cell publishes nothing; prune keeps x=2's directory and the child's failed one, and deletes the parent's x=1. With the parent's grid grown and not run, prune waits for the run that carries its trials."""
     trainer, launches = write_xy_trainer(tmp_path, fail_y=1.0)

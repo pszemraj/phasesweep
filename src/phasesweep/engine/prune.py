@@ -743,10 +743,12 @@ def _phase_plan(
     :param Sequence[Experiment] configs: Recorded configurations containing this phase.
     :return PhasePrune: The phase's entries and leftovers.
     """
+    # A phase that takes a trial reads its own gates' files in the directory of the phase that trained it.
     saved_values = {
         path.relative
         for config in (experiment, *configs)
-        for path in read_paths(config, config.phase(phase.name))
+        for reader in config.phases
+        for path in read_paths(config, reader)
         if path.kind == "value"
     }
     entries: list[PruneEntry] = []
