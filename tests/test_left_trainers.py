@@ -785,6 +785,36 @@ def test_a_better_kept_result_settles_the_parent_before_recovery(
     assert _launches(harness) == before
 
 
+def test_a_result_no_run_has_read_joins_an_accepted_partial_result(
+    harness: RerunHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A value is added to a search that stands on an accepted partial result, and the run is killed while it trains on. The trainer finishes. Back under the first search, ``status`` names no refusal, and the run reads that result instead of taking it for a winner beforehand."""
+    rates = (3e-4, 1e-4, 1e-5, 1e-3)
+
+    def partial(*choices: float) -> Experiment:
+        accepts = {"timeout_seconds_per_phase": 60.0, "allow_incomplete_on_timeout": True}
+        return harness.experiment("killed", _rates(*choices).model_copy(update=accepts))
+
+    first, wider = partial(*rates), partial(*rates, 1e-2)
+    reached = harness.gate / "reached-1"
+    (harness.gate / "hold-1").touch()
+    with monkeypatch.context() as during:
+        cut = cut_trial_at_phase_deadline(during, trial_id=1, started=reached)
+        run_experiment(first)
+    assert killed_while_training(cut)
+    harness.interrupt(harness.config(wider), 2, signal.SIGKILL)
+    harness.release()
+    left = addressed_phase_study(wider, "p").get_trials(deepcopy=False)[-1]
+    attempt = _trial_attempt_dir(left, _experiment_dir(wider))
+    assert attempt is not None
+    while "exited" not in (attempt / ATTEMPT_LIFECYCLE_FILE).read_text():
+        time.sleep(0.05)
+
+    assert inspect_status(first, validate_ledger(first)).refusals == {}
+    harness.complete(harness.config(first))
+    assert _launches(harness) == 3
+
+
 def test_a_changed_reading_keeps_the_trainer_that_retries_a_crash(harness: RerunHarness) -> None:
     """Every value crashed twice, and a raise retries them. A run killed during the first of those retries has not spent the raise, so the trainer it left is wanted under another metric too."""
     space = {"optimizer.lr": CategoricalParam(type="categorical", choices=[1e-4, 1e-3])}
@@ -802,6 +832,22 @@ def test_a_changed_reading_keeps_the_trainer_that_retries_a_crash(harness: Rerun
         update={"metric": experiment.metric.model_copy(update={"extractor": extractor})}
     )
     assert read_trial_tables(edited).unsettled_trials == LeftTrials(running=1, wanted=1)
+
+
+def test_a_dry_run_does_not_count_on_the_trainer_that_a_run_waits_for(
+    harness: RerunHarness, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A phase that fixes the value of a trainer still running is added before that trainer's phase. The trainer can fail, so the plan counts the value once, and not as taken by each phase from the other."""
+    phase = _rates(3e-4, 1e-4)
+    experiment = harness.experiment("killed", phase)
+    harness.interrupt(harness.config(experiment), 1, signal.SIGKILL)
+    rate = phase_trials(experiment)[1].params["optimizer.lr"]
+    added = _rates(rate, name="a")
+    caplog.set_level(logging.INFO)
+
+    run_experiment(experiment.model_copy(update={"phases": [added, phase]}), dry_run=True)
+
+    assert plan_total(caplog) == "would launch 1 trial across 1 phase and take 1 from a"
 
 
 @pytest.mark.parametrize("ended", [False, True], ids=["live", "ended"])

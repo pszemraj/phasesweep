@@ -338,6 +338,23 @@ def test_a_raise_past_a_target_met_with_crashes_starts_the_failure_count_anew(
 
 
 @pytest.mark.integration
+def test_a_dry_run_names_the_abort_that_a_changed_gate_leaves_standing(tmp_path: Path) -> None:
+    """A crash stopped the phase with a value untried, and a gate is added. The run reads the measured trial again, which cannot undo the abort, so the plan names it as the run does."""
+    trainer, calls = _scripted_trainer(tmp_path, ".F")
+    stopped = _shaped(tmp_path, trainer, 3, limit=1, high=3)
+    with pytest.raises(PhaseSweepError):
+        run_experiment(stopped)
+    gate = RequiredFileGate(type="required_file", path="stdout.log")
+    phase = stopped.phases[0].model_copy(update={"gates": [gate]})
+    edited = stopped.model_copy(update={"phases": [phase]})
+
+    for dry_run in (True, False):
+        with pytest.raises(PhaseSweepError, match=r"n_trials=4 runs the 2 missing results"):
+            run_experiment(edited, dry_run=dry_run)
+    assert len(calls.read_text().splitlines()) == 2
+
+
+@pytest.mark.integration
 def test_results_outside_the_bounds_keep_counting_when_the_target_is_raised(tmp_path: Path) -> None:
     """An endless search whose every result is outside the bounds reaches the failure limit over two targets, and the stop then names the bound alone rather than one more raise."""
     trainer, calls = _scripted_trainer(tmp_path, "IIIIII")

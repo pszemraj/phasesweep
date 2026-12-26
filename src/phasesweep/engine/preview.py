@@ -92,6 +92,7 @@ from phasesweep.engine.resume import (
     _winner_completion,
 )
 from phasesweep.engine.selection import (
+    accepted_partial,
     effective_target,
     rank_study,
     trials_left,
@@ -410,7 +411,10 @@ def _preview_ledger(
         else:
             log.warning("phase %s: %s", name, notice)
     surviving = {name: each.surviving for name, each in left.items()}
-    trainings = PlannedTrainings(replayed.recorded.trainings.pool)
+    # A trainer still running can fail, so the launches count its trial as one that runs again.
+    trainings = PlannedTrainings(
+        training_pool(experiment, [study for each in recovered.values() for study in each.studies])
+    )
     return RecordedStudies(studies, trainings, skipped, surviving, replayed.waiting)
 
 
@@ -589,6 +593,8 @@ def _replayed_winner(
     :raises PhaseSweepError: A run would refuse the study, or no trial of it can win.
     :return Winner | None: The winner, or ``None`` while the phase has trials left or a result is assumed, which can win or lose.
     """
+    if _assumes_a_result(study) and accepted_partial(study, experiment, phase) is not None:
+        return None
     judged = _judge_recorded_phase(
         experiment,
         phase,
@@ -822,11 +828,11 @@ def replay_addresses(
             plan = addressed.plan
             judged = addressed.study if plan is None else plan.complete
             if judged is not None and not stand_ins:
-                if _assumes_a_result(judged):
-                    waiting.add(phase.name)
                 winner = _settled_winner(
                     experiment, phase, inherited_winners, recorded, addressed, any_shell=any_shell
                 )
+                if _assumes_a_result(judged):
+                    waiting.add(phase.name)
             if winner is None and (reached is None or phase.name in reached):
                 launches = None if plan is None else plan.certain_launches
                 if judged is None and addressed.waits_for is None:

@@ -63,6 +63,7 @@ from phasesweep.engine.repeats import (
     study_repeat_axis,
 )
 from phasesweep.engine.state import (
+    ASSUMED_ATTR,
     ATTEMPT_ID_ATTR,
     GATES_ATTR,
     GENERATION_ID_ATTR,
@@ -139,7 +140,7 @@ def _phase_refusal(
         # earlier run stopped on it.
         lead = "launches no trial"
     else:
-        finished = len(_finished_trials(trials))
+        finished = sum(ASSUMED_ATTR not in row.user_attrs for row in _finished_trials(trials))
         lead = f"stopped in an earlier run after {finished} of {abort['trial_target']} trials"
 
     def stopped(cause: object) -> str:
