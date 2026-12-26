@@ -44,6 +44,7 @@ from phasesweep.engine.optuna import (
     _trial_count_state,
     _trial_run_state,
     study_named,
+    tried_under,
 )
 from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.repeats import standing_repeat_attempts
@@ -528,6 +529,28 @@ def _record_recovery_boundary(study: optuna.Study, phase: Phase) -> None:
             "trial_target": phase.n_trials,
         },
     )
+
+
+def raised_after_crashes(phase: Phase, study: optuna.Study, state: _PhasePolicyState) -> bool:
+    """Say whether ``n_trials`` was raised after the phase met its target with crashes at the end.
+
+    The raise follows a fix of the trainer, as the one past an abort does, so those crashes stop
+    counting toward ``max_consecutive_failures``. A result that the settings refused keeps
+    counting: training on changes nothing about a wrong bound or gate, and the stop names it.
+
+    :param Phase phase: The phase about to launch.
+    :param optuna.Study study: Its study.
+    :param _PhasePolicyState state: The study's replayed failure-policy state.
+    :return bool: Whether the failure count starts anew.
+    """
+    if not state.streak:
+        return False
+    draws = DrawHistory(study.get_trials(deepcopy=False))
+    if any(_trainer_finished(draws.trials[number]) for number in state.streak):
+        return False
+    under = tried_under(phase, draws.trials[state.streak[-1]])
+    met = draws.target(phase.model_copy(update={"n_trials": under}))
+    return under < phase.n_trials and len(draws.finished) >= met
 
 
 def _validate_study_schema(study: optuna.Study) -> None:

@@ -250,8 +250,9 @@ RERUN_OF_ATTR = "phasesweep_rerun_of"
 # nothing reads it again.
 TAKEN_FROM_ATTR = "phasesweep_taken_from"
 # Durable boundary established when the operator explicitly raises n_trials
-# after an abort. Outcomes through this sequence belong to the aborted attempt;
-# later failures form the new recovery streak.
+# after an abort, or past a target the phase met with crashes at its end.
+# Outcomes through this sequence came before the raise; later failures form
+# the new streak.
 PHASE_RECOVERY_ATTR = "phasesweep_phase_recovery"
 # Accepted partial-timeout decision; replay selects without allocating the remaining trials.
 PHASE_DECISION_ATTR = "phasesweep_phase_decision"

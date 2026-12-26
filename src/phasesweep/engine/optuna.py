@@ -237,6 +237,17 @@ def _launch_target(phase: Phase, trial: optuna.trial.FrozenTrial) -> int:
     return target if isinstance(target, int) else phase.n_trials
 
 
+def tried_under(phase: Phase, trial: optuna.trial.FrozenTrial) -> int:
+    """Return the ``n_trials`` a finished trial counts under: a kept one's in the study it came from.
+
+    :param Phase phase: The trial's phase.
+    :param optuna.trial.FrozenTrial trial: Its row.
+    :return int: The target.
+    """
+    recorded = trial.user_attrs.get(TRIED_UNDER_ATTR)
+    return recorded if isinstance(recorded, int) else _launch_target(phase, trial)
+
+
 class DrawHistory:
     """Draws and retries in one study snapshot. Rebuild after a trial changes."""
 
@@ -293,17 +304,15 @@ class DrawHistory:
             drawn_under.setdefault(
                 self.positions[trial.number], 0 if kept else _launch_target(phase, trial)
             )
-        tried_under: dict[int, int] = {}
+        last_under: dict[int, int] = {}
         for trial in self.finished:
-            recorded = trial.user_attrs.get(TRIED_UNDER_ATTR)
-            under = recorded if isinstance(recorded, int) else _launch_target(phase, trial)
             position = self.positions[trial.number]
-            tried_under[position] = max(under, tried_under.get(position, 0))
+            last_under[position] = max(tried_under(phase, trial), last_under.get(position, 0))
         # Count draws first tried after each attempt without rescanning every draw per position.
         first_targets = sorted(drawn_under.values())
         return {
             position
-            for position, last in tried_under.items()
+            for position, last in last_under.items()
             if raised - (len(first_targets) - bisect_right(first_targets, last)) > last
         }
 

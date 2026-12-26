@@ -313,6 +313,47 @@ def test_a_raise_by_one_launches_one_trial_after_a_retry_scored(
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("gate_added", [False, True], ids=["raise", "raise-and-gate"])
+def test_a_raise_past_a_target_met_with_crashes_starts_the_failure_count_anew(
+    tmp_path: Path, gate_added: bool
+) -> None:
+    """All four values crash, one short of the failure limit. The raise the refusal names trains all four again, although the first crashes once more; a run of five crashes after the raise still stops the phase."""
+    trainer, calls = _scripted_trainer(tmp_path, "FFFFF...FFFFF")
+
+    def shaped(target: int, high: int = 4) -> Experiment:
+        experiment = _shaped(tmp_path, trainer, target, limit=5, high=high)
+        gates = [RequiredFileGate(type="required_file", path="stdout.log")]
+        phase = experiment.phases[0].model_copy(update={"gates": gates if gate_added else []})
+        return experiment.model_copy(update={"phases": [phase]})
+
+    with pytest.raises(NoFeasibleTrialError, match=r"n_trials=8 runs the 4 missing results"):
+        run_experiment(_shaped(tmp_path, trainer, 4, limit=5, high=4))
+
+    run_experiment(shaped(8))
+    assert len(calls.read_text().splitlines()) == 8
+
+    with pytest.raises(PhaseSweepError, match="5 consecutive trials failed"):
+        run_experiment(shaped(17, high=13))
+    assert len(calls.read_text().splitlines()) == 8 + 5
+
+
+@pytest.mark.integration
+def test_results_outside_the_bounds_keep_counting_when_the_target_is_raised(tmp_path: Path) -> None:
+    """An endless search whose every result is outside the bounds reaches the failure limit over two targets, and the stop then names the bound alone rather than one more raise."""
+    trainer, calls = _scripted_trainer(tmp_path, "IIIIII")
+
+    def shaped(target: int) -> Experiment:
+        return _shaped(tmp_path, trainer, target, limit=5, sampler="tpe", high=None)
+
+    with pytest.raises(NoFeasibleTrialError):
+        run_experiment(shaped(4))
+    with pytest.raises(PhaseSweepError, match=re.escape(_ALL_OUTSIDE) + "$"):
+        run_experiment(shaped(6))
+
+    assert len(calls.read_text().splitlines()) == 5
+
+
+@pytest.mark.integration
 def test_a_target_raised_one_at_a_time_takes_turns_between_the_failures(tmp_path: Path) -> None:
     """The first value crashes again when it is retried. The next raise goes to the value that finished without a score, whose trainer may be fixed by now, and not to the crash once more."""
     trainer, _ = _scripted_trainer(tmp_path, "FNF")

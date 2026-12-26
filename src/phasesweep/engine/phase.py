@@ -133,6 +133,7 @@ from phasesweep.engine.study_policy import (
     _validate_recorded_adoption_target,
     _validate_study_direction,
     _validate_study_schema,
+    raised_after_crashes,
     with_next_launch,
 )
 from phasesweep.engine.taking import NOTHING_LENT, lend, log_takes, winning_attempts
@@ -1334,7 +1335,7 @@ def _run_phase(
         finished_trials=finished,
     )
     run.resume_from(resume.policy_state)
-    if resume.recovery_abort is not None:
+    if resume.recovery_abort is not None or raised_after_crashes(phase, study, resume.policy_state):
         _record_recovery_boundary(study, phase)
         run.resume_from(_load_phase_policy_state(study, experiment))
     _record_target(study, phase)
