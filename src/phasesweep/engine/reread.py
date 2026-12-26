@@ -48,6 +48,7 @@ from phasesweep.engine.candidates import (
     _leave_out,
     _next_kept,
     _read_one,
+    _spent_only,
     _still_fitting,
 )
 from phasesweep.engine.errors import (
@@ -97,7 +98,6 @@ from phasesweep.engine.provenance import _load_generation_experiment
 from phasesweep.engine.repeats import standing_repeat_attempts
 from phasesweep.engine.selection import accepted_partial, has_partial_result
 from phasesweep.engine.state import (
-    _REREAD_OUTCOMES,
     ATTEMPT_ID_ATTR,
     CONSTRAINT_PREFIX,
     FAILURE_REASON_ATTR,
@@ -113,6 +113,7 @@ from phasesweep.engine.state import (
     _ParsedTrialOutcome,
     _recorded_identity,
     _released_trials,
+    _trainer_ended,
     _trainer_seconds,
     _trial_interrupted,
     _trial_outcome_payload,
@@ -163,7 +164,7 @@ from phasesweep.runtime.terminal import plural
 log = logging.getLogger(__name__)
 
 #: Outcomes of attempts another study can take: a fatal outcome is no training result.
-_ADOPTED_OUTCOMES = _REREAD_OUTCOMES | {"interrupted"}
+_ADOPTED_OUTCOMES = frozenset({"success", "failure", "interrupted"})
 #: The identity payload's sources of the trainer's input beside the phase's own ``fixed_overrides``.
 _TRAINER_INPUT_KEYS = ("trainer_config", "inherited_effective_overrides")
 _COMPLETE = optuna.trial.TrialState.COMPLETE
@@ -450,10 +451,8 @@ def kept_attempts(
                 owners[attempt_id] = ProducingAttempt(other, trial, rows)
             if attempt_id in present:
                 continue
-            if matches:
-                outcome = _parsed_trial_outcome(trial.user_attrs.get(TRIAL_OUTCOME_ATTR))
-                if outcome and outcome.outcome in _REREAD_OUTCOMES:
-                    recorded[attempt_id] = other, trial
+            if matches and _trainer_ended(trial):
+                recorded[attempt_id] = other, trial
             if reading is not None and trial.state.is_finished():
                 readings.setdefault(attempt_id, []).append(reading)
             if gates and trial.state.is_finished():
@@ -489,7 +488,7 @@ def kept_attempts(
         pool.append(
             _Candidate(
                 owner=owner._replace(trial=_as_drawn(owner.trial, params, same_search=same)),
-                terminal=outcome.outcome != "interrupted",
+                terminal=_trainer_ended(owner.trial),
                 draw=configuration_id(phase.search_space, params),
                 recorded=kept and (kept[0], _as_drawn(kept[1], params, same_search=same)),
                 measurements=measurements.get(attempt_id, ()),
@@ -509,14 +508,17 @@ def kept_attempts(
         if finished and not running and _released_trials(trials) <= rerun:
             # A taken trial has another number here than in the study that launched it.
             ended.append((max(map(_launched_at, finished))[0], _accepted_trial_target(other)))
-    # The study of this search that holds the most of these attempts says which of them its trials went to, taken ones among them.
+    # The study of this search that holds the most of these attempts says which of them its trials went to, taken ones among them. Without one, that of any search says what the phase spent.
     pooled = {each.owner.trial.user_attrs[ATTEMPT_ID_ATTR] for each in pool}
     spent: set[object] = set()
+    counted: set[object] = set()
     for other in others:
+        finished = _finished_trials(other.get_trials(deepcopy=False))
+        ids = {row.user_attrs.get(ATTEMPT_ID_ATTR) for row in finished} & pooled
+        counted = max(ids, counted, key=len)
         if same_search[other.study_name]:
-            counted = _finished_trials(other.get_trials(deepcopy=False))
-            ids = {row.user_attrs.get(ATTEMPT_ID_ATTR) for row in counted}
-            spent = max(ids & pooled, spent, key=len)
+            spent = max(ids, spent, key=len)
+    counted = spent or counted
     tried_under = {}
     for each in pool:
         if each.terminal:
@@ -526,6 +528,7 @@ def kept_attempts(
         each._replace(
             tried_under=tried_under.get(each.draw, 0),
             paid=each.paid or each.owner.trial.user_attrs[ATTEMPT_ID_ATTR] in spent,
+            counted=each.owner.trial.user_attrs[ATTEMPT_ID_ATTR] in counted,
         )
         for each in pool
     ]
@@ -637,6 +640,8 @@ class Adopt(NamedTuple):
     abort: JsonObject | None
     #: Whether the row reaches the failure limit where its own study went on, so the count restarts.
     continued: bool
+    #: Whether the row only holds the trial its attempt spent, since another attempt counts.
+    spent: bool
 
 
 class Launch(NamedTuple):
@@ -925,7 +930,7 @@ def walk(
         if slot.rerun is not None:
             draw = configuration_id(phase.search_space, slot.rerun.params)
             fits = [kept for kept in candidates if kept.terminal and kept.draw == draw]
-            if not fits and replay is None and not owed:
+            if not fits and replay is None:
                 fits = [kept for kept in pool if kept is retrying.get(draw)]
         else:
             if cells is not None and at >= cells:
@@ -979,12 +984,26 @@ def walk(
         elif not replayed or fits[0].measured or any(kept.lent for kept in fits):
             fits = _by_fit(fits, by_result=by_result)
         match, content = _read_one(fits, read)
-        finished = match.measured
-        ordered = [kept for kept in fits if not kept.lent and id(kept.owner.trial) not in free]
-        if finished and content.state != _COMPLETE and replayed and ordered:
-            # The next retry follows the last one, so they go in the order they ran.
-            match = min(ordered, key=lambda kept: _launched_at(kept.owner.trial))
-            content = read(match)
+        finished, spends = match.measured, False
+        scorer = match if content.state == _COMPLETE else None
+        if finished and replayed:
+            # The input keeps as many trials as the phase spent on it, whichever attempt counts. They
+            # go in the order they ran, since the next retry follows the last. A score goes last,
+            # in place of the newest if it spent none of them.
+            before = sorted(
+                (
+                    kept
+                    for kept in fits
+                    if kept.terminal and not kept.lent and id(kept.owner.trial) not in free
+                ),
+                key=lambda kept: (kept is scorer, _launched_at(kept.owner.trial)),
+            )
+            if scorer is not None:
+                before = before[:-1]
+            if before:
+                match = before[0]
+                spends = scorer is not None and match.measured
+                content = _spent_only(match) if spends else read(match)
         if slot.waiting is not None:
             _settle_waiting(mirror, slot.waiting.number, _FILLED)
         state = _load_phase_policy_state(mirror, experiment)
@@ -1000,6 +1019,7 @@ def walk(
             for kept in fits
             if finished
             and kept is not match
+            and kept is not scorer
             and (
                 row.state == _COMPLETE
                 or kept.lent
@@ -1022,7 +1042,9 @@ def walk(
             abort_recorded=state.abort is not None,
         )
         continued = False
-        if abort is not None and not match.rereads:
+        if spends and abort is not None:
+            abort, continued = None, True
+        elif abort is not None and not match.rereads:
             # The outcome is the source study's, so it stops this one only while it stops that one
             # and the search is the same: a changed one asks for new trials.
             origin = match.owner.study if match.recorded is None else match.recorded[0]
@@ -1044,7 +1066,7 @@ def walk(
         held.add(match.draw)
         if continued:
             _record_recovery_boundary(mirror, phase)
-        yield Adopt(match, row, slot.waiting, abort, continued)
+        yield Adopt(match, row, slot.waiting, abort, continued, spends)
 
 
 def assumed_reader(experiment: Experiment, assumed: optuna.trial.TrialState) -> Reader:
@@ -1286,7 +1308,9 @@ class Adoption:
             self.taken[step.row.number] = source
             self.taken_rereads += candidate.rereads
             return
-        if candidate.rereads:
+        if step.spent:
+            self.failures += 1
+        elif candidate.rereads:
             if not self.rereads:
                 self.readings.clear()
             self.readings.extend(candidate.readings)

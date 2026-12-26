@@ -582,8 +582,19 @@ def _completed_trainer_duration(
     return None if seconds is None else float(seconds)
 
 
-#: The recorded outcomes a re-read replaces; an interruption or a fatal outcome stands as it was.
-_REREAD_OUTCOMES = frozenset({"success", "failure"})
+def _trainer_ended(trial: FrozenTrial) -> bool:
+    """Say whether a finished trial's trainer ended on its own, so that a re-read may replace its outcome. A trainer that left nothing to score did, also where the trial counts as interrupted.
+
+    :param FrozenTrial trial: The producing row, else the row holding the attempt.
+    :return bool: Whether it did. An interruption or a fatal outcome stands as it was.
+    """
+    outcome = _parsed_trial_outcome(trial.user_attrs.get(TRIAL_OUTCOME_ATTR))
+    if trial.state.name not in {"COMPLETE", "FAIL"} or outcome is None:
+        return False
+    return (
+        outcome.outcome in {"success", "failure"}
+        or trial.user_attrs.get(LEFT_NOTHING_TO_SCORE_ATTR) is True
+    )
 
 
 def _trainer_seconds(trial: FrozenTrial) -> float | None:
@@ -592,12 +603,7 @@ def _trainer_seconds(trial: FrozenTrial) -> float | None:
     :param FrozenTrial trial: The producing row, else the row holding the attempt.
     :return float | None: The trainer's seconds, or ``None`` when the trial is copied unread.
     """
-    outcome = _parsed_trial_outcome(trial.user_attrs.get(TRIAL_OUTCOME_ATTR))
-    if (
-        trial.state.name not in {"COMPLETE", "FAIL"}
-        or outcome is None
-        or outcome.outcome not in _REREAD_OUTCOMES
-    ):
+    if not _trainer_ended(trial):
         return None
     return _completed_trainer_duration(trial, None, rechecking_evidence=True)
 

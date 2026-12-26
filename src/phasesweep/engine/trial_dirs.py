@@ -30,7 +30,6 @@ from phasesweep.engine.repeats import evidence_members
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     GENERATION_ID_ATTR,
-    LEFT_NOTHING_TO_SCORE_ATTR,
     RERUN_OF_ATTR,
     TRIAL_DIR_ATTR,
     Winner,
@@ -381,10 +380,7 @@ def _finished_there(source: FrozenTrial) -> bool:
     :param FrozenTrial source: A trial that a rerun names.
     :return bool: Whether its trainer finished, interrupted for leaving nothing to score or not.
     """
-    return (
-        source.user_attrs.get(LEFT_NOTHING_TO_SCORE_ATTR) is True
-        or _trainer_seconds(source) is not None
-    )
+    return _trainer_seconds(source) is not None
 
 
 def _own_directory_name(trial: FrozenTrial) -> str | None:

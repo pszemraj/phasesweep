@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Callable, Collection, Mapping, Sequence
+from operator import itemgetter
 from typing import NamedTuple
 
 import optuna
@@ -18,7 +20,19 @@ from phasesweep.engine.attempts import GateMeasurement
 from phasesweep.engine.optuna import DrawHistory
 from phasesweep.engine.repeats import group_key, reduce_values, repeat_axis
 from phasesweep.engine.selection import _ranked_value
-from phasesweep.engine.state import LEFT_NOTHING_TO_SCORE_ATTR, _released_trials, _trainer_seconds
+from phasesweep.engine.state import (
+    CONSTRAINT_PREFIX,
+    FAILURE_REASON_ATTR,
+    GATES_ATTR,
+    LEFT_NOTHING_TO_SCORE_ATTR,
+    OBJECTIVE_PROVENANCE_ATTR,
+    OBSERVED_PREFIX,
+    TRIAL_OUTCOME_ATTR,
+    _parsed_trial_outcome,
+    _released_trials,
+    _trainer_seconds,
+    _trial_outcome_payload,
+)
 from phasesweep.engine.trainings import _launched_at
 from phasesweep.engine.trial_dirs import ProducingAttempt
 from phasesweep.runtime.json import JsonObject, json_object
@@ -46,6 +60,8 @@ class _Candidate(NamedTuple):
     tried_under: int = 0
     #: Whether a study of this very search already spent one of its trials on it.
     paid: bool = False
+    #: Whether the phase had spent a trial on it before this study: as ``paid`` where a study of this very search exists, else in any study of the phase.
+    counted: bool = False
     #: Whether it fills the next draw as part of the phase's search so far. Another attempt waits until the sampler draws its params, since the search may never go there.
     unasked: bool = True
     #: Reading settings of the studies that read its result: of those with the current extraction,
@@ -97,22 +113,25 @@ def _by_fit(candidates: list[_Candidate], *, by_result: bool) -> list[_Candidate
 def _drop_continued(
     phase: Phase, rows: Sequence[optuna.trial.FrozenTrial], pool: list[_Candidate]
 ) -> None:
-    """Drop each attempt without a result that a later one of the study followed. The later one continued it, so its directory holds what that one left.
+    """Drop each attempt without a result that a later one followed, so that the next launch goes on from the newest. The later one continued it, or started where it left nothing to continue.
+
+    A crash stays while only another kept attempt followed it, since it spent a trial.
 
     :param Phase phase: The phase.
     :param Sequence[optuna.trial.FrozenTrial] rows: The rows the study holds.
     :param list[_Candidate] pool: The kept attempts, reduced in place.
     """
-    last = {
-        configuration_id(phase.search_space, row.params): row
-        for row in sorted(rows, key=_launched_at)
-    }
+    held = [(configuration_id(phase.search_space, row.params), _launched_at(row)) for row in rows]
+    own = [(kept.draw, _launched_at(kept.owner.trial)) for kept in pool if not kept.lent]
+    in_study, anywhere = (
+        dict(sorted(launches, key=itemgetter(1))) for launches in (held, held + own)
+    )
     pool[:] = [
         kept
         for kept in pool
         if kept.measured
-        or kept.draw not in last
-        or _launched_at(last[kept.draw]) < _launched_at(kept.owner.trial)
+        or (at := _launched_at(kept.owner.trial))
+        >= (in_study if kept.terminal else anywhere).get(kept.draw, at)
     ]
 
 
@@ -136,7 +155,7 @@ def _launched_again(pool: Sequence[_Candidate]) -> set[int]:
 def _still_fitting(
     phase: Phase, pool: Sequence[_Candidate], history: DrawHistory, *, new: bool
 ) -> list[_Candidate]:
-    """Leave out the old failures of draws that a raised ``n_trials`` tries again: it launches the trials that the text of a stopped phase names. A failure on which this very search spent a trial under another reading stays in a new study, which goes on from there, and in any study if that trial was toward this target and used the raise up.
+    """Leave out the old failures of draws that a raised ``n_trials`` tries again: it launches the trials that the text of a stopped phase names. A new study goes on from the trials that the phase spent before the edit, so those failures stay in it. In any study a failure stays if this very search spent a trial on it toward this target, which used the raise up.
 
     :param Phase phase: The phase.
     :param Sequence[_Candidate] pool: The kept attempts.
@@ -153,7 +172,10 @@ def _still_fitting(
         for kept in pool
         if kept.content.state == _COMPLETE
         or kept.rereads
-        or (kept.paid and not kept.lent and (new or kept.tried_under >= phase.n_trials))
+        or (
+            not kept.lent
+            and ((new and kept.counted) or (kept.paid and kept.tried_under >= phase.n_trials))
+        )
         or kept.draw not in (read if kept.measured else draws.values())
     ]
 
@@ -266,6 +288,30 @@ def _next_kept(
     first = next((kept for kept in fresh if kept.position == at), fresh[0])
     # A loan may fill a draw the phase made even when it cannot choose the next draw.
     return [kept for kept in candidates if kept.draw == first.draw]
+
+
+def _spent_only(kept: _Candidate) -> optuna.trial.FrozenTrial:
+    """Give the row of a finished attempt whose trial the search spent, but for which another attempt at its input counts. It fails unread, as it did before the search retried it.
+
+    :param _Candidate kept: The attempt.
+    :return optuna.trial.FrozenTrial: The row content.
+    """
+    row = copy.copy(kept.owner.trial)
+    outcome = _parsed_trial_outcome(row.user_attrs.get(TRIAL_OUTCOME_ATTR))
+    assert outcome is not None  # Every kept attempt has one.
+    reason = "another attempt with these values counts"
+    row.state, row.value = optuna.trial.TrialState.FAIL, None
+    row.user_attrs = {
+        key: value
+        for key, value in row.user_attrs.items()
+        if key not in {GATES_ATTR, OBJECTIVE_PROVENANCE_ATTR, LEFT_NOTHING_TO_SCORE_ATTR}
+        and not key.startswith((CONSTRAINT_PREFIX, OBSERVED_PREFIX))
+    }
+    row.user_attrs[FAILURE_REASON_ATTR] = reason
+    row.user_attrs[TRIAL_OUTCOME_ATTR] = _trial_outcome_payload(
+        outcome.sequence, "failure", metric=None, cause=reason
+    )
+    return row
 
 
 def _read_one(

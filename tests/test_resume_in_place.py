@@ -19,6 +19,7 @@ from phasesweep.config.models import CategoricalParam, Constraint, Experiment, M
 from phasesweep.config.search import FloatParam
 from phasesweep.engine.errors import NoFeasibleTrialError
 from phasesweep.engine.paths import _attempt_dir, _experiment_dir
+from phasesweep.engine.prune import prune_trial_directories
 from phasesweep.engine.read import read_result
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
@@ -50,7 +51,9 @@ from phasesweep.evidence.models import (
     JsonEnvelopeExtractor,
     JsonExtractor,
     LogRegexExtractor,
+    RequiredFileGate,
 )
+from phasesweep.runtime.json import JsonValue
 from phasesweep.runtime.process import (
     read_attempt_lifecycle,
 )
@@ -60,12 +63,14 @@ from tests.conftest import (
     await_later_tick,
     count_launches,
     cut_trial_at_phase_deadline,
+    held_run,
     invoke_cli,
     killed_while_training,
     make_experiment,
     make_trial_context,
     phase_trials,
     write_experiment_config,
+    write_launching_trainer,
     write_trainer,
 )
 from tests.recovery_helpers import runner_once
@@ -363,6 +368,139 @@ def test_a_rerun_its_study_did_not_count_takes_no_trial_of_a_raise(tmp_path: Pat
         run_experiment(experiment.model_copy(update={"metric": absent, "phases": [raised]}))
 
     assert count_launches(launches) == 3
+
+
+@pytest.mark.integration
+def test_a_raise_does_not_train_a_value_whose_uncounted_rerun_scores(tmp_path: Path) -> None:
+    """The rerun of a stopped trial left out a required file, so its study launched the value again without counting it, and that launch crashed. Without the gate the rerun scores and takes the crash's trial, so the raise in the same edit has nothing to train, and the next one neither."""
+    gate = RequiredFileGate(type="required_file", path="model.bin")
+    rerun = """
+with first.with_name("launches.txt").open("a+") as launches:
+    launches.write("launch\\n")
+    launches.seek(0)
+    if len(launches.readlines()) == 2:
+        sys.exit(1)
+(trial / "r.json").write_text(json.dumps({"loss": 0.5}))
+"""
+    measured = _MEASURED_FIRST.replace(
+        "    sys.exit(0)",
+        '    (Path(os.environ["PHASESWEEP_TRIAL_DIR"]) / "model.bin").touch()\n    sys.exit(0)',
+    )
+    experiment = _interrupt_first_attempt(
+        tmp_path,
+        measured + _trainer(tmp_path, _CHECKPOINTING, rerun),
+        _JSON_METRIC,
+        n_trials=2,
+        gates=[gate],
+        sampler=Sampler(type="grid"),
+        search_space={"x": CategoricalParam(type="categorical", choices=[1, 2])},
+    )
+    assert run_experiment(experiment)["p"].metric == 9.0
+    assert count_launches(tmp_path / "launches.txt") == 2
+
+    for n_trials in (3, 4):
+        ungated = experiment.phases[0].model_copy(update={"n_trials": n_trials, "gates": []})
+        winner = run_experiment(experiment.model_copy(update={"phases": [ungated]}))["p"]
+        assert winner.metric == 0.5
+    assert count_launches(tmp_path / "launches.txt") == 2
+
+
+@pytest.mark.integration
+def test_a_rerun_its_study_counted_keeps_its_trial_after_an_edit(tmp_path: Path) -> None:
+    """The rerun of a stopped trial left out a required file before anything scored, so it counts, and two values crashed. A raise by three repeats all three outcomes. Without the gate the first value scores, and a raise by one in the same edit retries one crash."""
+    rerun = """
+with first.with_name("launches.txt").open("a+") as launches:
+    launches.write("launch\\n")
+    launches.seek(0)
+    if len(launches.readlines()) in (2, 3, 4, 5):
+        sys.exit(1)
+(trial / "r.json").write_text(json.dumps({"loss": 0.5}))
+"""
+    experiment = _interrupt_first_attempt(
+        tmp_path,
+        _trainer(tmp_path, _CHECKPOINTING, rerun),
+        _JSON_METRIC,
+        n_trials=3,
+        max_consecutive_failures=9,
+        gates=[RequiredFileGate(type="required_file", path="model.bin")],
+        sampler=Sampler(type="grid"),
+        search_space={"x": CategoricalParam(type="categorical", choices=[1, 2, 3])},
+    )
+    phase = experiment.phases[0]
+    for n_trials in (3, 6):
+        raised = phase.model_copy(update={"n_trials": n_trials})
+        with pytest.raises(NoFeasibleTrialError):
+            run_experiment(experiment.model_copy(update={"phases": [raised]}))
+        assert count_launches(tmp_path / "launches.txt") == n_trials
+
+    ungated = phase.model_copy(update={"n_trials": 7, "gates": []})
+    run_experiment(experiment.model_copy(update={"phases": [ungated]}))
+    assert count_launches(tmp_path / "launches.txt") == 7
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("edit", ["metric", "value-added", "gate-removed"])
+@pytest.mark.parametrize("scored", [1, 3], ids=["after-a-score", "before-a-score"])
+def test_an_edit_goes_on_from_the_newest_interrupted_attempt(
+    tmp_path: Path, scored: int, edit: str
+) -> None:
+    """Ctrl-C stopped a trial at step 40. Its rerun trained to the end but left out a required file, so a fresh one started, which Ctrl-C stopped at step 70. After an edit the trial goes on in that directory from step 70, unless the edit lets the finished rerun score, also after a prune."""
+    first, second = [launch for launch in (1, 2, 3, 4) if launch != scored][::2]
+    trainer, launches = write_launching_trainer(
+        tmp_path,
+        f"""
+        trial = Path(os.environ["PHASESWEEP_TRIAL_DIR"])
+        checkpoint = trial / "checkpoint"
+        start = int(checkpoint.read_text()) if checkpoint.exists() else 0
+        with Path({str(tmp_path / "starts")!r}).open("a") as handle:
+            handle.write(f"{{trial.name}} {{start}}\\n")
+        if launch in ({first}, {second}):
+            checkpoint.write_text("40" if launch == {first} else "70")
+            Path({str(tmp_path / "started")!r}).touch()
+            time.sleep(60)
+        checkpoint.write_text("100")
+        out.write_text(json.dumps({{"loss": 1 + launch, "loss2": 1 + launch}}))
+        if launch == {scored} or launch > 4:
+            (trial / "model.bin").touch()
+        """,
+    )
+
+    def edited(values: list[JsonValue], key: str = "loss", *, gated: bool = True) -> Experiment:
+        gate = RequiredFileGate(type="required_file", path="model.bin")
+        return make_experiment(
+            persistent=tmp_path,
+            trainer=trainer,
+            metric=Metric(extractor=_EXTRACTOR.model_copy(update={"key": key})),
+            n_trials=len(values),
+            sampler=Sampler(type="grid", seed=0),
+            search_space={"x": CategoricalParam(type="categorical", choices=values)},
+            gates=[gate] if gated else [],
+        )
+
+    config = write_experiment_config(tmp_path / "held.yaml", edited([1, 2]))
+    for _ in range(2):
+        with held_run(tmp_path, config):
+            pass
+        (tmp_path / "started").unlink()
+    starts = (tmp_path / "starts").read_text().splitlines()
+    assert [line.split()[1] for line in starts].count("40") == 1
+    stopped = starts[second - 1].split()[0]
+
+    if edit == "gate-removed":
+        # Prune leaves the finished rerun, which no score replaced.
+        prune_trial_directories(edited([1, 2]), planned=lambda _: None, deleted=lambda *_: None)
+        ungated = edited([1, 2], gated=False)
+        assert run_experiment(ungated)["p"].metric == min(scored, 1 + first) + 1
+        for trial in addressed_phase_study(ungated).get_trials():
+            assert Path(trial.user_attrs[TRIAL_DIR_ATTR], "checkpoint").read_text() == "100"
+        assert count_launches(launches) == 4
+        return
+    after = edited([1, 2, 3]) if edit == "value-added" else edited([1, 2], "loss2")
+    run_experiment(after)
+
+    starts = (tmp_path / "starts").read_text().splitlines()[4:]
+    assert f"{stopped} 70" in starts
+    assert len(starts) == (2 if edit == "value-added" else 1)
 
 
 @pytest.mark.integration

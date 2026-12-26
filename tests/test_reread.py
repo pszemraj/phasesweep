@@ -339,7 +339,7 @@ def test_wandb_project_change_keeps_prior_trials_and_routes_new_draws(
 
 @pytest.mark.integration
 def test_reread_scores_a_retried_value_once_and_keeps_the_retry_budget(tmp_path: Path) -> None:
-    """A value whose trainer finished twice under a mistyped key is one trial once the key is corrected, scored from its newest attempt, and trains no more."""
+    """A value whose trainer finished twice under a mistyped key scores from its newest attempt once the key is corrected. The other attempt keeps the trial it spent, and nothing trains again."""
     trainer, launches = _counting_trainer(tmp_path)
     phase = _phases()[0]
     target = phase.n_trials + 1
@@ -354,9 +354,8 @@ def test_reread_scores_a_retried_value_once_and_keeps_the_retry_budget(tmp_path:
     mistyped = _experiment(tmp_path, trainer, _metric("typo"), phases=[retried])
     retry = addressed_phase_study(mistyped).get_trials()[-1]
     assert trials[0].params == retry.params
-    assert trials[0].user_attrs[ATTEMPT_ID_ATTR] == retry.user_attrs[ATTEMPT_ID_ATTR]
-    assert {trial.state for trial in trials} == {optuna.trial.TrialState.COMPLETE}
-    assert len(trials) == phase.n_trials
+    assert trials[-1].user_attrs[ATTEMPT_ID_ATTR] == retry.user_attrs[ATTEMPT_ID_ATTR]
+    assert [trial.state.name for trial in trials] == ["FAIL"] + ["COMPLETE"] * phase.n_trials
 
     more = retried.model_copy(update={"n_trials": target + 1})
     for planned in (retried, more):

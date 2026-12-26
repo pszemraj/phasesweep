@@ -46,7 +46,7 @@ from phasesweep.engine.state import (
 )
 from phasesweep.engine.study_policy import _load_phase_policy_state
 from phasesweep.errors import PhaseSweepError
-from phasesweep.evidence.models import LogRegexExtractor
+from phasesweep.evidence.models import LogRegexExtractor, RequiredFileGate
 from phasesweep.runtime.terminal import plural
 from tests.conftest import (
     addressed_phase_study,
@@ -272,6 +272,44 @@ def test_a_value_that_always_crashes_beside_misread_ones_is_retried_once(
         trials = phase_trials(shaped(4, mistyped=True))
         assert trials[3].params == trials[0].params
     assert len(calls.read_text().splitlines()) == 4
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("edit", "targets"),
+    [
+        ("none", [8]),
+        ("metric", [8]),
+        ("gate", [8]),
+        ("value-added", [8, 9]),
+        ("value-added", [9]),
+    ],
+)
+def test_a_raise_by_one_launches_one_trial_after_a_retry_scored(
+    tmp_path: Path, edit: str, targets: list[int]
+) -> None:
+    """Of four values one scores, one is unreadable and two crash. A raise by three retries those three, and only the unreadable one scores. All seven trials stay spent, so each further trial of the target launches one, whatever else the edit changes."""
+    trainer, calls = _scripted_trainer(tmp_path, "FFN.FF.")
+
+    def shaped(target: int, *, edited: bool = False) -> Experiment:
+        high = 5 if edited and edit == "value-added" else 4
+        experiment = _shaped(tmp_path, trainer, target, limit=9, high=high)
+        if edited and edit == "metric":
+            extractor = LogRegexExtractor(type="log_regex", pattern=r"^x=(?P<value>[\d.]+)")
+            return experiment.model_copy(update={"metric": Metric(extractor=extractor, max=1.0)})
+        if edited and edit == "gate":
+            gate = RequiredFileGate(type="required_file", path="stdout.log")
+            phase = experiment.phases[0].model_copy(update={"gates": [gate]})
+            return experiment.model_copy(update={"phases": [phase]})
+        return experiment
+
+    for target in (4, 7):
+        run_experiment(shaped(target))
+        assert len(calls.read_text().splitlines()) == target
+
+    for target in [*targets, targets[-1]]:
+        run_experiment(shaped(target, edited=True))
+        assert len(calls.read_text().splitlines()) == target
 
 
 @pytest.mark.integration
