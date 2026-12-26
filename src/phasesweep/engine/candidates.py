@@ -44,7 +44,7 @@ class _Candidate(NamedTuple):
     """A kept attempt another study holds, under the params with which this study draws its input."""
 
     owner: ProducingAttempt
-    #: Whether it finished with a success or failure; otherwise it was interrupted.
+    #: Whether its trainer ended on its own, also when it is recorded as interrupted for leaving nothing to score.
     terminal: bool
     #: The digest of its params (:func:`phasesweep.config.search.configuration_id`), which its reruns share.
     draw: str
