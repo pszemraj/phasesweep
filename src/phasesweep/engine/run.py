@@ -9,7 +9,6 @@ import time
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
-from functools import partial
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Protocol
@@ -55,6 +54,7 @@ from phasesweep.engine.preview import (
     _preview_ledger,
     _preview_phase,
     place_held_warnings,
+    replay_before_recovery,
 )
 from phasesweep.engine.progress import start_warnings_over
 from phasesweep.engine.state import (
@@ -349,23 +349,23 @@ def run_experiment(
                 if experiment.timeout_seconds_per_run is not None
                 else None
             )
-            check_resume = partial(
-                resume_ops._preflight_resume,
-                experiment,
-                from_phase=from_phase,
-                run_deadline=run_deadline,
-            )
             # Registry recovery can stop a live trainer even when the edited search drops its
             # value or phase and the wait sees nothing. Check stable refusals before either.
+            # Every trainer is registered before it starts, so without an entry none is left.
             if attempt_ops._attempt_registry_entries(experiment):
-                known = check_resume(studies=claimed.studies, before_recovery=True)
-                guard_ops.check_recorded_studies(claimed, from_phase=from_phase, winners=known)
-            await_left_trainers(
-                experiment,
-                claimed.studies,
-                cleanup,
-                run_deadline=run_deadline,
-            )
+                replayed = replay_before_recovery(
+                    experiment, claimed.studies, from_phase=from_phase, run_deadline=run_deadline
+                )
+                guard_ops.check_recorded_studies(
+                    claimed, from_phase=from_phase, winners=replayed.known
+                )
+                await_left_trainers(
+                    experiment,
+                    claimed.studies,
+                    replayed.layers,
+                    cleanup,
+                    run_deadline=run_deadline,
+                )
             existing_studies = guard_ops._preflight_existing_studies(
                 claimed,
                 cleanup_report=cleanup,
@@ -375,7 +375,12 @@ def run_experiment(
                 raise attempt_ops._pending_evidence_refusal(
                     cleanup.unreadable_evidence, cleanup.target_refusal
                 )
-            preloaded_winners = check_resume(studies=existing_studies)
+            preloaded_winners = resume_ops._preflight_resume(
+                experiment,
+                from_phase=from_phase,
+                run_deadline=run_deadline,
+                studies=existing_studies,
+            )
             winners = _run_experiment_inner(
                 experiment,
                 from_phase=from_phase,
@@ -641,12 +646,7 @@ def _run_experiment_inner(
     if dry_run:
         busy = locking_ops.preview_busy(experiment, counts=True)
         recorded = _preview_ledger(experiment, from_phase=from_phase, active=busy is True)
-        preloaded_winners = resume_ops._preflight_skipped_winners(
-            experiment,
-            from_phase=from_phase,
-            run_deadline=None,
-            studies=recorded.studies,
-        )
+        preloaded_winners = recorded.skipped
     for phase in experiment.phases:
         using_preloaded_winner = (
             skip_until and phase.name != from_phase and preloaded_winners is not None

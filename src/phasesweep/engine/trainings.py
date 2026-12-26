@@ -12,6 +12,7 @@ import re
 import string
 from collections.abc import Collection, Mapping, Sequence
 from datetime import datetime
+from types import MappingProxyType
 from typing import NamedTuple
 
 import optuna
@@ -323,8 +324,36 @@ def training_pool(experiment: Experiment, studies: Sequence[optuna.Study]) -> Tr
     )
 
 
+class ParentLayer(NamedTuple):
+    """What a phase inherits as far as that is settled before the run launches anything."""
+
+    #: The parent values by key, a mark in place of each that a parent has yet to select.
+    values: JsonObject
+    #: The searched parameter each of those marks stands for a value of; empty once every parent stands on its winner.
+    marks: Mapping[str, SearchParam] = MappingProxyType({})
+
+    def supposing(self, ran: JsonObject) -> JsonObject:
+        """Suppose that each open value turns out as the one an earlier study ran under.
+
+        :param JsonObject ran: The parent values that study recorded.
+        :return JsonObject: The parent values by key, without an open one the study did not inherit.
+        """
+        settled = {
+            key: value
+            for key, value in self.values.items()
+            if not (isinstance(value, str) and value in self.marks)
+        }
+        return settled | {
+            key: ran[key] for key in self.values.keys() - settled.keys() if key in ran
+        }
+
+
 def redrawn_params(
-    experiment: Experiment, study: optuna.Study, payload: JsonObject, phase: Phase
+    experiment: Experiment,
+    study: optuna.Study,
+    payload: JsonObject,
+    phase: Phase,
+    marks: Mapping[str, SearchParam] = MappingProxyType({}),
 ) -> dict[int, JsonObject]:
     """Find the params under which a phase draws again what the trials of a study trained.
 
@@ -332,6 +361,7 @@ def redrawn_params(
     :param optuna.Study study: One of the phase's studies.
     :param JsonObject payload: The phase's current identity payload.
     :param Phase phase: The phase.
+    :param Mapping[str, SearchParam] marks: The searched parameter each mark in ``payload`` stands for a value of, so that a trial counts while some selection makes the phase draw it, defaults to none.
     :return dict[int, JsonObject]: The params by trial number, without the trials it no longer draws.
     """
     source = _payload_today(experiment, study)
@@ -343,7 +373,13 @@ def redrawn_params(
         # A trial stopped before it drew its values trained nothing.
         if searched <= trial.params.keys():
             trained = trained_input(source, json_object(trial.params))
-            params = None if trained is None else drawn_params(payload, phase, trained)
+            if trained is None:
+                continue
+            params = (
+                may_draw(payload, phase, trained, marks)
+                if marks
+                else drawn_params(payload, phase, trained)
+            )
             if params is not None:
                 found[trial.number] = params
     return found

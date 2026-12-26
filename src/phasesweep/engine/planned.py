@@ -11,7 +11,12 @@ from dataclasses import dataclass, field
 
 import optuna
 
-from phasesweep.config.composition import inherited_baselines, parent_layer, winner_overrides
+from phasesweep.config.composition import (
+    effective_inherited,
+    inherited_baselines,
+    parent_layer,
+    winner_overrides,
+)
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import (
     SearchParam,
@@ -52,6 +57,7 @@ from phasesweep.engine.taking import (
 )
 from phasesweep.engine.trainings import (
     ExperimentAttempt,
+    ParentLayer,
     TrainingPool,
     drawn_params,
     trained_input,
@@ -215,9 +221,7 @@ class PlannedTrainings:
         if phase.repeats is not None:
             members = [{phase.repeats.key: each} for each in phase.repeats.values]
         if winner.trial_number < 0:
-            selected = self._marked(phase, "selected")
-            fixed: JsonObject = dict(phase.fixed_overrides)
-            self.exports[phase.name] = winner_overrides(phase, inherited, fixed, selected)
+            selected = self.leave_open(phase, winners)
             for member in members:
                 self.selected.extend(attempts({**selected, **member}))
         if launches == 0:
@@ -289,6 +293,31 @@ class PlannedTrainings:
                     assert launch.asked is not None  # Non-adaptive draws are asked in the walk.
                     trial = study.get_trials(deepcopy=False)[launch.asked]
                 self.certain.extend(attempts(json_object(trial.params)))
+
+    def leave_open(self, phase: Phase, winners: Mapping[str, Winner]) -> JsonObject:
+        """Let a phase that has yet to select its winner hand its children marks.
+
+        :param Phase phase: The phase.
+        :param Mapping[str, Winner] winners: Its parents' winners or stand-ins, by phase name.
+        :return JsonObject: The mark of each searched key.
+        """
+        selected = self._marked(phase, "selected")
+        fixed: JsonObject = dict(phase.fixed_overrides)
+        self.exports[phase.name] = winner_overrides(
+            phase, self._inherited(phase, winners), fixed, selected
+        )
+        return selected
+
+    def layer(self, phase: Phase, winners: Mapping[str, Winner]) -> ParentLayer:
+        """Compose the parent values that reach a phase's trainer, open ones as marks.
+
+        :param Phase phase: The phase.
+        :param Mapping[str, Winner] winners: Its parents' winners or stand-ins, by phase name.
+        :return ParentLayer: The values, and what the marks among them stand for.
+        """
+        values = effective_inherited(phase, self._inherited(phase, winners))
+        texts = {value for value in values.values() if isinstance(value, str)}
+        return ParentLayer(values, {mark: self.marks[mark] for mark in texts & self.marks.keys()})
 
     def _inherited(self, phase: Phase, winners: Mapping[str, Winner]) -> dict[str, JsonValue]:
         """Compose a phase's parent layer with a mark for each value yet to be selected.

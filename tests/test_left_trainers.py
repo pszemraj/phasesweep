@@ -27,7 +27,12 @@ from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.read import read_trial_tables
 from phasesweep.engine.state import ATTEMPT_ID_ATTR, FAILURE_REASON_ATTR, _trial_attempt_dir
 from phasesweep.runtime.supervisor import ATTEMPT_LIFECYCLE_FILE
-from tests.conftest import addressed_phase_study, phase_trials
+from tests.conftest import (
+    addressed_phase_study,
+    cut_trial_at_phase_deadline,
+    killed_while_training,
+    phase_trials,
+)
 from tests.plan_helpers import plan_lines, plan_warnings
 from tests.recovery_helpers import RerunHarness
 
@@ -412,6 +417,94 @@ def test_a_phase_that_inherits_nothing_now_does_not_wait_for_an_inherited_value(
     alone = child.model_copy(update={"inherits": []})
     edited = experiment.model_copy(update={"phases": [parent, alone]})
     assert read_trial_tables(edited).unsettled_trials == LeftTrials(running=1, wanted=0)
+
+
+@pytest.mark.parametrize(
+    ("edit", "kept", "launches"),
+    [("override", True, 0), ("bound", False, 3), ("search", False, 4)],
+)
+def test_a_childs_trainer_is_judged_by_what_its_parent_selects_now(
+    harness: RerunHarness, edit: str, kept: bool, launches: int
+) -> None:
+    """The run waits for a child's trainer after the child drops an override its parent selects anyway, since the input is the same. It stops the trainer at once if a bound now rejects the value it inherited, or if the parent, which still has a value to train, no longer searches it. ``status`` says which."""
+
+    def rates(*choices: float) -> Phase:
+        space = {"optimizer.lr": CategoricalParam(type="categorical", choices=list(choices))}
+        grid = {"sampler": Sampler(type="grid"), "n_trials": len(choices), "search_space": space}
+        return _PHASE.model_copy(update=grid)
+
+    child = _PHASE.model_copy(
+        update={
+            "name": "q",
+            "inherits": ["p"],
+            "n_trials": 3,
+            "search_space": {"model.dropout": FloatParam(type="float", low=0.0, high=0.5)},
+        }
+    )
+    redundant = {"fixed_overrides": {"optimizer.lr": 3e-4}} if edit == "override" else {}
+    parent = rates(3e-4) if edit == "search" else rates(3e-4, 1e-4)
+    killed = harness.experiment("killed", parent)
+    started = killed.model_copy(update={"phases": [parent, child.model_copy(update=redundant)]})
+    harness.interrupt(harness.config(started), 2, signal.SIGKILL)
+    before = _launches(harness)
+
+    if edit == "search":
+        parent = rates(1e-4)
+    bound = killed.metric.model_copy(update={"min": 0.4 if edit == "bound" else None})
+    edited = killed.model_copy(update={"phases": [parent, child], "metric": bound})
+    assert read_trial_tables(edited).unsettled_trials == LeftTrials(running=1, wanted=int(kept))
+
+    config = harness.config(edited)
+    if kept:
+        _finish_during_the_wait(harness, config, waiting=1)
+    else:
+        harness.complete(config)
+    assert (_WAITING in harness.log.read_text()) == kept
+    assert _launches(harness) == before + launches
+
+
+def test_a_better_kept_result_settles_the_parent_before_recovery(
+    harness: RerunHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A narrower search trains a better value than an accepted partial result has, and the child's run is killed on it. Back under the first search the parent stands on that better result, so the child's lower target is not held against the study of the partial one, and the run waits for the trainer."""
+
+    def chain(*choices: float, target: int) -> Experiment:
+        space = {"optimizer.lr": CategoricalParam(type="categorical", choices=list(choices))}
+        parent = _PHASE.model_copy(
+            update={
+                "sampler": Sampler(type="grid"),
+                "n_trials": len(choices),
+                "search_space": space,
+                "timeout_seconds_per_phase": 60.0,
+                "allow_incomplete_on_timeout": True,
+            }
+        )
+        child = _PHASE.model_copy(
+            update={
+                "name": "q",
+                "inherits": ["p"],
+                "n_trials": target,
+                "search_space": {"model.dropout": FloatParam(type="float", low=0.0, high=0.5)},
+            }
+        )
+        return harness.experiment("killed", parent).model_copy(update={"phases": [parent, child]})
+
+    rates = (1e-5, 3e-4, 1e-4, 1e-3)
+    reached = harness.gate / "reached-2"
+    (harness.gate / "hold-2").touch()
+    with monkeypatch.context() as during:
+        cut = cut_trial_at_phase_deadline(during, trial_id=2, started=reached)
+        partial = run_experiment(chain(*rates, target=2))["p"]
+    assert killed_while_training(cut) and partial.completion["incomplete"] is True
+    assert partial.params["optimizer.lr"] != 3e-4
+    reached.unlink()
+    harness.interrupt(harness.config(chain(3e-4, target=2)), 2, signal.SIGKILL)
+
+    edited = chain(*rates, target=1)
+    assert read_trial_tables(edited).unsettled_trials == LeftTrials(running=1, wanted=1)
+    before = _launches(harness)
+    _finish_during_the_wait(harness, harness.config(edited), waiting=1)
+    assert _launches(harness) == before
 
 
 def test_a_changed_reading_keeps_the_trainer_that_retries_a_crash(harness: RerunHarness) -> None:

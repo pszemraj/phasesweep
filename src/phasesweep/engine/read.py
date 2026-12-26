@@ -12,7 +12,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from functools import cache, partial
 from pathlib import Path
-from typing import Literal, TypeAlias
+from typing import Literal, NamedTuple, TypeAlias
 
 import optuna
 
@@ -290,6 +290,8 @@ class StatusCapture:
     addressed: Mapping[str, optuna.Study] = field(compare=False)
     #: Pending re-read or refusal notices by phase.
     pending: Mapping[str, PhaseRefusal] = field(compare=False)
+    #: RUNNING trials in every study of the configured phases.
+    unsettled: LeftTrials = field(compare=False)
     #: Every captured study by phase.
     every: Mapping[str, Sequence[optuna.Study]] = field(compare=False)
     #: Decoded winner records of the represented generation, captured before its trials.
@@ -1006,7 +1008,9 @@ def study_addresses(
     *,
     selection: GenerationSelection | None = None,
 ) -> StudyAddresses:
-    """Address the study each phase's next run reads, from the latest winners' parent values.
+    """Address the study each phase's next run reads, from the latest winners' parent values where a parent has yet to select.
+
+    That run may start from another shell than this one, so a parent whose reuse of kept trials depends on the shell still selects.
 
     :param Experiment experiment: Config the next run would use.
     :param Mapping[str, Sequence[optuna.Study]] studies: Phase studies from one journal capture.
@@ -1020,7 +1024,7 @@ def study_addresses(
     names = [phase.name for phase in experiment.phases]
     winners = _capture_winners(experiment, publication, selection.latest_id, names)
     overrides = _latest_parent_overrides(experiment, publication, winners)
-    return replay_addresses(experiment, studies, overrides)
+    return replay_addresses(experiment, studies, overrides, any_shell=True)
 
 
 def source_labels(
@@ -1065,25 +1069,42 @@ def source_labels(
     return labels
 
 
+class _AddressedPhases(NamedTuple):
+    """What the next run finds of each phase, from one capture of the journal."""
+
+    #: The study each phase's next run reads, where it exists.
+    studies: dict[str, optuna.Study]
+    #: Pending re-read or refusal notices by phase.
+    pending: dict[str, PhaseRefusal]
+    #: The trials of the configured phases still recorded RUNNING, in every study.
+    unsettled: LeftTrials
+
+
 def _addressed_phase_studies(
     experiment: Experiment,
     studies: Mapping[str, Sequence[optuna.Study]],
     overrides: Mapping[str, JsonObject],
-) -> tuple[dict[str, optuna.Study], dict[str, PhaseRefusal]]:
+) -> _AddressedPhases:
     """Choose the studies and pending notices from captured parent winners and the journal.
 
     :param Experiment experiment: Current experiment configuration.
     :param Mapping[str, Sequence[optuna.Study]] studies: Captured studies by phase.
     :param Mapping[str, JsonObject] overrides: Fallback parent values captured before the studies.
-    :return tuple[dict[str, optuna.Study], dict[str, PhaseRefusal]]: Addressed studies and notices.
+    :return _AddressedPhases: The studies, their notices and the trials a rerun would settle.
     """
-    addresses, unresolved, _ = replay_addresses(experiment, studies, overrides)
+    replayed = replay_addresses(experiment, studies, overrides)
     addressed = {
         phase: study
-        for phase, address in addresses.items()
+        for phase, address in replayed.addresses.items()
         if (study := study_named(studies.get(phase, ()), address.name)) is not None
     }
-    return addressed, _pending_study_notices(experiment, studies, addresses, unresolved)
+    pending = _pending_study_notices(experiment, studies, replayed.addresses, replayed.unresolved)
+    left = [
+        left_trials(experiment, phase, studies.get(phase.name, ()), replayed.layers[phase.name])
+        for phase in experiment.phases
+    ]
+    unsettled = LeftTrials(sum(each.running for each in left), sum(each.wanted for each in left))
+    return _AddressedPhases(addressed, pending, unsettled)
 
 
 def _read_status(
@@ -1218,7 +1239,7 @@ def _read_status(
         else {name: [] for name in names}
     )
     judge = _identity_judge(experiment, selection.latest_id, every)
-    addressed, pending = _addressed_phase_studies(judge, every, overrides)
+    addressed, pending, unsettled = _addressed_phase_studies(judge, every, overrides)
 
     latest_winners = (
         {
@@ -1297,24 +1318,12 @@ def _read_status(
         publication=publication,
         addressed=addressed,
         pending=pending,
+        unsettled=unsettled,
         every=every,
         represented_winners=represented,
         identity_judge=judge,
         latest_winners=latest_winners,
     )
-
-
-def _unsettled_trials(
-    experiment: Experiment, every: Mapping[str, Sequence[optuna.Study]]
-) -> LeftTrials:
-    """Count trials that a rerun would settle, including those in other reading studies.
-
-    :param Experiment experiment: Config the next run would use.
-    :param Mapping[str, Sequence[optuna.Study]] every: All available studies by phase.
-    :return LeftTrials: The trials of the configured phases still recorded RUNNING.
-    """
-    counts = [left_trials(experiment, phase, every[phase.name]) for phase in experiment.phases]
-    return LeftTrials(sum(each.running for each in counts), sum(each.wanted for each in counts))
 
 
 def _latest_parent_overrides(
@@ -1507,12 +1516,7 @@ def inspect_status(
         if experiment.persistent
         else {}
     )
-    return StatusInspection(
-        payload,
-        refusals,
-        studies,
-        _unsettled_trials(experiment, capture.every),
-    )
+    return StatusInspection(payload, refusals, studies, capture.unsettled)
 
 
 def _experiment_status(
@@ -1802,11 +1806,12 @@ def read_trial_tables(experiment: Experiment) -> TrialTables:
     overrides = _latest_parent_overrides(experiment, publication, latest)
     studies: Mapping[str, optuna.Study] = {}
     pending: Mapping[str, PhaseRefusal] = {}
+    unsettled = LeftTrials(0, 0)
     judge = experiment
     try:
         every = read_every_phase_study(ledger, names)
         judge = _identity_judge(experiment, selection.latest_id, every)
-        studies, pending = _addressed_phase_studies(judge, every, overrides)
+        studies, pending, unsettled = _addressed_phase_studies(judge, every, overrides)
     except StudyStorageUnavailableError as exc:
         unreadable = exc
     winners = {
@@ -1858,5 +1863,5 @@ def read_trial_tables(experiment: Experiment) -> TrialTables:
             for view in winners.values()
             if view.generation_id is not None and view.config_matches_current is False
         ),
-        unsettled_trials=_unsettled_trials(experiment, every),
+        unsettled_trials=unsettled,
     )

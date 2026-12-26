@@ -1206,6 +1206,7 @@ def _reached_study_refusals(
     from phasesweep.engine.reread import reusable_studies
     from phasesweep.engine.selection import trials_left
     from phasesweep.engine.taking import lend
+    from phasesweep.engine.trainings import ParentLayer
 
     siblings = checked if siblings is None else siblings
     try:
@@ -1234,7 +1235,11 @@ def _reached_study_refusals(
             )
             judged = study if plan is None else plan.failed
             # Only a surviving draw the edited phase can use can displace a launch.
-            running = left_trials(experiment, phase, found).wanted if winners is not None else 0
+            running = (
+                0
+                if winners is None
+                else left_trials(experiment, phase, found, ParentLayer(inherited)).wanted
+            )
             needs_new_trials = trials_left(judged, experiment, phase) > running and (
                 plan is None or plan.least_launches > running
             )

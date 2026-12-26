@@ -48,7 +48,7 @@ from phasesweep.engine.state import (
     _recorded_identity,
     _unique_trial_outcomes,
 )
-from phasesweep.engine.trainings import redrawn_params
+from phasesweep.engine.trainings import ParentLayer, redrawn_params
 from phasesweep.errors import (
     OperatorAction,
     PhaseSweepError,
@@ -96,13 +96,14 @@ class LeftTrials(NamedTuple):
 
 
 def left_trials(
-    experiment: Experiment, phase: Phase, studies: Sequence[optuna.Study]
+    experiment: Experiment, phase: Phase, studies: Sequence[optuna.Study], layer: ParentLayer
 ) -> LeftTrials:
     """Count the RUNNING trials of a phase's studies, and those the next run waits for or reads.
 
     :param Experiment experiment: Current config.
     :param Phase phase: Phase that owns the studies.
     :param Sequence[optuna.Study] studies: Every study of the phase, as recorded.
+    :param ParentLayer layer: What the phase inherits before the run launches anything.
     :return LeftTrials: Both counts over all of them.
     """
     running = wanted = 0
@@ -110,7 +111,7 @@ def left_trials(
         recorded = held = len(study.get_trials(deepcopy=False, states=(_RUNNING,)))
         # A damaged study has a refusal of its own.
         with contextlib.suppress(PhaseSweepError):
-            training, ended, slots = _awaited(experiment, phase, study, studies)
+            training, ended, slots = _awaited(experiment, phase, study, studies, layer)
             held = min(len(training), slots) + ended
         running += recorded
         wanted += held
@@ -418,6 +419,7 @@ class RecoveryPass:
 def await_left_trainers(
     experiment: Experiment,
     studies: Mapping[str, Sequence[optuna.Study]],
+    layers: Mapping[str, ParentLayer],
     cleanup_report: _PreflightCleanupReport,
     *,
     run_deadline: float | None,
@@ -429,6 +431,7 @@ def await_left_trainers(
 
     :param Experiment experiment: Current config.
     :param Mapping[str, Sequence[optuna.Study]] studies: Every existing study of each phase.
+    :param Mapping[str, ParentLayer] layers: What each phase inherits before the run launches anything.
     :param _PreflightCleanupReport cleanup_report: The run's cleanup evidence.
     :param float | None run_deadline: Deadline of the whole run, if configured.
     :raises PhaseSweepShutdown: A shutdown signal ended the wait, and the trainers were stopped.
@@ -440,7 +443,9 @@ def await_left_trainers(
             timeout = phase.timeout_seconds_per_trial
             siblings = studies.get(phase.name, ())
             for study in siblings:
-                training, _, slots = _awaited(experiment, phase, study, siblings)
+                training, _, slots = _awaited(
+                    experiment, phase, study, siblings, layers[phase.name]
+                )
                 left = _live(experiment, phase, training)
                 # Stopped before the wait, during which it could finish and exceed the target.
                 for _, attempt, _, _ in left[slots:]:
@@ -467,7 +472,11 @@ def await_left_trainers(
 
 
 def _awaited(
-    experiment: Experiment, phase: Phase, study: optuna.Study, siblings: Sequence[optuna.Study]
+    experiment: Experiment,
+    phase: Phase,
+    study: optuna.Study,
+    siblings: Sequence[optuna.Study],
+    layer: ParentLayer,
 ) -> tuple[list[optuna.trial.FrozenTrial], int, int]:
     """Find the RUNNING trials of one study that the next run waits for if their trainers still run.
 
@@ -475,6 +484,7 @@ def _awaited(
     :param Phase phase: Phase that owns ``study``.
     :param optuna.Study study: Study whose RUNNING trials are inspected.
     :param Sequence[optuna.Study] siblings: All studies of the phase, including the one the edit addresses.
+    :param ParentLayer layer: What the phase inherits before the run launches anything. While a parent has yet to select a value, a trial counts if some selection makes the phase draw its input.
     :return tuple[list[optuna.trial.FrozenTrial], int, int]: Those whose result the phase can use and
         whose trainers are not known to have ended by themselves, how many such did end, and for how
         many of the first the phase has a trial left.
@@ -483,27 +493,24 @@ def _awaited(
     record = _recorded_identity(study)
     remaining = len(trials)
     if trials and record is not None:
-        # The parents may have yet to select, so the values the study ran under stand in for theirs.
-        inherited = _recorded_inheritance(record) if phase.inherits else {}
+        inherited = layer.supposing(_recorded_inheritance(record))
         name = phase_study_name(experiment, phase, inherited)
         addressed = study_named(siblings, name)
         remaining = (
             phase.n_trials if addressed is None else trials_left(addressed, experiment, phase)
         )
-        if study.study_name != name:
+        if remaining and study.study_name != name:
             # The new study can already be full even if this study was interrupted.
             # Leave room for every launch that a changed reading might still need.
             from phasesweep.engine.adoption_plan import plan_adoption
 
-            if remaining:
-                plan = plan_adoption(
-                    experiment, phase, inherited, addressed, siblings, study_name=name
-                )
-                if plan is not None:
-                    remaining = sum(plan.most_launches)
-            # The new study takes a trial by the input it trained, running or finished.
-            payload = _identity_payload(experiment, phase, inherited)
-            drawn = redrawn_params(experiment, study, payload, phase)
+            plan = plan_adoption(experiment, phase, inherited, addressed, siblings, study_name=name)
+            if plan is not None:
+                remaining = sum(plan.most_launches)
+        if layer.marks or study.study_name != name:
+            # Another study takes a trial by the input it trained, running or finished.
+            payload = _identity_payload(experiment, phase, layer.values)
+            drawn = redrawn_params(experiment, study, payload, phase, layer.marks)
             trials = [trial for trial in trials if trial.number in drawn]
     training = []
     ended = 0
