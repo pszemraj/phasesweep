@@ -56,7 +56,7 @@ from phasesweep.engine.study_policy import (
     _standing_abort,
     validate_adopted_environment,
 )
-from phasesweep.engine.taking import NOTHING_LENT, Lending
+from phasesweep.engine.taking import NOTHING_LENT, Lending, draws_whole_space
 from phasesweep.runtime.json import JsonValue
 from phasesweep.runtime.terminal import plural
 
@@ -372,7 +372,7 @@ def _project(
     launches = 0
     kept = {trial.number for trial in mirror.get_trials(deepcopy=False)}
     stopped = False
-    adaptive = draws_adaptively(phase)
+    adaptive = draws_adaptively(phase) and not draws_whole_space(phase)
     unknown_result = open_draws = False
     for step in walk(experiment, phase, mirror, pool, read, through_launches=True):
         if isinstance(step, Adopt):

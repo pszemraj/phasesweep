@@ -772,7 +772,10 @@ def _rerun_slots(
 
 
 def _pending_reruns(
-    study: optuna.Study, phase: Phase, root: Path
+    study: optuna.Study,
+    phase: Phase,
+    root: Path,
+    later: Sequence[optuna.trial.FrozenTrial] = (),
 ) -> list[optuna.trial.FrozenTrial]:
     """Return the trials a phase's next run launches again and reports as reruns, in launch order.
 
@@ -781,8 +784,10 @@ def _pending_reruns(
     :param optuna.Study study: Study holding the trials and grid history.
     :param Phase phase: Phase whose slots :func:`_rerun_slots` gives.
     :param Path root: The artifact root where the tree is now.
+    :param Sequence[optuna.trial.FrozenTrial] later: Kept trials the study takes after a launch, whose reruns need none.
     :return list[optuna.trial.FrozenTrial]: The launched trial that each of its reruns repeats.
     """
+    filled = {row.user_attrs.get(RERUN_OF_ATTR) for row in later}
     trials = study.get_trials(deepcopy=False)
     by_number = {trial.number: trial for trial in trials}
     sources = [
@@ -790,6 +795,7 @@ def _pending_reruns(
         if row.state == optuna.trial.TrialState.WAITING or _stopped_before_launch(row, root)
         else row.number
         for row in _rerun_slots(trials, phase)
+        if row.number not in filled
     ]
     return [by_number[number] for number in sources if number is not None]
 

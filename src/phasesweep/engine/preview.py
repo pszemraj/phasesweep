@@ -726,7 +726,7 @@ def _preview_adoption(
         phase,
         inherited_winners,
         most,
-        _pending_reruns(study, phase, _experiment_dir(experiment))[:most],
+        _pending_reruns(study, phase, _experiment_dir(experiment), plan.later)[:most],
         own,
         out,
         least=launching if reached and not stops else 0,

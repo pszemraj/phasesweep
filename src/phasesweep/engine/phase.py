@@ -1256,7 +1256,8 @@ def _run_phase(
     trials = study.get_trials(deepcopy=False)
     finished = len(_finished_trials(trials))
     remaining = trials_left(study, experiment, phase)
-    reruns = len(_pending_reruns(study, phase, _experiment_dir(experiment)))
+    later = () if plan is None else plan.later
+    reruns = len(_pending_reruns(study, phase, _experiment_dir(experiment), later))
     taken = Counter(source.phase for source in taken_rows(study).values())
     report.info(
         phase_start(
@@ -1264,7 +1265,7 @@ def _run_phase(
             phase,
             finished=finished - sum(taken.values()),
             # Kept trials the run reads only after its first launch fill slots without training.
-            remaining=plan.launches[0] if plan is not None and plan.later else remaining,
+            remaining=plan.launches[0] if plan is not None and later else remaining,
             reruns=reruns,
             taken=taken,
         )

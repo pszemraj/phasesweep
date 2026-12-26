@@ -561,16 +561,16 @@ _FAMILY = Step([_p(), _c()], 3 + 1)
                 Step([_p(1, 2, **_TPE)], 2, crash_x=(1,)),
                 Step([_p(1, 2, **_TPE, n_trials=3)], 1, crash_x=(1,)),
                 Step([_p(1, 2, **_TPE, n_trials=4)], 1, crash_x=(1,)),
-                Step([_p(1, 2, 4, **_TPE, n_trials=4)], 1, crash_x=(1,)),
+                Step([_p(1, 2, 4, 8, **_TPE, n_trials=5)], 2, crash_x=(1,)),
             ],
-            id="tpe-value-added-beside-one-that-crashed-three-times",
+            id="tpe-values-added-beside-one-that-crashed-three-times",
         ),
     ],
 )
 def test_an_edit_trains_only_what_no_trial_trained(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, steps: list[Step]
 ) -> None:
-    """Each config in turn launches exactly what the ones before it did not train, as its dry run counts, and running it again launches nothing."""
+    """Each config in turn launches exactly what the ones before it did not train, as its dry run counts, its reruns included, and running it again launches nothing."""
     caplog.set_level(logging.INFO)
     _trainer(tmp_path)
     for step in steps:
@@ -578,10 +578,15 @@ def test_an_edit_trains_only_what_no_trial_trained(
         experiment = _experiment(tmp_path, step)
         before = len(_launched(tmp_path))
         least, most = _counted(experiment, caplog)
+        reruns = re.findall(r"would launch .*, (\d+) of them", "\n".join(plan_lines(caplog)))
 
         run_experiment(experiment)
 
-        assert len(_launched(tmp_path)) - before == step.needed
+        launched = _launched(tmp_path)
+        assert len(launched) - before == step.needed
+        if not step.open:
+            again = [each for each in launched[before:] if each in launched[:before]]
+            assert len(again) == sum(map(int, reruns))
         assert least <= step.needed <= most
         assert step.open or least == most
         run_experiment(experiment)

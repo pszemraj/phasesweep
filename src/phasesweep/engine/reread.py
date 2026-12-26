@@ -130,7 +130,7 @@ from phasesweep.engine.study_policy import (
     _scheduled_reruns,
     _standing_abort,
 )
-from phasesweep.engine.taking import Lending
+from phasesweep.engine.taking import Lending, draws_whole_space
 from phasesweep.engine.trainings import _launched_at, redrawn_params
 from phasesweep.engine.trial import (
     EnvironmentIdentity,
@@ -935,8 +935,8 @@ def walk(
                 continue
             if (
                 not through_launches
-                # The next draw depends on the result this launch will have, unless this is the last.
-                or (slot.rerun is None and draws_adaptively(phase) and draws.undrawn(phase) != 1)
+                # The next draw depends on the result this launch will have, unless every value is drawn.
+                or (slot.rerun is None and draws_adaptively(phase) and not draws_whole_space(phase))
                 or (
                     not through_target and cells is None and all(kept.draw in held for kept in pool)
                 )
