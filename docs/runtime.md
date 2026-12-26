@@ -445,7 +445,7 @@ A fatal abort, such as an unexpected objective error, a failed attempt-record wr
 
 An accepted partial result counts as success. The winner line shows `INCOMPLETE`, finished and requested counts, and which deadline expired. The `completion` block in `winner.yaml` and MCP results marks it `incomplete`. Both status formats honor this decision before reporting a failure streak.
 
-- Leave the target, search and opt-in unchanged to replay that result, including with `--from-phase`. This skips interrupted trials and unused slots. If a bound or gate edit leaves too little evidence to qualify, the phase resumes. Trials it finishes still count if you undo the edit.
+- Leave the target, search and opt-in unchanged to replay that result. This skips interrupted trials and unused slots. A run with `--from-phase` past the phase uses the result even if `n_trials` has changed. If a bound or gate edit leaves too little evidence to qualify, the phase resumes. Trials it finishes still count if you undo the edit.
 - To finish the phase, raise `n_trials`, change the search or turn off the opt-in. With the same search, the phase keeps finished trials and reruns interrupted ones first. If `--from-phase` would skip a phase that needs to resume, its `fix:` line names where to start.
 
 A persistent phase's `n_trials` can be lowered, after an interruption for example, as far as the trials it already finished. A lower value is refused, as in `Phase 'depth' already has 6 finished trials; the config requests n_trials=4.`
