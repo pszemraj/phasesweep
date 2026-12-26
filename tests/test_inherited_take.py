@@ -19,9 +19,9 @@ from phasesweep import load_experiment, run_experiment
 from phasesweep.config.models import ExecutionContext, Experiment, Phase
 from phasesweep.engine import reread as reread_ops
 from phasesweep.engine.errors import PhaseTimeoutError, StudyFingerprintMismatchError
-from phasesweep.engine.ledger import _resolve_storage, studies_of_phase
+from phasesweep.engine.ledger import _resolve_storage, studies_of_phase, validate_ledger
 from phasesweep.engine.paths import _experiment_dir
-from phasesweep.engine.read import read_result
+from phasesweep.engine.read import inspect_status, read_result
 from phasesweep.engine.state import ATTEMPT_ID_ATTR, GATES_ATTR, TRIAL_DIR_ATTR
 from phasesweep.errors import PhaseSweepError
 from phasesweep.mcp.redaction import status_payload
@@ -531,6 +531,34 @@ def test_a_refused_environment_adds_no_take_to_the_childs_study(
     assert [row for study in _studies(child) for row in study.get_trials()] == before
     run("child", 1, 0)
     assert count_launches(launches) == 3 + 2
+
+
+def test_status_judges_a_phase_with_what_another_phase_trained(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A phase goes back to its wider search, which lacks one value that another phase trained. From a shell where a tracked variable differs nothing launches, so ``status`` does not ask for the old value."""
+    trainer, launches = _trainer(tmp_path)
+    execution = ExecutionContext(inherit_env=["TAKE_PROBE"])
+
+    def search(*cells: int, other: int | None = None, n_trials: int | None = None) -> Experiment:
+        cell = _grid(*cells, n_trials=n_trials or len(cells), allow_partial_grid=True)
+        both = _experiment(tmp_path, trainer, child={"inherits": [], **cell}, execution=execution)
+        fixed = {"name": "q", "n_trials": 1, "gpu_policy": "none", "fixed_overrides": {"y": other}}
+        added = [] if other is None else [Phase.model_validate(fixed)]
+        return both.model_copy(update={"phases": [both.phase("c"), *added]})
+
+    monkeypatch.setenv("TAKE_PROBE", "first")
+    run_experiment(search(1, 2, 3, n_trials=1))
+    drawn = phase_trials(search(1, 2, 3), "c")[0].params["y"]
+    second, third = (cell for cell in (1, 2, 3) if cell != drawn)
+    run_experiment(search(second, other=third))
+    monkeypatch.setenv("TAKE_PROBE", "second")
+    wider = search(1, 2, 3, other=third)
+
+    assert inspect_status(wider, validate_ledger(wider)).refusals == {}
+    run_experiment(wider)
+
+    assert count_launches(launches) == 3
 
 
 def test_a_crashed_value_waits_for_the_search_of_an_earlier_phase(

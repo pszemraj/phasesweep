@@ -354,7 +354,7 @@ def test_a_crash_is_no_final_refusal_while_an_earlier_phase_trains_that_value(
 def test_an_abort_is_not_final_while_a_parallel_trainer_runs_on(
     harness: RerunHarness, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """One of two parallel trials reaches the failure limit, and the run is killed while it waits for the other, which holds the last value. The dry run names no further launch, since the run that waits for that trainer ends in its winner."""
+    """One of two parallel trials reaches the failure limit, and the run is killed while it waits for the other, which holds the last value. ``status`` and the dry run name no further launch, since the run that waits for that trainer ends in its winner."""
     phase = _rates(3e-4, 1e-4).model_copy(
         update={"n_jobs": 2, "allow_no_gpu_isolation": True, "max_consecutive_failures": 1}
     )
@@ -369,6 +369,7 @@ def test_an_abort_is_not_final_while_a_parallel_trainer_runs_on(
         waiting_for="the crash beside a running trial",
     )
 
+    assert inspect_status(experiment, validate_ledger(experiment)).refusals == {}
     caplog.set_level(logging.INFO)
     run_experiment(experiment, dry_run=True)
     assert plan_lines(caplog)[0].startswith("p  launch count unresolved until the trainer")

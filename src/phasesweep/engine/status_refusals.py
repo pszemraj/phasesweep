@@ -36,10 +36,9 @@ from phasesweep.engine.selection import (
 from phasesweep.engine.state import _recorded_identity
 from phasesweep.engine.study_policy import (
     _load_phase_policy_state,
-    _validate_recorded_adoption_target,
+    validate_recorded_adoption,
 )
-from phasesweep.engine.taking import NOTHING_LENT
-from phasesweep.engine.trainings import ParentLayer
+from phasesweep.engine.trainings import ParentLayer, TrainingPool
 from phasesweep.errors import ProcessCleanupUncertainError
 from phasesweep.runtime.terminal import and_list
 
@@ -56,13 +55,14 @@ PhaseRefusal: TypeAlias = (
 
 
 def _study_diagnostics(
-    experiment: Experiment, phase: Phase, study: optuna.Study
+    experiment: Experiment, phase: Phase, study: optuna.Study, pool: TrainingPool
 ) -> PhaseRefusal | None:
     """Report the identity, target, failure policy or evidence refusal for a known study.
 
     :param Experiment experiment: Current config.
     :param Phase phase: The phase the study belongs to.
     :param optuna.Study study: The study the phase addresses.
+    :param TrainingPool pool: What the experiment trained, which can fill a draw that would launch.
     :return PhaseRefusal | None: The refusal, or ``None``.
     """
     try:
@@ -77,9 +77,8 @@ def _study_diagnostics(
         record = _recorded_identity(study)
         inherited = {} if record is None else _recorded_inheritance(record)
         left = left_trials(experiment, phase, studies, ParentLayer(inherited))
-        # What other phases trained only fills open slots, so no refusal follows from it.
-        _validate_recorded_adoption_target(
-            experiment, phase, inherited, study, recovery.studies, NOTHING_LENT, left.wanted
+        validate_recorded_adoption(
+            experiment, phase, inherited, study, recovery.studies, pool, left.wanted
         )
         policy = _load_phase_policy_state(study, experiment)
         if accepted_partial(study, experiment, phase) is None:
@@ -87,15 +86,19 @@ def _study_diagnostics(
             if (
                 refusal is not None
                 and recovery.running.get(study.study_name)
-                and _phase_refusal(
-                    experiment, phase, recorded, _load_phase_policy_state(recorded, experiment)
+                and (
+                    left.surviving
+                    or _phase_refusal(
+                        experiment, phase, recorded, _load_phase_policy_state(recorded, experiment)
+                    )
+                    is None
                 )
-                is None
             ):
                 # An abort that follows only from how a RUNNING trial would settle is not
                 # recorded yet: status already says to rerun to settle the trial, and that run
                 # reports the abort beside the trial's failure reason. One a finished trial
-                # already recorded is shown with the step the settled study will need.
+                # already recorded is shown with the step the settled study will need, unless a
+                # trainer still running can end the phase with a winner.
                 refusal = None
             if refusal is not None:
                 return refusal
@@ -166,12 +169,14 @@ def _phase_refusals(
     experiment: Experiment,
     studies: Mapping[str, optuna.Study],
     pending: Mapping[str, PhaseRefusal],
+    pool: TrainingPool,
 ) -> dict[str, PhaseRefusal]:
     """Give the refusal a run would meet at each phase, in the study it would address.
 
     :param Experiment experiment: Current config.
     :param Mapping[str, optuna.Study] studies: Addressed studies by phase name.
     :param Mapping[str, PhaseRefusal] pending: Pending notices by phase name.
+    :param TrainingPool pool: What the experiment trained.
     :return dict[str, PhaseRefusal]: Refusals by phase.
     """
     refusals: dict[str, PhaseRefusal] = dict(pending)
@@ -179,7 +184,7 @@ def _phase_refusals(
         study = studies.get(phase.name)
         if study is None or phase.name in refusals:
             continue
-        refusal = _study_diagnostics(experiment, phase, study)
+        refusal = _study_diagnostics(experiment, phase, study, pool)
         if refusal is not None:
             refusals[phase.name] = refusal
     return refusals
