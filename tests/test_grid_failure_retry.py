@@ -313,28 +313,36 @@ def test_a_raise_by_one_launches_one_trial_after_a_retry_scored(
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("gate_added", [False, True], ids=["raise", "raise-and-gate"])
-def test_a_raise_past_a_target_met_with_crashes_starts_the_failure_count_anew(
-    tmp_path: Path, gate_added: bool
+@pytest.mark.parametrize(
+    ("failures", "limit", "edit"),
+    [("FFFF", 5, None), ("FFFF", 5, "gate"), ("FFFF", 4, "dropped-value"), ("IFFF", 5, None)],
+    ids=["raise", "raise-and-gate", "raise-and-dropped-value", "beside-a-bound"],
+)
+def test_a_raise_after_crashes_starts_the_failure_count_anew(
+    tmp_path: Path, failures: str, limit: int, edit: str | None
 ) -> None:
-    """All four values crash, one short of the failure limit. The raise the refusal names trains all four again, although the first crashes once more; a run of five crashes after the raise still stops the phase."""
-    trainer, calls = _scripted_trainer(tmp_path, "FFFFF...FFFFF")
+    """No value of a phase has a usable result, most because they crashed. A raise trains every value that still lacks one, although the first crashes once more, which would reach the failure limit with the failures from before. A whole streak after the raise still stops the phase."""
+    values = 3 if edit == "dropped-value" else 4
+    retried = min(values, failures.count("F"))
+    script = failures + "F" + "." * (retried - 1) + "F" * limit
+    trainer, calls = _scripted_trainer(tmp_path, script)
 
-    def shaped(target: int, high: int = 4) -> Experiment:
-        experiment = _shaped(tmp_path, trainer, target, limit=5, high=high)
+    def shaped(target: int, high: int) -> Experiment:
+        experiment = _shaped(tmp_path, trainer, target, limit=limit, high=high)
         gates = [RequiredFileGate(type="required_file", path="stdout.log")]
-        phase = experiment.phases[0].model_copy(update={"gates": gates if gate_added else []})
+        phase = experiment.phases[0].model_copy(update={"gates": gates if edit == "gate" else []})
         return experiment.model_copy(update={"phases": [phase]})
 
-    with pytest.raises(NoFeasibleTrialError, match=r"n_trials=8 runs the 4 missing results"):
-        run_experiment(_shaped(tmp_path, trainer, 4, limit=5, high=4))
+    with pytest.raises(PhaseSweepError):
+        run_experiment(_shaped(tmp_path, trainer, 4, limit=limit, high=4))
 
-    run_experiment(shaped(8))
-    assert len(calls.read_text().splitlines()) == 8
+    raised = 4 + retried
+    run_experiment(shaped(raised, values))
+    assert len(calls.read_text().splitlines()) == raised
 
-    with pytest.raises(PhaseSweepError, match="5 consecutive trials failed"):
-        run_experiment(shaped(17, high=13))
-    assert len(calls.read_text().splitlines()) == 8 + 5
+    with pytest.raises(PhaseSweepError, match=f"{limit} consecutive trials failed"):
+        run_experiment(shaped(raised + limit + 4, values + limit + 4))
+    assert len(calls.read_text().splitlines()) == raised + limit
 
 
 @pytest.mark.integration
