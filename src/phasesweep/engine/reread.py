@@ -895,6 +895,9 @@ def walk(
             slot = _replay_slot(pool[0], trials, replay)
         if slot is None:
             return
+        # A slot is allocated only past an accepted partial result, which the row that fills it
+        # could make rank again.
+        _retire_partial_decision(mirror)
         owed = slot.rerun is not None and slot.rerun.number in _released_trials(trials)
         if retry is not None and slot.waiting is None and not owed:
             slot = retry
@@ -1589,6 +1592,7 @@ def _replay_walk(
         assert isinstance(step, Adopt)  # A replay ends at a slot it cannot fill.
         rest.remove(step.candidate)
         yield step
+    # The study's own accepted result, which places nothing above, would allocate no slot below.
     _retire_partial_decision(mirror)
     yield from walk(experiment, phase, mirror, rest, read)
 

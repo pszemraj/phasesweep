@@ -334,6 +334,47 @@ def test_a_partial_result_no_trial_can_win_any_more_lets_the_phase_finish(
     assert count_launches(launches) == 3
 
 
+@pytest.mark.integration
+def test_kept_results_replace_an_accepted_partial_one_that_a_new_bound_rejects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A narrower search trains the values that an accepted partial result lacks. Back under the first search, with a bound that rejects the partial result, the run takes all of them and launches nothing, as the dry run says."""
+    started = tmp_path / "started"
+    trainer, launches = write_launching_trainer(
+        tmp_path,
+        f"""
+        if launch == 2:
+            {announce_start(started)}
+            time.sleep(60)
+        out.write_text(json.dumps({{"loss": 9 if launch == 1 else launch}}))
+        """,
+    )
+
+    def experiment(choices: list[int], ceiling: int | None = None) -> Experiment:
+        parent: JsonObject = {
+            "n_trials": len(choices),
+            "search_space": {"x": {"type": "categorical", "choices": list(choices)}},
+            "timeout_seconds_per_phase": 60.0,
+            "allow_incomplete_on_timeout": True,
+        }
+        built = parent_child_experiment(tmp_path, trainer, parent=parent, parent_only=True)
+        return built.model_copy(update={"metric": built.metric.model_copy(update={"max": ceiling})})
+
+    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=1, started=started)
+    partial = run_experiment(experiment([1, 2, 3, 4]))["p"]
+    assert (partial.metric, partial.completion["incomplete"]) == (9.0, True)
+    assert killed_while_training(cut)
+    best = run_experiment(experiment([x for x in (1, 2, 3, 4) if x != partial.params["x"]]))["p"]
+    assert count_launches(launches) == 2 + 3
+    config = write_experiment_config(tmp_path / "exp.yaml", experiment([1, 2, 3, 4], ceiling=8))
+
+    assert "nothing to run" in invoke_cli(["run", str(config), "--dry-run"]).output
+
+    winner = run_experiment(experiment([1, 2, 3, 4], ceiling=8))["p"]
+    assert (winner.attempt_id, winner.completion["incomplete"]) == (best.attempt_id, False)
+    assert count_launches(launches) == 2 + 3
+
+
 def test_the_dry_run_leaves_open_what_a_partial_result_launches_once_nothing_ranks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
