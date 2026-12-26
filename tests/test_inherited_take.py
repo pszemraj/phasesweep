@@ -561,6 +561,28 @@ def test_status_judges_a_phase_with_what_another_phase_trained(
     assert count_launches(launches) == 3
 
 
+def test_a_phase_of_one_value_wins_with_the_result_it_took(tmp_path: Path) -> None:
+    """The only value of a phase crashed, and an earlier phase that is added trains it. The target the refusal names takes that result, which wins although no trainer of the phase itself ever finished."""
+    trainer, launches = _trainer(tmp_path, fail_y=1)
+    alone = _experiment(tmp_path, trainer, child={"inherits": [], **_grid(1)})
+    child = alone.phase("c")
+    with pytest.raises(PhaseSweepError):
+        run_experiment(alone.model_copy(update={"phases": [child]}))
+    _trainer(tmp_path)
+    earlier = child.model_copy(update={"name": "a"})
+
+    def both(target: int) -> Experiment:
+        raised = child.model_copy(update={"n_trials": target})
+        return alone.model_copy(update={"phases": [earlier, raised]})
+
+    with pytest.raises(PhaseSweepError, match=r"phases\[c\]\.n_trials=2 runs"):
+        run_experiment(both(1))
+    winners = run_experiment(both(2))
+
+    assert winners["c"].attempt_id == winners["a"].attempt_id
+    assert count_launches(launches) == 1 + 1
+
+
 def test_a_crashed_value_waits_for_the_search_of_an_earlier_phase(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
