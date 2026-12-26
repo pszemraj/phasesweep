@@ -43,6 +43,8 @@ from phasesweep.engine.candidates import (
     Reader,
     _by_fit,
     _Candidate,
+    _drop_continued,
+    _launched_again,
     _leave_out,
     _next_kept,
     _read_one,
@@ -848,26 +850,21 @@ def walk(
     cells = distinct_trials(phase)
     rows = mirror.get_trials(deepcopy=False)
     if replay is None:
+        _drop_continued(phase, rows, pool)
         _leave_out(experiment, phase, rows, pool, read)
     held = {configuration_id(phase.search_space, row.params) for row in rows}
     # While the target holds every finished attempt, one for each other configuration and each
     # interrupted retry, they fill it in the order they ran. A failure its retry made good then
     # spends its trial again, so a changed reading launches nothing.
     ran = [configuration_id(phase.search_space, row.params) for row in _finished_trials(rows)]
-    ran += [kept.draw for kept in pool if kept.terminal and not kept.lent]
-    # An interrupted attempt that a later one followed was continued already, and its directory
-    # holds what that one left.
+    free = _launched_again(pool)
+    ran += [
+        kept.draw
+        for kept in pool
+        if kept.terminal and not kept.lent and id(kept.owner.trial) not in free
+    ]
     newest = {kept.draw: kept for kept in pool}
-    retrying = {
-        draw: kept
-        for draw, kept in newest.items()
-        if not kept.terminal
-        and all(
-            _launched_at(row) < _launched_at(kept.owner.trial)
-            for row in rows
-            if configuration_id(phase.search_space, row.params) == draw
-        )
-    }
+    retrying = {draw: kept for draw, kept in newest.items() if not kept.terminal}
     replayed = (
         cells is not None and len(ran) + cells - len(set(ran) - retrying.keys()) <= phase.n_trials
     )
@@ -881,7 +878,10 @@ def walk(
     while pool or through_target:
         trials = mirror.get_trials(deepcopy=False)
         draws = DrawHistory(trials)
-        candidates = _still_fitting(phase, pool, draws) if replay is None else pool[:1]
+        if replay is not None:
+            candidates = pool[:1]
+        else:
+            candidates = _still_fitting(phase, pool, draws, new=not rows)
         at = max(draws.positions.values(), default=-1) + 1
         left = phase.n_trials - len(draws.finished) - len(launching)
         fresh = _next_kept(phase, candidates, draws, held, at)
@@ -979,6 +979,12 @@ def walk(
         elif not replayed or fits[0].measured or any(kept.lent for kept in fits):
             fits = _by_fit(fits, by_result=by_result)
         match, content = _read_one(fits, read)
+        finished = match.measured
+        ordered = [kept for kept in fits if not kept.lent and id(kept.owner.trial) not in free]
+        if finished and content.state != _COMPLETE and replayed and ordered:
+            # The next retry follows the last one, so they go in the order they ran.
+            match = min(ordered, key=lambda kept: _launched_at(kept.owner.trial))
+            content = read(match)
         if slot.waiting is not None:
             _settle_waiting(mirror, slot.waiting.number, _FILLED)
         state = _load_phase_policy_state(mirror, experiment)
@@ -992,11 +998,12 @@ def walk(
         settled = [
             kept
             for kept in fits
-            if match.measured
+            if finished
             and kept is not match
             and (
                 row.state == _COMPLETE
                 or kept.lent
+                or id(kept.owner.trial) in free
                 or not (replayed or kept is retrying.get(match.draw))
             )
         ]

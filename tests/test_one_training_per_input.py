@@ -418,6 +418,23 @@ _FAMILY = Step([_p(), _c()], 3 + 1)
         ),
         pytest.param(
             [
+                Step([_p(1, 2, 4)], 3, crash_x=(1, 4)),
+                Step([_p(1, 2, 4, n_trials=5)], 2, crash_x=(1, 4)),
+                Step([_p(1, 2, 4, n_trials=6)], 1, key="loss2"),
+            ],
+            id="one-of-two-values-that-crashed-twice-retried-by-a-raise-with-another-metric",
+        ),
+        pytest.param(
+            [
+                Step([_p(1, 2, 4)], 3, crash_x=(4,)),
+                Step([_p(1, 2, 4, n_trials=4)], 1, crash_x=(4,)),
+                Step([_p(1, 2, 4, 5)], 1, crash_x=(4,)),
+                Step([_p(1, 2, 4, 5, n_trials=5)], 1, key="loss2"),
+            ],
+            id="value-that-crashed-twice-retried-by-a-raise-after-a-widening-left-one-crash-out",
+        ),
+        pytest.param(
+            [
                 Step([_drawn("random", 4.0, 3)], 3),
                 Step([_drawn("random", 6.0, 3)], 0),
                 Step([_drawn("random", 6.0, 5)], 2),
@@ -1056,8 +1073,11 @@ def test_an_edit_continues_the_interrupted_retry_of_an_unscored_result(
 
 
 @pytest.mark.integration
-def test_a_raise_does_not_train_in_a_directory_that_holds_a_result(tmp_path: Path) -> None:
-    """Ctrl-C stopped one trial twice before it finished. A corrected metric cannot read its result, so a raise trains the value again, in a directory of its own: under the first metric the result still wins."""
+@pytest.mark.parametrize("ended", ["stopped", "crashed"])
+def test_a_raise_does_not_train_in_a_directory_that_holds_a_result(
+    tmp_path: Path, ended: str
+) -> None:
+    """The third attempt at a value went on from a checkpoint and finished. A corrected metric cannot read its result, so a raise trains the value again, in a directory of its own."""
     _, launches = write_launching_trainer(
         tmp_path,
         f"""
@@ -1067,26 +1087,37 @@ def test_a_raise_does_not_train_in_a_directory_that_holds_a_result(tmp_path: Pat
         nth = len(tries.read_text())
         (out.parent / "checkpoint").touch()
         if args.y == 2 and nth < 3:
+            assert {ended!r} == "stopped"
             Path({str(tmp_path / "started")!r}).touch()
             time.sleep(60)
-        first = args.y == 2 and nth == 3
-        out.write_text(json.dumps({{"loss": 0}} if first else {{"loss": args.y, "loss2": args.y}}))
+        third = args.y == 2 and nth == 3
+        out.write_text(json.dumps({{"loss": 0}} if third else {{"loss": args.y, "loss2": args.y}}))
         """,
     )
-    grid = _experiment(tmp_path, Step([_grid("p", "y", 2, 3)], 2))
-    config = write_experiment_config(tmp_path / "held.yaml", grid)
-    for _ in range(2):
-        with held_run(tmp_path, config):
-            pass
-        (tmp_path / "started").unlink()
-    assert run_experiment(grid)["p"].metric == 0
 
-    assert run_experiment(_experiment(tmp_path, Step([_grid("p", "y", 2, 3)], 0, key="loss2")))
-    raised = Step([_grid("p", "y", 2, 3, n_trials=3)], 1, key="loss2")
-    assert run_experiment(_experiment(tmp_path, raised))["p"].metric == 2
+    def grid(n_trials: int, key: str = "loss2") -> Experiment:
+        return _experiment(tmp_path, Step([_grid("p", "y", 2, 3, n_trials=n_trials)], 0, key=key))
+
+    if ended == "stopped":
+        config = write_experiment_config(tmp_path / "held.yaml", grid(2, "loss"))
+        for _ in range(2):
+            with held_run(tmp_path, config):
+                pass
+            (tmp_path / "started").unlink()
+        assert run_experiment(grid(2, "loss"))["p"].metric == 0
+        assert run_experiment(grid(2))["p"].metric == 3
+    else:
+        assert run_experiment(grid(3, "loss"))["p"].metric == 3
+        assert run_experiment(grid(4))["p"].metric == 3
+    # A plain rerun finds the earlier attempts again.
+    run_experiment(grid(2 if ended == "stopped" else 4))
+    assert count_launches(launches) == 4
+
+    assert run_experiment(grid(3 if ended == "stopped" else 5))["p"].metric == 2
+
     assert count_launches(launches) == 5
-
-    assert run_experiment(grid)["p"].metric == 0
+    results = [path.read_text(encoding="utf-8") for path in (tmp_path / "runs").rglob("r.json")]
+    assert json.dumps({"loss": 0}) in results
 
 
 @pytest.mark.integration

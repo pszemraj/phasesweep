@@ -18,7 +18,8 @@ from phasesweep.engine.attempts import GateMeasurement
 from phasesweep.engine.optuna import DrawHistory
 from phasesweep.engine.repeats import group_key, reduce_values, repeat_axis
 from phasesweep.engine.selection import _ranked_value
-from phasesweep.engine.state import _trainer_seconds
+from phasesweep.engine.state import LEFT_NOTHING_TO_SCORE_ATTR, _released_trials, _trainer_seconds
+from phasesweep.engine.trainings import _launched_at
 from phasesweep.engine.trial_dirs import ProducingAttempt
 from phasesweep.runtime.json import JsonObject, json_object
 
@@ -93,14 +94,54 @@ def _by_fit(candidates: list[_Candidate], *, by_result: bool) -> list[_Candidate
     return [*own, *lent, *(kept for kept in candidates if not kept.measured)]
 
 
+def _drop_continued(
+    phase: Phase, rows: Sequence[optuna.trial.FrozenTrial], pool: list[_Candidate]
+) -> None:
+    """Drop each attempt without a result that a later one of the study followed. The later one continued it, so its directory holds what that one left.
+
+    :param Phase phase: The phase.
+    :param Sequence[optuna.trial.FrozenTrial] rows: The rows the study holds.
+    :param list[_Candidate] pool: The kept attempts, reduced in place.
+    """
+    last = {
+        configuration_id(phase.search_space, row.params): row
+        for row in sorted(rows, key=_launched_at)
+    }
+    pool[:] = [
+        kept
+        for kept in pool
+        if kept.measured
+        or kept.draw not in last
+        or _launched_at(last[kept.draw]) < _launched_at(kept.owner.trial)
+    ]
+
+
+def _launched_again(pool: Sequence[_Candidate]) -> set[int]:
+    """Find the finished attempts that spent no trial: they left nothing to score, and the study that launched them ran them again without counting them.
+
+    :param Sequence[_Candidate] pool: The kept attempts, oldest first.
+    :return set[int]: The identities of their rows, for each that another attempt of the pool followed.
+    """
+    newest = {kept.draw: kept for kept in pool}
+    return {
+        id(kept.owner.trial)
+        for kept in pool
+        if kept.terminal
+        and newest[kept.draw] is not kept
+        and kept.owner.trial.user_attrs.get(LEFT_NOTHING_TO_SCORE_ATTR) is True
+        and kept.owner.trial.number in _released_trials(kept.owner.rows.values())
+    }
+
+
 def _still_fitting(
-    phase: Phase, pool: Sequence[_Candidate], history: DrawHistory
+    phase: Phase, pool: Sequence[_Candidate], history: DrawHistory, *, new: bool
 ) -> list[_Candidate]:
-    """Leave out the old failures of draws that a raised ``n_trials`` tries again: it launches the trials that the text of a stopped phase names. A failure on which this very search spent a trial toward this target, under another reading, has used the raise up and stays.
+    """Leave out the old failures of draws that a raised ``n_trials`` tries again: it launches the trials that the text of a stopped phase names. A failure on which this very search spent a trial under another reading stays in a new study, which goes on from there, and in any study if that trial was toward this target and used the raise up.
 
     :param Phase phase: The phase.
     :param Sequence[_Candidate] pool: The kept attempts.
     :param DrawHistory history: The study's rows.
+    :param bool new: Whether the study held no trial before this pass.
     :return list[_Candidate]: The others, with each finished trainer's result that the current settings have yet to read or whose draw holds none.
     """
     reopened = history.reopened(phase)
@@ -112,7 +153,7 @@ def _still_fitting(
         for kept in pool
         if kept.content.state == _COMPLETE
         or kept.rereads
-        or (kept.paid and not kept.lent and kept.tried_under >= phase.n_trials)
+        or (kept.paid and not kept.lent and (new or kept.tried_under >= phase.n_trials))
         or kept.draw not in (read if kept.measured else draws.values())
     ]
 

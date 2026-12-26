@@ -342,6 +342,30 @@ def test_a_rerun_that_leaves_nothing_to_score_reruns_once_in_a_fresh_directory(
 
 
 @pytest.mark.integration
+def test_a_rerun_its_study_did_not_count_takes_no_trial_of_a_raise(tmp_path: Path) -> None:
+    """A rerun left nothing to score, so its study ran the value again without counting it. After a raise by one beside a metric that no trial has, one value trains again."""
+    logs = _SKIPS_WHEN_DONE[: _SKIPS_WHEN_DONE.index("if (trial")]
+    experiment = _interrupt_first_attempt(
+        tmp_path,
+        _MEASURED_FIRST + _trainer(tmp_path, _CHECKPOINTING, logs),
+        _JSON_METRIC,
+        n_trials=2,
+        sampler=Sampler(type="grid"),
+        search_space={"x": CategoricalParam(type="categorical", choices=[1, 2])},
+    )
+    launches = tmp_path / "launches.txt"
+    assert run_experiment(experiment)["p"].metric == 9.0
+    assert count_launches(launches) == 2
+
+    raised = experiment.phases[0].model_copy(update={"n_trials": 3})
+    absent = Metric(extractor=_EXTRACTOR.model_copy(update={"key": "absent"}))
+    with pytest.raises(NoFeasibleTrialError):
+        run_experiment(experiment.model_copy(update={"metric": absent, "phases": [raised]}))
+
+    assert count_launches(launches) == 3
+
+
+@pytest.mark.integration
 def test_a_failure_before_the_first_measurement_reruns_after_it(tmp_path: Path) -> None:
     """The first trial's rerun that exits 0 without a result fails while nothing was measured; the next trial's score shows that the settings work, so the failure gives its slot back and its configuration trains from step 0. The run summary and the counts by state, from which the MCP status takes its totals, then hold two finished trials and count the failure as interrupted."""
     body = _MEASURED_FIRST.replace('== "0"', '== "2"') + _trainer(
