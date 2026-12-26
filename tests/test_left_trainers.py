@@ -29,6 +29,7 @@ from phasesweep.engine.state import ATTEMPT_ID_ATTR, FAILURE_REASON_ATTR, _trial
 from phasesweep.runtime.supervisor import ATTEMPT_LIFECYCLE_FILE
 from tests.conftest import (
     addressed_phase_study,
+    cli_refusal_text,
     cut_trial_at_phase_deadline,
     killed_while_training,
     phase_trials,
@@ -65,6 +66,14 @@ def _finish_during_the_wait(harness: RerunHarness, config: Path, *, waiting: int
     assert run.wait(timeout=60) == 0, harness.log.read_text()
 
 
+def _await_end(experiment: Experiment, number: int) -> None:
+    """Wait until the trainer that a killed run left in a trial has exited."""
+    attempt = _trial_attempt_dir(phase_trials(experiment)[number], _experiment_dir(experiment))
+    assert attempt is not None
+    while "exited" not in (attempt / ATTEMPT_LIFECYCLE_FILE).read_text():
+        time.sleep(0.05)
+
+
 def _kill_beside_two_trainers(
     harness: RerunHarness, experiment: Experiment, *, ended: bool
 ) -> None:
@@ -80,10 +89,7 @@ def _kill_beside_two_trainers(
     )
     if ended:
         holds[1].unlink()
-        attempt = _trial_attempt_dir(phase_trials(experiment)[2], _experiment_dir(experiment))
-        assert attempt is not None
-        while "exited" not in (attempt / ATTEMPT_LIFECYCLE_FILE).read_text():
-            time.sleep(0.05)
+        _await_end(experiment, 2)
 
 
 def test_two_live_trainers_are_waited_for_and_scored(harness: RerunHarness) -> None:
@@ -282,49 +288,69 @@ def test_a_refused_search_edit_leaves_its_excluded_trainer_running(
     assert _launches(harness) == 2
 
 
-def test_a_live_trainer_that_saved_nothing_refuses_another_shell(
-    harness: RerunHarness, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("ended", [False, True], ids=["live", "ended"])
+def test_a_trainer_no_run_has_read_refuses_another_shell(
+    harness: RerunHarness, monkeypatch: pytest.MonkeyPatch, ended: bool
 ) -> None:
-    """The trainer can still save or finish, so under another tracked variable the dry run refuses the study, as the run does."""
+    """The trainer can still save or finish, so under another tracked variable the dry run refuses the study, as the run does. Once it has finished the run still refuses the launches that are left, and does not offer to delete the directory with the unread result."""
     monkeypatch.setenv("MODE", "a")
     execution = ExecutionContext(inherit_env=["MODE"])
     experiment = harness.experiment("killed", _PHASE).model_copy(update={"execution": execution})
     config = harness.config(experiment)
     harness.interrupt(config, 0, signal.SIGKILL)
 
+    if ended:
+        harness.release()
+        _await_end(experiment, 0)
     monkeypatch.setenv("MODE", "b")
-    for dry_run in (True, False):
-        with pytest.raises(StudyFingerprintMismatchError, match='MODE "a" -> "b"'):
+    for dry_run in (False,) if ended else (True, False):
+        with pytest.raises(StudyFingerprintMismatchError, match='MODE "a" -> "b"') as refusal:
             run_experiment(experiment, dry_run=dry_run)
+        assert "deleting" not in cli_refusal_text(refusal.value)
 
     monkeypatch.setenv("MODE", "a")
-    _finish_during_the_wait(harness, config, waiting=1)
+    if ended:
+        harness.complete(config)
+    else:
+        _finish_during_the_wait(harness, config, waiting=1)
     assert _launches(harness) == 2
 
 
-@pytest.mark.parametrize("child", [False, True], ids=["first-phase", "child"])
+@pytest.mark.parametrize("case", ["first-phase", "child", "narrowed"])
 def test_the_last_result_is_read_from_another_shell(
-    harness: RerunHarness, monkeypatch: pytest.MonkeyPatch, child: bool
+    harness: RerunHarness,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    case: str,
 ) -> None:
-    """A tracked variable that differs refuses only a launch, so a run whose last trainer is still training waits and publishes, and its dry run refuses nothing either."""
+    """A tracked variable that differs refuses only a launch, so a run whose last trainer is still training waits and publishes, after a search edit that keeps its value too. The dry run refuses nothing either, and announces no rerun under the other value."""
     monkeypatch.setenv("MODE", "a")
     space = {"model.dropout": FloatParam(type="float", low=0.0, high=0.5)}
     inheriting = _PHASE.model_copy(
         update={"name": "q", "inherits": ["p"], "search_space": space, "n_trials": 3}
     )
+    choices = [1e-4, 1e-3, 1e-2]
+
+    def grid(values: list[float]) -> Phase:
+        space = {"optimizer.lr": CategoricalParam(type="categorical", choices=list(values))}
+        update = {"sampler": Sampler(type="grid"), "search_space": space, "n_trials": len(values)}
+        return _PHASE.model_copy(update=update)
+
+    phases = {"child": [_PHASE, inheriting], "narrowed": [grid(choices)]}.get(case, [_PHASE])
     experiment = harness.experiment("killed", _PHASE).model_copy(
-        update={
-            "execution": ExecutionContext(inherit_env=["MODE"]),
-            "phases": [_PHASE, inheriting] if child else [_PHASE],
-        }
+        update={"execution": ExecutionContext(inherit_env=["MODE"]), "phases": phases}
     )
-    config = harness.config(experiment)
-    harness.interrupt(config, 2 if child else 1, signal.SIGKILL)
+    harness.interrupt(harness.config(experiment), 1 if case == "first-phase" else 2, signal.SIGKILL)
     started = _launches(harness)
 
     monkeypatch.setenv("MODE", "b")
+    if case == "narrowed":
+        choices.remove(phase_trials(experiment)[0].params["optimizer.lr"])
+        experiment = experiment.model_copy(update={"phases": [grid(choices)]})
+    caplog.set_level(logging.INFO)
     run_experiment(experiment, dry_run=True)
-    _finish_during_the_wait(harness, config, waiting=1)
+    assert not any("would rerun" in line for line in plan_lines(caplog))
+    _finish_during_the_wait(harness, harness.config(experiment), waiting=1)
 
     assert _launches(harness) == started
 

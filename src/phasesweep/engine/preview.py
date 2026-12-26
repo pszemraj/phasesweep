@@ -558,6 +558,7 @@ def _preview_recorded(
         least=remaining if reached else 0,
         open_takes=addressed.open_takes,
         conditional_reruns=conditional_retries(phase, target, remaining),
+        surviving=addressed.surviving,
     )
 
 
@@ -733,6 +734,7 @@ def _preview_adoption(
         conditional_reruns=retries,
         taken={} if plan.open_draws else plan.taken,
         open_draws=plan.open_draws,
+        surviving=addressed.surviving,
     )
     # Fewer launches when every re-read fails are those the failure limit stops part way. A phase
     # that launches none then has no winner but a re-read one, and nothing retries a trial
@@ -935,6 +937,7 @@ def _preview_launches(
     conditional_reruns: int,
     taken: Mapping[str, int] = MappingProxyType({}),
     open_draws: bool = False,
+    surviving: int = 0,
 ) -> PhasePreview:
     """Record the phase's launch count and an example command.
 
@@ -951,6 +954,7 @@ def _preview_launches(
     :param int conditional_reruns: Additional budget for retries of failures.
     :param Mapping[str, int] taken: Trials taken instead of launched, by the phase that trains them, defaults to none.
     :param bool open_draws: Whether a sampler draw depends on a result the preview cannot know.
+    :param int surviving: How many of the launches a surviving trainer makes needless, defaults to 0.
     :return PhasePreview: Projected winner and the reported counts.
     """
     if least < launches or open_takes:
@@ -983,7 +987,9 @@ def _preview_launches(
         return PhasePreview(winner=winner, launches=None, reruns=0)
     out.verdict = _launch_verdict(launches, len(reruns), finished, taken)
     environment = _environment_identity(experiment, phase.name)
-    if over := [row for row in reruns if not same_cohort(environment, row)]:
+    # A run that only waits for its trainers launches none of these, and refuses if one left nothing.
+    over = [row for row in reruns if not same_cohort(environment, row)]
+    if over and launches > surviving:
         numbers = and_list([str(row.number) for row in over])
         where = f"trial {numbers} in a new directory"
         if len(over) > 1:

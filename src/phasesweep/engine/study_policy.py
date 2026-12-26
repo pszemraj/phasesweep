@@ -609,6 +609,7 @@ def _validate_recorded_adoption_target(
     study: optuna.Study,
     siblings: Sequence[optuna.Study],
     lending: Lending,
+    running: int = 0,
 ) -> AdoptionPlan | None:
     """Check an addressed study's target after projecting its kept attempts.
 
@@ -618,6 +619,7 @@ def _validate_recorded_adoption_target(
     :param optuna.Study study: The addressed study, after recovery or its projection.
     :param Sequence[optuna.Study] siblings: The phase's studies from the same ledger.
     :param Lending lending: What other phases trained for the phase.
+    :param int running: How many of the launches a surviving trainer makes needless, defaults to 0.
     :raises TrialTargetRefusedError: The target does not fit the projected study.
     :raises StudyFingerprintMismatchError: The projected study mixes two trainer environments.
     :return AdoptionPlan | None: The projection, if the study has compatible kept attempts.
@@ -635,7 +637,9 @@ def _validate_recorded_adoption_target(
     )
     _validate_trial_target(study if plan is None else plan.failed, phase)
     if plan is not None:
-        validate_adopted_environment(experiment, phase, plan, launching=plan.least_launches > 0)
+        validate_adopted_environment(
+            experiment, phase, plan, launching=plan.least_launches > running
+        )
     return plan
 
 
@@ -1234,16 +1238,16 @@ def _reached_study_refusals(
                 )
             environment = reusable_studies(experiment, phase, inherited, study, found).environment
             lending = lend(experiment, phase, inherited, pool, environment)
-            plan = _validate_recorded_adoption_target(
-                experiment, phase, inherited, study, found, lending
-            )
-            judged = study if plan is None else plan.failed
             # Only a surviving draw the edited phase can use can displace a launch.
             running = (
                 surviving.get(phase.name, 0)
                 if winners is None
                 else left_trials(experiment, phase, found, ParentLayer(inherited)).wanted
             )
+            plan = _validate_recorded_adoption_target(
+                experiment, phase, inherited, study, found, lending, running
+            )
+            judged = study if plan is None else plan.failed
             needs_new_trials = trials_left(judged, experiment, phase) > running and (
                 plan is None or plan.least_launches > running
             )

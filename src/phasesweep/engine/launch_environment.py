@@ -390,8 +390,12 @@ def _validate_environment_cohort(
         change = _environment_difference(current, elsewhere)
         assert change is not None
         otherwise = FRESH_STUDY
-        if all(not _trainer_finished(row) and _end_recorded(row, root) for row in elsewhere):
-            # Only what these left in their directories ties the study to their environment.
+        if all(
+            row.state.is_finished() and not _trainer_finished(row) and _end_recorded(row, root)
+            for row in elsewhere
+        ):
+            # Only what these left in their directories ties the study to their environment. One
+            # that no run has settled yet may have finished there.
             saved = and_list([str(_required_trial_dir(row, root)) for row in elsewhere])
             change += f" A rerun would continue what was saved in {saved}."
             numbers = and_list([str(row.number) for row in elsewhere])
