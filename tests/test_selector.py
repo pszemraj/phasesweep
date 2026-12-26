@@ -205,7 +205,7 @@ def test_repeats_tie_goes_to_the_group_with_the_lowest_member_draw_position() ->
 def test_a_group_short_of_its_crashed_member_names_the_target_that_retries_it(
     tmp_path: Path, bounded: bool
 ) -> None:
-    """A crashed member leaves the phase a trial to retry, whether its group's results are inside the bounds or not."""
+    """A crashed member leaves the phase a trial to retry, whether its group's results are inside the bounds or not. Outside them, the group also needs a corrected bound, which the text names."""
     experiment = make_experiment(persistent=tmp_path, n_trials=3)
     if bounded:
         experiment = _with_bounds(experiment, max=0.1)
@@ -216,9 +216,10 @@ def test_a_group_short_of_its_crashed_member_names_the_target_that_retries_it(
     with pytest.raises(NoFeasibleTrialError) as refused:
         select_winner(study, _repeats(experiment, sampler="random"), phase_name="p")
 
+    bound = "A corrected bound judges the 2 outside it again without retraining. "
     assert str(refused.value) == (
         "Phase 'p' has no winner: no repeat group is complete; each needs all 3 trials inside the "
-        "bounds. It runs again once phases[p].n_trials is at least 4."
+        f"bounds. {bound if bounded else ''}It runs again once phases[p].n_trials is at least 4."
     )
 
 

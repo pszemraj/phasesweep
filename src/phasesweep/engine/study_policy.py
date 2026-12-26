@@ -1018,13 +1018,13 @@ def _raised_target(
     return _RaisedTarget(max(lowest, finished + 1), 0)
 
 
-def _corrected_bound(one: bool) -> str:
+def _corrected_bound(trials: str) -> str:
     """Say what a corrected ``metric.min``, ``metric.max`` or constraint bound does with measured trials.
 
-    :param bool one: Whether the text speaks of one trial.
+    :param str trials: The trials, as the text refers to them.
     :return str: The end of a sentence that starts with an article.
     """
-    return f"corrected bound judges {'it' if one else 'them'} again without retraining."
+    return f"corrected bound judges {trials} again without retraining."
 
 
 def _ending_trials(
@@ -1107,7 +1107,7 @@ def with_next_launch(
         one = _tripped_streak(abort) == 1
         return (
             f"{text} {'It was' if one else 'All of them were'} outside the bounds; "
-            f"a {_corrected_bound(one)}"
+            f"a {_corrected_bound('it' if one else 'them')}"
         )
     draws = DrawHistory(study.get_trials(deepcopy=False))
     finished = draws.finished
@@ -1144,14 +1144,17 @@ def with_next_launch(
                 return text
             # Trained in a fresh directory, such a trial has a result; a NaN would only repeat.
             text = f"{text} If the settings are right, there is no result to read."
-        elif failed and all(
-            _failure_reason_starts(trial, TIMEOUT_REASON_PREFIX) for trial in failed
-        ):
-            text = f"{text} timeout_seconds_per_trial stopped every failed trial; raise it too."
-        elif not failed and any(
-            _trial_count_state(trial, experiment) == "INFEASIBLE" for trial in ended
-        ):
-            text = f"{text} A {_corrected_bound(len(ended) == 1)}"
+        else:
+            outside = sum(_trial_count_state(trial, experiment) == "INFEASIBLE" for trial in ended)
+            if outside:
+                judged = "it" if len(ended) == 1 else "them"
+                if failed:
+                    judged = f"the {outside} outside it"
+                text = f"{text} A {_corrected_bound(judged)}"
+            if failed and all(
+                _failure_reason_starts(trial, TIMEOUT_REASON_PREFIX) for trial in failed
+            ):
+                text = f"{text} timeout_seconds_per_trial stopped every failed trial; raise it too."
         if raised.missing:
             return f"{text} {key}={raised.n_trials} runs the {plural(raised.missing, 'missing result')}."
         if streak is not None:
@@ -1161,7 +1164,7 @@ def with_next_launch(
     # judged again under other ones: any other abort stands under them.
     if abort is not None and _tripped_streak(abort) is None:
         return text
-    return f"{text} A {_corrected_bound(len(finished) == 1)}"
+    return f"{text} A {_corrected_bound('it' if len(finished) == 1 else 'them')}"
 
 
 def _record_reruns(study: optuna.Study, phase: Phase | None) -> list[int]:

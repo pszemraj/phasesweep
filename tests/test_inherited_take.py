@@ -489,11 +489,16 @@ def test_a_take_alone_is_no_partial_result_and_the_rerun_searches_the_phase(tmp_
 
 
 def test_a_child_whose_every_trainer_crashed_stops_the_sweep(tmp_path: Path) -> None:
-    """When the only new value crashes, the taken result does not stand for the phase: the run and the same command again stop there, and the target the error names trains that value alone after the fix."""
+    """When the only new value crashes, the taken result does not stand for the phase: the run and the same command again stop there. Both ways out that the error names work: without the value the phase goes on with the result it took, and the named target trains that value alone after the fix."""
     trainer, launches = _trainer(tmp_path, fail_y=1)
+    named = (
+        r"without their values it goes on with the result it took\. phases\[c\]\.n_trials=3 runs"
+    )
     for _ in range(2):
-        with pytest.raises(PhaseSweepError, match=r"phases\[c\]\.n_trials=3 runs"):
+        with pytest.raises(PhaseSweepError, match=named):
             run_experiment(_experiment(tmp_path, trainer))
+    dropped = run_experiment(_experiment(tmp_path, trainer, child=_grid(0)))
+    assert dropped["c"].attempt_id == dropped["p"].attempt_id
     assert count_launches(launches) == 4
     _trainer(tmp_path)
 

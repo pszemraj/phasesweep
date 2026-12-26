@@ -383,11 +383,13 @@ def no_winner_error(
     """
     phase = next((phase for phase in experiment.phases if phase.name == phase_name), None)
     trials = ranking.trials
-    reason = (
-        "every trial it trained failed"
-        if _only_taken_is_left(trials, taken_rows(study), phase)
-        else _no_winner_reason(trials, experiment, ranking.groups)
-    )
+    if _only_taken_is_left(trials, taken_rows(study), phase):
+        reason = "every trial it trained failed"
+        if phase is not None and space_size(phase.search_space) is not None:
+            # A raise trains them again, which never ends for a value that cannot run.
+            reason += "; without their values it goes on with the result it took"
+    else:
+        reason = _no_winner_reason(trials, experiment, ranking.groups)
     text = f"Phase {phase_name or study.study_name!r} has no winner: {reason}."
     failed = any(_trial_run_state(trial) == "FAIL" for trial in trials)
     return (PhaseTrialsFailedError if failed else PhaseTrialsInfeasibleError)(

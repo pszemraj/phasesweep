@@ -411,12 +411,15 @@ def test_a_streak_that_left_trials_names_the_limit_that_runs_them(
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize(
+    ("script", "judged"), [("II", "them"), ("FI", "the 1 outside it")], ids=["all", "and-a-crash"]
+)
 def test_results_outside_the_bounds_of_a_random_search_are_offered_a_corrected_bound(
-    tmp_path: Path,
+    tmp_path: Path, script: str, judged: str
 ) -> None:
-    """A raised ``n_trials`` would launch another draw, and the text also names the bound, which publishes one of the measured trials without training."""
-    trainer, calls = _scripted_trainer(tmp_path, "II")
-    with pytest.raises(NoFeasibleTrialError, match="corrected bound .*n_trials"):
+    """A raised ``n_trials`` would launch another draw, and the text also names the bound, which publishes one of the measured trials without training, whether or not another trial crashed."""
+    trainer, calls = _scripted_trainer(tmp_path, script)
+    with pytest.raises(NoFeasibleTrialError, match=f"corrected bound judges {judged} .*n_trials"):
         run_experiment(_shaped(tmp_path, trainer, 2, limit=9, sampler="tpe", high=9))
 
     run_experiment(_shaped(tmp_path, trainer, 2, limit=9, sampler="tpe", high=9, metric_max=1000.0))
