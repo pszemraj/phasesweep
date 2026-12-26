@@ -40,7 +40,7 @@ from tests.conftest import (
 )
 from tests.conftest import parent_child_experiment as _experiment
 from tests.conftest import write_xy_trainer as _trainer
-from tests.plan_helpers import most_launches, plan_total
+from tests.plan_helpers import most_launches, plan_lines, plan_total
 
 pytestmark = pytest.mark.integration
 
@@ -531,6 +531,38 @@ def test_a_refused_environment_adds_no_take_to_the_childs_study(
     assert [row for study in _studies(child) for row in study.get_trials()] == before
     run("child", 1, 0)
     assert count_launches(launches) == 3 + 2
+
+
+def test_a_crashed_value_waits_for_the_search_of_an_earlier_phase(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The one value a phase trained crashed, and an earlier phase that is added may draw it. The dry run cannot know whether it will, so it names no refusal, and the run ends as the draw decides."""
+    _, launches = _trainer(tmp_path, fail_y=1)
+    trainer = tmp_path / "trainer.py"
+    alone = _experiment(tmp_path, trainer, child={"inherits": [], **_grid(1)})
+    child = alone.phase("c")
+    with pytest.raises(PhaseSweepError):
+        run_experiment(alone.model_copy(update={"phases": [child]}))
+    _trainer(tmp_path)
+    sampler: JsonObject = {"type": "tpe", "seed": 0}
+    earlier = Phase.model_validate(
+        {**_grid(1, 2, 3, n_trials=2, sampler=sampler), "name": "a", "gpu_policy": "none"}
+    )
+    wider = child.model_copy(
+        update={"search_space": earlier.search_space, "allow_partial_grid": True}
+    )
+    both = alone.model_copy(update={"phases": [earlier, wider]})
+    caplog.set_level(logging.INFO)
+
+    run_experiment(both, dry_run=True)
+    winners = run_experiment(both)
+
+    assert (
+        "c  nothing to run if an earlier phase trains a usable result, 1 trial already finished"
+        in plan_lines(caplog)
+    )
+    assert winners["c"].params == {"y": 1}
+    assert count_launches(launches) == 1 + 2
 
 
 def test_a_parents_retry_leaves_the_directory_its_child_took_alone(tmp_path: Path) -> None:

@@ -458,6 +458,8 @@ class RerunHarness(PhasesweepRuns):
                 (gate / f"reached-{{trial}}").touch()
                 while (gate / f"hold-{{trial}}").exists():
                     time.sleep(0.05)
+            if (gate / f"crash-{{trial}}").exists():
+                sys.exit(3)
             os.execv(sys.executable, [sys.executable, {str(fake_train)!r}, *sys.argv[1:]])
             """,
         )

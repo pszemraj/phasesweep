@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import replace
 
 import optuna
@@ -31,7 +31,7 @@ from phasesweep.engine.study_policy import (
     _validate_study_direction,
     _validate_study_schema,
 )
-from phasesweep.engine.trainings import training_pool
+from phasesweep.engine.trainings import TrainingPool, training_pool
 from phasesweep.errors import (
     ForeignPidNamespaceError,
     OperatorAction,
@@ -160,19 +160,35 @@ def _preflight_existing_studies(
 
 
 def check_recorded_studies(
-    ledger: ClaimedLedger, *, from_phase: str | None, winners: Mapping[str, Winner]
+    experiment: Experiment,
+    recorded: Mapping[str, Sequence[optuna.Study]],
+    *,
+    from_phase: str | None,
+    winners: Mapping[str, Winner],
+    unresolved: Collection[str],
+    pool: TrainingPool,
 ) -> None:
     """Refuse what the recorded studies already rule out, before anything recovers them.
 
-    :param ClaimedLedger ledger: The claimed ledger, whose studies can hold RUNNING trials.
+    :param Experiment experiment: The requested run.
+    :param Mapping[str, Sequence[optuna.Study]] recorded: Every existing study by phase name, which can hold RUNNING trials.
     :param str | None from_phase: Optional first phase the run executes.
-    :param Mapping[str, Winner] winners: Settled parents and verified skipped winners.
+    :param Mapping[str, Winner] winners: The parents' winners, or stand-ins for them.
+    :param Collection[str] unresolved: Phases whose study depends on a value yet to be selected.
+    :param TrainingPool pool: What the experiment trained, with the results that recovery adds.
     :raises Exception: The refusals :func:`_preflight_existing_studies` raises for them.
     """
     errors: list[Exception] = []
-    studies = _checked_studies(ledger.experiment, ledger.studies, errors)
+    studies = _checked_studies(experiment, recorded, errors)
     errors.extend(
-        _study_refusals(ledger.experiment, studies, from_phase=from_phase, winners=winners)
+        _reached_study_refusals(
+            experiment,
+            studies,
+            pool=pool,
+            from_phase=from_phase,
+            winners=winners,
+            unresolved=unresolved,
+        )
     )
     _raise_collected_errors(errors)
 
@@ -182,23 +198,19 @@ def _study_refusals(
     studies: Mapping[str, Sequence[optuna.Study]],
     *,
     from_phase: str | None,
-    winners: Mapping[str, Winner] | None = None,
 ) -> list[Exception]:
     """Collect what refuses the reached studies, given what the whole experiment trained.
 
     :param Experiment experiment: Current experiment config.
     :param Mapping[str, Sequence[optuna.Study]] studies: The checked studies of each phase.
     :param str | None from_phase: Optional first phase the run executes.
-    :param Mapping[str, Winner] | None winners: Known parents before recovery, if resolved.
     :return list[Exception]: The refusals in phase order.
     """
     recorded = next((study for found in studies.values() for study in found), None)
     if recorded is None:
         return []
     pool = training_pool(experiment, experiment_studies_for(recorded))
-    return _reached_study_refusals(
-        experiment, studies, pool=pool, from_phase=from_phase, winners=winners
-    )
+    return _reached_study_refusals(experiment, studies, pool=pool, from_phase=from_phase)
 
 
 def _checked_studies(

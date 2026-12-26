@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 import signal
 import time
 from pathlib import Path
@@ -15,6 +17,7 @@ from phasesweep.config.search import CategoricalParam, FloatParam, Sampler
 from phasesweep.engine.cleanup import LeftTrials, stale_running_notice
 from phasesweep.engine.errors import (
     LaunchEnvironmentError,
+    PhaseAbortRefusedError,
     PhaseTimeoutError,
     PhaseTrialsFailedError,
     ReplayWithoutFeasibleTrialError,
@@ -27,6 +30,8 @@ from phasesweep.engine.optuna import _trial_run_state
 from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.read import inspect_status, read_trial_tables
 from phasesweep.engine.state import ATTEMPT_ID_ATTR, FAILURE_REASON_ATTR, _trial_attempt_dir
+from phasesweep.errors import PhaseSweepError
+from phasesweep.runtime.reaper import PROCESS_IDENTITY_FILE
 from phasesweep.runtime.supervisor import ATTEMPT_LIFECYCLE_FILE
 from tests.conftest import (
     addressed_phase_study,
@@ -35,7 +40,7 @@ from tests.conftest import (
     killed_while_training,
     phase_trials,
 )
-from tests.plan_helpers import plan_lines, plan_warnings
+from tests.plan_helpers import plan_lines, plan_total, plan_warnings
 from tests.recovery_helpers import RerunHarness
 
 pytestmark = pytest.mark.integration
@@ -67,10 +72,30 @@ def _finish_during_the_wait(harness: RerunHarness, config: Path, *, waiting: int
     assert run.wait(timeout=60) == 0, harness.log.read_text()
 
 
-def _await_end(experiment: Experiment, number: int) -> None:
-    """Wait until the trainer that a killed run left in a trial has exited."""
-    attempt = _trial_attempt_dir(phase_trials(experiment)[number], _experiment_dir(experiment))
+def _rates(*choices: float, name: str = "p", n_trials: int | None = None) -> Phase:
+    """Search a grid of learning rates, one trial each unless ``n_trials`` covers only some."""
+    space = {"optimizer.lr": CategoricalParam(type="categorical", choices=list(choices))}
+    return Phase(
+        name=name,
+        n_trials=n_trials or len(choices),
+        allow_partial_grid=n_trials is not None,
+        gpu_policy="none",
+        sampler=Sampler(type="grid"),
+        search_space=space,
+    )
+
+
+def _attempt(experiment: Experiment, number: int, phase: str = "p") -> Path:
+    """Return the records directory of a trial's attempt."""
+    trial = phase_trials(experiment, phase)[number]
+    attempt = _trial_attempt_dir(trial, _experiment_dir(experiment))
     assert attempt is not None
+    return attempt
+
+
+def _await_end(experiment: Experiment, number: int, phase: str = "p") -> None:
+    """Wait until the trainer that a killed run left in a trial has exited."""
+    attempt = _attempt(experiment, number, phase)
     while "exited" not in (attempt / ATTEMPT_LIFECYCLE_FILE).read_text():
         time.sleep(0.05)
 
@@ -238,6 +263,120 @@ def test_a_refused_chain_leaves_its_child_trainer_running(
     assert _launches(harness) == 4
 
 
+@pytest.mark.parametrize("ended", [False, True], ids=["live", "ended"])
+def test_a_recorded_abort_refuses_before_a_childs_trainer_is_touched(
+    harness: RerunHarness, ended: bool
+) -> None:
+    """Back under the search that the failure limit stopped, the dry run and the run refuse for that abort at once. The trainer that a child left under the later search runs on, and that search still takes its result."""
+    child = _PHASE.model_copy(
+        update={
+            "name": "q",
+            "inherits": ["p"],
+            "n_trials": 3,
+            "search_space": {"model.dropout": FloatParam(type="float", low=0.0, high=0.5)},
+        }
+    )
+
+    def chain(*rates: float) -> Experiment:
+        parent = _rates(*rates).model_copy(update={"max_consecutive_failures": 1})
+        return harness.experiment("killed", parent).model_copy(update={"phases": [parent, child]})
+
+    stopped, viable = chain(1e-5, 1e-4), chain(3e-4)
+    crash = harness.gate / "crash-0"
+    crash.touch()
+    with pytest.raises(PhaseTrialsFailedError):
+        run_experiment(stopped)
+    crash.unlink()
+    config = harness.config(viable)
+    harness.interrupt(config, 2, signal.SIGKILL)
+    started = _launches(harness)
+    trainer = json.loads((_attempt(viable, 2, "q") / PROCESS_IDENTITY_FILE).read_text())["pid"]
+    if ended:
+        harness.release()
+        _await_end(viable, 2, "q")
+
+    for dry_run in (True, False):
+        with pytest.raises(PhaseAbortRefusedError, match="stopped in an earlier run"):
+            run_experiment(
+                stopped.model_copy(update={"timeout_seconds_per_run": 5.0}), dry_run=dry_run
+            )
+
+    assert _trial_run_state(phase_trials(viable, "q")[2]) == "RUNNING"
+    if ended:
+        harness.complete(config)
+    else:
+        os.kill(trainer, 0)  # Raises once the process is gone.
+        _finish_during_the_wait(harness, config, waiting=1)
+    assert [_trial_run_state(trial) for trial in phase_trials(viable, "q")] == ["COMPLETE"] * 3
+    assert _launches(harness) == started
+
+
+@pytest.mark.parametrize("left", ["live", "ended", "phase-removed", "still-to-launch"])
+def test_a_crash_is_no_final_refusal_while_an_earlier_phase_trains_that_value(
+    harness: RerunHarness, caplog: pytest.LogCaptureFixture, left: str
+) -> None:
+    """The one value a phase trained crashed. An earlier phase is added that trains it again, and the run is killed there. The next run does not refuse for the crash: it waits for that trainer, reads the one that ended, also of a phase since removed, or launches the value as the killed run would have. The phase takes the result in the crash's place, and nothing trains twice."""
+    crash = harness.gate / "crash-0"
+    crash.touch()
+    with pytest.raises(PhaseTrialsFailedError):
+        run_experiment(harness.experiment("killed", _rates(3e-4)))
+    crash.unlink()
+    phase = _rates(3e-4, 1e-4, n_trials=1)
+    earlier = _rates(*((3e-4, 1e-3) if left == "still-to-launch" else (3e-4,)), name="a")
+    experiment = harness.experiment("killed", phase)
+    both = experiment.model_copy(update={"phases": [earlier, phase]})
+    harness.interrupt(harness.config(both), 0, signal.SIGKILL)
+    (running,) = phase_trials(both, "a")
+    assert (running.params["optimizer.lr"] == 3e-4) == (left != "still-to-launch")
+    if left != "live":
+        harness.release()
+        _await_end(both, 0, "a")
+    edited = experiment if left == "phase-removed" else both
+
+    caplog.set_level(logging.INFO)
+    if left in ("live", "phase-removed"):
+        run_experiment(edited, dry_run=True)
+        assert plan_total(caplog).endswith("and take 1 from a")
+    else:
+        with pytest.raises(PhaseSweepError, match="'a' has a finished trial whose result no run"):
+            run_experiment(edited, dry_run=True)
+    if left == "live":
+        _finish_during_the_wait(harness, harness.config(edited), waiting=1)
+    else:
+        harness.complete(harness.config(edited))
+
+    started = 1 + len(phase_trials(both, "a"))
+    assert _launches(harness) == started == (3 if left == "still-to-launch" else 2)
+    assert run_experiment(edited)["p"].params == {"optimizer.lr": 3e-4}
+    assert _launches(harness) == started
+
+
+def test_an_abort_is_not_final_while_a_parallel_trainer_runs_on(
+    harness: RerunHarness, caplog: pytest.LogCaptureFixture
+) -> None:
+    """One of two parallel trials reaches the failure limit, and the run is killed while it waits for the other, which holds the last value. The dry run names no further launch, since the run that waits for that trainer ends in its winner."""
+    phase = _rates(3e-4, 1e-4).model_copy(
+        update={"n_jobs": 2, "allow_no_gpu_isolation": True, "max_consecutive_failures": 1}
+    )
+    experiment = harness.experiment("killed", phase)
+    (harness.gate / "hold-0").touch()
+    (harness.gate / "crash-1").touch()
+    config = harness.config(experiment)
+    harness.interrupt_when(
+        config,
+        lambda: (harness.gate / "reached-0").exists() and "FAIL" in harness.log.read_text(),
+        signal.SIGKILL,
+        waiting_for="the crash beside a running trial",
+    )
+
+    caplog.set_level(logging.INFO)
+    run_experiment(experiment, dry_run=True)
+    assert plan_lines(caplog)[0].startswith("p  launch count unresolved until the trainer")
+    _finish_during_the_wait(harness, config, waiting=1)
+
+    assert _launches(harness) == 2
+
+
 @pytest.mark.parametrize("refusal", ["changed-seed", "missing-winner", "missing-program"])
 def test_a_refused_search_edit_leaves_its_excluded_trainer_running(
     harness: RerunHarness, monkeypatch: pytest.MonkeyPatch, refusal: str
@@ -293,7 +432,7 @@ def test_a_refused_search_edit_leaves_its_excluded_trainer_running(
 def test_a_trainer_no_run_has_read_refuses_another_shell(
     harness: RerunHarness, monkeypatch: pytest.MonkeyPatch, ended: bool
 ) -> None:
-    """The trainer can still save or finish, so under another tracked variable the dry run refuses the study, as the run does. Once it has finished the run still refuses the launches that are left, and does not offer to delete the directory with the unread result."""
+    """Launches are left whatever the trainer measures, so under another tracked variable the dry run and the run both refuse the study. Once it has finished they still do, before anything about its unread result, and do not offer to delete its directory."""
     monkeypatch.setenv("MODE", "a")
     execution = ExecutionContext(inherit_env=["MODE"])
     experiment = harness.experiment("killed", _PHASE).model_copy(update={"execution": execution})
@@ -304,7 +443,7 @@ def test_a_trainer_no_run_has_read_refuses_another_shell(
         harness.release()
         _await_end(experiment, 0)
     monkeypatch.setenv("MODE", "b")
-    for dry_run in (False,) if ended else (True, False):
+    for dry_run in (True, False):
         with pytest.raises(StudyFingerprintMismatchError, match='MODE "a" -> "b"') as refusal:
             run_experiment(experiment, dry_run=dry_run)
         assert "deleting" not in cli_refusal_text(refusal.value)
@@ -354,6 +493,29 @@ def test_the_last_result_is_read_from_another_shell(
     _finish_during_the_wait(harness, harness.config(experiment), waiting=1)
 
     assert _launches(harness) == started
+
+
+def test_another_phases_trainer_fills_the_last_draw_from_another_shell(
+    harness: RerunHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A phase has one value left, which the trainer of an added earlier phase holds when the run is killed. Under another value of a tracked variable nothing is left to launch, so neither the dry run nor the run refuses the phase for its environment."""
+    monkeypatch.setenv("MODE", "a")
+    execution = {"execution": ExecutionContext(inherit_env=["MODE"])}
+    rates = (3e-4, 1e-4)
+    first = harness.experiment("killed", _rates(*rates, n_trials=1)).model_copy(update=execution)
+    run_experiment(first)
+    (last,) = {*rates} - {phase_trials(first)[0].params["optimizer.lr"]}
+    raised = _rates(*rates, n_trials=2)
+    experiment = first.model_copy(update={"phases": [_rates(last, name="a"), raised]})
+    config = harness.config(experiment)
+    harness.interrupt(config, 0, signal.SIGKILL)
+
+    monkeypatch.setenv("MODE", "b")
+    run_experiment(experiment, dry_run=True)
+    _finish_during_the_wait(harness, config, waiting=1)
+
+    assert len(phase_trials(experiment)) == 2
+    assert _launches(harness) == 2
 
 
 @pytest.mark.parametrize("restore", [False, True], ids=["new", "restored"])

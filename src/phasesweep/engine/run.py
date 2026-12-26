@@ -356,9 +356,6 @@ def run_experiment(
                 replayed = replay_before_recovery(
                     experiment, claimed.studies, from_phase=from_phase, run_deadline=run_deadline
                 )
-                guard_ops.check_recorded_studies(
-                    claimed, from_phase=from_phase, winners=replayed.known
-                )
                 await_left_trainers(
                     experiment,
                     claimed.studies,
