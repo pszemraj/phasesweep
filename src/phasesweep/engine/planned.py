@@ -226,7 +226,7 @@ class PlannedTrainings:
             )
             row.params = dict(params)
             owner = ProducingAttempt(study, row, {})
-            return [ExperimentAttempt(owner, phase.name, trained, planned=True)]
+            return [ExperimentAttempt(owner, phase.name, trained)]
 
         members: list[JsonObject] = [{}]
         if phase.repeats is not None:

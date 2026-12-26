@@ -137,8 +137,8 @@ class RecordedStudies:
     skipped: dict[str, Winner] = field(default_factory=dict)
     #: The trainers of each phase that a killed run left running and the next one waits for.
     surviving: Mapping[str, int] = field(default_factory=dict)
-    #: The phases judged on a result no run has yet (:attr:`StudyAddresses.waiting`).
-    waiting: Collection[str] = ()
+    #: The phases judged on a result that no run has, in a replay (:func:`replay_addresses`).
+    waiting: set[str] = field(default_factory=set)
 
 
 @dataclass(frozen=True, slots=True)
@@ -284,7 +284,7 @@ def _left_by_phase(
         name: left_trials(experiment, phases[name], captured[name], layers[name])
         if name in phases
         # The run reads what a trainer of a renamed phase finished, for whichever phase takes it.
-        else LeftTrials(sum(each.running.values()), wanted=each.evidence_pending)
+        else LeftTrials(each.running, wanted=each.evidence_pending)
         for name, each in recovered.items()
         if each.running
     }
@@ -401,9 +401,6 @@ def _preview_ledger(
             raise unread_result_refusal(name, "the dry run cannot count its trials", active=active)
     # An active run may still own them.
     left = {} if active else _left_by_phase(experiment, captured, recovered, replayed.layers)
-    skipped = resume_ops._preflight_skipped_winners(
-        experiment, from_phase=from_phase, run_deadline=None, studies=studies
-    )
     for name, each in left.items():
         notice = stale_running_notice(each)
         if name in configured:
@@ -415,7 +412,7 @@ def _preview_ledger(
     trainings = PlannedTrainings(
         training_pool(experiment, [study for each in recovered.values() for study in each.studies])
     )
-    return RecordedStudies(studies, trainings, skipped, surviving, replayed.waiting)
+    return replace(replayed.recorded, studies=studies, trainings=trainings, surviving=surviving)
 
 
 def _preview_phase(
@@ -750,8 +747,6 @@ class StudyAddresses(NamedTuple):
     recorded: RecordedStudies
     #: Why the run refuses a phase even then, which makes the refusal final.
     refusals: dict[str, PhaseSweepError]
-    #: The phases judged on an assumed result.
-    waiting: set[str]
 
 
 def replay_addresses(
@@ -788,9 +783,8 @@ def replay_addresses(
     trainings = PlannedTrainings(
         training_pool(experiment, [*itertools.chain(*studies.values())]), hopeful=True
     )
-    recorded = RecordedStudies(studies, trainings)
+    recorded = RecordedStudies(studies, trainings, dict(skipped))
     refusals: dict[str, PhaseSweepError] = {}
-    waiting: set[str] = set()
     winners: dict[str, Winner] = {}
     addresses: dict[str, StudyAddress] = {}
     unresolved: dict[str, tuple[str, ...]] = {}
@@ -832,7 +826,7 @@ def replay_addresses(
                     experiment, phase, inherited_winners, recorded, addressed, any_shell=any_shell
                 )
                 if _assumes_a_result(judged):
-                    waiting.add(phase.name)
+                    recorded.waiting.add(phase.name)
             if winner is None and (reached is None or phase.name in reached):
                 launches = None if plan is None else plan.certain_launches
                 if judged is None and addressed.waits_for is None:
@@ -859,7 +853,7 @@ def replay_addresses(
             winners[phase.name] = stand_in
             missing[phase.name] = missing_values | (phase.search_space.keys() - observed.keys())
             trainings.leave_open(phase, inherited_winners)
-    return StudyAddresses(addresses, unresolved, winners, layers, recorded, refusals, waiting)
+    return StudyAddresses(addresses, unresolved, winners, layers, recorded, refusals)
 
 
 def replay_before_recovery(

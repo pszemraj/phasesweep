@@ -21,15 +21,14 @@ from phasesweep.engine.errors import (
 from phasesweep.engine.evidence import _selection_evidence
 from phasesweep.engine.fingerprints import (
     StudyAddress,
-    _recorded_inheritance,
     _verify_recorded_identity,
 )
 from phasesweep.engine.optuna import study_named
 from phasesweep.engine.preview import StudyAddresses
-from phasesweep.engine.state import _recorded_identity
 from phasesweep.engine.study_policy import validate_recorded_adoption
 from phasesweep.engine.trainings import TrainingPool
 from phasesweep.errors import ProcessCleanupUncertainError
+from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.terminal import and_list
 
 PhaseRefusal: TypeAlias = (
@@ -48,6 +47,7 @@ def _study_diagnostics(
     experiment: Experiment,
     phase: Phase,
     study: optuna.Study,
+    inherited: JsonObject,
     siblings: Sequence[optuna.Study],
     pool: TrainingPool,
 ) -> PhaseRefusal | None:
@@ -56,14 +56,13 @@ def _study_diagnostics(
     :param Experiment experiment: Current config.
     :param Phase phase: The phase the study belongs to.
     :param optuna.Study study: The study the phase addresses.
+    :param JsonObject inherited: The parent layer that addresses it.
     :param Sequence[optuna.Study] siblings: Every study of the phase.
     :param TrainingPool pool: What the experiment trained, which can fill a draw that would launch.
     :return PhaseRefusal | None: The refusal, or ``None``.
     """
     try:
         _verify_recorded_identity(study, experiment, phase)
-        record = _recorded_identity(study)
-        inherited = {} if record is None else _recorded_inheritance(record)
         validate_recorded_adoption(experiment, phase, inherited, study, siblings, pool)
         _selection_evidence(experiment, phase, study, siblings=siblings)
         return None
@@ -140,12 +139,17 @@ def _phase_refusals(
         final = replayed.refusals.get(phase.name)
         address = replayed.addresses.get(phase.name)
         siblings = replayed.recorded.studies.get(phase.name, ())
-        study = None if address is None else study_named(siblings, address.name)
         if isinstance(final, PhaseRefusal):
             refusals[phase.name] = final
-        elif study is not None and phase.name not in refusals:
+        elif (
+            phase.name not in refusals
+            and address is not None
+            and (study := study_named(siblings, address.name)) is not None
+        ):
             pool = replayed.recorded.trainings.pool
-            refusal = _study_diagnostics(experiment, phase, study, siblings, pool)
+            refusal = _study_diagnostics(
+                experiment, phase, study, address.inherited, siblings, pool
+            )
             if refusal is not None:
                 refusals[phase.name] = refusal
     return refusals

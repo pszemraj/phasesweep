@@ -158,7 +158,7 @@ class RecoveryProjection(NamedTuple):
     """One phase's in-memory studies after predictable recovery, and its unsettled counts."""
 
     studies: Sequence[optuna.Study]
-    running: dict[str, int]
+    running: int
     #: How many of the running trials finished with a result no run has read.
     evidence_pending: int
 
@@ -179,19 +179,13 @@ def project_stale_trials(
     :return RecoveryProjection: Studies with their settled rows, or the original capture when
         no settlement is needed.
     """
-    running = {
-        study.study_name: count
-        for study in studies
-        if (count := len(study.get_trials(deepcopy=False, states=(_RUNNING,))))
-    }
+    running = sum(len(study.get_trials(deepcopy=False, states=(_RUNNING,))) for study in studies)
     if not running:
         return RecoveryProjection(studies, running, 0)
 
     projected = copy_studies_for_recovery(studies)
     stale = []
     for mirror in projected:
-        if mirror.study_name not in running:
-            continue
         outcomes = _unique_trial_outcomes(mirror.study_name, mirror.get_trials(deepcopy=False))
         for trial in mirror.get_trials(deepcopy=False, states=(_RUNNING,)):
             outcome = outcomes.get(trial.number)

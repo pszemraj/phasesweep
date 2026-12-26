@@ -365,7 +365,7 @@ def _plan_with_sibling(
     sizes = prune_ops._keep_reached(experiment, kept, found, listed, {}, [], [])
     measurements = prune_ops._shared_measurements(both)
     return prune_ops._phase_plan(
-        experiment, phase, measurements, rows, listed[phase.name], kept, sizes, (), []
+        experiment, phase, measurements, rows, listed[phase.name], kept, sizes, (), frozenset()
     )
 
 

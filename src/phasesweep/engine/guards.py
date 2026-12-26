@@ -153,29 +153,15 @@ def _preflight_existing_studies(
     # An unreadable tracker leaves finished training pending. Until it answers, neither the
     # effective target nor the need for a trainer is known, and the run reports pending evidence.
     if not report.unreadable_evidence:
-        errors.extend(_study_refusals(experiment, studies, from_phase=from_phase))
+        # Every study of the ledger, which any existing one leads to, can fill a draw.
+        recorded = next((study for found in studies.values() for study in found), None)
+        if recorded is not None:
+            pool = training_pool(experiment, experiment_studies_for(recorded))
+            errors.extend(
+                _reached_study_refusals(experiment, studies, pool=pool, from_phase=from_phase)
+            )
     _raise_collected_errors(errors)
     return studies
-
-
-def _study_refusals(
-    experiment: Experiment,
-    studies: Mapping[str, Sequence[optuna.Study]],
-    *,
-    from_phase: str | None,
-) -> list[Exception]:
-    """Collect what refuses the reached studies, given what the whole experiment trained.
-
-    :param Experiment experiment: Current experiment config.
-    :param Mapping[str, Sequence[optuna.Study]] studies: The checked studies of each phase.
-    :param str | None from_phase: Optional first phase the run executes.
-    :return list[Exception]: The refusals in phase order.
-    """
-    recorded = next((study for found in studies.values() for study in found), None)
-    if recorded is None:
-        return []
-    pool = training_pool(experiment, experiment_studies_for(recorded))
-    return _reached_study_refusals(experiment, studies, pool=pool, from_phase=from_phase)
 
 
 def _checked_studies(

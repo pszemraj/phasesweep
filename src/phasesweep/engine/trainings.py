@@ -293,8 +293,11 @@ class ExperimentAttempt(NamedTuple):
     #: The phase name that launched it, in the config or not.
     phase: str
     trained: TrainedInput
-    #: Whether its result is assumed: a dry run plans the launch, or no run has read it.
-    planned: bool = False
+
+    @property
+    def planned(self) -> bool:
+        """Say whether its result is assumed."""
+        return ASSUMED_ATTR in self.owner.trial.user_attrs
 
     @property
     def finished(self) -> bool:
@@ -326,8 +329,7 @@ def training_pool(experiment: Experiment, studies: Sequence[optuna.Study]) -> Tr
             continue
         trained = trained_input(payload, json_object(owner.trial.params))
         if trained is not None:
-            assumed = ASSUMED_ATTR in owner.trial.user_attrs
-            attempts.append(ExperimentAttempt(owner, owner.phase, trained, planned=assumed))
+            attempts.append(ExperimentAttempt(owner, owner.phase, trained))
     return TrainingPool(
         sorted(attempts, key=lambda attempt: _launched_at(attempt.owner.trial)), studies
     )

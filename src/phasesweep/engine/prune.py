@@ -728,7 +728,7 @@ def _phase_plan(
     kept: Mapping[str, str],
     kept_sizes: Mapping[str, int],
     leftovers: tuple[tuple[Path, int], ...],
-    configs: Sequence[Experiment],
+    saved_values: frozenset[str],
 ) -> PhasePrune:
     """Describe each trial directory of one phase, once every directory to keep is known.
 
@@ -740,17 +740,9 @@ def _phase_plan(
     :param Mapping[str, str] kept: Why each directory of any phase is kept, by reference.
     :param Mapping[str, int] kept_sizes: The size of each kept directory (:func:`_keep_reached`).
     :param tuple[tuple[Path, int], ...] leftovers: What a stopped prune left (:func:`_stopped_prune`).
-    :param Sequence[Experiment] configs: Recorded configurations containing this phase.
+    :param frozenset[str] saved_values: Every value file a phase reads.
     :return PhasePrune: The phase's entries and leftovers.
     """
-    # A phase that takes a trial reads its own gates' files in the directory of the phase that trained it.
-    saved_values = {
-        path.relative
-        for config in (experiment, *configs)
-        for reader in config.phases
-        for path in read_paths(config, reader)
-        if path.kind == "value"
-    }
     entries: list[PruneEntry] = []
     for path, opener in listed:
         reference = _trial_dir_reference(path)
@@ -783,7 +775,7 @@ def _phase_plan(
                     sorted(shared.measurements, key=lambda item: (item.attempt_id, item.path))
                 ),
                 measured=measured,
-                read_values=frozenset(saved_values.union(*shared.gate_values.values())),
+                read_values=saved_values.union(*shared.gate_values.values()),
             )
         )
     return PhasePrune(phase, tuple(sorted(entries, key=lambda entry: entry.trial)), leftovers)
@@ -1065,6 +1057,8 @@ def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
     measurements = _shared_measurements(
         study for readings in studies.values() for study in readings
     )
+    # A phase that takes a trial reads its own gates' files in the directory of the phase that trained it.
+    saved_values = frozenset(path.relative for path in gate_paths if path.kind == "value")
     kept = _kept_directories(rows, winners)
     listed = _list_directories(experiment, rows, kept)
     leftovers = {
@@ -1083,7 +1077,7 @@ def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
                 kept,
                 kept_sizes,
                 leftovers[phase.name],
-                by_phase[phase.name],
+                saved_values,
             )
             for phase in experiment.phases
         )
