@@ -124,7 +124,12 @@ from phasesweep.engine.study_policy import (
     _tripped_streak,
 )
 from phasesweep.engine.taking import lend, possible_takes
-from phasesweep.engine.trainings import may_draw, training_pool
+from phasesweep.engine.trainings import (
+    ExperimentAttempt,
+    TrainingPool,
+    may_draw,
+    training_pool,
+)
 from phasesweep.engine.trial_dirs import (
     ProducingAttempt,
     _rerun_directory_sources,
@@ -620,6 +625,34 @@ def _kept_directories(rows: Mapping[str, _PhaseRows], winners: Mapping[str, str]
     return kept
 
 
+def _keep_same_inputs(
+    kept: dict[str, str], rows: Mapping[str, _PhaseRows], attempts: Sequence[ExperimentAttempt]
+) -> None:
+    """Keep every finished attempt at an input for which another attempt's directory is kept.
+
+    A phase that draws the input takes whichever attempt passes the phase's own gates, and each may have saved other files. So a kept retry does not stand for the attempt it replaced, neither for a phase in the config nor for one added later.
+
+    :param dict[str, str] kept: Why each directory is kept, by reference, extended in place.
+    :param Mapping[str, _PhaseRows] rows: The rows naming each directory, by phase name, those of phases omitted from the config included.
+    :param Sequence[ExperimentAttempt] attempts: Every settled attempt of the experiment.
+    """
+    directories = {
+        trial.user_attrs.get(ATTEMPT_ID_ATTR): reference
+        for found in rows.values()
+        for reference, trials in found.rows.items()
+        for trial in trials
+    }
+    trained = [
+        (attempt, reference)
+        for attempt in attempts
+        if (reference := directories.get(attempt.owner.trial.user_attrs[ATTEMPT_ID_ATTR]))
+    ]
+    inputs = {attempt.trained.key: reference for attempt, reference in trained if reference in kept}
+    for attempt, reference in trained:
+        if attempt.finished and (same := inputs.get(attempt.trained.key)) is not None:
+            kept.setdefault(reference, f"same input as {same.partition('__')[0]}, which is kept")
+
+
 def _trial_directories(phase_dir: Path) -> Iterator[tuple[Path, int]]:
     """List the entries of a phase directory that a trial's attempt could have opened.
 
@@ -848,6 +881,7 @@ def _keep_pending_takes(
     experiment: Experiment,
     studies: Mapping[str, Sequence[optuna.Study]],
     replayed: StudyAddresses,
+    pool: TrainingPool,
     rows: Mapping[str, _PhaseRows],
 ) -> None:
     """Keep the producing directories of attempts a phase still has room to take.
@@ -855,9 +889,9 @@ def _keep_pending_takes(
     :param Experiment experiment: The current config, judged in the recorded trainer directory.
     :param Mapping[str, Sequence[optuna.Study]] studies: The recovered ledger, including unlisted phases.
     :param StudyAddresses replayed: The studies and parent selections the next run would use.
+    :param TrainingPool pool: Every settled attempt in that ledger.
     :param Mapping[str, _PhaseRows] rows: The evidence each phase protects.
     """
-    pool = training_pool(experiment, [study for every in studies.values() for study in every])
     payloads: dict[str, JsonObject] = {}
     exports: dict[str, JsonObject] = {}
     # The searched parameter each mark stands for a value of.
@@ -880,8 +914,9 @@ def _keep_pending_takes(
         siblings = studies[phase.name]
         if address is None or phase.name in replayed.unresolved:
             # Where every value a phase above leaves open reaches this phase, a trial that phase
-            # draws too fits only as its next winner, which is kept. Where this phase or one
-            # between them sets such a value, a trial that loses there may be the one drawn here.
+            # draws too fits only at the input of its next winner, where every attempt is kept
+            # (:func:`_keep_same_inputs`). Where this phase or one between them sets such a value, a
+            # trial that loses there may be the one drawn here.
             reaching = effective_inherited(phase, layer)
             deciding = [
                 name
@@ -1004,7 +1039,8 @@ def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
         )
         for phase in experiment.phases
     }
-    _keep_pending_takes(judge, recovered, replayed, rows)
+    pool = training_pool(judge, [study for every in recovered.values() for study in every])
+    _keep_pending_takes(judge, recovered, replayed, pool, rows)
     # Removed phases keep their trials, including ones trained in another phase's directory.
     # Without the child's config we cannot tell which of those rows it will select.
     for name in sorted(studies.keys() - rows.keys()):
@@ -1023,6 +1059,7 @@ def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
     )
     kept_links: set[Path] = set()
     kept_for = _kept_directories(rows, winners)
+    _keep_same_inputs(kept_for, rows, pool.attempts)
     phases = tuple(
         _phase_plan(
             experiment,

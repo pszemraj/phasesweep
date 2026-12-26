@@ -354,6 +354,52 @@ def test_prune_deletes_the_losers_of_a_parent_with_trials_left(
     assert kept == {winners["p"].trial_dir}
 
 
+@pytest.mark.parametrize("pruned_at", [5, 6], ids=["before the child is added", "parent open"])
+def test_prune_keeps_every_attempt_at_the_winners_input(tmp_path: Path, pruned_at: int) -> None:
+    """The parent's winner is the retry of a trial that saved ``best.ckpt`` but failed the parent's own gate, and the retry saved none. A child that requires the checkpoint takes the first attempt, so its directory stays, whether the parent is done or has a trial left, and the parent's loser goes."""
+    trainer, launches = write_launching_trainer(
+        tmp_path,
+        """
+        if launch > 2:
+            (out.parent / "eval.json").touch()
+        if launch != 5:
+            (out.parent / "best.ckpt").touch()
+        out.write_text(json.dumps({"loss": abs(5 - launch)}))
+        """,
+    )
+
+    def sweep(n_trials: int) -> Experiment:
+        return parent_child_experiment(
+            tmp_path,
+            trainer,
+            parent={
+                "n_trials": n_trials,
+                "search_space": {"x": {"type": "categorical", "choices": [1, 2, 3, 4]}},
+                "gates": [{"type": "required_file", "path": "eval.json"}],
+            },
+            child={"search_space": {}, "n_trials": 1, "gates": _CHECKPOINT},
+            parent_only=n_trials < 6,
+        )
+
+    run_experiment(sweep(4))
+    run_experiment(sweep(5))
+    first, _, loser, _, retry = [
+        _trial_dir_reference(Path(str(row.user_attrs[TRIAL_DIR_ATTR])))
+        for row in phase_trials(sweep(5))
+    ]
+    config = write_experiment_config(tmp_path / "exp.yaml", sweep(pruned_at))
+
+    shown = invoke_cli(["prune", str(config), "--confirm"]).output
+
+    root = _experiment_dir(sweep(6))
+    assert "same input as p/trial_00004, which is kept" in shown
+    assert (root / first).is_dir()
+    assert not (root / loser).exists()
+    winners = run_experiment(sweep(6))
+    assert (winners["p"].trial_dir, winners["c"].trial_dir) == (retry, first)
+    assert count_launches(launches) == 6
+
+
 def test_prune_keeps_what_a_child_may_take_from_outside_its_parents(tmp_path: Path) -> None:
     """The last phase searches the first one's ``x`` again at the ``y`` its parent has yet to select, so the trials it may take stay and the third one goes."""
     trainer, launches = write_xy_trainer(tmp_path)
