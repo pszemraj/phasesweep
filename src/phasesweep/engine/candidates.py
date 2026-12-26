@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Collection, Mapping, Sequence
-from datetime import datetime
 from typing import NamedTuple
 
 import optuna
@@ -72,22 +71,13 @@ class _Candidate(NamedTuple):
 Reader = Callable[[_Candidate], optuna.trial.FrozenTrial]
 
 
-def _started(trial: optuna.trial.FrozenTrial) -> datetime:
-    """Return when an attempt started, for ordering.
-
-    :param optuna.trial.FrozenTrial trial: The attempt's row.
-    :return datetime: The start, or the earliest time for a row without one.
-    """
-    return trial.datetime_start or datetime.min
-
-
 def _by_fit(candidates: list[_Candidate], *, by_result: bool) -> list[_Candidate]:
     """Order the attempts that trained one draw, the first to read first.
 
-    Finished ones go first: those with a score on record under the current reading, which a later
-    edit then leaves standing, and then the others, for :func:`_read_one` to find what they score.
-    Within either, the phase's own go before lent ones, and the newest of its own before those it
-    replaced. Keep the lender's order and the allocation order of attempts that never finished.
+    Finished ones go first, the phase's own before lent ones. Of its own, one with a score on
+    record under the current reading stands, so an unrelated edit keeps it. The others go newest
+    first, whatever each scored under earlier settings: :func:`_read_one` finds what it scores
+    now. Keep the lender's order and the allocation order of attempts that never finished.
 
     :param list[_Candidate] candidates: Lent attempts followed by the phase's own in allocation order.
     :param bool by_result: Whether an attempt whose trainer finished goes first.
@@ -95,12 +85,12 @@ def _by_fit(candidates: list[_Candidate], *, by_result: bool) -> list[_Candidate
     """
     if not by_result:
         return sorted(candidates, key=lambda candidate: candidate.lent)
-    own = [kept for kept in reversed(candidates) if kept.measured and not kept.lent]
-    lent = [kept for kept in candidates if kept.measured and kept.lent]
-    finished = sorted(
-        [*own, *lent], key=lambda kept: kept.recorded is None or kept.recorded[1].state != _COMPLETE
+    own = sorted(
+        (kept for kept in reversed(candidates) if kept.measured and not kept.lent),
+        key=lambda kept: kept.recorded is None or kept.recorded[1].state != _COMPLETE,
     )
-    return finished + [kept for kept in candidates if not kept.measured]
+    lent = [kept for kept in candidates if kept.measured and kept.lent]
+    return [*own, *lent, *(kept for kept in candidates if not kept.measured)]
 
 
 def _still_fitting(
@@ -111,28 +101,17 @@ def _still_fitting(
     :param Phase phase: The phase.
     :param Sequence[_Candidate] pool: The kept attempts.
     :param DrawHistory history: The study's rows.
-    :return list[_Candidate]: The others, with each finished trainer's result that the current settings have yet to read or whose draw holds none, and an interrupted retry for its next one to continue. An attempt older than one its draw holds was passed over when that one was taken, so a raise is not spent on it.
+    :return list[_Candidate]: The others, with each finished trainer's result that the current settings have yet to read or whose draw holds none.
     """
     reopened = history.reopened(phase)
     rows = [row for row in history.finished if history.positions[row.number] in reopened]
     draws = {row.number: configuration_id(phase.search_space, row.params) for row in rows}
     read = {draws[row.number] for row in rows if _trainer_seconds(row) is not None}
-    newest = {
-        configuration_id(phase.search_space, row.params): row.datetime_start
-        for row in sorted(history.finished, key=_started)
-    }
-
-    def later(kept: _Candidate) -> bool:
-        """Say whether an attempt started after every finished one its draw holds."""
-        held = newest.get(kept.draw)
-        started = kept.owner.trial.datetime_start
-        return held is None or (started is not None and started > held)
-
     return [
         kept
         for kept in pool
         if kept.content.state == _COMPLETE
-        or ((kept.rereads or not kept.terminal) and later(kept))
+        or kept.rereads
         or (kept.paid and not kept.lent and kept.tried_under >= phase.n_trials)
         or kept.draw not in (read if kept.measured else draws.values())
     ]
@@ -251,7 +230,7 @@ def _next_kept(
 def _read_one(
     fits: Sequence[_Candidate], read: Reader
 ) -> tuple[_Candidate, optuna.trial.FrozenTrial]:
-    """Read the attempt that takes a slot: the first finished one that scores now, else the newest finished one, else the best fit.
+    """Read the attempt that takes a slot: the first finished one that scores now, else the best fit.
 
     One attempt speaks for the draw whatever the others read as, so no reading can change how many
     trials the study holds or launches.
@@ -260,13 +239,8 @@ def _read_one(
     :param Reader read: Gives an attempt's content under the current settings.
     :return tuple[_Candidate, optuna.trial.FrozenTrial]: The attempt and its content.
     """
-    if not fits[0].measured:
-        return fits[0], read(fits[0])
-    failed = []
-    for kept in filter(lambda kept: kept.measured, fits):
-        content = read(kept)
-        if content.state == _COMPLETE:
-            return kept, content
-        failed.append((kept, content))
-    # The newest stands for them all, so that no later raise reads one of them again.
-    return max(failed, key=lambda pair: _started(pair[0].owner.trial))
+    best = (fits[0], read(fits[0]))
+    if fits[0].measured and best[1].state != _COMPLETE:
+        others = ((other, read(other)) for other in fits[1:] if other.measured)
+        return next((pair for pair in others if pair[1].state == _COMPLETE), best)
+    return best

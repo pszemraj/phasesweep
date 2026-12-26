@@ -224,6 +224,9 @@ TRIAL_TARGET_ATTR = "phasesweep_trial_target"
 # On a trial taken from another study, the ``n_trials`` its configuration was last tried under, or
 # that of a study of the phase that ran to its end since, which used up the raise.
 TRIED_UNDER_ATTR = "phasesweep_tried_under"
+# On such a trial, the IDs of the other attempts at its input that it was chosen over. Its study
+# does not read them again, so no raise is spent on one.
+PASSED_OVER_ATTR = "phasesweep_passed_over"
 # Ordered terminal outcome used to reconstruct the failure circuit breaker
 # after a restart. Every terminal trial in a current-schema study has one. The
 # outcome that trips a phase abort carries that abort record under

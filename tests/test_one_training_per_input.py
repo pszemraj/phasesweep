@@ -20,6 +20,7 @@ from phasesweep.engine import optuna as optuna_ops
 from phasesweep.engine.errors import NoFeasibleTrialError
 from phasesweep.engine.fingerprints import _identity_payload
 from phasesweep.engine.paths import _experiment_dir
+from phasesweep.engine.prune import plan_prune
 from phasesweep.engine.read import read_trial_tables
 from phasesweep.engine.state import ATTEMPT_ID_ATTR
 from phasesweep.engine.trainings import drawn_params, trained_input
@@ -936,26 +937,72 @@ def test_an_added_value_leaves_a_recorded_score_standing(tmp_path: Path) -> None
 
 
 @pytest.mark.integration
-def test_a_raise_trains_a_value_whose_attempts_were_all_read(tmp_path: Path) -> None:
-    """Both attempts at a value left no score under either key. Once the trainer is fixed, a raise by one trains it, instead of reading the older attempt again."""
+@pytest.mark.parametrize("edit", ["key-corrected", "gate-added"])
+def test_a_raise_trains_a_value_whose_attempts_were_all_read(tmp_path: Path, edit: str) -> None:
+    """The current settings refuse both attempts at a value, the first of which may have scored before. A wider search keeps one of them and is done with the other, so prune need not wait for a run, and once the trainer is fixed a raise by one trains the value."""
+    late = edit == "gate-added"
     _, launches = write_launching_trainer(
         tmp_path,
         f"""
         broken = args.y == 2 and not Path({str(tmp_path / "fixed")!r}).exists()
         loss = 0 if args.y == 2 else args.y
-        out.write_text(json.dumps({{}} if broken else {{"loss": loss, "loss2": loss}}))
+        result = {{"loss": loss, "loss2": 100}} if {late} else {{}}
+        out.write_text(json.dumps(result if broken else {{"loss": loss, "loss2": loss}}))
         """,
     )
+    gate: JsonObject = {"type": "json_scalar_bound", "path": "r.json", "key": "loss2", "max": 50}
+    gated: JsonObject = {"gates": [gate]} if late else {}
     run_experiment(_experiment(tmp_path, Step([_grid("p", "y", 1, 2, 3)], 3)))
-    run_experiment(_experiment(tmp_path, Step([_grid("p", "y", 1, 2, 3, n_trials=4)], 1)))
-    wider = Step([_grid("p", "y", 1, 2, 3, 4)], 1, key="loss2")
-    run_experiment(_experiment(tmp_path, wider))
+    run_experiment(_experiment(tmp_path, Step([_grid("p", "y", 1, 2, 3, n_trials=4, **gated)], 1)))
+    key = "loss" if late else "loss2"
+    wider = _experiment(tmp_path, Step([_grid("p", "y", 1, 2, 3, 4, **gated)], 1, key=key))
+    run_experiment(wider)
     assert count_launches(launches) == 5
+    plan_prune(wider)
 
     (tmp_path / "fixed").touch()
-    raised = Step([_grid("p", "y", 1, 2, 3, 4, n_trials=5)], 1, key="loss2")
+    raised = Step([_grid("p", "y", 1, 2, 3, 4, n_trials=5, **gated)], 1, key=key)
     assert run_experiment(_experiment(tmp_path, raised))["p"].params["y"] == 2
     assert count_launches(launches) == 6
+
+
+@pytest.mark.integration
+def test_a_childs_own_result_stands_once_its_gate_is_dropped(tmp_path: Path) -> None:
+    """The parent's winner lacks the checkpoint the child asks for, so the child trains that input itself and scores better. Without the gate both results fit, and the child keeps its own."""
+    write_trainer(
+        tmp_path / "trainer.py",
+        f"""
+        import argparse, json
+        from pathlib import Path
+        ap = argparse.ArgumentParser()
+        ap.add_argument("--out", required=True)
+        for name in ("x", "y", "z", "seed"):
+            ap.add_argument("--" + name, type=float)
+        args = ap.parse_args()
+        log = Path({str(tmp_path / "launches")!r})
+        entry = json.dumps([args.x, args.y]) + "\\n"
+        again = log.exists() and entry in log.read_text()
+        with log.open("a") as handle:
+            handle.write(entry)
+        loss = {{(2, 0): 1 if again else 5, (2, 1): 3}}.get((args.x, args.y), 9)
+        Path(args.out).write_text(json.dumps({{"loss": loss}}))
+        if again or args.y == 1:
+            (Path(args.out).parent / "best.ckpt").touch()
+        """,
+    )
+    gated: JsonObject = {"gates": [{"type": "required_file", "path": "best.ckpt"}]}
+    steps = [
+        Step([_p(1, 2), _c(0, 1, **gated)], 3),
+        Step([_p(1, 2), _c(0, 1, n_trials=3, **gated)], 1),
+        Step([_p(1, 2), _c(0, 1, n_trials=3)], 0),
+    ]
+    scores = []
+    for step in steps:
+        before = len(_launched(tmp_path))
+        scores.append(run_experiment(_experiment(tmp_path, step))["c"].metric)
+        assert len(_launched(tmp_path)) - before == step.needed
+
+    assert scores == [3, 1, 1]
 
 
 @pytest.mark.integration

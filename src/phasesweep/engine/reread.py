@@ -100,6 +100,7 @@ from phasesweep.engine.state import (
     CONSTRAINT_PREFIX,
     FAILURE_REASON_ATTR,
     OVERRIDES_ATTR,
+    PASSED_OVER_ATTR,
     RERUN_OF_ATTR,
     TRIAL_OUTCOME_ABORT_KEY,
     TRIAL_OUTCOME_ATTR,
@@ -396,7 +397,12 @@ def kept_attempts(
     :param Lending lending: What other phases trained for the phase.
     :return list[_Candidate]: The terminal and interrupted attempts whose input a draw of this study trains.
     """
-    present = {trial.user_attrs.get(ATTEMPT_ID_ATTR) for trial in study.get_trials(deepcopy=False)}
+    present: set[object] = set()
+    for trial in study.get_trials(deepcopy=False):
+        present |= {
+            trial.user_attrs.get(ATTEMPT_ID_ATTR),
+            *trial.user_attrs.get(PASSED_OVER_ATTR, ()),
+        }
     lent = [
         _Candidate(
             owner=owner,
@@ -742,6 +748,7 @@ def _adopted_row(
         policy=measured.policy,
     )
     attrs = {**content.user_attrs, TRIAL_OUTCOME_ATTR: outcome}
+    attrs.pop(PASSED_OVER_ATTR, None)
     if slot.rerun is not None:
         source = slot.waiting or slot.rerun
         attrs[RERUN_OF_ATTR] = source.number
@@ -849,8 +856,10 @@ def walk(
     ran = [configuration_id(phase.search_space, row.params) for row in _finished_trials(rows)]
     ran += [kept.draw for kept in pool if kept.terminal and not kept.lent]
     newest = {kept.draw: kept for kept in pool}
-    retrying = {draw for draw, kept in newest.items() if not kept.terminal}
-    replayed = cells is not None and len(ran) + cells - len(set(ran) - retrying) <= phase.n_trials
+    retrying = {draw: kept for draw, kept in newest.items() if not kept.terminal}
+    replayed = (
+        cells is not None and len(ran) + cells - len(set(ran) - retrying.keys()) <= phase.n_trials
+    )
     keep_crashes = replayed or draws_whole_groups(phase)
     # Whole groups are sized by the retries already spent, so the same search's keep their slots.
     spent = {id(kept.owner.trial) for kept in pool if kept.terminal and kept.unasked and kept.paid}
@@ -904,10 +913,9 @@ def walk(
         asked: optuna.trial.FrozenTrial | None = None
         if slot.rerun is not None:
             draw = configuration_id(phase.search_space, slot.rerun.params)
-            alike = [kept for kept in candidates if kept.draw == draw]
-            fits = [kept for kept in alike if kept.terminal]
+            fits = [kept for kept in candidates if kept.terminal and kept.draw == draw]
             if not fits and replay is None and not owed:
-                fits = alike[-1:]
+                fits = [kept for kept in pool if kept is retrying.get(draw)]
         else:
             if cells is not None and at >= cells:
                 return
@@ -967,6 +975,15 @@ def walk(
         assert measured is not None  # kept_attempts takes only attempts with an outcome.
         row = _adopted_row(phase, mirror, slot, content, asked, measured)
         row.user_attrs[TRIED_UNDER_ATTR] = min(phase.n_trials, match.tried_under)
+        # The others at this input are settled too, except an interrupted retry of a draw that still has no score, which the slot of its next one continues.
+        goes_on = None if row.state == _COMPLETE else retrying.get(match.draw)
+        settled = [
+            kept for kept in fits if match.measured and kept is not match and kept is not goes_on
+        ]
+        if settled:
+            row.user_attrs[PASSED_OVER_ATTR] = [
+                kept.owner.trial.user_attrs[ATTEMPT_ID_ATTR] for kept in settled
+            ]
         if row.state == optuna.trial.TrialState.COMPLETE:
             row.system_attrs.update(tpe_feasibility(phase, experiment, row))
         abort = _abort_decision(
@@ -995,10 +1012,8 @@ def walk(
             _finish_asked(mirror, asked._trial_id, row.state, row.value, row.user_attrs)
         else:
             mirror.add_trial(row)
-        # Remove the others competing for this slot. An interrupted retry of a draw that still has no score is left for the slot of its next one.
-        for taken in fits if match.measured else (match,):
-            if taken is match or taken.terminal or row.state == _COMPLETE:
-                pool.remove(taken)
+        for taken in (match, *settled):
+            pool.remove(taken)
         held.add(match.draw)
         if continued:
             _record_recovery_boundary(mirror, phase)
