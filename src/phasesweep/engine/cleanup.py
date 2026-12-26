@@ -158,7 +158,8 @@ class RecoveryProjection(NamedTuple):
 
     studies: Sequence[optuna.Study]
     running: dict[str, int]
-    evidence_pending: bool
+    #: How many of the running trials finished with a result no run has read.
+    evidence_pending: int
 
 
 def project_stale_trials(
@@ -178,9 +179,10 @@ def project_stale_trials(
         if (count := len(study.get_trials(deepcopy=False, states=(_RUNNING,))))
     }
     if not running:
-        return RecoveryProjection(studies, running, False)
+        return RecoveryProjection(studies, running, 0)
 
     projected = copy_studies_for_recovery(studies)
+    stale = []
     for mirror in projected:
         if mirror.study_name not in running:
             continue
@@ -188,24 +190,26 @@ def project_stale_trials(
         for trial in mirror.get_trials(deepcopy=False, states=(_RUNNING,)):
             outcome = outcomes.get(trial.number)
             settlement = _stale_trial_settlement(trial, outcome, _experiment_dir(experiment))
-            if settlement.state == "EVIDENCE_PENDING":
-                return RecoveryProjection(studies, running, True)
-            if outcome is None:
-                _record_unfinished_trial_outcome(
-                    mirror,
-                    trial,
-                    None,
-                    settlement,
-                    record=(
-                        _trial_attempt(trial, phase_name, _experiment_dir(experiment))
-                        if settlement.failure
-                        else None
-                    ),
-                    experiment=experiment,
-                )
-            _record_cleanup_recovery(mirror, trial)
-            mirror._storage.set_trial_state_values(trial._trial_id, optuna.trial.TrialState.FAIL)
-    return RecoveryProjection(projected, running, False)
+            stale.append((mirror, trial, outcome, settlement))
+    if pending := sum(settlement.state == "EVIDENCE_PENDING" for *_, settlement in stale):
+        return RecoveryProjection(studies, running, pending)
+    for mirror, trial, outcome, settlement in stale:
+        if outcome is None:
+            _record_unfinished_trial_outcome(
+                mirror,
+                trial,
+                None,
+                settlement,
+                record=(
+                    _trial_attempt(trial, phase_name, _experiment_dir(experiment))
+                    if settlement.failure
+                    else None
+                ),
+                experiment=experiment,
+            )
+        _record_cleanup_recovery(mirror, trial)
+        mirror._storage.set_trial_state_values(trial._trial_id, optuna.trial.TrialState.FAIL)
+    return RecoveryProjection(projected, running, 0)
 
 
 def _recover_study_trials(

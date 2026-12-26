@@ -284,7 +284,7 @@ def _left_by_phase(
         name: left_trials(experiment, phases[name], captured[name], layers[name])
         if name in phases
         # The run reads what a trainer of a renamed phase finished, for whichever phase takes it.
-        else LeftTrials(count, wanted=count if recovered[name].evidence_pending else 0)
+        else LeftTrials(count, wanted=recovered[name].evidence_pending)
         for name, count in running.items()
     }
 

@@ -572,10 +572,7 @@ def test_a_dry_run_names_the_trainer_a_renamed_phase_leaves_behind(
     harness.interrupt(harness.config(killed), 1, signal.SIGKILL)
     if ended:
         harness.release()
-        attempt = _trial_attempt_dir(phase_trials(killed)[1], _experiment_dir(killed))
-        assert attempt is not None
-        while "exited" not in (attempt / ATTEMPT_LIFECYCLE_FILE).read_text():
-            time.sleep(0.05)
+        _await_end(killed, 1)
     caplog.set_level(logging.INFO)
 
     renamed = harness.experiment("killed", _PHASE.model_copy(update={"name": "q"}))
@@ -587,6 +584,22 @@ def test_a_dry_run_names_the_trainer_a_renamed_phase_leaves_behind(
     if ended:
         run_experiment(renamed)
         assert _launches(harness) == 2
+
+
+def test_a_dry_run_counts_which_results_of_a_renamed_phase_can_be_used(
+    harness: RerunHarness, caplog: pytest.LogCaptureFixture
+) -> None:
+    """One of the renamed phase's two trainers has ended and the next run reads it. The other it stops, which the plan says."""
+    _kill_beside_two_trainers(harness, harness.experiment("killed", _PAIR), ended=True)
+    renamed = harness.experiment("killed", _PAIR.model_copy(update={"name": "q"}))
+    caplog.set_level(logging.INFO)
+
+    run_experiment(renamed, dry_run=True)
+
+    (warning,) = [line for line in plan_warnings(caplog) if "RUNNING" in line]
+    assert "can use only 1 of their results" in warning
+    harness.complete(harness.config(renamed))
+    assert _launches(harness) == 4
 
 
 def test_a_trainer_past_a_lowered_target_is_stopped(
