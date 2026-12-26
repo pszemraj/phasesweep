@@ -7,7 +7,8 @@ While a phase has no winner, a trial outside the bounds can still win once a bou
 in any phase, since the bounds are the experiment's.
 A child phase can hold a row its parent trained, whose directory stays under the parent, so every
 phase's reasons to keep a directory are gathered, by ``<phase>/<name>``, before any phase's
-directories are judged. Every rule here that says a directory is still needed is the run's own,
+directories are judged. Whatever the reason, a kept directory then keeps what it needs in turn
+(:func:`_keep_reached`). Every rule here that says a directory is still needed is the run's own,
 read from the ledger rather than from the current config's schedule, which an edit after the
 prune can change: an interrupted draw no finished row measured
 (:func:`phasesweep.engine.study_policy._scheduled_reruns`), a failure no rerun replaced
@@ -26,7 +27,7 @@ import contextlib
 import os
 import shutil
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from functools import cache, partial
 from pathlib import Path
 from stat import S_ISDIR, S_ISLNK
@@ -625,25 +626,6 @@ def _kept_directories(rows: Mapping[str, _PhaseRows], winners: Mapping[str, str]
     return kept
 
 
-def _keep_same_inputs(kept: dict[str, str], attempts: Sequence[ExperimentAttempt]) -> None:
-    """Keep every finished attempt at an input for which another attempt's directory is kept.
-
-    A phase that draws the input takes whichever attempt passes the phase's own gates, and each may have saved other files. So a kept retry does not stand for the attempt it replaced, neither for a phase in the config nor for one added later.
-
-    :param dict[str, str] kept: Why each directory is kept, by reference, extended in place.
-    :param Sequence[ExperimentAttempt] attempts: Every settled attempt of the experiment.
-    """
-    trained = [
-        (attempt, _trial_dir_reference(directory))
-        for attempt in attempts
-        if (directory := _recorded_trial_dir(attempt.owner.trial)) is not None
-    ]
-    inputs = {attempt.trained.key: reference for attempt, reference in trained if reference in kept}
-    for attempt, reference in trained:
-        if attempt.finished and (same := inputs.get(attempt.trained.key)) is not None:
-            kept.setdefault(reference, f"same input as {same.partition('__')[0]}, which is kept")
-
-
 def _trial_directories(phase_dir: Path) -> Iterator[tuple[Path, int]]:
     """List the entries of a phase directory that a trial's attempt could have opened.
 
@@ -663,88 +645,56 @@ def _trial_directories(phase_dir: Path) -> Iterator[tuple[Path, int]]:
         yield path, opener
 
 
-def _phase_plan(
-    experiment: Experiment,
-    phase: Phase,
-    measurements: Mapping[str, _SharedFiles],
-    found: _PhaseRows,
-    kept_for: Mapping[str, str],
-    kept_links: set[Path],
-    configs: Sequence[Experiment],
-) -> PhasePrune:
-    """Judge each trial directory of one phase.
+def _list_directories(
+    experiment: Experiment, rows: Mapping[str, _PhaseRows], kept: dict[str, str]
+) -> dict[str, list[tuple[Path, int]]]:
+    """List every configured phase's trial directories, and keep each one on disk that prune cannot judge by its trials.
 
     :param Experiment experiment: Current config.
-    :param Phase phase: The phase.
-    :param Mapping[str, _SharedFiles] measurements: What every phase read from each directory.
-    :param _PhaseRows found: This phase's rows and their directory references.
-    :param Mapping[str, str] kept_for: Reasons to keep directories across all phases and generations.
-    :param set[Path] kept_links: Links whose targets must survive deletions in every phase.
-    :param Sequence[Experiment] configs: Recorded configurations containing this phase.
-    :return PhasePrune: The phase's entries and leftovers.
+    :param Mapping[str, _PhaseRows] rows: What each phase's rows say, by phase name.
+    :param dict[str, str] kept: Why each directory is kept, by reference, extended in place.
+    :return dict[str, list[tuple[Path, int]]]: Each configured phase's entries (:func:`_trial_directories`).
     """
-    phase_dir = _phase_dir(experiment, phase.name)
-    saved_values = {
-        path.relative
-        for config in (experiment, *configs)
-        for path in read_paths(config, config.phase(phase.name))
-        if path.kind == "value"
-    }
-    entries: list[PruneEntry] = []
-    for path, opener in _trial_directories(phase_dir):
-        try:
-            mode = path.lstat().st_mode
-        except FileNotFoundError:
-            # This reading holds no lock, so a confirmed prune may remove an entry it listed.
-            continue
-        reference = _trial_dir_reference(path)
-        named = found.rows.get(reference, [])
-        if S_ISLNK(mode):
-            kept: str | None = "a symlink, which prune never deletes"
-        elif reference in kept_for:
-            kept = kept_for[reference]
-        elif found.unresolved:
-            kept = "unreadable directory record"
-        elif not named:
-            kept = "no trial in the ledger names it"
-        elif not S_ISDIR(mode):
-            kept = "not a directory"
-        else:
-            kept = None
-        size = _tree_size(path, kept_links if kept is not None else None, trial_root=bool(named))
-        if kept is not None:
-            entries.append(PruneEntry(path, opener, size, kept))
-            continue
-        complete = [row for row in named if row.state == optuna.trial.TrialState.COMPLETE]
-        shown = complete[-1] if complete else named[-1]
-        shared = measurements.get(reference, _SharedFiles())
-        # A borrower can measure an attempt that failed the producing phase's gates.
-        measured = next(
-            (
-                row
-                for row in reversed(named)
-                if row.user_attrs.get(ATTEMPT_ID_ATTR) in shared.gate_values
-            ),
-            None,
-        )
-        entries.append(
-            PruneEntry(
-                path,
-                opener,
-                size,
-                None,
-                state=_trial_count_state(shown, experiment),
-                params=dict(shown.params),
-                scored=shown.number,
-                recorded=tuple(
-                    sorted(shared.measurements, key=lambda item: (item.attempt_id, item.path))
-                ),
-                measured=measured,
-                read_values=frozenset(saved_values.union(*shared.gate_values.values())),
-            )
-        )
+    listed: dict[str, list[tuple[Path, int]]] = {phase.name: [] for phase in experiment.phases}
+    try:
+        phase_dirs = [path for path in _experiment_dir(experiment).iterdir() if path.is_dir()]
+    except FileNotFoundError:
+        return listed
+    for phase_dir in phase_dirs:
+        name = phase_dir.name
+        for path, opener in _trial_directories(phase_dir):
+            try:
+                mode = path.lstat().st_mode
+            except FileNotFoundError:
+                # This reading holds no lock, so a confirmed prune may remove an entry it listed.
+                continue
+            if name in listed:
+                listed[name].append((path, opener))
+            reference = _trial_dir_reference(path)
+            if S_ISLNK(mode):
+                kept[reference] = "a symlink, which prune never deletes"
+            elif reference in kept:
+                continue
+            elif name not in listed:
+                kept[reference] = "phase omitted from the config"
+            elif rows[name].unresolved:
+                kept[reference] = "unreadable directory record"
+            elif reference not in rows[name].rows:
+                kept[reference] = "no trial in the ledger names it"
+            elif not S_ISDIR(mode):
+                kept[reference] = "not a directory"
+    return listed
+
+
+def _stopped_prune(phase_dir: Path, found: _PhaseRows) -> tuple[tuple[Path, int], ...]:
+    """List what a stopped prune moved into a phase's ``.pruning/`` and did not remove.
+
+    :param Path phase_dir: The phase directory.
+    :param _PhaseRows found: This phase's rows and their directory references.
+    :raises PruneRefusedError: ``.pruning`` is not a directory, or holds something no prune moved there.
+    :return tuple[tuple[Path, int], ...]: The leftovers with their sizes, by name.
+    """
     pruning = phase_dir / PRUNING_DIR
-    leftovers: tuple[tuple[Path, int], ...] = ()
     # Absent, or removed by a confirmed prune that finished since this reading began.
     with contextlib.suppress(FileNotFoundError):
         if not S_ISDIR(pruning.lstat().st_mode):
@@ -765,7 +715,75 @@ def _phase_plan(
             ):
                 raise PruneRefusedError(f"Prune found an unrecognized staging entry at {path}.")
             staged.append((path, _tree_size(path)))
-        leftovers = tuple(staged)
+        return tuple(staged)
+    return ()
+
+
+def _phase_plan(
+    experiment: Experiment,
+    phase: Phase,
+    measurements: Mapping[str, _SharedFiles],
+    found: _PhaseRows,
+    listed: Sequence[tuple[Path, int]],
+    kept: Mapping[str, str],
+    kept_sizes: Mapping[str, int],
+    leftovers: tuple[tuple[Path, int], ...],
+    configs: Sequence[Experiment],
+) -> PhasePrune:
+    """Describe each trial directory of one phase, once every directory to keep is known.
+
+    :param Experiment experiment: Current config.
+    :param Phase phase: The phase.
+    :param Mapping[str, _SharedFiles] measurements: What every phase read from each directory.
+    :param _PhaseRows found: This phase's rows and their directory references.
+    :param Sequence[tuple[Path, int]] listed: The phase's trial directories (:func:`_list_directories`).
+    :param Mapping[str, str] kept: Why each directory of any phase is kept, by reference.
+    :param Mapping[str, int] kept_sizes: The size of each kept directory (:func:`_keep_reached`).
+    :param tuple[tuple[Path, int], ...] leftovers: What a stopped prune left (:func:`_stopped_prune`).
+    :param Sequence[Experiment] configs: Recorded configurations containing this phase.
+    :return PhasePrune: The phase's entries and leftovers.
+    """
+    saved_values = {
+        path.relative
+        for config in (experiment, *configs)
+        for path in read_paths(config, config.phase(phase.name))
+        if path.kind == "value"
+    }
+    entries: list[PruneEntry] = []
+    for path, opener in listed:
+        reference = _trial_dir_reference(path)
+        if (reason := kept.get(reference)) is not None:
+            entries.append(PruneEntry(path, opener, kept_sizes[reference], reason))
+            continue
+        named = found.rows[reference]
+        complete = [row for row in named if row.state == optuna.trial.TrialState.COMPLETE]
+        shown = complete[-1] if complete else named[-1]
+        shared = measurements.get(reference, _SharedFiles())
+        # A borrower can measure an attempt that failed the producing phase's gates.
+        measured = next(
+            (
+                row
+                for row in reversed(named)
+                if row.user_attrs.get(ATTEMPT_ID_ATTR) in shared.gate_values
+            ),
+            None,
+        )
+        entries.append(
+            PruneEntry(
+                path,
+                opener,
+                _tree_size(path),
+                None,
+                state=_trial_count_state(shown, experiment),
+                params=dict(shown.params),
+                scored=shown.number,
+                recorded=tuple(
+                    sorted(shared.measurements, key=lambda item: (item.attempt_id, item.path))
+                ),
+                measured=measured,
+                read_values=frozenset(saved_values.union(*shared.gate_values.values())),
+            )
+        )
     return PhasePrune(phase, tuple(sorted(entries, key=lambda entry: entry.trial)), leftovers)
 
 
@@ -906,7 +924,7 @@ def _keep_pending_takes(
         if address is None or phase.name in replayed.unresolved:
             # Where every value a phase above leaves open reaches this phase, a trial that phase
             # draws too fits only at the input of its next winner, where every attempt is kept
-            # (:func:`_keep_same_inputs`). Where this phase or one between them sets such a value, a
+            # (:func:`_keep_reached`). Where this phase or one between them sets such a value, a
             # trial that loses there may be the one drawn here.
             reaching = effective_inherited(phase, layer)
             deciding = [
@@ -1048,22 +1066,31 @@ def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
     measurements = _shared_measurements(
         study for readings in studies.values() for study in readings
     )
-    kept_links: set[Path] = set()
-    kept_for = _kept_directories(rows, winners)
-    _keep_same_inputs(kept_for, pool.attempts)
-    phases = tuple(
-        _phase_plan(
-            experiment,
-            phase,
-            measurements,
-            rows[phase.name],
-            kept_for,
-            kept_links,
-            by_phase[phase.name],
-        )
+    kept = _kept_directories(rows, winners)
+    listed = _list_directories(experiment, rows, kept)
+    leftovers = {
+        phase.name: _stopped_prune(_phase_dir(experiment, phase.name), rows[phase.name])
         for phase in experiment.phases
+    }
+    kept_sizes = _keep_reached(
+        experiment, kept, rows, listed, leftovers, pool.attempts, artifact_paths
     )
-    plan = PrunePlan(_keep_linked_directories(experiment, phases, artifact_paths, kept_links, rows))
+    plan = PrunePlan(
+        tuple(
+            _phase_plan(
+                experiment,
+                phase,
+                measurements,
+                rows[phase.name],
+                listed[phase.name],
+                kept,
+                kept_sizes,
+                leftovers[phase.name],
+                by_phase[phase.name],
+            )
+            for phase in experiment.phases
+        )
+    )
     journal = resolved_ledger_path(experiment)
     removed = {entry.path.resolve() for entry in plan.deletions}
     removed.update(path.resolve() for phase in plan.phases for path, _ in phase.leftovers)
@@ -1098,103 +1125,97 @@ def _gate_links(
         inspected_trees.add(tree)
 
 
-def _keep_linked_directories(
-    experiment: Experiment,
-    phases: tuple[PhasePrune, ...],
-    artifact_paths: dict[str, set[ReadPath]],
-    kept_links: set[Path],
-    rows: Mapping[str, _PhaseRows],
-) -> tuple[PhasePrune, ...]:
-    """Keep each directory a kept link points into, until no kept link reaches a deletion.
+def _link_route(link: Path, followed: set[Path]) -> Iterator[Path]:
+    """Name every path a link needs in order to be read, following each symlink on the way.
 
-    A directory kept for a link has links and gate paths of its own, which count in turn. Each link
-    is followed through every symlink on its path without walking a linked directory, since an
-    intermediate link can sit inside a deletion even when the final checkpoint is elsewhere.
+    No linked directory is walked. An intermediate link can sit inside a trial directory even when the final checkpoint is elsewhere.
 
-    :param Experiment experiment: Current config.
-    :param tuple[PhasePrune, ...] phases: Every configured phase's judged entries and leftovers.
-    :param dict[str, set[ReadPath]] artifact_paths: Gate paths by phase, including removed phases.
-    :param set[Path] kept_links: Links found in kept directories while their sizes were measured.
-    :param Mapping[str, _PhaseRows] rows: Directories each phase reads, including removed phases and taken rows.
-    :raises PruneRefusedError: A kept link depends on a stopped prune's leftover, which cannot
-        be kept, or a directory could not be listed.
-    :return tuple[PhasePrune, ...]: The phases, each linked-into directory kept with the link
-        that reaches it.
+    :param Path link: A symlink, or a path that may lead through one.
+    :param set[Path] followed: Paths already followed, extended in place.
+    :return Iterator[Path]: The paths, each with its parent resolved. A broken link needs none.
     """
-    deletions = {
-        entry.path.resolve(): entry
-        for phase in phases
-        for entry in phase.entries
-        if entry.kept is None
-    }
-    leftovers = {path.resolve() for phase in phases for path, _ in phase.leftovers}
-    if not deletions and not leftovers:
-        return phases
-    experiment_dir = _experiment_dir(experiment)
-    kept = {
-        phase.phase.name: [entry.path for entry in phase.entries if entry.kept is not None]
-        for phase in phases
-    }
-    inspected_trees: set[Path] = set()
-    with contextlib.suppress(FileNotFoundError):
-        for entry in experiment_dir.iterdir():
-            if entry.is_dir():
-                artifact_paths.setdefault(entry.name, set())
-    for phase_name in artifact_paths:
-        if phase_name not in kept:
-            recorded = rows.get(phase_name)
-            kept[phase_name] = [
-                path for path, _ in _trial_directories(_phase_dir(experiment, phase_name))
-            ]
-            for directory in kept[phase_name]:
-                root = recorded is not None and _trial_dir_reference(directory) in recorded.rows
-                _tree_size(directory, kept_links, trial_root=root)
-        for directory in kept[phase_name]:
-            _gate_links(directory, artifact_paths[phase_name], kept_links, inspected_trees)
-    reasons: dict[Path, str] = {}
-    # In path order, so that the same tree always reports the same link as the reason.
-    pending = {path: path for path in sorted(kept_links)}
-    inspected: set[Path] = set()
+    pending = [link]
     while pending:
-        target, origin = pending.popitem()
-        if target in inspected or not target.exists():
+        target = pending.pop()
+        if target in followed or not target.exists():
             continue
-        inspected.add(target)
+        followed.add(target)
         for component in (target, *target.parents):
             location = component.parent.resolve() / component.name
-            if location in leftovers:
-                raise PruneRefusedError(
-                    f"A kept link at {origin} depends on {location}, which a stopped prune moved "
-                    f"into {PRUNING_DIR}/ to remove."
-                )
-            if location in deletions:
-                linked = deletions.pop(location)
-                shown = (
-                    origin.relative_to(experiment_dir)
-                    if origin.is_relative_to(experiment_dir)
-                    else origin
-                )
-                reasons[linked.path] = f"{shown} links into it"
-                links: set[Path] = set()
-                _tree_size(linked.path, links)
-                _gate_links(
-                    linked.path, artifact_paths[linked.path.parent.name], links, inspected_trees
-                )
-                pending.update((link, link) for link in sorted(links) if link not in pending)
+            yield location
             if location.is_symlink():
-                pending.setdefault(location.parent / location.readlink(), origin)
-    return tuple(
-        replace(
-            phase,
-            entries=tuple(
-                PruneEntry(entry.path, entry.trial, entry.size, reasons[entry.path])
-                if entry.path in reasons
-                else entry
-                for entry in phase.entries
-            ),
-        )
-        for phase in phases
-    )
+                pending.append(location.parent / location.readlink())
+
+
+def _keep_reached(
+    experiment: Experiment,
+    kept: dict[str, str],
+    rows: Mapping[str, _PhaseRows],
+    listed: Mapping[str, Sequence[tuple[Path, int]]],
+    leftovers: Mapping[str, Sequence[tuple[Path, int]]],
+    attempts: Sequence[ExperimentAttempt],
+    artifact_paths: Mapping[str, set[ReadPath]],
+) -> dict[str, int]:
+    """Keep every directory a kept one needs, whatever keeps that one, until none adds another.
+
+    A phase that draws a kept attempt's input takes whichever attempt there passes the phase's own gates, and each may have saved other files. So a kept retry does not stand for the attempt it replaced, neither for a phase in the config nor for one added later, and every finished attempt at the input stays. A link in a kept directory can also hold its checkpoint in another one.
+
+    :param Experiment experiment: Current config.
+    :param dict[str, str] kept: Why each directory is kept, by reference, extended in place.
+    :param Mapping[str, _PhaseRows] rows: What each phase's rows say, whose directories are read even when moved behind a symlink.
+    :param Mapping[str, Sequence[tuple[Path, int]]] listed: Every configured phase's trial directories.
+    :param Mapping[str, Sequence[tuple[Path, int]]] leftovers: What a stopped prune left, by phase name, which cannot be kept.
+    :param Sequence[ExperimentAttempt] attempts: Every settled attempt of the experiment.
+    :param Mapping[str, set[ReadPath]] artifact_paths: Gate paths by phase, including removed phases.
+    :raises PruneRefusedError: A kept link depends on a leftover, or a directory could not be listed.
+    :return dict[str, int]: The size of each kept directory, measured by the walk that finds its links.
+    """
+    inputs: dict[str, list[str]] = {}
+    finished: dict[str, list[str]] = {}
+    for attempt in attempts:
+        if (directory := _recorded_trial_dir(attempt.owner.trial)) is not None:
+            reference = _trial_dir_reference(directory)
+            inputs.setdefault(reference, []).append(attempt.trained.key)
+            if attempt.finished:
+                finished.setdefault(attempt.trained.key, []).append(reference)
+    root = _experiment_dir(experiment)
+    references = {
+        path.resolve(): _trial_dir_reference(path) for paths in listed.values() for path, _ in paths
+    }
+    removed = {path.resolve() for paths in leftovers.values() for path, _ in paths}
+    named = {reference for found in rows.values() for reference in found.rows}
+    sizes: dict[str, int] = {}
+    inspected_trees: set[Path] = set()
+    followed: set[Path] = set()
+    # In name order, so that the same tree always reports the same reasons.
+    pending = sorted(kept)
+
+    def keep(reference: str, reason: str) -> None:
+        """Keep a directory that nothing kept so far, and visit it in turn."""
+        if reference not in kept:
+            kept[reference] = reason
+            pending.append(reference)
+
+    # The loop also visits what it appends.
+    for reference in pending:
+        for key in inputs.get(reference, ()):
+            for same in finished.get(key, ()):
+                keep(same, f"same input as {reference.partition('__')[0]}, which is kept")
+        links: set[Path] = set()
+        sizes[reference] = _tree_size(root / reference, links, trial_root=reference in named)
+        gates = artifact_paths.get(reference.partition("/")[0], ())
+        _gate_links(root / reference, gates, links, inspected_trees)
+        for link in sorted(links):
+            shown = link.relative_to(root) if link.is_relative_to(root) else link
+            for location in _link_route(link, followed):
+                if location in removed:
+                    raise PruneRefusedError(
+                        f"A kept link at {link} depends on {location}, which a stopped prune "
+                        f"moved into {PRUNING_DIR}/ to remove."
+                    )
+                if location in references:
+                    keep(references[location], f"{shown} links into it")
+    return sizes
 
 
 def _remove_tree(path: Path) -> None:

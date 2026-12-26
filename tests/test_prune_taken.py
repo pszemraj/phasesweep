@@ -400,6 +400,60 @@ def test_prune_keeps_every_attempt_at_the_winners_input(tmp_path: Path, pruned_a
     assert count_launches(launches) == 6
 
 
+@pytest.mark.parametrize("kept_for", ["a link", "a link from another phase", "being a symlink"])
+def test_prune_keeps_every_attempt_at_the_input_of_a_loser_it_keeps(
+    tmp_path: Path, kept_for: str
+) -> None:
+    """A losing retry saved no ``best.ckpt``, and stays only for a link into it or because it moved to another disk behind a symlink. The attempt it replaced saved the file and links into another loser, so a phase added later still takes it with every file it reads, and only the loser that nothing reaches goes."""
+    trainer, launches = write_launching_trainer(
+        tmp_path,
+        """
+        if launch > 1:
+            (out.parent / "eval.json").touch()
+        if launch != 5:
+            (out.parent / "best.ckpt").write_text(str(launch))
+        out.write_text(json.dumps({"loss": launch}))
+        """,
+    )
+
+    def sweep(n_trials: int, *others: Phase) -> Experiment:
+        gates = [{"type": "required_file", "path": "eval.json"}]
+        search = _phase("p", {"x": [1, 2, 3, 4]}, n_trials=n_trials, gates=gates)
+        return make_experiment(
+            persistent=tmp_path,
+            trainer=trainer,
+            trainer_config={"x": 0, "y": 0},
+            metric=json_key_metric("loss"),
+            phases=[search, *others],
+        )
+
+    other = _phase("q", {}, n_trials=1)
+    run_experiment(sweep(4))
+    winners = run_experiment(sweep(5, other))
+    root = _experiment_dir(sweep(5))
+    first, best, linked, loser, retry = [
+        Path(str(row.user_attrs[TRIAL_DIR_ATTR])) for row in phase_trials(sweep(5))
+    ]
+    assert root / str(winners["p"].trial_dir) == best
+    if kept_for == "being a symlink":
+        retry.symlink_to(retry.rename(tmp_path / "disk"), target_is_directory=True)
+    else:
+        holder = best if kept_for == "a link" else root / str(winners["q"].trial_dir)
+        (holder / "init.json").symlink_to(retry / "r.json")
+    (first / "init.ckpt").symlink_to(linked / "best.ckpt")
+    config = write_experiment_config(tmp_path / "exp.yaml", sweep(5, other))
+
+    invoke_cli(["prune", str(config), "--confirm"])
+
+    assert {path for path in (first, best, linked, loser, retry) if not path.exists()} == {loser}
+    at_first = {"x": phase_trials(sweep(5))[0].params["x"]}
+    child = _phase("c", {}, n_trials=1, fixed_overrides=at_first, gates=_CHECKPOINT)
+    taken = root / str(run_experiment(sweep(5, other, child))["c"].trial_dir)
+    assert taken == first
+    assert [(taken / name).read_text() for name in ("best.ckpt", "init.ckpt")] == ["1", "3"]
+    assert count_launches(launches) == 6
+
+
 def test_prune_keeps_what_a_child_may_take_from_outside_its_parents(tmp_path: Path) -> None:
     """The last phase searches the first one's ``x`` again at the ``y`` its parent has yet to select, so the trials it may take stay and the third one goes."""
     trainer, launches = write_xy_trainer(tmp_path)

@@ -359,14 +359,13 @@ def _plan_with_sibling(
     winners = prune_ops._recorded_winner_directories(
         experiment, [], selection.publication.validated
     )
+    found = {phase.name: rows}
+    kept = prune_ops._kept_directories(found, winners)
+    listed = prune_ops._list_directories(experiment, found, kept)
+    sizes = prune_ops._keep_reached(experiment, kept, found, listed, {}, [], {})
+    measurements = prune_ops._shared_measurements(both)
     return prune_ops._phase_plan(
-        experiment,
-        phase,
-        prune_ops._shared_measurements(both),
-        rows,
-        prune_ops._kept_directories({phase.name: rows}, winners),
-        set(),
-        [],
+        experiment, phase, measurements, rows, listed[phase.name], kept, sizes, (), []
     )
 
 
