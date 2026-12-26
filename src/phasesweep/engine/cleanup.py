@@ -93,6 +93,8 @@ class LeftTrials(NamedTuple):
     running: int
     #: How many of them the config still has a trial for; the next run stops the others' trainers.
     wanted: int
+    #: How many of those have a trainer that runs on, whose result needs no launch.
+    surviving: int = 0
 
 
 def left_trials(
@@ -104,18 +106,19 @@ def left_trials(
     :param Phase phase: Phase that owns the studies.
     :param Sequence[optuna.Study] studies: Every study of the phase, as recorded.
     :param ParentLayer layer: What the phase inherits before the run launches anything.
-    :return LeftTrials: Both counts over all of them.
+    :return LeftTrials: The counts over all of them.
     """
-    running = wanted = 0
+    running = wanted = surviving = 0
     for study in studies:
         recorded = held = len(study.get_trials(deepcopy=False, states=(_RUNNING,)))
         # A damaged study has a refusal of its own.
         with contextlib.suppress(PhaseSweepError):
             training, ended, slots = _awaited(experiment, phase, study, studies, layer)
             held = min(len(training), slots) + ended
+            surviving += min(len(_live(experiment, phase, training)), slots)
         running += recorded
         wanted += held
-    return LeftTrials(running, wanted)
+    return LeftTrials(running, wanted, surviving)
 
 
 def stale_running_notice(left: LeftTrials) -> str:

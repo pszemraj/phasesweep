@@ -9,6 +9,7 @@ from collections.abc import Collection, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import Literal, NamedTuple
 
 import optuna
@@ -1187,6 +1188,7 @@ def _reached_study_refusals(
     siblings: Mapping[str, Sequence[optuna.Study]] | None = None,
     from_phase: str | None,
     winners: Mapping[str, Winner] | None = None,
+    surviving: Mapping[str, int] = MappingProxyType({}),
 ) -> list[Exception]:
     """Check each reached study before any phase runs: identity, target, launch, then evidence.
 
@@ -1200,6 +1202,7 @@ def _reached_study_refusals(
         adoption, defaults to ``checked``.
     :param str | None from_phase: Optional first phase a launch would execute.
     :param Mapping[str, Winner] | None winners: Known parents before recovery, if resolved.
+    :param Mapping[str, int] surviving: The trainers of each phase that a run would wait for, in a dry run whose studies show their trials as interrupted, defaults to none.
     :return list[Exception]: The refusals in phase order; empty when every study passes.
     """
     from phasesweep.engine.cleanup import left_trials
@@ -1237,7 +1240,7 @@ def _reached_study_refusals(
             judged = study if plan is None else plan.failed
             # Only a surviving draw the edited phase can use can displace a launch.
             running = (
-                0
+                surviving.get(phase.name, 0)
                 if winners is None
                 else left_trials(experiment, phase, found, ParentLayer(inherited)).wanted
             )

@@ -34,6 +34,7 @@ from phasesweep.engine.artifact_roots import (
 )
 from phasesweep.engine.cleanup import (
     LeftTrials,
+    RecoveryProjection,
     left_trials,
     project_stale_trials,
     stale_running_notice,
@@ -117,8 +118,6 @@ from phasesweep.runtime.terminal import PhaseWarning, and_list, plural, shell_wo
 
 log = logging.getLogger(__name__)
 
-_RUNNING = optuna.trial.TrialState.RUNNING
-
 
 @dataclass(frozen=True, slots=True)
 class RecordedStudies:
@@ -130,6 +129,8 @@ class RecordedStudies:
     trainings: PlannedTrainings = field(default_factory=PlannedTrainings)
     #: The verified winners of the phases a resume skips.
     skipped: dict[str, Winner] = field(default_factory=dict)
+    #: The trainers of each phase that a killed run left running and the next one waits for.
+    surviving: Mapping[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,6 +165,8 @@ class _AddressedStudy(NamedTuple):
     waits_for: str | None = None
     #: Why the phase starts a new study beside its earlier ones, if it does.
     start_note: str | None = None
+    #: How many of the launches a surviving trainer makes needless.
+    surviving: int = 0
 
 
 def check_gpus(experiment: Experiment, phase: Phase, out: PhaseOutlook) -> None:
@@ -254,59 +257,36 @@ def _dry_run_total_line(previews: Sequence[PhasePreview]) -> str:
     return ". ".join(sentences)
 
 
-def _recovered_phases(
-    experiment: Experiment, captured: Mapping[str, Sequence[optuna.Study]], *, active: bool
-) -> dict[str, Sequence[optuna.Study]]:
-    """Project the recovery that starts a launch onto each configured phase's captured studies.
-
-    :param Experiment experiment: Parsed experiment being previewed.
-    :param Mapping[str, Sequence[optuna.Study]] captured: Every phase's studies as recorded.
-    :param bool active: Whether another operation held the experiment lock when probed.
-    :raises PhaseSweepError: A RUNNING attempt's completed trainer evidence awaits recovery.
-    :return dict[str, Sequence[optuna.Study]]: The studies of each configured phase that has any.
-    """
-    recovered: dict[str, Sequence[optuna.Study]] = {}
-    for phase in experiment.phases:
-        projected = project_stale_trials(experiment, phase.name, captured[phase.name])
-        if projected.evidence_pending:
-            raise unread_result_refusal(
-                phase.name, "the dry run cannot count its trials", active=active
-            )
-        if projected.studies:
-            recovered[phase.name] = projected.studies
-    return recovered
-
-
-def _warn_left_trials(
+def _left_by_phase(
     experiment: Experiment,
     captured: Mapping[str, Sequence[optuna.Study]],
-    skipped: Mapping[str, Winner],
-) -> None:
-    """Say what the next run does with the trials a killed run left RUNNING, those of phases the config does not name included.
+    recovered: Mapping[str, RecoveryProjection],
+    *,
+    from_phase: str | None,
+) -> dict[str, LeftTrials]:
+    """Count the trials that a killed run left RUNNING, as the next run judges them before it recovers any.
 
     :param Experiment experiment: Parsed experiment being previewed.
     :param Mapping[str, Sequence[optuna.Study]] captured: Every phase's studies as recorded.
-    :param Mapping[str, Winner] skipped: The verified winners of the phases a resume skips.
+    :param Mapping[str, RecoveryProjection] recovered: What recovery makes of them.
+    :param str | None from_phase: Optional first phase a launch would execute.
+    :raises PhaseSweepError: The run would refuse before it touches a trainer.
+    :return dict[str, LeftTrials]: The counts of each phase with such trials, those the config does not name included.
     """
-    running = {
-        name: count
-        for name, found in captured.items()
-        if (
-            count := sum(
-                len(study.get_trials(deepcopy=False, states=(_RUNNING,))) for study in found
-            )
-        )
-    }
+    running = {name: sum(each.running.values()) for name, each in recovered.items() if each.running}
     if not running:
-        return
-    layers = replay_addresses(experiment, captured, {}, skipped=skipped).layers
-    for phase in experiment.phases:
-        if phase.name in running:
-            left = left_trials(experiment, phase, captured[phase.name], layers[phase.name])
-            log.warning(PhaseWarning(phase.name, stale_running_notice(left)))
-    for name, count in running.items():
-        if name not in layers:
-            log.warning("phase %s: %s", name, stale_running_notice(LeftTrials(count, wanted=0)))
+        return {}
+    layers = replay_before_recovery(
+        experiment, captured, from_phase=from_phase, run_deadline=None
+    ).layers
+    phases = {phase.name: phase for phase in experiment.phases}
+    return {
+        name: left_trials(experiment, phases[name], captured[name], layers[name])
+        if name in phases
+        # The run reads what a trainer of a renamed phase finished, for whichever phase takes it.
+        else LeftTrials(count, wanted=count if recovered[name].evidence_pending else 0)
+        for name, count in running.items()
+    }
 
 
 def _addressed_study(
@@ -366,7 +346,16 @@ def _addressed_study(
         note = study_start_note(experiment, phase, inherited, earlier)
     if plan is not None and not (adopts or plan.taken) and plan.launches == (remaining, remaining):
         plan = None
-    return _AddressedStudy(name, study, plan, environment, open_takes, lending, start_note=note)
+    return _AddressedStudy(
+        name,
+        study,
+        plan,
+        environment,
+        open_takes,
+        lending,
+        start_note=note,
+        surviving=recorded.surviving.get(phase.name, 0),
+    )
 
 
 def _preview_ledger(
@@ -389,7 +378,13 @@ def _preview_ledger(
     captured = read_every_phase_study(
         validate_ledger(experiment), configured, include_unlisted=True
     )
-    studies = _recovered_phases(experiment, captured, active=active)
+    recovered = {
+        name: project_stale_trials(experiment, name, found) for name, found in captured.items()
+    }
+    for name in configured:
+        if recovered[name].evidence_pending:
+            raise unread_result_refusal(name, "the dry run cannot count its trials", active=active)
+    studies = {name: recovered[name].studies for name in configured if recovered[name].studies}
     _check_published_phase_studies(experiment, studies, from_phase=from_phase)
     for bound_study in (study for every in studies.values() for study in every):
         _check_study_artifact_root(bound_study, experiment, bound=recorded_root is not None)
@@ -398,23 +393,33 @@ def _preview_ledger(
     )
     errors: list[Exception] = []
     checked = _checked_studies(experiment, studies, errors)
-    unlisted = (found for name, found in captured.items() if name not in configured)
     pool = training_pool(
-        experiment, [study for every in (*studies.values(), *unlisted) for study in every]
+        experiment, [study for every in recovered.values() for study in every.studies]
     )
+    # An active run may still own them.
+    left = {} if active else _left_by_phase(experiment, captured, recovered, from_phase=from_phase)
+    surviving = {name: each.surviving for name, each in left.items()}
     errors.extend(
         _reached_study_refusals(
-            experiment, checked, pool=pool, siblings=studies, from_phase=from_phase
+            experiment,
+            checked,
+            pool=pool,
+            siblings=studies,
+            from_phase=from_phase,
+            surviving=surviving,
         )
     )
     _raise_collected_errors(errors)
     skipped = resume_ops._preflight_skipped_winners(
         experiment, from_phase=from_phase, run_deadline=None, studies=studies
     )
-    # An active run may still own them.
-    if not active:
-        _warn_left_trials(experiment, captured, skipped)
-    return RecordedStudies(studies, PlannedTrainings(pool), skipped)
+    for name, each in left.items():
+        notice = stale_running_notice(each)
+        if name in configured:
+            log.warning(PhaseWarning(name, notice))
+        else:
+            log.warning("phase %s: %s", name, notice)
+    return RecordedStudies(studies, PlannedTrainings(pool), skipped, surviving)
 
 
 def _preview_phase(
@@ -538,7 +543,7 @@ def _preview_recorded(
                 experiment, phase, inherited_winners, study, resume, verify_evidence=False
             )
         return PhasePreview(winner=winner, launches=0, reruns=0)
-    if study is None or phase.inherits:
+    if (study is None or phase.inherits) and remaining > addressed.surviving:
         _launch_preflight(experiment, phase.name, study, later=())
     check_gpus(experiment, phase, out)
     warn_unset_listed(experiment, _environment_identity(experiment, phase.name))
@@ -642,7 +647,9 @@ def _preview_adoption(
     :return PhasePreview: The winner or a placeholder, and the launches when they are known.
     """
     source = addressed.study
-    validate_adopted_environment(experiment, phase, plan, launching=plan.least_launches > 0)
+    validate_adopted_environment(
+        experiment, phase, plan, launching=plan.least_launches > addressed.surviving
+    )
     if reuses := plan.whole_run.describe(planned=True):
         # The note names every kept row the run adopts, between launches too; the verdict counts
         # the rows taken from other phases.
@@ -708,7 +715,7 @@ def _preview_adoption(
         )
         return PhasePreview(winner=winner, launches=0, reruns=0, taken=taken, stops=stops)
     if launching > 0:
-        if phase.inherits or source is None:
+        if (phase.inherits or source is None) and launching > addressed.surviving:
             _launch_preflight(experiment, phase.name, study, later=plan.later)
         warn_unset_listed(experiment, _environment_identity(experiment, phase.name))
         check_gpus(experiment, phase, out)

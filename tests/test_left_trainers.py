@@ -302,20 +302,31 @@ def test_a_live_trainer_that_saved_nothing_refuses_another_shell(
     assert _launches(harness) == 2
 
 
+@pytest.mark.parametrize("child", [False, True], ids=["first-phase", "child"])
 def test_the_last_result_is_read_from_another_shell(
-    harness: RerunHarness, monkeypatch: pytest.MonkeyPatch
+    harness: RerunHarness, monkeypatch: pytest.MonkeyPatch, child: bool
 ) -> None:
-    """A tracked variable that differs refuses only a launch, so a run whose last trainer is still training waits and publishes."""
+    """A tracked variable that differs refuses only a launch, so a run whose last trainer is still training waits and publishes, and its dry run refuses nothing either."""
     monkeypatch.setenv("MODE", "a")
-    execution = ExecutionContext(inherit_env=["MODE"])
-    experiment = harness.experiment("killed", _PHASE).model_copy(update={"execution": execution})
+    space = {"model.dropout": FloatParam(type="float", low=0.0, high=0.5)}
+    inheriting = _PHASE.model_copy(
+        update={"name": "q", "inherits": ["p"], "search_space": space, "n_trials": 3}
+    )
+    experiment = harness.experiment("killed", _PHASE).model_copy(
+        update={
+            "execution": ExecutionContext(inherit_env=["MODE"]),
+            "phases": [_PHASE, inheriting] if child else [_PHASE],
+        }
+    )
     config = harness.config(experiment)
-    harness.interrupt(config, 1, signal.SIGKILL)
+    harness.interrupt(config, 2 if child else 1, signal.SIGKILL)
+    started = _launches(harness)
 
     monkeypatch.setenv("MODE", "b")
+    run_experiment(experiment, dry_run=True)
     _finish_during_the_wait(harness, config, waiting=1)
 
-    assert _launches(harness) == 2
+    assert _launches(harness) == started
 
 
 @pytest.mark.parametrize("restore", [False, True], ids=["new", "restored"])
@@ -526,18 +537,30 @@ def test_a_changed_reading_keeps_the_trainer_that_retries_a_crash(harness: Rerun
     assert read_trial_tables(edited).unsettled_trials == LeftTrials(running=1, wanted=1)
 
 
+@pytest.mark.parametrize("ended", [False, True], ids=["live", "ended"])
 def test_a_dry_run_names_the_trainer_a_renamed_phase_leaves_behind(
-    harness: RerunHarness, caplog: pytest.LogCaptureFixture
+    harness: RerunHarness, caplog: pytest.LogCaptureFixture, ended: bool
 ) -> None:
-    """The next run stops the trainer of a phase the config no longer names, which the plan says before it costs the training."""
-    harness.interrupt(harness.config(harness.experiment("killed", _PHASE)), 0, signal.SIGKILL)
+    """The next run stops the trainer of a phase the config no longer names, which the plan says before it costs the training. It reads a trainer that has ended by itself, and the renamed phase takes the result, so there the plan does not call it unusable."""
+    killed = harness.experiment("killed", _PHASE)
+    harness.interrupt(harness.config(killed), 1, signal.SIGKILL)
+    if ended:
+        harness.release()
+        attempt = _trial_attempt_dir(phase_trials(killed)[1], _experiment_dir(killed))
+        assert attempt is not None
+        while "exited" not in (attempt / ATTEMPT_LIFECYCLE_FILE).read_text():
+            time.sleep(0.05)
     caplog.set_level(logging.INFO)
 
     renamed = harness.experiment("killed", _PHASE.model_copy(update={"name": "q"}))
     run_experiment(renamed, dry_run=True)
 
     (warning,) = [line for line in plan_warnings(caplog) if "RUNNING" in line]
-    assert warning.startswith("phase p: 1 trial is recorded RUNNING") and _STOPS in warning
+    assert warning.startswith("phase p: 1 trial is recorded RUNNING")
+    assert (_STOPS in warning) != ended
+    if ended:
+        run_experiment(renamed)
+        assert _launches(harness) == 2
 
 
 def test_a_trainer_past_a_lowered_target_is_stopped(
