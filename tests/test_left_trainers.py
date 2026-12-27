@@ -364,6 +364,43 @@ def test_a_crash_is_no_final_refusal_while_an_earlier_phase_trains_that_value(
     assert _launches(harness) == started
 
 
+def test_a_crash_is_no_final_refusal_while_a_later_child_trains_that_value(
+    harness: RerunHarness, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The one rate a phase trained crashed, and the phase left the config. The child of a phase that settled on the same dropout trains that rate when the run is killed, and the first phase comes back ahead of both. ``status``, the dry run and the run wait for the child's trainer, whose result the phase then takes under its old target."""
+    dropout = {"model.dropout": 0.1}
+
+    def rates(*choices: float) -> Phase:
+        return _rates(*choices, n_trials=1).model_copy(update={"fixed_overrides": dropout})
+
+    crash = harness.gate / "crash-0"
+    crash.touch()
+    with pytest.raises(PhaseTrialsFailedError):
+        run_experiment(harness.experiment("killed", rates(3e-4)))
+    crash.unlink()
+    phase = rates(3e-4, 1e-4)
+    space = {"model.dropout": CategoricalParam(type="categorical", choices=[0.1])}
+    parent = _rates(1e-5, name="a").model_copy(update={"search_space": space})
+    child = _rates(3e-4, name="q").model_copy(update={"inherits": ["a"]})
+    experiment = harness.experiment("killed", phase)
+    pair = experiment.model_copy(update={"phases": [parent, child]})
+    config = harness.config(pair)
+    run_experiment(pair.model_copy(update={"phases": [parent]}))
+    harness.interrupt(config, 0, signal.SIGKILL)
+    assert _trial_run_state(phase_trials(pair, "q")[0]) == "RUNNING"
+    started = _launches(harness)
+    restored = experiment.model_copy(update={"phases": [phase, parent, child]})
+
+    assert inspect_status(restored, validate_ledger(restored)).refusals == {}
+    caplog.set_level(logging.INFO)
+    run_experiment(restored, dry_run=True)
+    assert plan_lines(caplog)[0].startswith("p  launch count unresolved until the results")
+    _finish_during_the_wait(harness, harness.config(restored), waiting=1)
+
+    assert run_experiment(restored)["p"].params == {"optimizer.lr": 3e-4}
+    assert _launches(harness) == started
+
+
 def test_a_child_waits_for_the_value_an_earlier_phase_trains_in_its_parents_place(
     harness: RerunHarness,
 ) -> None:

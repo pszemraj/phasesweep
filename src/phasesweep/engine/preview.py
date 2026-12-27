@@ -99,6 +99,7 @@ from phasesweep.engine.selection import (
 )
 from phasesweep.engine.state import (
     ASSUMED_ATTR,
+    ATTEMPT_ID_ATTR,
     Winner,
     _finished_trials,
 )
@@ -760,7 +761,9 @@ def replay_addresses(
 ) -> StudyAddresses:
     """Resolve what each phase stands on before the run launches anything: the study it addresses, with its winner or its refusal.
 
-    Each phase is projected once, as if all that is pending turned out as well as it can. A left trainer the run waits for and a finished result no run has read measure inside the bounds, and what earlier phases have yet to launch trains what this phase lost to a crash. A refusal that stands even then is final. A winner is settled only if it rests on no such assumption.
+    Each phase is projected as if all that is pending turned out as well as it can. A left trainer the run waits for and a finished result no run has read measure inside the bounds, and what earlier phases have yet to launch trains what this phase lost to a crash. A refusal that stands even then is final. A winner is settled only if it rests on no such assumption.
+
+    Whether the run waits for a child's trainer depends on what its parents select, and the result can serve any phase, also one before them. So the phases are projected again until that finds no further trainer.
 
     :param Experiment experiment: Config the next run would use.
     :param Mapping[str, Sequence[optuna.Study]] every: Phase studies from one journal capture.
@@ -770,16 +773,70 @@ def replay_addresses(
     :param bool any_shell: Whether the run may start from another shell than this one, defaults to False.
     :return StudyAddresses: Addresses, the known and pending parent selections behind them, and the refusals.
     """
-    needed = {parent for phase in experiment.phases for parent in phase.inherits}
     roots = {phase.name for phase in experiment.phases if not phase.inherits}
     captured: dict[str, list[optuna.Study]] = {phase.name: [] for phase in experiment.phases}
     for study in _with_unlisted_studies(every):
         if (named := _study_phase(study.study_name)) is not None:
             captured.setdefault(named[1], []).append(study)
-    studies = {
+    studies: Mapping[str, Sequence[optuna.Study]] = {
         name: project_left_trials(experiment, name, found, NO_PARENT if name in roots else None)
         for name, found in captured.items()
     }
+    counted: set[object] = _assumed_attempts(studies)
+    while True:
+        replayed = _replay_phases(
+            experiment,
+            captured,
+            studies,
+            latest,
+            skipped=skipped,
+            reached=reached,
+            any_shell=any_shell,
+        )
+        studies = replayed.recorded.studies
+        found = _assumed_attempts(studies)
+        if found <= counted:
+            return replayed
+        counted |= found
+
+
+def _assumed_attempts(studies: Mapping[str, Sequence[optuna.Study]]) -> set[object]:
+    """Collect the attempts whose results projected studies assume.
+
+    :param Mapping[str, Sequence[optuna.Study]] studies: The studies by phase name.
+    :return set[object]: The attempt IDs.
+    """
+    return {
+        row.user_attrs.get(ATTEMPT_ID_ATTR)
+        for study in itertools.chain(*studies.values())
+        for row in study.get_trials(deepcopy=False)
+        if ASSUMED_ATTR in row.user_attrs
+    }
+
+
+def _replay_phases(
+    experiment: Experiment,
+    captured: Mapping[str, Sequence[optuna.Study]],
+    projected: Mapping[str, Sequence[optuna.Study]],
+    latest: Mapping[str, JsonObject],
+    *,
+    skipped: Mapping[str, Winner],
+    reached: Collection[str] | None,
+    any_shell: bool,
+) -> StudyAddresses:
+    """Project every phase once, in the order they run (:func:`replay_addresses`).
+
+    :param Experiment experiment: Config the next run would use.
+    :param Mapping[str, Sequence[optuna.Study]] captured: Every phase's studies as recorded.
+    :param Mapping[str, Sequence[optuna.Study]] projected: The same with the results that the pass before this one assumed.
+    :param Mapping[str, JsonObject] latest: Parent values from the captured winner files.
+    :param Mapping[str, Winner] skipped: Verified winners carried by a run from a later phase.
+    :param Collection[str] | None reached: The phases the run executes, or ``None`` for all.
+    :param bool any_shell: Whether the run may start from another shell than this one.
+    :return StudyAddresses: What the phases stand on, with the results that this pass assumes.
+    """
+    needed = {parent for phase in experiment.phases for parent in phase.inherits}
+    studies = dict(projected)
     trainings = PlannedTrainings(
         training_pool(experiment, [*itertools.chain(*studies.values())]), hopeful=True
     )
