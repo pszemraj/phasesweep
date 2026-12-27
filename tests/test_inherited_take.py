@@ -83,12 +83,10 @@ def _stop_at_take(number: int) -> AbstractContextManager[object]:
     write = reread_ops._write_adopted
     calls = itertools.count(1)
 
-    def stop(
-        study: optuna.Study, phase: Phase, step: reread_ops.Adopt, *, launch_follows: bool
-    ) -> None:
+    def stop(study: optuna.Study, step: reread_ops.Adopt, *, launch_follows: bool) -> None:
         if step.candidate.lent and next(calls) == number:
             raise PhaseSweepShutdown(signal.SIGINT, ShutdownCleanupReport(signal.SIGINT, True, ()))
-        write(study, phase, step, launch_follows=launch_follows)
+        write(study, step, launch_follows=launch_follows)
 
     return patch.object(reread_ops, "_write_adopted", stop)
 

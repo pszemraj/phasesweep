@@ -37,6 +37,7 @@ from phasesweep.engine.reread import (
     _with_abort,
     assumed_reader,
     carry_partial_decision,
+    failure_origin,
     kept_attempts,
     mirror_study,
     next_slot,
@@ -51,6 +52,7 @@ from phasesweep.engine.state import (
     _released_trials,
 )
 from phasesweep.engine.study_policy import (
+    _allocated_generations,
     _failed_draws,
     _load_phase_policy_state,
     _record_recovery_boundary,
@@ -117,9 +119,9 @@ def _tripped(tail: Sequence[Adopt]) -> bool:
     """Say whether the adopted rows' failure streak stops the launch after them.
 
     :param Sequence[Adopt] tail: The last finished row and the interrupted ones after it.
-    :return bool: Whether one carries an abort.
+    :return bool: Whether an abort on one of them or on an earlier row stops it.
     """
-    return any(step.abort is not None for step in tail)
+    return any(step.stops for step in tail)
 
 
 def _left_for_launch(
@@ -328,6 +330,9 @@ def _project(
     :return tuple[_Projection, _PartialReplay | None]: The projection, and the replay it used.
     """
     abort, retired = _standing_abort(phase, mirror, _load_phase_policy_state(mirror, experiment))
+    if not _allocated_generations(mirror):
+        # An interruption may have cut the adoption short. The walk judges the rows once all are in.
+        abort, retired = None, True
     if not retired:
         # The run adopts nothing past an abort the config does not retire.
         pool = []
@@ -347,9 +352,12 @@ def _project(
 
     if assumed == _COMPLETE and retired:
         replay = _partial_replay(experiment, phase, mirror, others, pool)
+    origin = failure_origin(mirror, others, pool)
     if replay is not None:
         asked: int | None = None
-        for step in _replay_walk(experiment, phase, mirror, pool, read, replay=replay):
+        for step in _replay_walk(
+            experiment, phase, mirror, pool, read, replay=replay, origin=origin
+        ):
             if isinstance(step, Launch):
                 asked = step.asked
             else:
@@ -381,7 +389,7 @@ def _project(
     stopped = False
     adaptive = draws_adaptively(phase) and not draws_whole_space(phase)
     unknown_result = open_draws = False
-    for step in walk(experiment, phase, mirror, pool, read, through_launches=True):
+    for step in walk(experiment, phase, mirror, pool, read, through_launches=True, origin=origin):
         if isinstance(step, Adopt):
             if (
                 unknown_result

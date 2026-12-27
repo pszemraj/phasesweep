@@ -16,6 +16,7 @@ import optuna
 import pytest
 
 import phasesweep.engine.phase as phase_ops
+import phasesweep.engine.reread as reread_ops
 from phasesweep import load_experiment, run_experiment
 from phasesweep.config.models import Experiment, Metric, Phase
 from phasesweep.config.search import (
@@ -477,6 +478,129 @@ def test_a_corrected_metric_keeps_the_streak_that_stopped_a_phase(tmp_path: Path
         run_experiment(corrected)
 
     assert len(calls.read_text().splitlines()) == 5
+
+
+def _ordered_trainer(
+    tmp_path: Path, order: list[tuple[int, str]], *, workers: int
+) -> tuple[Path, Path]:
+    """Write a trainer whose trials, listed by number, end in this order, each once every worker has its next one: ``F`` crashes, ``N`` prints no metric, ``Y`` prints it as ``y`` and any other letter as ``x``. A trial that is not listed scores at once."""
+    calls = tmp_path / "calls.log"
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        f"""
+        import os, sys, time
+        from pathlib import Path
+
+        calls = Path({str(calls)!r})
+        with calls.open("a") as log:
+            log.write("run\\n")
+        order = {order!r}
+        ends = dict(order)
+        trial = int(os.environ["PHASESWEEP_TRIAL_ID"])
+        ledger = Path({str(tmp_path / "studies.journal")!r})
+        ahead = [number for number, _ in order].index(trial) if trial in ends else 0
+        started = min(ahead + {workers}, len(order))
+        while (
+            ledger.read_text().count({TRIAL_OUTCOME_ATTR!r}) < ahead
+            or len(calls.read_text().splitlines()) < started
+        ):
+            time.sleep(0.05)
+        end = ends.get(trial, ".")
+        if end == "F":
+            sys.exit(1)
+        print({{"N": "nothing", "Y": "y=0.5"}}.get(end, "x=0.5"))
+        """,
+    )
+    return trainer, calls
+
+
+#: Two more patterns for the value those trainers print. The first reads it under the name ``y`` too.
+_EITHER_NAME, _ANY_VALUE = (
+    Metric(extractor=LogRegexExtractor(type="log_regex", pattern=pattern))
+    for pattern in (r"[xy]=(?P<value>.+)", r"x=(?P<value>.+)")
+)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("workers", "order", "written", "launched"),
+    [
+        pytest.param(2, [(1, "."), (0, "F"), (2, "F"), (3, ".")], None, 0, id="stands"),
+        # The rows of trials 0 and 1 are in, and that of the first one to crash is not.
+        pytest.param(3, [(2, "F"), (1, "F"), (0, "F"), (3, ".")], 2, 0, id="cut-short"),
+        pytest.param(2, [(1, "."), (0, "Y"), (2, "F"), (3, ".")], None, 4, id="one-now-scores"),
+    ],
+)
+def test_a_changed_metric_keeps_the_stop_that_a_parallel_trial_outlived(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    workers: int,
+    order: list[tuple[int, str]],
+    written: int | None,
+    launched: int,
+) -> None:
+    """Two trials fail in a row and stop the phase while another one trains on and scores. Read by another metric the phase stays stopped, also when Ctrl-C cuts the first such run after two rows, unless that metric reads one of the failures."""
+    trainer, calls = _ordered_trainer(tmp_path, order, workers=workers)
+    with pytest.raises(PhaseSweepError, match="2 consecutive trials failed"):
+        run_experiment(_grid(tmp_path, trainer, 8, cells=8, n_jobs=workers))
+    assert count_launches(calls) == 4
+    edited = _grid(tmp_path, trainer, 8, cells=8, n_jobs=workers, metric=_EITHER_NAME)
+    if written is not None:
+        write = reread_ops._write_adopted
+
+        def cut(study: optuna.Study, step: reread_ops.Adopt, *, launch_follows: bool) -> None:
+            write(study, step, launch_follows=launch_follows)
+            if len(study.get_trials(deepcopy=False)) == written:
+                raise KeyboardInterrupt
+
+        with monkeypatch.context() as patched, pytest.raises(KeyboardInterrupt):
+            patched.setattr(reread_ops, "_write_adopted", cut)
+            run_experiment(edited)
+
+    if launched:
+        run_experiment(edited)
+    else:
+        # A second edit reads the results of the study that the first one opened.
+        for each in (edited, _grid(tmp_path, trainer, 8, cells=8, metric=_ANY_VALUE)):
+            for dry_run in (True, False):
+                with pytest.raises(PhaseSweepError, match="2 consecutive trials failed"):
+                    run_experiment(each, dry_run=dry_run)
+    assert count_launches(calls) == 4 + launched
+
+
+@pytest.mark.integration
+def test_a_changed_metric_keeps_the_stop_that_followed_a_raise(tmp_path: Path) -> None:
+    """Two crashes stop the phase, and two more stop it again after a raise. The raise answered only the first two, so another metric leaves the phase stopped."""
+    trainer, calls = _scripted_trainer(tmp_path, ".FFFF")
+    for target, metric in ((6, None), (8, None), (8, _ANY_VALUE)):
+        with pytest.raises(PhaseSweepError, match="2 consecutive trials failed"):
+            run_experiment(_grid(tmp_path, trainer, target, cells=6, metric=metric))
+
+    assert count_launches(calls) == 5
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("workers", "order", "launched"),
+    [
+        pytest.param(2, [(1, "N"), (0, "."), (2, "N")], 2, id="a-score-between"),
+        pytest.param(3, [(0, "."), (2, "."), (3, "Y"), (1, "Y")], 0, id="the-last-two"),
+    ],
+)
+def test_a_changed_metric_counts_failures_in_the_order_the_trials_ended(
+    tmp_path: Path, workers: int, order: list[tuple[int, str]], launched: int
+) -> None:
+    """Another metric reads no value for two trials that were launched apart, or one after the other, and ended the other way round. Two failures in a row end the retries of a raise in the same edit, and two with a score between them do not."""
+    trainer, calls = _ordered_trainer(tmp_path, order, workers=workers)
+    cells = len(order)
+
+    def grid(target: int, metric: Metric) -> Experiment:
+        return _grid(tmp_path, trainer, target, cells=cells, n_jobs=workers, metric=metric)
+
+    run_experiment(grid(cells, _EITHER_NAME))
+    run_experiment(grid(cells + 2, _ANY_VALUE))
+
+    assert count_launches(calls) == cells + launched
 
 
 @pytest.mark.integration
