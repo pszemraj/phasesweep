@@ -19,6 +19,7 @@ import phasesweep.engine.phase as phase_ops
 from phasesweep import load_experiment, run_experiment
 from phasesweep.config.models import Experiment, Metric, Phase
 from phasesweep.config.search import (
+    CategoricalParam,
     FloatParam,
     IntParam,
     Repeats,
@@ -52,7 +53,9 @@ from phasesweep.runtime.terminal import plural
 from tests.conftest import (
     addressed_phase_study,
     bounded_metric,
+    count_launches,
     invoke_cli_boundary,
+    json_key_metric,
     make_experiment,
     phase_study,
     phase_trials,
@@ -61,6 +64,7 @@ from tests.conftest import (
     write_experiment_config,
     write_flaky_trainer,
     write_trainer,
+    write_xy_trainer,
 )
 from tests.experiments import write_experiment
 from tests.plan_helpers import plan_lines, plan_total
@@ -400,6 +404,44 @@ def test_a_corrected_metric_keeps_the_streak_that_stopped_a_phase(tmp_path: Path
         run_experiment(corrected)
 
     assert len(calls.read_text().splitlines()) == 5
+
+
+@pytest.mark.integration
+def test_a_crash_is_no_final_refusal_while_a_child_is_to_train_that_value(tmp_path: Path) -> None:
+    """The one value of a phase crashed. Added before it are a phase whose winner is still open and a child of it that searches the crashed value. The dry run goes on as the run does, which takes the child's result."""
+    trainer, launches = write_xy_trainer(tmp_path, fail_x=2)
+
+    def grid(name: str, key: str, *values: int, target: int, parent: str | None = None) -> Phase:
+        return Phase(
+            name=name,
+            n_trials=target,
+            allow_partial_grid=True,
+            inherits=[] if parent is None else [parent],
+            sampler=Sampler(type="grid", seed=0),
+            search_space={key: CategoricalParam(type="categorical", choices=list(values))},
+        )
+
+    def sweep(*phases: Phase) -> Experiment:
+        return make_experiment(
+            persistent=tmp_path,
+            trainer=trainer,
+            trainer_config={"y": 1},
+            metric=json_key_metric("loss"),
+            phases=list(phases),
+        )
+
+    with pytest.raises(NoFeasibleTrialError):
+        run_experiment(sweep(grid("p", "x", 2, target=1)))
+    write_xy_trainer(tmp_path)
+    grown = sweep(
+        grid("a", "y", 1, 2, target=2),
+        grid("q", "x", 1, 2, target=2, parent="a"),
+        grid("p", "x", 2, 4, target=1),
+    )
+
+    run_experiment(grown, dry_run=True)
+    assert run_experiment(grown)["p"].params == {"x": 2}
+    assert count_launches(launches) == 1 + 4
 
 
 @pytest.mark.integration

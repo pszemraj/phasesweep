@@ -319,7 +319,7 @@ class PlannedTrainings:
             if each.phase == phase.name and each.trained.key not in measured
         }
         hoped = []
-        for attempt in self.chosen:
+        for attempt in (*self.certain, *self.chosen):
             for key, trained in lost.items():
                 if may_be_one(attempt.trained, trained, self.marks):
                     row = copy.copy(attempt.owner.trial)
