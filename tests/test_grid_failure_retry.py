@@ -39,6 +39,7 @@ from phasesweep.engine.optuna import (
 )
 from phasesweep.engine.paths import GENERATION_SUMMARY_FILENAME, _experiment_dir
 from phasesweep.engine.state import (
+    LEFT_NOTHING_TO_SCORE_ATTR,
     PHASE_RECOVERY_ATTR,
     RERUN_OF_ATTR,
     TRIAL_OUTCOME_ATTR,
@@ -382,6 +383,26 @@ def test_a_raise_after_crashes_starts_the_failure_count_anew(
 
 
 @pytest.mark.integration
+def test_a_corrected_metric_keeps_the_streak_that_stopped_a_phase(tmp_path: Path) -> None:
+    """A retry completes the first repeat group, and both members of the next one crash, which stops the phase. The corrected metric reads the trials in the order they ran, so the phase stays stopped instead of training more."""
+    trainer, calls = _scripted_trainer(tmp_path, ".F.FF")
+
+    def shaped(target: int) -> Experiment:
+        return _shaped(tmp_path, trainer, target, limit=2, sampler="random", high=None, repeats=2)
+
+    with pytest.raises(NoFeasibleTrialError):
+        run_experiment(shaped(2))
+    with pytest.raises(PhaseSweepError, match="2 consecutive trials failed"):
+        run_experiment(shaped(7))
+    extractor = LogRegexExtractor(type="log_regex", pattern=r"^x=(?P<value>[\d.]+)")
+    corrected = shaped(7).model_copy(update={"metric": Metric(extractor=extractor, max=1.0)})
+    with pytest.raises(PhaseSweepError, match="2 consecutive trials failed"):
+        run_experiment(corrected)
+
+    assert len(calls.read_text().splitlines()) == 5
+
+
+@pytest.mark.integration
 def test_a_dry_run_names_the_abort_that_a_changed_gate_leaves_standing(tmp_path: Path) -> None:
     """A crash stopped the phase with a value untried, and a gate is added. The run reads the measured trial again, which cannot undo the abort, so the plan names it as the run does."""
     trainer, calls = _scripted_trainer(tmp_path, ".F")
@@ -661,9 +682,11 @@ def test_seeded_random_retries_a_failed_repeat_member_in_its_group(tmp_path: Pat
     assert len(calls.read_text().splitlines()) == 4
 
 
-@pytest.mark.parametrize("retry", ["WAITING", "RUNNING", "INTERRUPTED", "COMPLETE", "FAIL"])
+@pytest.mark.parametrize(
+    "retry", ["WAITING", "RUNNING", "INTERRUPTED", "UNSCORED", "COMPLETE", "FAIL"]
+)
 def test_a_member_retry_holds_its_slot_from_the_moment_it_exists(retry: str) -> None:
-    """The target counts a retry as spent while it is queued, running or owed a rerun, as once it finished, so status and a captured snapshot never show a target its settlement takes back."""
+    """The target counts a retry as spent while it is queued, running or owed a rerun, as once it finished, so status and a captured snapshot never show a target its settlement takes back. An unscored retry is the rerun of an interrupted trial that left nothing to score, which is owed another."""
     phase = Phase(
         name="p",
         n_trials=4,
@@ -679,7 +702,12 @@ def test_a_member_retry_holds_its_slot_from_the_moment_it_exists(retry: str) -> 
                 state=optuna.trial.TrialState[first], value=value, user_attrs=launched
             )
         )
-    state = "FAIL" if retry == "INTERRUPTED" else retry
+    state = "FAIL" if retry in ("INTERRUPTED", "UNSCORED") else retry
+    marks: dict[str, object] = {}
+    if retry == "INTERRUPTED":
+        marks = {TRIAL_OUTCOME_ATTR: trial_outcome(1, "interrupted")}
+    elif retry == "UNSCORED":
+        marks = {LEFT_NOTHING_TO_SCORE_ATTR: True}
     study.add_trial(
         optuna.trial.create_trial(
             state=optuna.trial.TrialState[state],
@@ -687,7 +715,7 @@ def test_a_member_retry_holds_its_slot_from_the_moment_it_exists(retry: str) -> 
             user_attrs={
                 RERUN_OF_ATTR: 1,
                 **launched,
-                **({TRIAL_OUTCOME_ATTR: trial_outcome(1, "interrupted")} if state != retry else {}),
+                **marks,
             },
         )
     )

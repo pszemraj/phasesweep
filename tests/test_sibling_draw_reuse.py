@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import shlex
 from dataclasses import replace
@@ -16,6 +17,7 @@ from phasesweep.config.models import ExecutionContext, Experiment, Metric, Phase
 from phasesweep.config.search import CategoricalParam, FloatParam, IntParam, Repeats, Sampler
 from phasesweep.engine import reread as reread_ops
 from phasesweep.engine.errors import (
+    NoFeasibleTrialError,
     PhaseTimeoutError,
     StudyFingerprintMismatchError,
 )
@@ -38,6 +40,7 @@ from tests.conftest import (
     killed_while_training,
     make_experiment,
     read_status,
+    write_launching_trainer,
     write_trainer,
 )
 from tests.conftest import count_launches as _launches
@@ -372,10 +375,12 @@ def test_returning_study_continues_a_siblings_interrupted_attempt_in_place(
 @pytest.mark.integration
 @pytest.mark.parametrize("edits", [["raise"], ["raise-and-key"], ["key", "raise-and-key"]])
 @pytest.mark.parametrize("groups", [2, 3])
-def test_an_edit_keeps_the_trial_of_an_interrupted_repeat_retry(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, edits: list[str], groups: int
+@pytest.mark.parametrize("crashed", [1, 2])
+def test_an_edit_keeps_the_trials_of_interrupted_repeat_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, crashed: int, edits: list[str], groups: int
 ) -> None:
-    """One member of two repeat groups crashes, and the phase deadline cuts its retry after a checkpoint. A target one trial short of another group starts none, whether or not the edit also changes the metric key: the run continues the retry from its checkpoint and draws the groups that the other trials pay for."""
+    """One member of the first of two repeat groups of two crashes, or two of one of three, and the phase deadline cuts the first retry after a checkpoint. A target one trial short of another group starts none, whether or not the edit also changes the metric key: the run continues the retry from its checkpoint, trains the one that was still queued, and draws the groups that the other trials pay for."""
+    members = crashed + 1
     launches, started = tmp_path / "launches", tmp_path / "started"
     trainer = write_trainer(
         tmp_path / "trainer.py",
@@ -392,10 +397,10 @@ def test_an_edit_keeps_the_trial_of_an_interrupted_repeat_retry(
         calls = launches.read_text().splitlines() if launches.exists() else []
         with launches.open("a") as handle:
             print(args.x, args.seed, step.exists(), file=handle)
-        if not calls:
+        if len(calls) < {crashed}:
             sys.exit(1)
         step.touch()
-        if len(calls) == 4:
+        if len(calls) == {2 * members}:
             {announce_start(started)}
             signal.pause()
         args.out.write_text(json.dumps({{"loss": args.x, "alt": args.x}}))
@@ -410,27 +415,122 @@ def test_an_edit_keeps_the_trial_of_an_interrupted_repeat_retry(
             timeout_seconds_per_phase=budget,
             sampler=Sampler(type="random", seed=12),
             search_space={"x": FloatParam(type="float", low=0.0, high=1.0)},
-            repeats=Repeats(key="seed", values=[0, 1]),
+            repeats=Repeats(key="seed", values=list(range(members))),
         )
         return _config(tmp_path, trainer, phase, key)
 
-    run_experiment(shaped(4))
-    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=4, started=started)
+    run_experiment(shaped(2 * members))
+    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=2 * members, started=started)
     with pytest.raises(PhaseTimeoutError):
-        run_experiment(shaped(5, budget=30))
+        run_experiment(shaped(2 * members + crashed, budget=30))
     assert killed_while_training(cut)
-    crashed = launches.read_text().splitlines()[0].rsplit(" ", 1)[0]
+    interrupted = launches.read_text().splitlines()[-1].rsplit(" ", 1)[0]
 
     for edit in edits:
-        target = 5 if edit == "key" else 2 * groups + 2
+        drawn = 2 if edit == "key" else groups
+        target = drawn * members + crashed + (0 if edit == "key" else members - 1)
         winner = run_experiment(shaped(target, "loss" if edit == "raise" else "alt"))["p"]
 
-    continued, *new = launches.read_text().splitlines()[5:]
-    assert continued == f"{crashed} True"
-    assert len(new) == 2 * (groups - 2)
+    resumed = launches.read_text().splitlines()[2 * members + 1 :]
+    assert f"{interrupted} True" in resumed
+    assert len(resumed) == crashed + members * (groups - 2)
     assert winner.params["x"] == min(
         float(line.split()[0]) for line in launches.read_text().splitlines()
     )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("edits", [["phase"], ["phase-and-key"], ["phase", "phase-and-key"]])
+def test_a_result_taken_for_an_interrupted_retry_spends_its_trial(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, edits: list[str]
+) -> None:
+    """Two of three values crash, and the phase deadline cuts the retry of one. An added phase then trains that value, and its result takes the trial of that retry, so nothing is left for the other value, whatever else changes."""
+    started, passing = tmp_path / "started", tmp_path / "passing"
+    trainer, launches = write_launching_trainer(
+        tmp_path,
+        f"""
+        import signal, sys
+
+        if not Path({str(passing)!r}).exists():
+            if args.y != 3:
+                sys.exit(1)
+        elif launch == 4:
+            {announce_start(started)}
+            signal.pause()
+        out.write_text(json.dumps({{"loss": args.y, "alt": args.y}}))
+        """,
+    )
+
+    def grid(name: str, *values: float, target: int, budget: float | None = None) -> Phase:
+        return Phase(
+            name=name,
+            n_trials=target,
+            gpu_policy="none",
+            timeout_seconds_per_phase=budget,
+            sampler=Sampler(type="grid", seed=0),
+            search_space={"y": CategoricalParam(type="categorical", choices=list(values))},
+        )
+
+    run_experiment(_config(tmp_path, trainer, grid("p", 1, 2, 3, target=3)))
+    passing.touch()
+    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=3, started=started)
+    short = _config(tmp_path, trainer, grid("p", 1, 2, 3, target=4, budget=30))
+    with pytest.raises(PhaseTimeoutError):
+        run_experiment(short)
+    assert killed_while_training(cut)
+    value = addressed_phase_study(short).trials[3].params["y"]
+
+    phases = [grid("a", value, target=1), grid("p", 1, 2, 3, target=4)]
+    for edit in edits:
+        config = _config(tmp_path, trainer, phases[0], "loss" if edit == "phase" else "alt")
+        winners = run_experiment(config.model_copy(update={"phases": phases}))
+
+    assert winners["p"].attempt_id == winners["a"].attempt_id
+    assert _launches(launches) == 4 + 1
+
+
+@pytest.mark.integration
+def test_a_corrected_metric_opens_no_repeat_group_the_target_has_no_room_for(
+    tmp_path: Path,
+) -> None:
+    """Two repeat groups each spent a trial on a retry. An added phase trains a third configuration that scores best, for which the target has no room. A corrected metric key keeps both groups and their winner and trains nothing."""
+    trainer, launches = write_launching_trainer(
+        tmp_path,
+        """
+        import sys
+
+        if launch in (1, 3):
+            sys.exit(1)
+        out.write_text(json.dumps({"loss": -launch, "alt": -launch}))
+        """,
+    )
+
+    def group(name: str, *values: int, target: int) -> Phase:
+        return Phase(
+            name=name,
+            n_trials=target,
+            gpu_policy="none",
+            sampler=Sampler(type="random", seed=0),
+            search_space={"y": CategoricalParam(type="categorical", choices=list(values))},
+            repeats=Repeats(key="seed", values=[0, 1]),
+        )
+
+    for target in (4, 5, 6):
+        config = _config(tmp_path, trainer, group("p", 1, 2, 3, target=target))
+        with contextlib.suppress(NoFeasibleTrialError):
+            run_experiment(config)
+    drawn = {row.params["y"] for row in addressed_phase_study(config).trials}
+    (third,) = {1, 2, 3} - drawn
+    phases = [group("a", third, target=2), group("p", 1, 2, 3, target=6)]
+    first, second = (
+        run_experiment(
+            _config(tmp_path, trainer, phases[0], key).model_copy(update={"phases": phases})
+        )
+        for key in ("loss", "alt")
+    )
+
+    assert second["p"].params == first["p"].params != first["a"].params
+    assert _launches(launches) == 6 + 2
 
 
 @pytest.mark.integration

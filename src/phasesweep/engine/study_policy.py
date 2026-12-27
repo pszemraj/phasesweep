@@ -1182,6 +1182,23 @@ def with_next_launch(
     return f"{text} A {_corrected_bound('it' if len(finished) == 1 else 'them')}"
 
 
+def queue_rerun(study: optuna.Study, source: optuna.trial.FrozenTrial) -> None:
+    """Queue one WAITING rerun of a trial.
+
+    :param optuna.Study study: The study that holds the trial.
+    :param optuna.trial.FrozenTrial source: The trial.
+    """
+    study.add_trial(
+        optuna.trial.create_trial(
+            state=optuna.trial.TrialState.WAITING,
+            params=source.params,
+            distributions=source.distributions,
+            system_attrs=dict(source.system_attrs),
+            user_attrs={RERUN_OF_ATTR: source.number},
+        )
+    )
+
+
 def _record_reruns(study: optuna.Study, phase: Phase | None) -> list[int]:
     """Queue WAITING reruns for interrupted trials and the retries a raised target permits.
 
@@ -1193,15 +1210,7 @@ def _record_reruns(study: optuna.Study, phase: Phase | None) -> list[int]:
     sources = _scheduled_reruns(DrawHistory(trials), phase)
     first = len(trials)
     for source in sources:
-        study.add_trial(
-            optuna.trial.create_trial(
-                state=optuna.trial.TrialState.WAITING,
-                params=source.params,
-                distributions=source.distributions,
-                system_attrs=dict(source.system_attrs),
-                user_attrs={RERUN_OF_ATTR: source.number},
-            )
-        )
+        queue_rerun(study, source)
     if not sources:
         return []
     return [trial.number for trial in study.get_trials(deepcopy=False)[first:]]

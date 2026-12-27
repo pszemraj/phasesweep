@@ -140,6 +140,23 @@ def test_a_spent_retry_leaves_the_added_values_their_trials(tmp_path: Path) -> N
 
 
 @pytest.mark.integration
+def test_a_value_added_without_a_raise_trains_alone(tmp_path: Path) -> None:
+    """A grid of four values spent two of its six trials on retries. A fifth value under the same ``n_trials`` takes the place of a retry, and the other one is not trained again for it."""
+    trainer, calls = _trainer(tmp_path, *_ORIGINAL[:3])
+
+    def run(values: list[float], n_trials: int) -> list[float]:
+        before = len(_calls(calls)) if calls.exists() else 0
+        phase = _phase(values, n_trials=n_trials, max_consecutive_failures=9)
+        run_experiment(make_experiment(persistent=tmp_path, trainer=trainer, phases=[phase]))
+        return _calls(calls)[before:]
+
+    assert sorted(run(_ORIGINAL, 4)) == _ORIGINAL
+    assert len(run(_ORIGINAL, 6)) == 2
+    assert run([*_ORIGINAL, 1e-2], 6) == [1e-2]
+    assert run([*_ORIGINAL, 1e-2], 6) == []
+
+
+@pytest.mark.integration
 def test_values_added_to_a_stopped_phase_continue_it_once(tmp_path: Path) -> None:
     """A phase that its failure limit stopped goes on when it gains values, and stops again after as many failures. The same config is then refused."""
     trainer, calls = _trainer(tmp_path, *_GROWN)

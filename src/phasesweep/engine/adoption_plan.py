@@ -398,13 +398,8 @@ def _project(
                 later.append(step.row)
             kept.add(step.row.number)
             continue
-        if (
-            first is None
-            and step.slot.rerun is not None
-            and step.slot.rerun.number in _released_trials(mirror.get_trials(deepcopy=False))
-        ):
-            # The run adopts past an interrupted trial's rerun and launches it with the
-            # first batch (:func:`walk`), if the rows adopted by then trip no abort.
+        if first is None and step.waits:
+            # The run launches it with the first batch, if the rows adopted by then trip no abort.
             launches += 1
             continue
         if first is None:

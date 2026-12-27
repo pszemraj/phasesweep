@@ -31,6 +31,7 @@ from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.read import inspect_status, read_trial_tables
 from phasesweep.engine.state import ATTEMPT_ID_ATTR, FAILURE_REASON_ATTR, _trial_attempt_dir
 from phasesweep.errors import PhaseSweepError
+from phasesweep.evidence.models import RequiredFileGate
 from phasesweep.runtime.reaper import PROCESS_IDENTITY_FILE
 from phasesweep.runtime.supervisor import ATTEMPT_LIFECYCLE_FILE
 from tests.conftest import (
@@ -869,6 +870,30 @@ def test_a_changed_reading_keeps_the_trainer_that_retries_a_crash(harness: Rerun
         update={"metric": experiment.metric.model_copy(update={"extractor": extractor})}
     )
     assert read_trial_tables(edited).unsettled_trials == LeftTrials(running=1, wanted=1)
+
+
+@pytest.mark.parametrize("edited", [False, True], ids=["same", "gate-added"])
+def test_a_killed_run_leaves_its_second_retry_to_the_next_one(
+    harness: RerunHarness, edited: bool
+) -> None:
+    """Both values crashed twice, and a raise pays for a retry of each. The run is killed during the first, whose trainer finishes. The next run launches the other, also when it adds a gate."""
+    crashes = [harness.gate / f"crash-{launch}" for launch in range(4)]
+    for crash in crashes:
+        crash.touch()
+    phase = _rates(1e-4, 1e-3).model_copy(update={"n_trials": 4})
+    experiment = harness.experiment("killed", phase)
+    with pytest.raises(PhaseTrialsFailedError):
+        run_experiment(experiment)
+    raised = experiment.model_copy(update={"phases": [phase.model_copy(update={"n_trials": 6})]})
+    harness.interrupt(harness.config(raised), 4, signal.SIGKILL)
+    harness.release()
+    _await_end(raised, 4)
+
+    gate = RequiredFileGate(type="required_file", path="stdout.log")
+    gated = phase.model_copy(update={"n_trials": 6, "gates": [gate] if edited else []})
+    run_experiment(experiment.model_copy(update={"phases": [gated]}))
+
+    assert _launches(harness) == 6
 
 
 def test_a_dry_run_does_not_count_on_the_trainer_that_a_run_waits_for(

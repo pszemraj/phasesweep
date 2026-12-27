@@ -138,6 +138,7 @@ from phasesweep.engine.study_policy import (
     _retire_partial_decision,
     _scheduled_reruns,
     _standing_abort,
+    queue_rerun,
 )
 from phasesweep.engine.taking import Lending, draws_whole_space
 from phasesweep.engine.trainings import _launched_at, redrawn_params
@@ -421,7 +422,6 @@ def kept_attempts(
             recorded=recorded,
             measurements=measurements,
             lent=True,
-            leads=owner.trial.user_attrs[ATTEMPT_ID_ATTR] in lending.winning,
             # A renamed phase goes on with the trials its search spent under the other name.
             paid=(continued := _same_search(study, owner.study)),
             counted=continued,
@@ -520,13 +520,24 @@ def kept_attempts(
     pooled = {each.owner.trial.user_attrs[ATTEMPT_ID_ATTR] for each in pool}
     spent: set[object] = set()
     counted: set[object] = set()
+    queued: set[object] = set()
     for other in others:
-        finished = _finished_trials(other.get_trials(deepcopy=False))
-        ids = {row.user_attrs.get(ATTEMPT_ID_ATTR) for row in finished} & pooled
-        counted = max(ids, counted, key=len)
-        if same_search[other.study_name]:
-            spent = max(ids, spent, key=len)
-    counted = spent or counted
+        trials = other.get_trials(deepcopy=False)
+        ids = {row.user_attrs.get(ATTEMPT_ID_ATTR) for row in _finished_trials(trials)} & pooled
+        if ids and same_search[other.study_name] and len(ids) >= len(spent):
+            spent = ids
+        elif spent or len(ids) < len(counted):
+            continue
+        counted = ids
+        queued = {
+            trials[number].user_attrs.get(ATTEMPT_ID_ATTR)
+            for row in trials
+            if row.state == optuna.trial.TrialState.WAITING
+            and isinstance(number := row.user_attrs.get(RERUN_OF_ATTR), int)
+        }
+    last = {
+        each.draw: each for each in sorted(pool, key=lambda kept: _launched_at(kept.owner.trial))
+    }
     tried_under = {}
     for each in pool:
         if each.terminal:
@@ -537,6 +548,10 @@ def kept_attempts(
             tried_under=tried_under.get(each.draw, 0),
             paid=each.paid or each.owner.trial.user_attrs[ATTEMPT_ID_ATTR] in spent,
             counted=each.counted or each.owner.trial.user_attrs[ATTEMPT_ID_ATTR] in counted,
+            queued=draws_whole_groups(phase)
+            and each.terminal
+            and last[each.draw] is each
+            and each.owner.trial.user_attrs[ATTEMPT_ID_ATTR] in queued,
         )
         for each in pool
     ]
@@ -650,6 +665,8 @@ class Adopt(NamedTuple):
     continued: bool
     #: Whether the row only holds the trial its attempt spent, since another attempt counts.
     spent: bool
+    #: Whether its own study had queued a retry of it that never started, which this one queues too.
+    queued: bool
 
 
 class Launch(NamedTuple):
@@ -658,6 +675,8 @@ class Launch(NamedTuple):
     slot: Slot
     #: The in-memory trial the slot's proposal was asked on, which no run holds.
     asked: int | None
+    #: Whether the run fills the slots after it before it launches the trainer.
+    waits: bool = False
 
 
 def mirror_study(
@@ -859,8 +878,7 @@ def walk(
     """Walk a study's next slots, filling each with the best kept attempt that trained it (:func:`_next_kept`, :func:`_by_fit`, :func:`_read_one`).
 
     An interrupted attempt fills a new draw, or a retry that no finished one fills, so the ordinary rerun continues its checkpoint.
-    The unfilled rerun of an interrupted trial holds its trial of the target and the walk goes
-    on; every other unfilled slot ends it.
+    The unfilled rerun of an interrupted trial, and a retry that a kept attempt's own study had queued, hold their trials of the target and the walk goes on; every other unfilled slot ends it.
 
     :param Experiment experiment: Current config.
     :param Phase phase: The phase whose target and failure policy apply.
@@ -968,7 +986,7 @@ def walk(
         if not fits:
             if replay is not None:
                 return
-            yield Launch(slot, None if asked is None else asked.number)
+            yield Launch(slot, None if asked is None else asked.number, waits=owed)
             if slot.rerun is not None and owed:
                 launching.add(slot.rerun.number)
                 continue
@@ -1006,13 +1024,15 @@ def walk(
         if replayed:
             # The input keeps as many trials as the phase spent on it, whichever attempt counts. They
             # go in the order they ran, since the next retry follows the last. A score goes last.
+            if scorer is not None and not scorer.counted and any(kept.counted for kept in fits):
+                place = fits.index(scorer)
+                spare = left - undrawn - ahead
+                fits = _charge_score(pool, fits, scorer, retrying, spare=spare)
+                match = scorer = fits[place]
             before = sorted(
                 (kept for kept in fits if kept.counted and kept is not scorer),
                 key=lambda kept: _launched_at(kept.owner.trial),
             )
-            if before and scorer is not None and not scorer.counted:
-                _charge_score(pool, scorer, retrying, spare=left - undrawn - ahead)
-                continue
             if before:
                 match = before[0]
                 spends = scorer is not None and match.measured
@@ -1083,7 +1103,13 @@ def walk(
         held.add(match.draw)
         if continued:
             _record_recovery_boundary(mirror, phase)
-        yield Adopt(match, row, slot.waiting, abort, continued, spends)
+        queued = replayed and match.queued and row.state != _COMPLETE
+        if queued:
+            queue_rerun(mirror, row)
+        yield Adopt(match, row, slot.waiting, abort, continued, spends, queued)
+        if queued:
+            yield Launch(Slot(row), None, waits=True)
+            launching.add(row.number)
 
 
 def assumed_reader(experiment: Experiment, assumed: optuna.trial.TrialState) -> Reader:
@@ -1482,6 +1508,8 @@ def _write_adopted(
     study.add_trial(_with_abort(step) if launch_follows else step.row)
     if step.continued:
         _record_recovery_boundary(study, phase)
+    if step.queued:
+        queue_rerun(study, step.row)
 
 
 def _with_abort(step: Adopt) -> optuna.trial.FrozenTrial:
