@@ -139,6 +139,7 @@ from phasesweep.engine.study_policy import (
     _scheduled_reruns,
     _standing_abort,
     queue_rerun,
+    raised_after_crashes,
 )
 from phasesweep.engine.taking import Lending, draws_whole_space
 from phasesweep.engine.trainings import _launched_at, redrawn_params
@@ -1079,7 +1080,11 @@ def walk(
             abort_recorded=state.abort is not None,
         )
         continued = False
-        if abort is not None and not match.rereads:
+        if abort is not None and match.rereads:
+            # As before a launch, a raise since a crash in the streak starts the count anew.
+            if raised_after_crashes(phase, mirror, state):
+                abort = None
+        elif abort is not None:
             # The outcome is the source study's, so it stops this one only while it stops that one
             # and the search is the same: a changed one asks for new trials.
             origin = match.owner.study if match.recorded is None else match.recorded[0]

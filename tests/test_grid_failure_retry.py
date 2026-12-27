@@ -402,6 +402,29 @@ def test_a_raise_with_an_edit_undone_launches_one_trial(tmp_path: Path) -> None:
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("gated", [False, True], ids=["raise", "raise-and-gate"])
+def test_a_raise_past_a_streak_that_an_unread_result_ended_goes_on(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, gated: bool
+) -> None:
+    """Two crashes and a result without the metric reach the failure limit after a success. A raise starts the count anew, also when the same edit adds a gate and the last result is read again."""
+    trainer, calls = _scripted_trainer(tmp_path, ".FFN")
+    stopped = _shaped(tmp_path, trainer, 4, limit=3, high=4)
+    run_experiment(stopped)
+    raised = _shaped(tmp_path, trainer, 6, limit=3, high=4)
+    if gated:
+        gate = RequiredFileGate(type="required_file", path="stdout.log")
+        phase = raised.phase("p").model_copy(update={"gates": [gate]})
+        raised = raised.model_copy(update={"phases": [phase]})
+
+    with caplog.at_level(logging.INFO):
+        run_experiment(raised, dry_run=True)
+    assert plan_total(caplog).startswith("would launch 2 trials")
+    run_experiment(raised)
+
+    assert len(calls.read_text().splitlines()) == 4 + 2
+
+
+@pytest.mark.integration
 def test_the_dry_run_counts_no_more_launches_than_the_target_leaves(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
