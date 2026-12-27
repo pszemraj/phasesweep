@@ -725,7 +725,8 @@ def test_uncertain_cleanup_aborts_without_reusing_gpu_and_preserves_csv(
         n_trials=n_trials,
         n_jobs=n_jobs,
         gpu_ids=gpu_ids,
-        timeout_seconds_per_trial=0.2,
+        # Long enough for a busy machine to start the trainer and record its identity.
+        timeout_seconds_per_trial=1.0,
         max_consecutive_failures=failure_limit,
         trial_command=f"{sys.executable} -c 'import time; time.sleep(60)' {{overrides}}",
     )
