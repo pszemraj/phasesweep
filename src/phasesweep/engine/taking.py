@@ -95,6 +95,8 @@ class Lending(NamedTuple):
     studies: Sequence[optuna.Study] = ()
     #: Why finished trials of the same input are left out, or ``None``.
     left_out: str | None = None
+    #: The attempts that the parents' winners stand on.
+    winning: Collection[str] = ()
 
 
 NOTHING_LENT = Lending()
@@ -223,7 +225,7 @@ def lend(
         )
         for attempt, params, unasked in matches
     )
-    return Lending([each for each in lent if each is not None], pool.studies, left_out)
+    return Lending([each for each in lent if each is not None], pool.studies, left_out, first)
 
 
 def possible_takes(

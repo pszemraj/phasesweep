@@ -57,6 +57,8 @@ class _Candidate(NamedTuple):
     position: int | None = None
     #: Whether another phase trained it.
     lent: bool = False
+    #: Whether a parent's winner stands on it, so that the phase starts from the same measurement.
+    leads: bool = False
     #: What its row records as :data:`phasesweep.engine.state.TRIED_UNDER_ATTR`, the same for all of a draw's attempts.
     tried_under: int = 0
     #: Whether a study of this very search already spent one of its trials on it.
@@ -139,10 +141,11 @@ def _drop_continued(
 def _owed_retries(pool: Sequence[_Candidate]) -> dict[str, _Candidate]:
     """Find the attempts whose trial the phase owes a rerun: interrupted ones, and those that left nothing to score and spent no trial for it.
 
-    :param Sequence[_Candidate] pool: The kept attempts, oldest first.
+    :param Sequence[_Candidate] pool: The kept attempts.
     :return dict[str, _Candidate]: The newest attempt of each draw where that one is such.
     """
-    newest = {kept.draw: kept for kept in pool}
+    by_launch = sorted(pool, key=lambda kept: _launched_at(kept.owner.trial))
+    newest = {kept.draw: kept for kept in by_launch}
     return {
         draw: kept
         for draw, kept in newest.items()
@@ -153,20 +156,22 @@ def _owed_retries(pool: Sequence[_Candidate]) -> dict[str, _Candidate]:
     }
 
 
-def _retries_ahead(phase: Phase, history: DrawHistory, pool: Sequence[_Candidate]) -> int:
+def _retries_ahead(
+    phase: Phase,
+    history: DrawHistory,
+    pool: Sequence[_Candidate],
+    owed: Mapping[str, _Candidate],
+) -> int:
     """Count the retries among the trials that the phase spent and the study does not hold yet, and those it still owes. A draw that has its score in the study takes none.
 
     :param Phase phase: The phase.
     :param DrawHistory history: The study's rows, whose own retries :attr:`DrawHistory.retried` counts.
-    :param Sequence[_Candidate] pool: The kept attempts, oldest first.
+    :param Sequence[_Candidate] pool: The kept attempts.
+    :param Mapping[str, _Candidate] owed: Those that own a retry (:func:`_owed_retries`).
     :return int: Those attempts beyond the first of each draw.
     """
-    owed = _owed_retries(pool)
     ahead = Counter(kept.draw for kept in pool if kept.counted or kept is owed.get(kept.draw))
-    at = {
-        configuration_id(phase.search_space, row.params): history.positions[row.number]
-        for row in history.trials
-    }
+    at = _positions_held(phase, history)
     # One of them is the draw's first trial, or the rerun that an interrupted row waits for.
     return sum(
         count - (draw not in at or at[draw] in history.pending)
@@ -175,25 +180,99 @@ def _retries_ahead(phase: Phase, history: DrawHistory, pool: Sequence[_Candidate
     )
 
 
-def _target_holds(phase: Phase, history: DrawHistory, pool: Sequence[_Candidate]) -> bool:
-    """Say whether the target holds every trial the phase spent, each retry it owes and one trial for each other draw: of a finite search all, of whole repeat groups those begun.
+def _positions_held(phase: Phase, history: DrawHistory) -> dict[str, int]:
+    """Map each draw a study holds to its position.
 
     :param Phase phase: The phase.
     :param DrawHistory history: The study's rows.
-    :param Sequence[_Candidate] pool: The kept attempts, oldest first.
-    :return bool: Whether it does, so that the study goes on exactly where the phase was.
+    :return dict[str, int]: The positions.
     """
-    draws = distinct_trials(phase)
+    return {
+        configuration_id(phase.search_space, row.params): history.positions[row.number]
+        for row in history.trials
+    }
+
+
+def _hold_spent(phase: Phase, history: DrawHistory, pool: list[_Candidate]) -> bool:
+    """Say whether the target holds what the phase spent, each retry it owes and one trial for each other draw, so that the study goes on exactly where the phase was.
+
+    The other draws are all those of a finite search, or the rest of the repeat groups begun. Where a finite search has room for its draws but not for every retry, as many attempts as are too many give their trials back. Another phase's results open only the repeat groups that the target has room for.
+
+    :param Phase phase: The phase.
+    :param DrawHistory history: The study's rows.
+    :param list[_Candidate] pool: The kept attempts, reduced in place to those that hold.
+    :return bool: Whether it does.
+    """
+    owed = _owed_retries(pool)
+    retried = history.retried + _retries_ahead(phase, history, pool, owed)
     axis = repeat_axis(phase.repeats, phase.search_space)
     if axis is not None and draws_whole_groups(phase):
-        params = [
-            *(row.params for row in history.trials if axis.key in row.params),
-            *(kept.owner.trial.params for kept in pool if kept.unasked),
-        ]
-        draws = len(axis.values) * len({group_key(each, axis) for each in params})
-    if draws is None:
+        begun = {group_key(row.params, axis) for row in history.trials if axis.key in row.params}
+        opens = {
+            id(kept): group_key(kept.owner.trial.params, axis) for kept in pool if kept.unasked
+        }
+        begun |= {
+            opens[id(kept)] for kept in pool if kept.unasked and (kept.counted or not kept.lent)
+        }
+        if len(axis.values) * len(begun) + retried > phase.n_trials:
+            return False
+        room = (drawn_cells(phase, retried=retried) or 0) // len(axis.values) - len(begun)
+        begun |= set(
+            [*dict.fromkeys(group for group in opens.values() if group not in begun)][:room]
+        )
+        pool[:] = [kept for kept in pool if opens.get(id(kept)) in {None, *begun}]
+        return True
+    draws = distinct_trials(phase)
+    if draws is None or draws > phase.n_trials:
         return False
-    return draws + history.retried + _retries_ahead(phase, history, pool) <= phase.n_trials
+    at = _positions_held(phase, history)
+    spent: dict[str, list[_Candidate]] = {}
+    for kept in sorted(pool, key=lambda kept: _launched_at(kept.owner.trial)):
+        if kept.counted or kept is owed.get(kept.draw):
+            spent.setdefault(kept.draw, []).append(kept)
+    # A result or an interrupted retry stands for the attempts before it. Of crashes alone the first
+    # stands, so that a raise can take the later ones after it.
+    replaced = [
+        (place, _launched_at(kept.owner.trial), id(kept))
+        for draw, each in spent.items()
+        if at.get(draw) not in history.measured
+        for place, kept in enumerate(
+            each[:-1] if each[-1].measured or not each[-1].terminal else each[:0:-1]
+        )
+    ]
+    excess = max(0, draws + retried - phase.n_trials)
+    given = {kept for _, _, kept in sorted(replaced)[:excess]}
+    pool[:] = [
+        kept._replace(counted=False, paid=False) if id(kept) in given else kept for kept in pool
+    ]
+    return excess <= len(replaced)
+
+
+def _charge_score(
+    pool: list[_Candidate], scorer: _Candidate, owed: dict[str, _Candidate], *, spare: int
+) -> None:
+    """Give a score that spent no trial of the phase one, at a draw where other attempts did.
+
+    It takes the trial of the interrupted retry, whose result it has, else a spare one. Without either, the phase's own and one that a parent's winner stands on take that of the newest attempt. Any other is left out: without an edit, the study would have no trial for it either.
+
+    :param list[_Candidate] pool: The kept attempts, updated in place.
+    :param _Candidate scorer: The attempt with the score.
+    :param dict[str, _Candidate] owed: The attempts that own a retry, updated in place.
+    :param int spare: The trials of the target that nothing else needs.
+    """
+    replaced = owed.pop(scorer.draw, None)
+    if replaced is None and spare <= 0:
+        if scorer.lent and not scorer.leads:
+            pool[:] = [kept for kept in pool if kept is not scorer]
+            return
+        spent = [kept for kept in pool if kept.counted and kept.draw == scorer.draw]
+        replaced = max(spent, key=lambda kept: _launched_at(kept.owner.trial))
+    pool[:] = [
+        kept._replace(counted=kept is scorer, paid=kept.paid and kept is scorer)
+        if kept is scorer or kept is replaced
+        else kept
+        for kept in pool
+    ]
 
 
 def _still_fitting(

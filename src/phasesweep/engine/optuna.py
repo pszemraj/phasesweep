@@ -268,12 +268,13 @@ class DrawHistory:
         # A queued, running or still owed retry spends a slot too. Leaving it free
         # would start a repeat group that the target cannot finish.
         named = {row.user_attrs.get(RERUN_OF_ATTR) for row in trials}
+        released = _released_trials(trials)
         self.pending = [
             self.positions[row.number]
             for row in trials
             if not row.state.is_finished()
             or (
-                _trial_interrupted(row)
+                row.number in released
                 and row.number not in named
                 and self.positions[row.number] not in self.measured
             )

@@ -43,7 +43,9 @@ from phasesweep.engine.candidates import (
     Reader,
     _by_fit,
     _Candidate,
+    _charge_score,
     _drop_continued,
+    _hold_spent,
     _leave_out,
     _next_kept,
     _owed_retries,
@@ -51,7 +53,6 @@ from phasesweep.engine.candidates import (
     _retries_ahead,
     _spent_only,
     _still_fitting,
-    _target_holds,
 )
 from phasesweep.engine.errors import (
     StudyFingerprintMismatchError,
@@ -420,6 +421,7 @@ def kept_attempts(
             recorded=recorded,
             measurements=measurements,
             lent=True,
+            leads=owner.trial.user_attrs[ATTEMPT_ID_ATTR] in lending.winning,
             # A renamed phase goes on with the trials its search spent under the other name.
             paid=(continued := _same_search(study, owner.study)),
             counted=continued,
@@ -509,9 +511,9 @@ def kept_attempts(
         trials = other.get_trials(deepcopy=False)
         finished = _finished_trials(trials)
         rerun = {row.user_attrs.get(RERUN_OF_ATTR) for row in trials if row.state.is_finished()}
-        running = any(row.state == optuna.trial.TrialState.RUNNING for row in trials)
         # An interrupted study leaves the failures it had not reached to the next one.
-        if finished and not running and _released_trials(trials) <= rerun:
+        reached = all(row.state.is_finished() for row in trials)
+        if finished and reached and _released_trials(trials) <= rerun:
             # A taken trial has another number here than in the study that launched it.
             ended.append((max(map(_launched_at, finished))[0], _accepted_trial_target(other)))
     # The study of this search that holds the most of these attempts says which of them its trials went to, taken ones among them. Without one, that of any search says what the phase spent.
@@ -880,7 +882,7 @@ def walk(
     # While the target holds all that the phase spent and owes, the study goes on where the phase
     # was: every counted attempt spends its trial again, in the order they ran, and an interrupted
     # retry keeps its own, so a changed reading launches nothing.
-    replayed = replay is None and _target_holds(phase, DrawHistory(rows), pool)
+    replayed = replay is None and _hold_spent(phase, DrawHistory(rows), pool)
     if replay is None and not replayed:
         _leave_out(experiment, phase, rows, pool, read)
     held = {configuration_id(phase.search_space, row.params) for row in rows}
@@ -895,15 +897,15 @@ def walk(
             candidates = pool[:1]
         else:
             candidates = _still_fitting(phase, pool, draws, new=not rows)
-        ahead = _retries_ahead(phase, draws, candidates) if replayed else 0
+        ahead = _retries_ahead(phase, draws, candidates, retrying) if replayed else 0
         # Whole repeat groups are sized by the trials that their retries leave.
         draws.retried += ahead
         at = max(draws.positions.values(), default=-1) + 1
         left = phase.n_trials - len(draws.finished) - len(launching)
+        undrawn = draws.undrawn(phase)
         fresh = _next_kept(phase, candidates, draws, held, at)
         retry = None
         if replay is None and left > 0 and (replayed or whole_groups):
-            undrawn = draws.undrawn(phase)
             standing = {
                 configuration_id(phase.search_space, row.params): row
                 for row in standing_repeat_attempts(trials)
@@ -920,9 +922,16 @@ def walk(
                     kept.terminal and (kept.paid or left > undrawn + ahead)
                 ):
                     retry = Slot(source)
+                    # A failure streak stands only in the order the trials ran.
+                    if kept.counted and any(
+                        each.counted
+                        and _launched_at(kept.owner.trial) < _launched_at(each.owner.trial)
+                        for each in fresh[:1]
+                    ):
+                        fresh = []
                     break
-            # Kept draws come before kept retries, as they were first tried, and both before a
-            # launch, which would end the walk or give a kept retry's slot to a new group.
+            # Other kept draws come before kept retries, and both before a launch, which would end
+            # the walk or give a kept retry's slot to a new group.
             if undrawn and fresh:
                 retry = Slot(None)
         if replay is None:
@@ -996,14 +1005,14 @@ def walk(
         scorer = match if content.state == _COMPLETE else None
         if replayed:
             # The input keeps as many trials as the phase spent on it, whichever attempt counts. They
-            # go in the order they ran, since the next retry follows the last. A score goes last,
-            # in place of the newest if it spent none of them.
+            # go in the order they ran, since the next retry follows the last. A score goes last.
             before = sorted(
-                (kept for kept in fits if kept.counted),
-                key=lambda kept: (kept is scorer, _launched_at(kept.owner.trial)),
+                (kept for kept in fits if kept.counted and kept is not scorer),
+                key=lambda kept: _launched_at(kept.owner.trial),
             )
-            if scorer is not None:
-                before = before[:-1]
+            if before and scorer is not None and not scorer.counted:
+                _charge_score(pool, scorer, retrying, spare=left - undrawn - ahead)
+                continue
             if before:
                 match = before[0]
                 spends = scorer is not None and match.measured
