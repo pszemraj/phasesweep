@@ -932,11 +932,9 @@ def walk(
                 source = standing.get(kept.draw)
                 if source is None or _trial_run_state(source) != "FAIL":
                     continue
-                # Values added since then are tried before an interrupted retry goes on, but a new
-                # group starts only once that retry is in the study that sizes it. A result that
-                # spent no trial of the phase takes only one that nothing else needs.
-                resumes = kept is retrying.get(kept.draw) and (whole_groups or not undrawn)
-                if (replayed and (kept.counted or resumes)) or (
+                # An interrupted retry is in the study before any launch, so its trial counts. A
+                # result that spent no trial of the phase takes only one that nothing else needs.
+                if (replayed and (kept.counted or kept is retrying.get(kept.draw))) or (
                     kept.terminal and (kept.paid or left > undrawn + ahead)
                 ):
                     retry = Slot(source)

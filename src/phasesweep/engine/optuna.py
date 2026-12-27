@@ -321,7 +321,8 @@ class DrawHistory:
         """Return draws that need no retry under this target.
 
         A finished trainer's result can be read again from disk. A crashed trainer gets
-        one more try to distinguish a passing cause from a lasting one.
+        one more try to distinguish a passing cause from a lasting one. A retry already queued,
+        running or owed keeps its draw open.
 
         :param Phase phase: Phase whose ``n_trials`` is judged.
         :return set[int]: Measured positions and failures the target leaves alone.
@@ -329,7 +330,7 @@ class DrawHistory:
         failed = {
             self.positions[row.number]
             for row in self.finished
-            if self.positions[row.number] not in self.measured
+            if self.positions[row.number] not in {*self.measured, *self.pending}
             and (self.tries[self.positions[row.number]] > 1 or _trainer_seconds(row) is not None)
         }
         if not failed:

@@ -11,7 +11,7 @@ import pytest
 
 from phasesweep import run_experiment
 from phasesweep.config.models import Experiment, Phase
-from phasesweep.config.search import CategoricalParam, Sampler
+from phasesweep.config.search import CategoricalParam, Repeats, Sampler
 from phasesweep.engine.errors import NoFeasibleTrialError, PhaseAbortRefusedError
 from phasesweep.engine.fingerprints import _verify_fingerprint
 from phasesweep.engine.ledger import _resolve_storage, studies_of_phase
@@ -123,6 +123,48 @@ def test_grown_grid_resumed_after_an_interruption_covers_each_new_cell_once(
     ]
 
 
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("repeats", "crashes", "targets", "added"),
+    [(0, (0, 2), (4, 5, 5), 1), (2, (1, 4), (6, 7, 8), 1), (3, (1, 3), (5, 6, 8), 0)],
+    ids=["grid-value", "repeats-value", "repeats-raise"],
+)
+def test_an_interrupted_retry_goes_on_beside_the_values_that_an_edit_adds(
+    harness: RerunHarness,
+    repeats: int,
+    crashes: tuple[int, int],
+    targets: tuple[int, int, int],
+    added: int,
+) -> None:
+    """One value crashed in both its tries, and Ctrl-C cut the third. The next target has room for that retry and for every draw that a value or a raise adds, so one run trains them all."""
+    values = [1e-4, 3e-4, 1e-3][: 3 - added]
+
+    def config(target: int, *more: float) -> Path:
+        phase = _phase([*values, *more], "optimizer.lr", n_trials=target)
+        if repeats:
+            phase = phase.model_copy(
+                update={
+                    "sampler": Sampler(type="random", seed=0),
+                    "repeats": Repeats(key="seed", values=list(range(repeats))),
+                }
+            )
+        return harness.config(harness.experiment("cut", phase))
+
+    marks = [harness.gate / f"crash-{launch}" for launch in crashes]
+    for mark in marks:
+        mark.touch()
+    harness.spawn(config(targets[0])).wait(timeout=60)
+    spent = crashes[1] + 1
+    harness.interrupt(config(targets[1]), spent, signal.SIGINT)
+    harness.release()
+    for mark in marks:
+        mark.unlink()
+    harness.complete(config(targets[2], *[1e-2][:added]))
+
+    launched = len(list((harness.gate / "launches").glob("*/*")))
+    assert launched == targets[2] + 1
+
+
 def _latest(experiment: Experiment) -> list[optuna.trial.FrozenTrial]:
     """Read the trials of the study phase ``p`` started last."""
     storage = _resolve_storage(experiment.resolved_storage)
@@ -147,19 +189,18 @@ def test_a_spent_retry_leaves_the_added_values_their_trials(tmp_path: Path) -> N
 
 @pytest.mark.integration
 def test_a_value_added_without_a_raise_trains_alone(tmp_path: Path) -> None:
-    """A grid of four values spent two of its six trials on retries. A fifth value under the same ``n_trials`` takes the place of a retry, and the other one is not trained again for it."""
-    trainer, calls = _trainer(tmp_path, *_ORIGINAL[:3])
+    """All three values of a grid crashed, and ``n_trials`` paid for retries of two, which scored. A fourth value under the same ``n_trials`` takes the trial of a retry. The other retry keeps its own, so the third value gets none before a raise."""
+    trainer, calls = write_flaky_trainer(tmp_path, failures=3)
 
-    def run(values: list[float], n_trials: int) -> list[float]:
-        before = len(_calls(calls)) if calls.exists() else 0
-        phase = _phase(values, n_trials=n_trials, max_consecutive_failures=9)
+    def launched(values: list[float], n_trials: int) -> int:
+        before = len(calls.read_text().splitlines()) if calls.exists() else 0
+        phase = _phase(values, "x", n_trials=n_trials, max_consecutive_failures=9)
         run_experiment(make_experiment(persistent=tmp_path, trainer=trainer, phases=[phase]))
-        return _calls(calls)[before:]
+        return len(calls.read_text().splitlines()) - before
 
-    assert sorted(run(_ORIGINAL, 4)) == _ORIGINAL
-    assert len(run(_ORIGINAL, 6)) == 2
-    assert run([*_ORIGINAL, 1e-2], 6) == [1e-2]
-    assert run([*_ORIGINAL, 1e-2], 6) == []
+    assert launched(_ORIGINAL[:3], 5) == 5
+    assert launched(_ORIGINAL, 5) == 1
+    assert launched(_ORIGINAL, 6) == 1
 
 
 @pytest.mark.integration

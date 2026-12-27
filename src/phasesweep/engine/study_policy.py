@@ -768,7 +768,7 @@ def _scheduled_reruns(
     :param DrawHistory draws: Every trial of one study.
     :param Phase | None phase: Phase whose target may retry a failed trial, or ``None`` for
         interrupted trials only.
-    :param bool after_undrawn: Also count the retries of failures, which wait until a finite search has drawn every cell it will.
+    :param bool after_undrawn: Also count the retries of failures, interrupted ones among them, which wait until a finite search has drawn every cell it will.
     :return list[optuna.trial.FrozenTrial]: The trials to rerun, in scheduling order.
     """
     trials = draws.trials
@@ -783,8 +783,12 @@ def _scheduled_reruns(
         return sources
     undrawn = draws.undrawn(phase)
     cells = drawn_cells(phase, retried=draws.retried)
-    waits = undrawn and not after_undrawn and distinct_trials(phase) is not None
-    if waits or cells is None or phase.n_trials <= cells:
+    if undrawn and not after_undrawn and distinct_trials(phase) is not None:
+        if not draws_whole_groups(phase):
+            # A retry that was interrupted waits as well. A new group starts only behind it.
+            sources = [row for row in sources if draws.positions[row.number] not in draws.tries]
+        return sources
+    if cells is None or phase.n_trials <= cells:
         return sources
     waiting = sum(trial.state == optuna.trial.TrialState.WAITING for trial in trials)
     finished = len(draws.finished)
