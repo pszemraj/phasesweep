@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import math
 from collections import Counter
 from collections.abc import Callable, Collection, Mapping, Sequence
 from operator import itemgetter
@@ -65,8 +66,8 @@ class _Candidate(NamedTuple):
     tried_under: int = 0
     #: Whether the phase had spent a trial on it before this study, one it took from another phase included, whatever search drew it.
     counted: bool = False
-    #: The draws of the finite search that spent trials on its draw.
-    among: int | None = None
+    #: The draws of the largest search that spent a trial on it.
+    among: float = math.inf
     #: Whether seeded random with ``repeats`` had queued a retry of it that never started, which its trial of the target is kept for.
     queued: bool = False
     #: Whether it fills the next draw as part of the phase's search so far. Another attempt waits until the sampler draws its params, since the search may never go there.
@@ -163,8 +164,8 @@ class _Account(NamedTuple):
     counted: set[object]
     #: Those of which it queued a retry that never started.
     queued: set[object]
-    #: The draws of its finite search.
-    among: int | None
+    #: The draws of its search.
+    searched: float
 
     @property
     def size(self) -> int:
@@ -173,12 +174,17 @@ class _Account(NamedTuple):
 
 
 def _charged(
-    pool: Sequence[_Candidate], studies: Sequence[optuna.Study], *, given_back: Collection[object]
+    phase: Phase,
+    pool: Sequence[_Candidate],
+    studies: Sequence[optuna.Study],
+    *,
+    given_back: Collection[object],
 ) -> list[_Candidate]:
     """Settle which kept attempts the phase spent a trial on, and which of them had a retry queued.
 
-    At each draw, the study that knows the most of the attempts says so, the newest of several. What else it searched does not matter, since the draw trains the same input in all of them.
+    At each draw, the study that knows the most of the attempts says so, the newest of several. What else it searched does not matter, since the draw trains the same input in all of them. Only a larger search may have given trials back to draws that this one lacks, so after it every attempt counts that any study spent a trial on.
 
+    :param Phase phase: The phase.
     :param Sequence[_Candidate] pool: The kept attempts.
     :param Sequence[optuna.Study] studies: The phase's other studies, oldest first.
     :param Collection[object] given_back: The IDs of the attempts whose trials the adopting study gave to other draws.
@@ -186,6 +192,8 @@ def _charged(
     """
     draws = {kept.owner.trial.user_attrs[ATTEMPT_ID_ATTR]: kept.draw for kept in pool}
     accounts: dict[str, _Account] = {}
+    among: dict[object, float] = {}
+    cells = distinct_trials(phase) or math.inf
     for study in studies:
         trials = study.get_trials(deepcopy=False)
         known: dict[str, set[object]] = {}
@@ -203,19 +211,21 @@ def _charged(
             if row.state == optuna.trial.TrialState.WAITING
             and isinstance(number := row.user_attrs.get(RERUN_OF_ATTR), int)
         }
-        among = recorded_draws(study)
+        searched = recorded_draws(study)
+        among |= {each: max(searched, among.get(each, 0)) for each in spent & draws.keys()}
         for draw, ids in known.items():
-            said = _Account(ids, ids & spent, ids & queued, among)
+            said = _Account(ids, ids & spent, ids & queued, searched)
             if draw not in accounts or said.size >= accounts[draw].size:
                 accounts[draw] = said
     charged = []
     for kept in pool:
         attempt_id, account = kept.owner.trial.user_attrs[ATTEMPT_ID_ATTR], accounts.get(kept.draw)
         if account is not None and attempt_id not in given_back:
+            counted = account.counted if account.searched <= cells else among
             kept = kept._replace(
-                counted=kept.counted or attempt_id in account.counted,
+                counted=kept.counted or attempt_id in counted,
                 queued=kept.terminal and attempt_id in account.queued,
-                among=account.among,
+                among=among.get(attempt_id, math.inf),
             )
         charged.append(kept)
     newest = _newest_tries(charged)
@@ -308,8 +318,7 @@ def _hold_spent(phase: Phase, history: DrawHistory, pool: list[_Candidate]) -> b
         # added since, which are drawn before those retries count.
         covered = drawn_cells(phase, retried=retried) or 0
         if cells is not None and any(
-            kept.counted and kept.among is not None and kept.among < cells and kept.among <= covered
-            for kept in pool
+            kept.counted and kept.among < cells and kept.among <= covered for kept in pool
         ):
             draws = max(draws, drawn_cells(phase, retried=0) or 0)
     elif cells is None or cells > phase.n_trials:
@@ -391,15 +400,17 @@ def _still_fitting(
     phase: Phase,
     pool: Sequence[_Candidate],
     history: DrawHistory,
+    retrying: Mapping[str, _Candidate],
     *,
     new: bool,
     replayed: bool,
 ) -> list[_Candidate]:
-    """Leave out the old failures of draws that a raised ``n_trials`` tries again: it launches the trials that the text of a stopped phase names. A new study goes on from the trials that the phase spent before the edit, so those failures stay in it, and so does one that returns to earlier settings, with those spent since. In any study a failure stays if the phase spent a trial on it toward this target, which used the raise up.
+    """Leave out the old failures of draws that a raised ``n_trials`` tries again: it launches the trials that the text of a stopped phase names. A new study goes on from the trials that the phase spent before the edit, so those failures stay in it, and so does one that returns to earlier settings, with those spent since. In any study a failure stays if the phase spent a trial on it toward this target, which used the raise up. While the target holds what the phase spent, a failure that gave its trial back stays out of the draw whose owed retry stands for it.
 
     :param Phase phase: The phase.
     :param Sequence[_Candidate] pool: The kept attempts.
     :param DrawHistory history: The study's rows.
+    :param Mapping[str, _Candidate] retrying: The attempts that own a retry, by draw (:func:`_owed_retries`).
     :param bool new: Whether the study held no trial before this pass.
     :param bool replayed: Whether the target holds what the phase spent (:func:`_hold_spent`).
     :return list[_Candidate]: The others: interrupted attempts, scores, and each finished trainer's result that the current settings have yet to read or whose draw holds none among them.
@@ -415,7 +426,10 @@ def _still_fitting(
         or kept.content.state == _COMPLETE
         or kept.rereads
         or (kept.counted and (new or replayed or kept.tried_under >= phase.n_trials))
-        or kept.draw not in (read if kept.measured else draws.values())
+        or (
+            kept.draw not in (read if kept.measured else draws.values())
+            and not (replayed and retrying.get(kept.draw, kept) is not kept)
+        )
     ]
 
 

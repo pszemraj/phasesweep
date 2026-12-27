@@ -253,18 +253,19 @@ def study_repeat_axis(study: Study | None, phase: Phase | None) -> RepeatAxis | 
     return repeat_axis(repeats, _SEARCH_SPACE.validate_python(recorded["search_space"]))
 
 
-def recorded_draws(study: Study) -> int | None:
+def recorded_draws(study: Study) -> float:
     """Count the draws of the search a study recorded, each repeat value one.
 
     :param Study study: A phase's study with a recorded identity.
-    :return int | None: The count, or ``None`` for an endless search.
+    :return float: The count, infinite for an endless search.
     """
     record = _recorded_identity(study)
     assert record is not None  # Only a study with an identity holds trials.
     phase = json_object(record["payload"]["phase"])
     repeats = None if phase["repeats"] is None else Repeats.model_validate(phase["repeats"])
     space = _SEARCH_SPACE.validate_python(phase["search_space"])
-    return space_size(sampler_search_space(space, repeats))
+    size = space_size(sampler_search_space(space, repeats))
+    return math.inf if size is None else size
 
 
 def repeat_axis(

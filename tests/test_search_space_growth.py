@@ -17,6 +17,7 @@ from phasesweep.engine.fingerprints import _verify_fingerprint
 from phasesweep.engine.ledger import _resolve_storage, studies_of_phase
 from phasesweep.engine.optuna import _build_sampler, _suggest_all
 from phasesweep.engine.state import RERUN_OF_ATTR, Winner
+from phasesweep.evidence.models import RequiredFileGate
 from phasesweep.runtime.json import JsonObject, JsonValue
 from tests.conftest import (
     make_experiment,
@@ -125,9 +126,23 @@ def test_grown_grid_resumed_after_an_interruption_covers_each_new_cell_once(
 
 @pytest.mark.integration
 @pytest.mark.parametrize(
-    ("repeats", "crashes", "targets", "added"),
-    [(0, (0, 2), (4, 5, 5), 1), (2, (1, 4), (6, 7, 8), 1), (3, (1, 3), (5, 6, 8), 0)],
-    ids=["grid-value", "repeats-value", "repeats-raise"],
+    ("repeats", "crashes", "targets", "added", "given_back"),
+    [
+        (0, (0, 2), (4, 5, 5), 1, 0),
+        (0, (0, 2), (4, 5, 4), 1, 1),
+        (2, (1, 4), (6, 7, 8), 1, 0),
+        (2, (1, 4), (6, 7, 7), 1, 1),
+        (2, (1, 4), (5, 6, 6), 1, 2),
+        (3, (1, 3), (5, 6, 8), 0, 0),
+    ],
+    ids=[
+        "grid-value",
+        "grid-value-lowered",
+        "repeats-value",
+        "repeats-value-alone",
+        "repeats-value-alone-in-room-for-its-draws",
+        "repeats-raise",
+    ],
 )
 def test_an_interrupted_retry_goes_on_beside_the_values_that_an_edit_adds(
     harness: RerunHarness,
@@ -135,8 +150,9 @@ def test_an_interrupted_retry_goes_on_beside_the_values_that_an_edit_adds(
     crashes: tuple[int, int],
     targets: tuple[int, int, int],
     added: int,
+    given_back: int,
 ) -> None:
-    """One value crashed in both its tries, and Ctrl-C cut the third. The next target has room for that retry and for every draw that a value or a raise adds, so one run trains them all."""
+    """One value crashed in both its tries, and Ctrl-C cut the third. The next target has room for that retry and for every draw that a value or a raise adds, so one run trains them all. Where it has no room for the crashes as well, those give their trials back."""
     values = [1e-4, 3e-4, 1e-3][: 3 - added]
 
     def config(target: int, *more: float) -> Path:
@@ -162,7 +178,7 @@ def test_an_interrupted_retry_goes_on_beside_the_values_that_an_edit_adds(
     harness.complete(config(targets[2], *[1e-2][:added]))
 
     launched = len(list((harness.gate / "launches").glob("*/*")))
-    assert launched == targets[2] + 1
+    assert launched == targets[2] + 1 + given_back
 
 
 def _latest(experiment: Experiment) -> list[optuna.trial.FrozenTrial]:
@@ -204,6 +220,26 @@ def test_a_value_added_without_a_raise_trains_alone(tmp_path: Path) -> None:
 
 
 @pytest.mark.integration
+def test_a_value_removed_again_leaves_the_retry_that_made_room_for_it_spent(tmp_path: Path) -> None:
+    """Two of three values crashed, and a raise by one retried the first. A fourth value under the same ``n_trials`` takes the trial of that crash. Once the value is gone again, beside a gate that every trial passes, the crash holds its trial and the second value gets no retry."""
+    trainer, calls = write_flaky_trainer(tmp_path, failures=2)
+    gate = RequiredFileGate(type="required_file", path="stdout.log")
+
+    def launched(values: list[float], n_trials: int, *gates: RequiredFileGate) -> int:
+        before = len(calls.read_text().splitlines()) if calls.exists() else 0
+        phase = _phase(values, "x", n_trials=n_trials, max_consecutive_failures=9)
+        phase = phase.model_copy(update={"gates": [*gates]})
+        run_experiment(make_experiment(persistent=tmp_path, trainer=trainer, phases=[phase]))
+        return len(calls.read_text().splitlines()) - before
+
+    assert launched(_ORIGINAL[:3], 3) == 3
+    assert launched(_ORIGINAL[:3], 4) == 1
+    assert launched(_ORIGINAL, 4) == 1
+    assert launched(_ORIGINAL[:3], 4, gate) == 0
+    assert launched(_ORIGINAL[:3], 5, gate) == 1
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize("sampler", ["grid", "random"])
 def test_a_value_added_beside_a_repeats_spent_retry_is_tried(
     tmp_path: Path, sampler: Literal["grid", "random"]
@@ -230,6 +266,33 @@ def test_a_value_added_beside_a_repeats_spent_retry_is_tried(
     complete = [row.params["x"] for row in trials if row.state.name == "COMPLETE"]
     assert sorted(complete) == sorted(values * 2)
     assert len(calls.read_text().splitlines()) == 7 + 2
+
+
+@pytest.mark.integration
+def test_an_edit_after_a_widening_gives_no_repeat_retry_back(harness: RerunHarness) -> None:
+    """Ctrl-C cut the last member of two repeat groups out of three, which then crashed once before it scored. Values added since brought one more group. The retry they were drawn beside stays spent, so reversing the repeat values trains nothing."""
+    values = [1e-4, 3e-4, 1e-3, 3e-3, 1e-2]
+
+    def config(target: int, count: int, *seeds: int) -> Path:
+        phase = _phase(values[:count], "optimizer.lr", n_trials=target).model_copy(
+            update={
+                "sampler": Sampler(type="random", seed=0),
+                "repeats": Repeats(key="seed", values=[*seeds]),
+            }
+        )
+        return harness.config(harness.experiment("widened", phase))
+
+    (harness.gate / "crash-4").touch()
+    harness.interrupt(config(4, 3, 0, 1), 3, signal.SIGINT)
+    harness.release()
+    for target, count in ((5, 3), (6, 5), (8, 5)):
+        harness.complete(config(target, count, 0, 1))
+    launched = [*(harness.gate / "launches").glob("*/*")]
+    assert len(launched) == 4 + 2 + 2
+
+    harness.complete(config(8, 5, 1, 0))
+
+    assert len([*(harness.gate / "launches").glob("*/*")]) == len(launched)
 
 
 @pytest.mark.integration
