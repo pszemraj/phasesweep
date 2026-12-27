@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import signal
 from pathlib import Path
+from typing import Literal
 
 import optuna
 import pytest
@@ -17,7 +18,12 @@ from phasesweep.engine.ledger import _resolve_storage, studies_of_phase
 from phasesweep.engine.optuna import _build_sampler, _suggest_all
 from phasesweep.engine.state import RERUN_OF_ATTR, Winner
 from phasesweep.runtime.json import JsonObject, JsonValue
-from tests.conftest import make_experiment, parent_child_experiment, write_trainer
+from tests.conftest import (
+    make_experiment,
+    parent_child_experiment,
+    write_flaky_trainer,
+    write_trainer,
+)
 from tests.recovery_helpers import RerunHarness
 
 _ORIGINAL = [1e-4, 3e-4, 1e-3, 3e-3]
@@ -154,6 +160,35 @@ def test_a_value_added_without_a_raise_trains_alone(tmp_path: Path) -> None:
     assert len(run(_ORIGINAL, 6)) == 2
     assert run([*_ORIGINAL, 1e-2], 6) == [1e-2]
     assert run([*_ORIGINAL, 1e-2], 6) == []
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("sampler", ["grid", "random"])
+def test_a_value_added_beside_a_repeats_spent_retry_is_tried(
+    tmp_path: Path, sampler: Literal["grid", "random"]
+) -> None:
+    """One member of a repeat group crashed and its retry scored. A fourth value under ``n_trials`` for all four groups trains both its members."""
+    trainer, calls = write_flaky_trainer(tmp_path, failures=1)
+
+    def run(values: list[float], n_trials: int) -> list[optuna.trial.FrozenTrial]:
+        phase = _phase(
+            values,
+            "x",
+            n_trials=n_trials,
+            repeats={"key": "seed", "values": [0, 1]},
+        ).model_copy(update={"sampler": Sampler(type=sampler, seed=0)})
+        experiment = make_experiment(persistent=tmp_path, trainer=trainer, phases=[phase])
+        run_experiment(experiment)
+        return _latest(experiment)
+
+    values = [1.0, 2.0, 3.0, 4.0]
+    run(values[:3], 6)
+    run(values[:3], 7)
+    trials = run(values, 8)
+
+    complete = [row.params["x"] for row in trials if row.state.name == "COMPLETE"]
+    assert sorted(complete) == sorted(values * 2)
+    assert len(calls.read_text().splitlines()) == 7 + 2
 
 
 @pytest.mark.integration

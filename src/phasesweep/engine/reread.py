@@ -914,7 +914,7 @@ def walk(
         if replay is not None:
             candidates = pool[:1]
         else:
-            candidates = _still_fitting(phase, pool, draws, new=not rows)
+            candidates = _still_fitting(phase, pool, draws, new=not rows, replayed=replayed)
         ahead = _retries_ahead(phase, draws, candidates, retrying) if replayed else 0
         # Whole repeat groups are sized by the trials that their retries leave.
         draws.retried += ahead

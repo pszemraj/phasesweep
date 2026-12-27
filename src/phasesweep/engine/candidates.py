@@ -197,13 +197,14 @@ def _positions_held(phase: Phase, history: DrawHistory) -> dict[str, int]:
 def _hold_spent(phase: Phase, history: DrawHistory, pool: list[_Candidate]) -> bool:
     """Say whether the target holds what the phase spent, each retry it owes and one trial for each other draw, so that the study goes on exactly where the phase was.
 
-    The other draws are all those of a finite search, or the rest of the repeat groups begun. Where a finite search has room for its draws but not for every retry, as many attempts as are too many give their trials back. Another phase's results open only the repeat groups that the target has room for.
+    The other draws are all those of a finite search, or the rest of the repeat groups begun, with those that a changed finite search has added. Where a finite search has room for its draws but not for every retry, as many attempts as are too many give their trials back. Another phase's results open only the repeat groups that the target has room for.
 
     :param Phase phase: The phase.
     :param DrawHistory history: The study's rows.
     :param list[_Candidate] pool: The kept attempts, reduced in place to those that hold.
     :return bool: Whether it does.
     """
+    cells = distinct_trials(phase)
     owed = _owed_retries(pool)
     retried = history.retried + _retries_ahead(phase, history, pool, owed)
     axis = repeat_axis(phase.repeats, phase.search_space)
@@ -215,7 +216,11 @@ def _hold_spent(phase: Phase, history: DrawHistory, pool: list[_Candidate]) -> b
         begun |= {
             opens[id(kept)] for kept in pool if kept.unasked and (kept.counted or not kept.lent)
         }
-        if len(axis.values) * len(begun) + retried > phase.n_trials:
+        draws = len(axis.values) * len(begun)
+        if cells is not None and any(kept.counted and not kept.paid for kept in pool):
+            # Another search spent them, so the values added since are drawn before its retries count.
+            draws = max(draws, drawn_cells(phase, retried=0) or 0)
+        if draws + retried > phase.n_trials:
             return False
         room = (drawn_cells(phase, retried=retried) or 0) // len(axis.values) - len(begun)
         begun |= set(
@@ -223,8 +228,7 @@ def _hold_spent(phase: Phase, history: DrawHistory, pool: list[_Candidate]) -> b
         )
         pool[:] = [kept for kept in pool if opens.get(id(kept)) in {None, *begun}]
         return True
-    draws = distinct_trials(phase)
-    if draws is None or draws > phase.n_trials:
+    if cells is None or cells > phase.n_trials:
         return False
     at = _positions_held(phase, history)
     spent: dict[str, list[_Candidate]] = {}
@@ -241,7 +245,7 @@ def _hold_spent(phase: Phase, history: DrawHistory, pool: list[_Candidate]) -> b
             each[:-1] if each[-1].measured or not each[-1].terminal else each[:0:-1]
         )
     ]
-    excess = max(0, draws + retried - phase.n_trials)
+    excess = max(0, cells + retried - phase.n_trials)
     given = {kept for _, _, kept in sorted(replaced)[:excess]}
     pool[:] = [
         kept._replace(counted=False, paid=False) if id(kept) in given else kept for kept in pool
@@ -280,14 +284,20 @@ def _charge_score(
 
 
 def _still_fitting(
-    phase: Phase, pool: Sequence[_Candidate], history: DrawHistory, *, new: bool
+    phase: Phase,
+    pool: Sequence[_Candidate],
+    history: DrawHistory,
+    *,
+    new: bool,
+    replayed: bool,
 ) -> list[_Candidate]:
-    """Leave out the old failures of draws that a raised ``n_trials`` tries again: it launches the trials that the text of a stopped phase names. A new study goes on from the trials that the phase spent before the edit, so those failures stay in it. In any study a failure stays if this very search spent a trial on it toward this target, which used the raise up.
+    """Leave out the old failures of draws that a raised ``n_trials`` tries again: it launches the trials that the text of a stopped phase names. A new study goes on from the trials that the phase spent before the edit, so those failures stay in it, and so does one that returns to earlier settings, with those spent since. In any study a failure stays if this very search spent a trial on it toward this target, which used the raise up.
 
     :param Phase phase: The phase.
     :param Sequence[_Candidate] pool: The kept attempts.
     :param DrawHistory history: The study's rows.
     :param bool new: Whether the study held no trial before this pass.
+    :param bool replayed: Whether the target holds what the phase spent (:func:`_hold_spent`).
     :return list[_Candidate]: The others: interrupted attempts, scores, and each finished trainer's result that the current settings have yet to read or whose draw holds none among them.
     """
     reopened = history.reopened(phase)
@@ -301,6 +311,7 @@ def _still_fitting(
         or kept.content.state == _COMPLETE
         or kept.rereads
         or (new and kept.counted)
+        or (replayed and kept.paid)
         or (not kept.lent and kept.paid and kept.tried_under >= phase.n_trials)
         or kept.draw not in (read if kept.measured else draws.values())
     ]

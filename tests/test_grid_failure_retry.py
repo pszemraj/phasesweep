@@ -387,6 +387,21 @@ def test_a_raise_after_crashes_starts_the_failure_count_anew(
 
 
 @pytest.mark.integration
+def test_a_raise_with_an_edit_undone_launches_one_trial(tmp_path: Path) -> None:
+    """Two of three values crash, and one of them again in a raise by one with another metric. The metric goes back in one edit with the next raise, which retries the other value alone."""
+    trainer, calls = _scripted_trainer(tmp_path, "FF.F")
+    extractor = LogRegexExtractor(type="log_regex", pattern=r"^x=(?P<value>[\d.]+)")
+
+    for target in (3, 4, 5):
+        experiment = _shaped(tmp_path, trainer, target, limit=9, high=3)
+        if target == 4:
+            metric = Metric(extractor=extractor, max=1.0)
+            experiment = experiment.model_copy(update={"metric": metric})
+        run_experiment(experiment)
+        assert len(calls.read_text().splitlines()) == target
+
+
+@pytest.mark.integration
 def test_a_corrected_metric_keeps_the_streak_that_stopped_a_phase(tmp_path: Path) -> None:
     """A retry completes the first repeat group, and both members of the next one crash, which stops the phase. The corrected metric reads the trials in the order they ran, so the phase stays stopped instead of training more."""
     trainer, calls = _scripted_trainer(tmp_path, ".F.FF")
