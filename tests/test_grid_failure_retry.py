@@ -67,7 +67,7 @@ from tests.conftest import (
     write_xy_trainer,
 )
 from tests.experiments import write_experiment
-from tests.plan_helpers import plan_lines, plan_total
+from tests.plan_helpers import most_launches, plan_lines, plan_total
 
 
 def _grid(
@@ -399,6 +399,24 @@ def test_a_raise_with_an_edit_undone_launches_one_trial(tmp_path: Path) -> None:
             experiment = experiment.model_copy(update={"metric": metric})
         run_experiment(experiment)
         assert len(calls.read_text().splitlines()) == target
+
+
+@pytest.mark.integration
+def test_the_dry_run_counts_no_more_launches_than_the_target_leaves(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Two of four values crashed, and a doubled target comes with another metric. Whatever the re-reads and launches give, the run cannot launch more trials than are left."""
+    trainer, _ = _scripted_trainer(tmp_path, "FF")
+    run_experiment(_shaped(tmp_path, trainer, 4, limit=9, high=4))
+    extractor = LogRegexExtractor(type="log_regex", pattern=r"^x=(?P<value>[\d.]+)")
+    edited = _shaped(tmp_path, trainer, 8, limit=9, high=4).model_copy(
+        update={"metric": Metric(extractor=extractor, max=1.0)}
+    )
+
+    with caplog.at_level(logging.INFO):
+        run_experiment(edited, dry_run=True)
+
+    assert most_launches(caplog, "p") == 8 - 4
 
 
 @pytest.mark.integration

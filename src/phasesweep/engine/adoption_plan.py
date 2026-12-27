@@ -301,7 +301,8 @@ def _most_launches(phase: Phase, complete: _Projection, failed: _Projection) -> 
     owed = sum(map(_trainer_finished, _failed_draws(phase, DrawHistory([*kept, *failed.later]))))
     spent = len(_finished_trials(read))
     most = max(most, min(phase.n_trials - spent, complete.launches + owed))
-    return most + again, max(adds, conditional_retries(phase, spent + most, most))
+    adds = max(adds, conditional_retries(phase, spent + most, most))
+    return most + again, min(adds, max(0, phase.n_trials - spent - most))
 
 
 def _project(
