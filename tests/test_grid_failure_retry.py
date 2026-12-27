@@ -314,6 +314,42 @@ def test_a_raise_by_one_launches_one_trial_after_a_retry_scored(
 
 @pytest.mark.integration
 @pytest.mark.parametrize(
+    ("edit", "targets"),
+    [("none", [8]), ("no-gate", [8]), ("gate", [8]), ("metric", [8]), ("metric", [7, 8])],
+)
+def test_a_raise_by_one_launches_one_trial_after_a_retry_replaced_a_taken_result(
+    tmp_path: Path, edit: str, targets: list[int]
+) -> None:
+    """An earlier phase trained one of four values without the file that this phase's gate requires, one value scores and two crash. A raise by three retries those three, and only the taken value's retry scores. The taken result stays one of the seven trials spent, so the next trial of the target launches one, whatever else the edit changes."""
+    trainer, calls = _scripted_trainer(tmp_path, ".FF.FF.", keeps_file_from=1)
+    kept = RequiredFileGate(type="required_file", path="model.bin")
+    also = RequiredFileGate(type="required_file", path="stdout.log")
+
+    def shaped(target: int, *, edited: bool = False) -> Experiment:
+        experiment = _shaped(tmp_path, trainer, target, limit=9, high=4)
+        gates = {"no-gate": [], "gate": [kept, also]}.get(edit, [kept]) if edited else [kept]
+        phase = experiment.phases[0].model_copy(update={"gates": gates})
+        space = {"x": IntParam(type="int", low=2, high=2)}
+        lender = phase.model_copy(
+            update={"name": "a", "n_trials": 1, "gates": [], "search_space": space}
+        )
+        experiment = experiment.model_copy(update={"phases": [lender, phase]})
+        if edited and edit == "metric":
+            extractor = LogRegexExtractor(type="log_regex", pattern=r"^x=(?P<value>[\d.]+)")
+            return experiment.model_copy(update={"metric": Metric(extractor=extractor, max=1.0)})
+        return experiment
+
+    for target in (4, 7):
+        run_experiment(shaped(target))
+        assert len(calls.read_text().splitlines()) == target
+
+    for target in [*targets, targets[-1]]:
+        run_experiment(shaped(target, edited=True))
+        assert len(calls.read_text().splitlines()) == target
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
     ("failures", "limit", "edit"),
     [("FFFF", 5, None), ("FFFF", 5, "gate"), ("FFFF", 4, "dropped-value"), ("IFFF", 5, None)],
     ids=["raise", "raise-and-gate", "raise-and-dropped-value", "beside-a-bound"],
@@ -870,13 +906,15 @@ def test_seeded_random_remainder_does_not_retire_an_abort_it_cannot_follow(tmp_p
     assert str(refused.value).endswith(_ALL_OUTSIDE)
 
 
-def _scripted_trainer(tmp_path: Path, script: str) -> tuple[Path, Path]:
-    """Write a trainer whose nth call fails for ``F``, prints ``nan``, which no pattern here reads, for ``N``, measures infeasible for ``I`` and feasible past the script or for any other letter."""
+def _scripted_trainer(
+    tmp_path: Path, script: str, *, keeps_file_from: int = 0
+) -> tuple[Path, Path]:
+    """Write a trainer whose nth call fails for ``F``, prints ``nan``, which no pattern here reads, for ``N``, measures infeasible for ``I`` and feasible past the script or for any other letter. Calls from ``keeps_file_from`` on leave a ``model.bin``."""
     calls = tmp_path / "calls.log"
     trainer = write_trainer(
         tmp_path / "trainer.py",
         f"""
-        import sys
+        import os, sys
         from pathlib import Path
 
         calls = Path({str(calls)!r})
@@ -886,6 +924,8 @@ def _scripted_trainer(tmp_path: Path, script: str) -> tuple[Path, Path]:
         step = {script!r}[seen] if seen < {len(script)} else "."
         if step == "F":
             sys.exit(1)
+        if seen >= {keeps_file_from}:
+            Path(os.environ["PHASESWEEP_TRIAL_DIR"], "model.bin").touch()
         print("x=" + {{"I": "100.0", "N": "nan"}}.get(step, "0.5"))
         """,
     )

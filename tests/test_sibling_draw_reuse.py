@@ -370,6 +370,70 @@ def test_returning_study_continues_a_siblings_interrupted_attempt_in_place(
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("edits", [["raise"], ["raise-and-key"], ["key", "raise-and-key"]])
+@pytest.mark.parametrize("groups", [2, 3])
+def test_an_edit_keeps_the_trial_of_an_interrupted_repeat_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, edits: list[str], groups: int
+) -> None:
+    """One member of two repeat groups crashes, and the phase deadline cuts its retry after a checkpoint. A target one trial short of another group starts none, whether or not the edit also changes the metric key: the run continues the retry from its checkpoint and draws the groups that the other trials pay for."""
+    launches, started = tmp_path / "launches", tmp_path / "started"
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        f"""
+        import argparse, json, signal, sys
+        from pathlib import Path
+
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--out", type=Path)
+        parser.add_argument("--x", type=float)
+        parser.add_argument("--seed", type=int)
+        args = parser.parse_args()
+        launches, step = Path({str(launches)!r}), args.out.with_name("step")
+        calls = launches.read_text().splitlines() if launches.exists() else []
+        with launches.open("a") as handle:
+            print(args.x, args.seed, step.exists(), file=handle)
+        if not calls:
+            sys.exit(1)
+        step.touch()
+        if len(calls) == 4:
+            {announce_start(started)}
+            signal.pause()
+        args.out.write_text(json.dumps({{"loss": args.x, "alt": args.x}}))
+        """,
+    )
+
+    def shaped(target: int, key: str = "loss", budget: float | None = None) -> Experiment:
+        phase = Phase(
+            name="p",
+            n_trials=target,
+            gpu_policy="none",
+            timeout_seconds_per_phase=budget,
+            sampler=Sampler(type="random", seed=12),
+            search_space={"x": FloatParam(type="float", low=0.0, high=1.0)},
+            repeats=Repeats(key="seed", values=[0, 1]),
+        )
+        return _config(tmp_path, trainer, phase, key)
+
+    run_experiment(shaped(4))
+    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=4, started=started)
+    with pytest.raises(PhaseTimeoutError):
+        run_experiment(shaped(5, budget=30))
+    assert killed_while_training(cut)
+    crashed = launches.read_text().splitlines()[0].rsplit(" ", 1)[0]
+
+    for edit in edits:
+        target = 5 if edit == "key" else 2 * groups + 2
+        winner = run_experiment(shaped(target, "loss" if edit == "raise" else "alt"))["p"]
+
+    continued, *new = launches.read_text().splitlines()[5:]
+    assert continued == f"{crashed} True"
+    assert len(new) == 2 * (groups - 2)
+    assert winner.params["x"] == min(
+        float(line.split()[0]) for line in launches.read_text().splitlines()
+    )
+
+
+@pytest.mark.integration
 def test_rereading_an_interrupted_stepped_float_completes_its_repeat_group(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

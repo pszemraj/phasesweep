@@ -268,7 +268,7 @@ class DrawHistory:
         # A queued, running or still owed retry spends a slot too. Leaving it free
         # would start a repeat group that the target cannot finish.
         named = {row.user_attrs.get(RERUN_OF_ATTR) for row in trials}
-        pending = [
+        self.pending = [
             self.positions[row.number]
             for row in trials
             if not row.state.is_finished()
@@ -278,8 +278,8 @@ class DrawHistory:
                 and self.positions[row.number] not in self.measured
             )
         ]
-        self.owed = len(pending)
-        self.retried = len(self.finished) + self.owed - len(self.tries.keys() | set(pending))
+        self.owed = len(self.pending)
+        self.retried = len(self.finished) + self.owed - len(self.tries.keys() | set(self.pending))
 
     def undrawn(self, phase: Phase) -> int:
         """Count the draws the target owes that hold no position yet.

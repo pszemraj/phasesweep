@@ -44,12 +44,14 @@ from phasesweep.engine.candidates import (
     _by_fit,
     _Candidate,
     _drop_continued,
-    _launched_again,
     _leave_out,
     _next_kept,
+    _owed_retries,
     _read_one,
+    _retries_ahead,
     _spent_only,
     _still_fitting,
+    _target_holds,
 )
 from phasesweep.engine.errors import (
     StudyFingerprintMismatchError,
@@ -419,7 +421,8 @@ def kept_attempts(
             measurements=measurements,
             lent=True,
             # A renamed phase goes on with the trials its search spent under the other name.
-            paid=_same_search(study, owner.study),
+            paid=(continued := _same_search(study, owner.study)),
+            counted=continued,
             unasked=unasked,
         )
         for owner, recorded, unasked, measurements in lending.attempts
@@ -531,7 +534,7 @@ def kept_attempts(
         each._replace(
             tried_under=tried_under.get(each.draw, 0),
             paid=each.paid or each.owner.trial.user_attrs[ATTEMPT_ID_ATTR] in spent,
-            counted=each.owner.trial.user_attrs[ATTEMPT_ID_ATTR] in counted,
+            counted=each.counted or each.owner.trial.user_attrs[ATTEMPT_ID_ATTR] in counted,
         )
         for each in pool
     ]
@@ -874,29 +877,16 @@ def walk(
     rows = mirror.get_trials(deepcopy=False)
     if replay is None:
         _drop_continued(phase, rows, pool)
+    # While the target holds all that the phase spent and owes, the study goes on where the phase
+    # was: every counted attempt spends its trial again, in the order they ran, and an interrupted
+    # retry keeps its own, so a changed reading launches nothing.
+    replayed = replay is None and _target_holds(phase, DrawHistory(rows), pool)
+    if replay is None and not replayed:
         _leave_out(experiment, phase, rows, pool, read)
     held = {configuration_id(phase.search_space, row.params) for row in rows}
-    # While the target holds every finished attempt, one for each other configuration and each
-    # interrupted retry, they fill it in the order they ran. A failure its retry made good then
-    # spends its trial again, so a changed reading launches nothing.
-    ran = [configuration_id(phase.search_space, row.params) for row in _finished_trials(rows)]
-    free = _launched_again(pool)
-    ran += [
-        kept.draw
-        for kept in pool
-        if kept.terminal and not kept.lent and id(kept.owner.trial) not in free
-    ]
-    newest = {kept.draw: kept for kept in pool}
-    retrying = {draw: kept for draw, kept in newest.items() if not kept.terminal}
-    replayed = (
-        cells is not None and len(ran) + cells - len(set(ran) - retrying.keys()) <= phase.n_trials
-    )
-    keep_crashes = replayed or draws_whole_groups(phase)
-    # Whole groups are sized by the retries already spent, so the same search's keep their slots.
-    spent = {id(kept.owner.trial) for kept in pool if kept.terminal and kept.unasked and kept.paid}
-    if not draws_whole_groups(phase) or len(_finished_trials(rows)) + len(spent) > phase.n_trials:
-        spent = set()
+    retrying = _owed_retries(pool)
     by_result = retries_failures(phase)
+    whole_groups = draws_whole_groups(phase)
     launching: set[int] = set()
     while pool or through_target:
         trials = mirror.get_trials(deepcopy=False)
@@ -905,13 +895,14 @@ def walk(
             candidates = pool[:1]
         else:
             candidates = _still_fitting(phase, pool, draws, new=not rows)
+        ahead = _retries_ahead(phase, draws, candidates) if replayed else 0
+        # Whole repeat groups are sized by the trials that their retries leave.
+        draws.retried += ahead
         at = max(draws.positions.values(), default=-1) + 1
         left = phase.n_trials - len(draws.finished) - len(launching)
         fresh = _next_kept(phase, candidates, draws, held, at)
         retry = None
-        if replay is None and left > 0 and keep_crashes:
-            # A retry from another search takes only a trial that the draws to come leave, so that
-            # values added since then are tried.
+        if replay is None and left > 0 and (replayed or whole_groups):
             undrawn = draws.undrawn(phase)
             standing = {
                 configuration_id(phase.search_space, row.params): row
@@ -919,10 +910,15 @@ def walk(
             }
             for kept in candidates:
                 source = standing.get(kept.draw)
-                if source is None or not kept.terminal:
+                if source is None or _trial_run_state(source) != "FAIL":
                     continue
-                owed = _trial_run_state(source) == "FAIL" and (left > undrawn or kept.paid)
-                if owed or id(kept.owner.trial) in spent:
+                # Values added since then are tried before an interrupted retry goes on, but a new
+                # group starts only once that retry is in the study that sizes it. A result that
+                # spent no trial of the phase takes only one that nothing else needs.
+                resumes = kept is retrying.get(kept.draw) and (whole_groups or not undrawn)
+                if (replayed and (kept.counted or resumes)) or (
+                    kept.terminal and (kept.paid or left > undrawn + ahead)
+                ):
                     retry = Slot(source)
                     break
             # Kept draws come before kept retries, as they were first tried, and both before a
@@ -995,25 +991,15 @@ def walk(
                     )
                 )
             continue
-        if id(fits[0].owner.trial) in spent:
-            # A retry goes after what it retried, since only the later one counts for the group.
-            paid = [kept for kept in fits if id(kept.owner.trial) in spent]
-            fits = _allocation_order(paid)[:1]
-        elif not replayed or fits[0].measured or any(kept.lent for kept in fits):
-            fits = _by_fit(fits, by_result=by_result)
-        match, content = _read_one(fits, read)
+        match, content = _read_one(_by_fit(fits, by_result=by_result), read)
         finished, spends = match.measured, False
         scorer = match if content.state == _COMPLETE else None
-        if finished and replayed and replay is None:
+        if replayed:
             # The input keeps as many trials as the phase spent on it, whichever attempt counts. They
             # go in the order they ran, since the next retry follows the last. A score goes last,
             # in place of the newest if it spent none of them.
             before = sorted(
-                (
-                    kept
-                    for kept in fits
-                    if kept.terminal and not kept.lent and id(kept.owner.trial) not in free
-                ),
+                (kept for kept in fits if kept.counted),
                 key=lambda kept: (kept is scorer, _launched_at(kept.owner.trial)),
             )
             if scorer is not None:
@@ -1037,9 +1023,9 @@ def walk(
         assert measured is not None  # kept_attempts takes only attempts with an outcome.
         row = _adopted_row(phase, mirror, slot, content, asked, measured)
         row.user_attrs[TRIED_UNDER_ATTR] = min(phase.n_trials, match.tried_under)
-        # While the target holds every attempt, the phase's own fill the slots they spent before
-        # the score does. Otherwise a score settles them, and without one only an interrupted
-        # retry is left, which the slot of the next one continues.
+        # While the target holds them all, the attempts that spent a trial fill their slots before
+        # the score does. A score settles what is left, and without one an owed retry stays for the
+        # slot that continues it.
         settled = [
             kept
             for kept in fits
@@ -1048,9 +1034,7 @@ def walk(
             and kept is not scorer
             and (
                 row.state == _COMPLETE
-                or kept.lent
-                or id(kept.owner.trial) in free
-                or not (replayed or kept is retrying.get(match.draw))
+                or not ((replayed and kept.counted) or kept is retrying.get(match.draw))
             )
         ]
         if settled:

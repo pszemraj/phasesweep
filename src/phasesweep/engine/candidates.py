@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from collections import Counter
 from collections.abc import Callable, Collection, Mapping, Sequence
 from operator import itemgetter
 from typing import NamedTuple
@@ -12,6 +13,7 @@ import optuna
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import (
     configuration_id,
+    distinct_trials,
     drawn_cells,
     draws_whole_groups,
     retries_failures,
@@ -29,7 +31,6 @@ from phasesweep.engine.state import (
     OBSERVED_PREFIX,
     TRIAL_OUTCOME_ATTR,
     _parsed_trial_outcome,
-    _released_trials,
     _trainer_seconds,
     _trial_outcome_payload,
 )
@@ -60,7 +61,7 @@ class _Candidate(NamedTuple):
     tried_under: int = 0
     #: Whether a study of this very search already spent one of its trials on it.
     paid: bool = False
-    #: Whether the phase had spent a trial on it before this study: as ``paid`` where a study of this very search exists, else in any study of the phase.
+    #: Whether the phase had spent a trial on it before this study, one it took from another phase included: as ``paid`` where a study of this very search exists, else in any study of the phase.
     counted: bool = False
     #: Whether it fills the next draw as part of the phase's search so far. Another attempt waits until the sampler draws its params, since the search may never go there.
     unasked: bool = True
@@ -135,21 +136,64 @@ def _drop_continued(
     ]
 
 
-def _launched_again(pool: Sequence[_Candidate]) -> set[int]:
-    """Find the finished attempts that spent no trial: they left nothing to score, and the study that launched them ran them again without counting them.
+def _owed_retries(pool: Sequence[_Candidate]) -> dict[str, _Candidate]:
+    """Find the attempts whose trial the phase owes a rerun: interrupted ones, and those that left nothing to score and spent no trial for it.
 
     :param Sequence[_Candidate] pool: The kept attempts, oldest first.
-    :return set[int]: The identities of their rows, for each that another attempt of the pool followed.
+    :return dict[str, _Candidate]: The newest attempt of each draw where that one is such.
     """
     newest = {kept.draw: kept for kept in pool}
     return {
-        id(kept.owner.trial)
-        for kept in pool
-        if kept.terminal
-        and newest[kept.draw] is not kept
-        and kept.owner.trial.user_attrs.get(LEFT_NOTHING_TO_SCORE_ATTR) is True
-        and kept.owner.trial.number in _released_trials(kept.owner.rows.values())
+        draw: kept
+        for draw, kept in newest.items()
+        if not kept.terminal
+        or (
+            not kept.counted and kept.owner.trial.user_attrs.get(LEFT_NOTHING_TO_SCORE_ATTR) is True
+        )
     }
+
+
+def _retries_ahead(phase: Phase, history: DrawHistory, pool: Sequence[_Candidate]) -> int:
+    """Count the retries among the trials that the phase spent and the study does not hold yet, and those it still owes. A draw that has its score in the study takes none.
+
+    :param Phase phase: The phase.
+    :param DrawHistory history: The study's rows, whose own retries :attr:`DrawHistory.retried` counts.
+    :param Sequence[_Candidate] pool: The kept attempts, oldest first.
+    :return int: Those attempts beyond the first of each draw.
+    """
+    owed = _owed_retries(pool)
+    ahead = Counter(kept.draw for kept in pool if kept.counted or kept is owed.get(kept.draw))
+    at = {
+        configuration_id(phase.search_space, row.params): history.positions[row.number]
+        for row in history.trials
+    }
+    # One of them is the draw's first trial, or the rerun that an interrupted row waits for.
+    return sum(
+        count - (draw not in at or at[draw] in history.pending)
+        for draw, count in ahead.items()
+        if at.get(draw) not in history.measured
+    )
+
+
+def _target_holds(phase: Phase, history: DrawHistory, pool: Sequence[_Candidate]) -> bool:
+    """Say whether the target holds every trial the phase spent, each retry it owes and one trial for each other draw: of a finite search all, of whole repeat groups those begun.
+
+    :param Phase phase: The phase.
+    :param DrawHistory history: The study's rows.
+    :param Sequence[_Candidate] pool: The kept attempts, oldest first.
+    :return bool: Whether it does, so that the study goes on exactly where the phase was.
+    """
+    draws = distinct_trials(phase)
+    axis = repeat_axis(phase.repeats, phase.search_space)
+    if axis is not None and draws_whole_groups(phase):
+        params = [
+            *(row.params for row in history.trials if axis.key in row.params),
+            *(kept.owner.trial.params for kept in pool if kept.unasked),
+        ]
+        draws = len(axis.values) * len({group_key(each, axis) for each in params})
+    if draws is None:
+        return False
+    return draws + history.retried + _retries_ahead(phase, history, pool) <= phase.n_trials
 
 
 def _still_fitting(
@@ -161,7 +205,7 @@ def _still_fitting(
     :param Sequence[_Candidate] pool: The kept attempts.
     :param DrawHistory history: The study's rows.
     :param bool new: Whether the study held no trial before this pass.
-    :return list[_Candidate]: The others, with each finished trainer's result that the current settings have yet to read or whose draw holds none.
+    :return list[_Candidate]: The others: interrupted attempts, scores, and each finished trainer's result that the current settings have yet to read or whose draw holds none among them.
     """
     reopened = history.reopened(phase)
     rows = [row for row in history.finished if history.positions[row.number] in reopened]
@@ -170,12 +214,11 @@ def _still_fitting(
     return [
         kept
         for kept in pool
-        if kept.content.state == _COMPLETE
+        if not kept.terminal
+        or kept.content.state == _COMPLETE
         or kept.rereads
-        or (
-            not kept.lent
-            and ((new and kept.counted) or (kept.paid and kept.tried_under >= phase.n_trials))
-        )
+        or (new and kept.counted)
+        or (not kept.lent and kept.paid and kept.tried_under >= phase.n_trials)
         or kept.draw not in (read if kept.measured else draws.values())
     ]
 
