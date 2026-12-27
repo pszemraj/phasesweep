@@ -413,6 +413,48 @@ def test_a_lowered_target_gives_no_trial_back(
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize(
+    ("targets", "choices", "singleton", "edited", "named"),
+    [
+        ([3, 6], [1, 2, 3, 4], False, 4, (8, 4)),
+        ([4], [1, 2, 3, 4, 5], False, 4, (8, 4)),
+        ([5], [1, 2, 3], True, 3, (6, 3)),
+    ],
+    ids=["value-added", "more-values-than-trials", "singleton-added"],
+)
+def test_the_target_a_stopped_phase_names_after_a_search_edit_launches_what_it_says(
+    tmp_path: Path,
+    targets: list[int],
+    choices: list[int],
+    singleton: bool,
+    edited: int,
+    named: tuple[int, int],
+) -> None:
+    """Every trial crashes, some values twice. An edit of the search comes with a lower ``n_trials``, and the phase then names the target that runs its missing results. That target launches as many trials, whatever the phase had retried before the edit."""
+    trainer, calls = _scripted_trainer(tmp_path, "F" * 30)
+
+    def run(target: int, values: list[int], *, single: bool = False) -> int:
+        experiment = _shaped(tmp_path, trainer, target, limit=99, allow_partial_grid=True)
+        space: dict[str, SearchParam] = {"x": CategoricalParam(type="categorical", choices=values)}
+        if single:
+            space["w"] = CategoricalParam(type="categorical", choices=[1])
+        phase = experiment.phases[0].model_copy(update={"search_space": space})
+        before = len(calls.read_text().splitlines()) if calls.exists() else 0
+        update = {"trainer_config": {"w": 1}, "phases": [phase]}
+        with pytest.raises(NoFeasibleTrialError) as stopped:
+            run_experiment(experiment.model_copy(update=update))
+        texts.append(str(stopped.value))
+        return len(calls.read_text().splitlines()) - before
+
+    texts: list[str] = []
+    for target in targets:
+        run(target, [1, 2, 3])
+    run(edited, choices, single=singleton)
+    assert f"n_trials={named[0]} runs the {named[1]} missing results." in texts[-1]
+    assert run(named[0], choices, single=singleton) == named[1]
+
+
+@pytest.mark.integration
 def test_a_replaced_value_leaves_the_trials_spent_before_it(tmp_path: Path) -> None:
     """Two of three values crash twice each, and a fourth value takes the trial of one retry. Replacing it with a fifth and raising ``n_trials`` by two launches that value and one retry, as adding the fifth at once does."""
     trainer, calls = _scripted_trainer(tmp_path, "FF.FF..FF")

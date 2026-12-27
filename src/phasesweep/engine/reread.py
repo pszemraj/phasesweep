@@ -528,7 +528,7 @@ def kept_attempts(
             for row in _finished_trials(other.get_trials(deepcopy=False))
         )
     }
-    pool = _charged(pool, others, given_back=given_back, narrowed=narrowed)
+    pool = _charged(pool, others, given_back=given_back, narrowed=narrowed, same_search=same_search)
     tried_under = {}
     for each in pool:
         if each.terminal:

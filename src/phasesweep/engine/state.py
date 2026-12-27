@@ -226,7 +226,7 @@ TRIAL_TARGET_ATTR = "phasesweep_trial_target"
 TRIED_UNDER_ATTR = "phasesweep_tried_under"
 # On such a trial, the IDs of the other attempts at its input that it was chosen over. Its study
 # does not read them again, so no raise is spent on one. On a crash, those whose trials an
-# edit that changed the draws gave back.
+# edit of the search gave back.
 PASSED_OVER_ATTR = "phasesweep_passed_over"
 # Ordered terminal outcome used to reconstruct the failure circuit breaker
 # after a restart. Every terminal trial in a current-schema study has one. The

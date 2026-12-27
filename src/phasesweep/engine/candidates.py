@@ -69,7 +69,7 @@ class _Candidate(NamedTuple):
     #: The draws of the largest search that spent a trial on it.
     among: float = math.inf
     #: Whether its trial is gone for good if the target leaves it out: an added draw takes it, or the
-    #: search has dropped a draw since, so that the smaller one counts from its own trials.
+    #: search has changed since, and the new one counts from its own trials.
     forfeits: bool = False
     #: Whether seeded random with ``repeats`` had queued a retry of it that never started, which its trial of the target is kept for.
     queued: bool = False
@@ -169,6 +169,8 @@ class _Account(NamedTuple):
     queued: set[object]
     #: Whether this search still draws every trial it finished.
     whole: bool
+    #: Whether it had this search.
+    same: bool
 
     @property
     def size(self) -> int:
@@ -182,6 +184,7 @@ def _charged(
     *,
     given_back: Collection[object],
     narrowed: Collection[str],
+    same_search: Mapping[str, bool],
 ) -> list[_Candidate]:
     """Settle which kept attempts the phase spent a trial on, and which of them had a retry queued.
 
@@ -191,6 +194,7 @@ def _charged(
     :param Sequence[optuna.Study] studies: The phase's other studies, oldest first.
     :param Collection[object] given_back: The IDs of the attempts whose trials the adopting study gave to added draws.
     :param Collection[str] narrowed: The names of the studies that finished a draw which this search lacks.
+    :param Mapping[str, bool] same_search: Whether each study had this search, by name.
     :return list[_Candidate]: The attempts, in the same order.
     """
     draws = {kept.owner.trial.user_attrs[ATTEMPT_ID_ATTR]: kept.draw for kept in pool}
@@ -216,8 +220,8 @@ def _charged(
         searched = recorded_draws(study)
         among |= {each: max(searched, among.get(each, 0)) for each in spent & draws.keys()}
         for draw, ids in known.items():
-            whole = study.study_name not in narrowed
-            said = _Account(ids, ids & spent, ids & queued, whole)
+            whole, same = study.study_name not in narrowed, same_search[study.study_name]
+            said = _Account(ids, ids & spent, ids & queued, whole, same)
             if draw not in accounts or said.size >= accounts[draw].size:
                 accounts[draw] = said
     charged = []
@@ -227,7 +231,7 @@ def _charged(
             counted = account.counted if account.whole else among
             kept = kept._replace(
                 counted=kept.counted or attempt_id in counted,
-                forfeits=not account.whole,
+                forfeits=not account.same,
                 queued=kept.terminal and attempt_id in account.queued,
                 among=among.get(attempt_id, math.inf),
             )
