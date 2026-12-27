@@ -76,6 +76,7 @@ from phasesweep.engine.optuna import (
     _phase_namespace,
     _study_phase,
     _suggest_all,
+    _trial_count_state,
     study_named,
 )
 from phasesweep.engine.paths import _experiment_dir, _phase_dir
@@ -120,7 +121,7 @@ from phasesweep.run_report import nothing_to_run_clauses, rerun_clause
 from phasesweep.runtime.commands import render_command
 from phasesweep.runtime.console import WarningHold
 from phasesweep.runtime.gpu import GpuPool
-from phasesweep.runtime.json import JsonObject
+from phasesweep.runtime.json import JsonObject, json_value
 from phasesweep.runtime.terminal import PhaseWarning, and_list, plural, shell_word
 
 log = logging.getLogger(__name__)
@@ -874,6 +875,7 @@ def _replay_phases(
         samples.update({key: observed[key] for key in samples.keys() & observed.keys()})
         stand_in = _placeholder_winner(phase, inherited_winners, sampled_params=samples)
         winner = None
+        held: list[optuna.trial.FrozenTrial] = []
         try:
             addressed = _addressed_study(experiment, phase, inherited_winners, recorded)
             plan = addressed.plan
@@ -882,6 +884,9 @@ def _replay_phases(
                 winner = _settled_winner(
                     experiment, phase, inherited_winners, recorded, addressed, any_shell=any_shell
                 )
+                # A refused phase rules nothing out: the run leaves the trainers alone, and the
+                # edit that goes on can bring a value back.
+                held = [*judged.get_trials(deepcopy=False), *(() if plan is None else plan.later)]
                 if _assumes_a_result(judged):
                     recorded.waiting.add(phase.name)
             if winner is None and (reached is None or phase.name in reached):
@@ -910,6 +915,11 @@ def _replay_phases(
             winners[phase.name] = stand_in
             missing[phase.name] = missing_values | (phase.search_space.keys() - observed.keys())
             trainings.leave_open(phase, inherited_winners)
+            trainings.ruled_out[phase.name] = [
+                {key: json_value(row.params[key]) for key in phase.search_space}
+                for row in held
+                if _trial_count_state(row, experiment) == "INFEASIBLE"
+            ]
     return StudyAddresses(addresses, unresolved, winners, layers, recorded, refusals)
 
 

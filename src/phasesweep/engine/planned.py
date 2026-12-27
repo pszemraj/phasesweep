@@ -88,6 +88,8 @@ class PlannedTrainings:
     exports: dict[str, JsonObject] = field(default_factory=dict)
     #: The searched parameter each mark stands for a value of.
     marks: dict[str, SearchParam] = field(default_factory=dict)
+    #: The searched values of each trial that an open phase measured outside the bounds, by phase name.
+    ruled_out: dict[str, list[JsonObject]] = field(default_factory=dict)
     #: Whether a phase takes all it may, each draw to come turning out as it needs it, rather than what is certain.
     hopeful: bool = False
 
@@ -352,7 +354,15 @@ class PlannedTrainings:
         """
         values = effective_inherited(phase, self._inherited(phase, winners))
         texts = {value for value in values.values() if isinstance(value, str)}
-        return ParentLayer(values, {mark: self.marks[mark] for mark in texts & self.marks.keys()})
+        ruled_out = [
+            params
+            for name, measured in self.ruled_out.items()
+            for params in measured
+            # A phase that sets one of the keys itself trains one input under several selections.
+            if all(values.get(key) == self.exports[name][key] for key in params)
+        ]
+        marks = {mark: self.marks[mark] for mark in texts & self.marks.keys()}
+        return ParentLayer(values, marks, ruled_out)
 
     def _inherited(self, phase: Phase, winners: Mapping[str, Winner]) -> dict[str, JsonValue]:
         """Compose a phase's parent layer with a mark for each value yet to be selected.

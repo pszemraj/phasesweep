@@ -224,10 +224,19 @@ def may_be_one(one: TrainedInput, other: TrainedInput, marks: Mapping[str, Searc
     return all(
         selectable(mine[key], theirs[key])
         or selectable(theirs[key], mine[key])
-        or canonical_json_sha256(_comparable(mine[key]))
-        == canonical_json_sha256(_comparable(theirs[key]))
+        or _same_value(mine[key], theirs[key])
         for key in mine
     )
+
+
+def _same_value(one: JsonValue, other: JsonValue) -> bool:
+    """Say whether no trainer tells two values apart (:func:`_comparable`).
+
+    :param JsonValue one: A value.
+    :param JsonValue other: The other.
+    :return bool: Whether they are one.
+    """
+    return canonical_json_sha256(_comparable(one)) == canonical_json_sha256(_comparable(other))
 
 
 def _read_draw(
@@ -342,6 +351,8 @@ class ParentLayer(NamedTuple):
     values: JsonObject
     #: The searched parameter each of those marks stands for a value of; empty once every parent stands on its winner.
     marks: Mapping[str, SearchParam] = MappingProxyType({})
+    #: The searched values, by key, of each trial that a parent yet to select measured outside the bounds. A measured draw never trains again, so none of them can win.
+    ruled_out: Sequence[JsonObject] = ()
 
     def supposing(self, ran: JsonObject) -> JsonObject:
         """Suppose that each open value turns out as the one an earlier study ran under.
@@ -358,6 +369,18 @@ class ParentLayer(NamedTuple):
             key: ran[key] for key in self.values.keys() - settled.keys() if key in ran
         }
 
+    def rules_out(self, trained: TrainedInput) -> bool:
+        """Say whether an input holds values that a parent can no longer select.
+
+        :param TrainedInput trained: What a trial's trainer received.
+        :return bool: Whether it holds those of one of its trials in :attr:`ruled_out`.
+        """
+        values = flatten_trainer_config(trained.values)
+        return any(
+            all(key in values and _same_value(values[key], params[key]) for key in params)
+            for params in self.ruled_out
+        )
+
 
 #: What a phase without a parent inherits.
 NO_PARENT = ParentLayer({})
@@ -368,7 +391,7 @@ def redrawn_params(
     study: optuna.Study,
     payload: JsonObject,
     phase: Phase,
-    marks: Mapping[str, SearchParam] = MappingProxyType({}),
+    layer: ParentLayer = NO_PARENT,
 ) -> dict[int, JsonObject]:
     """Find the params under which a phase draws again what the trials of a study trained.
 
@@ -376,7 +399,7 @@ def redrawn_params(
     :param optuna.Study study: One of the phase's studies.
     :param JsonObject payload: The phase's current identity payload.
     :param Phase phase: The phase.
-    :param Mapping[str, SearchParam] marks: The searched parameter each mark in ``payload`` stands for a value of, so that a trial counts while some selection makes the phase draw it, defaults to none.
+    :param ParentLayer layer: What the phase inherits, if ``payload`` holds marks, so that a trial counts while some selection makes the phase draw it, defaults to no open value.
     :return dict[int, JsonObject]: The params by trial number, without the trials it no longer draws.
     """
     source = _payload_today(experiment, study)
@@ -391,11 +414,11 @@ def redrawn_params(
             if trained is None:
                 continue
             params = (
-                may_draw(payload, phase, trained, marks)
-                if marks
+                may_draw(payload, phase, trained, layer.marks)
+                if layer.marks
                 else drawn_params(payload, phase, trained)
             )
-            if params is not None:
+            if params is not None and not layer.rules_out(trained):
                 found[trial.number] = params
     return found
 

@@ -210,7 +210,7 @@ def test_a_refused_run_leaves_the_trainer_running(harness: RerunHarness) -> None
 def test_a_refused_chain_leaves_its_child_trainer_running(
     harness: RerunHarness, monkeypatch: pytest.MonkeyPatch, refusal: str
 ) -> None:
-    """A settled refusal leaves a later trainer alone even if the edit removed its phase."""
+    """A settled refusal leaves a later trainer alone even if the edit removed its phase. ``status`` does not say that the next run stops the trainer when a bound leaves the parent without a winner."""
     monkeypatch.setenv("MODE", "a")
     parent = _PHASE.model_copy(update={"n_trials": 1})
     child = Phase(
@@ -229,6 +229,8 @@ def test_a_refused_chain_leaves_its_child_trainer_running(
 
     if refusal in ("parent", "earlier"):
         metric = experiment.metric.model_copy(update={"max": 0.0})
+        left = read_trial_tables(experiment.model_copy(update={"metric": metric})).unsettled_trials
+        assert left == LeftTrials(running=1, wanted=1)
         later = child.model_copy(update={"n_trials": 2}) if refusal == "parent" else child
         with pytest.raises(ReplayWithoutFeasibleTrialError):
             run_experiment(
@@ -737,15 +739,26 @@ def test_a_phase_that_inherits_nothing_now_does_not_wait_for_an_inherited_value(
 
 @pytest.mark.parametrize(
     ("edit", "kept", "launches"),
-    [("override", True, 0), ("bound", False, 3), ("search", False, 4)],
+    [
+        ("override", True, 0),
+        ("bound", False, 4),
+        ("search", False, 5),
+        ("wider", True, 1),
+        ("wider-bound", False, 5),
+        ("wider-bound-reread", True, 5),
+        ("wider-bound-fixed", True, 1),
+    ],
 )
 def test_a_childs_trainer_is_judged_by_what_its_parent_selects_now(
     harness: RerunHarness, edit: str, kept: bool, launches: int
 ) -> None:
-    """The run waits for a child's trainer after the child drops an override its parent selects anyway, since the input is the same. It stops the trainer at once if a bound now rejects the value it inherited, or if the parent, which still has a value to train, no longer searches it. ``status`` says which."""
+    """The run waits for a child's trainer after the child drops an override its parent selects anyway, since the input is the same. It stops the trainer at once if a bound now rejects the value it inherited, also while the parent has a value to train, or if that parent no longer searches it. The trainer stays if the parent can still select the value or has to read its result again, or if the child fixes that value itself and inherits another key. ``status`` says which."""
 
     def rates(*choices: float) -> Phase:
         space = {"optimizer.lr": CategoricalParam(type="categorical", choices=list(choices))}
+        if edit == "wider-bound-fixed":
+            decay = CategoricalParam(type="categorical", choices=[0.05])
+            space["optimizer.weight_decay"] = decay
         grid = {"sampler": Sampler(type="grid"), "n_trials": len(choices), "search_space": space}
         return _PHASE.model_copy(update=grid)
 
@@ -753,21 +766,30 @@ def test_a_childs_trainer_is_judged_by_what_its_parent_selects_now(
         update={
             "name": "q",
             "inherits": ["p"],
-            "n_trials": 3,
+            "n_trials": 4,
             "search_space": {"model.dropout": FloatParam(type="float", low=0.0, high=0.5)},
         }
     )
-    redundant = {"fixed_overrides": {"optimizer.lr": 3e-4}} if edit == "override" else {}
+    fixed = child.model_copy(update={"fixed_overrides": {"optimizer.lr": 3e-4}})
+    before_edit = fixed if edit in ("override", "wider-bound-fixed") else child
+    if edit == "wider-bound-fixed":
+        child = fixed
     parent = rates(3e-4) if edit == "search" else rates(3e-4, 1e-4)
     killed = harness.experiment("killed", parent)
-    started = killed.model_copy(update={"phases": [parent, child.model_copy(update=redundant)]})
-    harness.interrupt(harness.config(started), 2, signal.SIGKILL)
+    started = killed.model_copy(update={"phases": [parent, before_edit]})
+    # The wider parent launches three trials, none of which the hold may catch.
+    harness.interrupt(harness.config(started), 3, signal.SIGKILL)
     before = _launches(harness)
 
     if edit == "search":
         parent = rates(1e-4)
-    bound = killed.metric.model_copy(update={"min": 0.4 if edit == "bound" else None})
-    edited = killed.model_copy(update={"phases": [parent, child], "metric": bound})
+    elif "wider" in edit:
+        parent = rates(3e-4, 1e-4, 1e-5)
+    metric = killed.metric.model_copy(update={"min": 0.35 if "bound" in edit else None})
+    if "reread" in edit:
+        extractor = metric.extractor.model_copy(update={"expected_step": 100})
+        metric = metric.model_copy(update={"extractor": extractor})
+    edited = killed.model_copy(update={"phases": [parent, child], "metric": metric})
     assert read_trial_tables(edited).unsettled_trials == LeftTrials(running=1, wanted=int(kept))
 
     config = harness.config(edited)

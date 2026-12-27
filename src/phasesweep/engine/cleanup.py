@@ -548,7 +548,7 @@ def _awaited(
         if layer.marks or study.study_name != name:
             # Another study takes a trial by the input it trained, running or finished.
             payload = _identity_payload(experiment, phase, layer.values)
-            drawn = redrawn_params(experiment, study, payload, phase, layer.marks)
+            drawn = redrawn_params(experiment, study, payload, phase, layer)
             trials = [trial for trial in trials if trial.number in drawn]
     training = []
     ended = 0
