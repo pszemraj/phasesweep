@@ -388,6 +388,49 @@ def test_a_raise_after_crashes_starts_the_failure_count_anew(
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("sampler", ["grid", "tpe"])
+@pytest.mark.parametrize("lowered", [2, 3, 4])
+def test_a_lowered_target_gives_no_trial_back(
+    tmp_path: Path, lowered: int, sampler: Literal["grid", "tpe"]
+) -> None:
+    """Two of three values crash twice each. An edit that also lowers ``n_trials`` launches nothing, and neither does the return to the earlier target. The next raise by one launches one retry."""
+    trainer, calls = _scripted_trainer(tmp_path, "FF.FFF")
+
+    def shaped(target: int, *, edited: bool) -> Experiment:
+        partial = sampler == "grid"
+        experiment = _shaped(
+            tmp_path, trainer, target, limit=9, high=3, sampler=sampler, allow_partial_grid=partial
+        )
+        if not edited:
+            return experiment
+        extractor = LogRegexExtractor(type="log_regex", pattern=r"^x=(?P<value>[\d.]+)")
+        return experiment.model_copy(update={"metric": Metric(extractor=extractor, max=1.0)})
+
+    run_experiment(shaped(5, edited=False))
+    for target, launched in ((lowered, 5), (5, 5), (6, 6)):
+        run_experiment(shaped(target, edited=True))
+        assert len(calls.read_text().splitlines()) == launched
+
+
+@pytest.mark.integration
+def test_a_replaced_value_leaves_the_trials_spent_before_it(tmp_path: Path) -> None:
+    """Two of three values crash twice each, and a fourth value takes the trial of one retry. Replacing it with a fifth and raising ``n_trials`` by two launches that value and one retry, as adding the fifth at once does."""
+    trainer, calls = _scripted_trainer(tmp_path, "FF.FF..FF")
+
+    def shaped(target: int, *choices: int) -> Experiment:
+        experiment = _shaped(tmp_path, trainer, target, limit=9)
+        space = {"x": CategoricalParam(type="categorical", choices=list(choices))}
+        phase = experiment.phases[0].model_copy(update={"search_space": space})
+        return experiment.model_copy(update={"phases": [phase]})
+
+    run_experiment(shaped(5, 1, 2, 3))
+    run_experiment(shaped(5, 1, 2, 3, 4))
+    assert len(calls.read_text().splitlines()) == 5 + 1
+    run_experiment(shaped(7, 1, 2, 3, 5))
+    assert len(calls.read_text().splitlines()) == 5 + 1 + 2
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize("edit", ["metric", "singleton-added", "choices-reversed", "sampler"])
 @pytest.mark.parametrize("targets", [[4, 5], [5]], ids=["then-raised", "beside-a-raise"])
 def test_an_edit_undone_leaves_the_trials_spent_under_it(

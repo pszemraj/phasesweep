@@ -415,7 +415,7 @@ def kept_attempts(
     given_back: set[object] = set()
     for trial in study.get_trials(deepcopy=False):
         present.add(trial.user_attrs.get(ATTEMPT_ID_ATTR))
-        # A finished trainer's row settles those it names. A crash names those whose trials went to other draws.
+        # A finished trainer's row settles those it names. A crash names those whose trials are gone.
         named = given_back if _trainer_seconds(trial) is None else present
         named.update(trial.user_attrs.get(PASSED_OVER_ATTR, ()))
     lent = [
@@ -520,7 +520,15 @@ def kept_attempts(
         if finished and reached and _released_trials(trials) <= rerun:
             # A taken trial has another number here than in the study that launched it.
             ended.append((max(map(_launched_at, finished))[0], _accepted_trial_target(other)))
-    pool = _charged(phase, pool, others, given_back=given_back)
+    narrowed = {
+        other.study_name
+        for other in others
+        if any(
+            drawn[other.study_name].get(row.number) is None
+            for row in _finished_trials(other.get_trials(deepcopy=False))
+        )
+    }
+    pool = _charged(pool, others, given_back=given_back, narrowed=narrowed)
     tried_under = {}
     for each in pool:
         if each.terminal:
@@ -1092,11 +1100,13 @@ def walk(
                 or not ((replayed and kept.counted) or kept is retrying.get(match.draw))
             )
         ]
-        # A crash settles nothing. It names the attempts whose trials the target has no room for.
         settled = others if finished else []
-        if others:
+        # A score settles them for good. Without one, a trial that the target only has no room for
+        # counts again once it has.
+        passed = [kept for kept in others if kept.forfeits or row.state == _COMPLETE]
+        if passed:
             row.user_attrs[PASSED_OVER_ATTR] = [
-                kept.owner.trial.user_attrs[ATTEMPT_ID_ATTR] for kept in others
+                kept.owner.trial.user_attrs[ATTEMPT_ID_ATTR] for kept in passed
             ]
         if row.state == optuna.trial.TrialState.COMPLETE:
             row.system_attrs.update(tpe_feasibility(phase, experiment, row))

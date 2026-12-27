@@ -181,6 +181,45 @@ def test_an_interrupted_retry_goes_on_beside_the_values_that_an_edit_adds(
     assert launched == targets[2] + 1 + given_back
 
 
+@pytest.mark.integration
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGKILL], ids=["ctrl-c", "killed"])
+@pytest.mark.parametrize("repeats", [0, 2], ids=["grid", "repeats"])
+def test_an_edit_at_a_lowered_target_leaves_a_stopped_retry_waiting(
+    harness: RerunHarness, repeats: int, sig: signal.Signals
+) -> None:
+    """One value crashed, and its retry was stopped. A target lowered to the number of draws has no room for the retry, and an edit there that changes no trainer input launches nothing. The next raise by one continues the retry in its directory."""
+
+    def config(target: int, *values: float) -> Path:
+        phase = _phase([*values], "optimizer.lr", n_trials=target)
+        if repeats:
+            update = {
+                "sampler": Sampler(type="random", seed=0),
+                "repeats": Repeats(key="seed", values=list(range(repeats))),
+            }
+            phase = phase.model_copy(update=update)
+        return harness.config(harness.experiment("cut", phase))
+
+    def counts() -> tuple[int, int]:
+        started = list((harness.gate / "launches").glob("*/*"))
+        return len(started), len(list((harness.root / "cut").glob("**/trial_*")))
+
+    values = [1e-4, 3e-4]
+    draws = len(values) * max(1, repeats)
+    crash = harness.gate / "crash-0"
+    crash.touch()
+    harness.interrupt(config(draws + 1, *values), draws, sig)
+    crash.unlink()
+    launched, directories = counts()
+    assert launched == draws + 1
+
+    # The survivor of a kill still holds its gate, so the run has to stop it.
+    harness.complete(config(draws, *reversed(values)))
+    assert counts() == (launched, directories)
+    harness.release()
+    harness.complete(config(draws + 1, *reversed(values)))
+    assert counts() == (launched + 1, directories)
+
+
 def _latest(experiment: Experiment) -> list[optuna.trial.FrozenTrial]:
     """Read the trials of the study phase ``p`` started last."""
     storage = _resolve_storage(experiment.resolved_storage)

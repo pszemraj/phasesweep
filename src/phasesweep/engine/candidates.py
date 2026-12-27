@@ -68,6 +68,9 @@ class _Candidate(NamedTuple):
     counted: bool = False
     #: The draws of the largest search that spent a trial on it.
     among: float = math.inf
+    #: Whether its trial is gone for good if the target leaves it out: an added draw takes it, or the
+    #: search has dropped a draw since, so that the smaller one counts from its own trials.
+    forfeits: bool = False
     #: Whether seeded random with ``repeats`` had queued a retry of it that never started, which its trial of the target is kept for.
     queued: bool = False
     #: Whether it fills the next draw as part of the phase's search so far. Another attempt waits until the sampler draws its params, since the search may never go there.
@@ -164,8 +167,8 @@ class _Account(NamedTuple):
     counted: set[object]
     #: Those of which it queued a retry that never started.
     queued: set[object]
-    #: The draws of its search.
-    searched: float
+    #: Whether this search still draws every trial it finished.
+    whole: bool
 
     @property
     def size(self) -> int:
@@ -174,26 +177,25 @@ class _Account(NamedTuple):
 
 
 def _charged(
-    phase: Phase,
     pool: Sequence[_Candidate],
     studies: Sequence[optuna.Study],
     *,
     given_back: Collection[object],
+    narrowed: Collection[str],
 ) -> list[_Candidate]:
     """Settle which kept attempts the phase spent a trial on, and which of them had a retry queued.
 
-    At each draw, the study that knows the most of the attempts says so, the newest of several. What else it searched does not matter, since the draw trains the same input in all of them. Only a larger search may have given trials back to draws that this one lacks, so after it every attempt counts that any study spent a trial on.
+    At each draw, the study that knows the most of the attempts says so, the newest of several. What else it searched does not matter, since the draw trains the same input in all of them. A study that finished a draw which this search lacks may have given trials back to it, so after it every attempt counts that any study spent a trial on.
 
-    :param Phase phase: The phase.
     :param Sequence[_Candidate] pool: The kept attempts.
     :param Sequence[optuna.Study] studies: The phase's other studies, oldest first.
-    :param Collection[object] given_back: The IDs of the attempts whose trials the adopting study gave to other draws.
+    :param Collection[object] given_back: The IDs of the attempts whose trials the adopting study gave to added draws.
+    :param Collection[str] narrowed: The names of the studies that finished a draw which this search lacks.
     :return list[_Candidate]: The attempts, in the same order.
     """
     draws = {kept.owner.trial.user_attrs[ATTEMPT_ID_ATTR]: kept.draw for kept in pool}
     accounts: dict[str, _Account] = {}
     among: dict[object, float] = {}
-    cells = distinct_trials(phase) or math.inf
     for study in studies:
         trials = study.get_trials(deepcopy=False)
         known: dict[str, set[object]] = {}
@@ -214,16 +216,18 @@ def _charged(
         searched = recorded_draws(study)
         among |= {each: max(searched, among.get(each, 0)) for each in spent & draws.keys()}
         for draw, ids in known.items():
-            said = _Account(ids, ids & spent, ids & queued, searched)
+            whole = study.study_name not in narrowed
+            said = _Account(ids, ids & spent, ids & queued, whole)
             if draw not in accounts or said.size >= accounts[draw].size:
                 accounts[draw] = said
     charged = []
     for kept in pool:
         attempt_id, account = kept.owner.trial.user_attrs[ATTEMPT_ID_ATTR], accounts.get(kept.draw)
         if account is not None and attempt_id not in given_back:
-            counted = account.counted if account.searched <= cells else among
+            counted = account.counted if account.whole else among
             kept = kept._replace(
                 counted=kept.counted or attempt_id in counted,
+                forfeits=not account.whole,
                 queued=kept.terminal and attempt_id in account.queued,
                 among=among.get(attempt_id, math.inf),
             )
@@ -289,7 +293,7 @@ def _positions_held(phase: Phase, history: DrawHistory) -> dict[str, int]:
 def _hold_spent(phase: Phase, history: DrawHistory, pool: list[_Candidate]) -> bool:
     """Say whether the target holds what the phase spent, each retry it owes and one trial for each other draw, so that the study goes on exactly where the phase was.
 
-    The other draws are all those of a finite search, or the rest of the repeat groups begun, with those that a changed finite search has added. Where the target has room for the draws but not for every retry, as many as are too many give their trials back, a retry that never started first. Another phase's results open only the repeat groups that the target has room for.
+    The other draws are all those of a finite search, or the rest of the repeat groups begun, with those that a changed finite search has added. Where the target has room for the draws but not for every retry, those that are too many go without, a retry that never started first. Only a draw that the phase has yet to try takes the trial of a retry that ended. A target that is too low for another reason was lowered: a retry that never ended waits for a raise, as it does without an edit, and the other trials count again after one. Another phase's results open only the repeat groups that the target has room for.
 
     :param Phase phase: The phase.
     :param DrawHistory history: The study's rows.
@@ -326,14 +330,35 @@ def _hold_spent(phase: Phase, history: DrawHistory, pool: list[_Candidate]) -> b
     else:
         draws = cells
     at = _positions_held(phase, history)
+    excess = max(0, draws + retried - phase.n_trials)
+    queued = sorted(
+        (kept for kept in pool if kept.queued), key=lambda kept: _launched_at(kept.owner.trial)
+    )[:excess]
+    cut = excess - len(queued)
+    counted = {kept.draw for kept in pool if kept.counted}
+    tried = at.keys() | {
+        kept.draw
+        for kept, group in zip(pool, groups, strict=True)
+        if (kept.counted or not kept.lent) and (axis is None or group in begun)
+    }
+    # A draw takes the trial only of an attempt that was spent before an edit added it.
+    before = sum(kept.counted and (cells is None or kept.among < cells) for kept in pool)
+    added = min(max(0, draws - len(tried)), before)
+    unfinished = sorted(
+        (kept for draw, kept in owed.items() if draw in at or draw in counted),
+        key=lambda kept: _launched_at(kept.owner.trial),
+        reverse=True,
+    )[: max(0, cut - added)]
+    cut -= len(unfinished)
+    waiting = {id(kept) for kept in unfinished}
     spent: dict[str, list[_Candidate]] = {}
     for kept in sorted(pool, key=lambda kept: _launched_at(kept.owner.trial)):
-        if kept.counted or kept is owed.get(kept.draw):
+        if kept.counted or (kept is owed.get(kept.draw) and id(kept) not in waiting):
             spent.setdefault(kept.draw, []).append(kept)
     # A result or an interrupted retry stands for the attempts before it. Of crashes alone the first
     # stands, in the study or here, so that a raise can take the later ones after it.
     replaced = [
-        (place, _launched_at(kept.owner.trial), id(kept))
+        (place, _launched_at(kept.owner.trial), kept)
         for draw, each in spent.items()
         if at.get(draw) not in history.measured
         for place, kept in enumerate(
@@ -344,23 +369,29 @@ def _hold_spent(phase: Phase, history: DrawHistory, pool: list[_Candidate]) -> b
             else each[:0:-1]
         )
     ]
-    queued = [(-1, _launched_at(kept.owner.trial), id(kept)) for kept in pool if kept.queued]
-    excess = max(0, draws + retried - phase.n_trials)
-    given = {(place < 0, kept) for place, _, kept in sorted([*queued, *replaced])[:excess]}
-    pool[:] = [
-        kept._replace(
-            counted=kept.counted and (False, id(kept)) not in given,
-            queued=kept.queued and (True, id(kept)) not in given,
-        )
-        for kept in pool
-    ]
-    if excess > len(queued) + len(replaced):
+    if cut > len(replaced):
         return False
+    taken = [kept for *_, kept in sorted(replaced, key=itemgetter(0, 1))[:cut]]
+    without = {id(kept): place < added for place, kept in enumerate(taken)}
+    never_started = {id(kept) for kept in queued}
+    kept_groups = [
+        (
+            kept._replace(
+                counted=kept.counted and id(kept) not in without,
+                forfeits=kept.forfeits or without.get(id(kept), False),
+                queued=kept.queued and id(kept) not in never_started,
+            ),
+            group,
+        )
+        for kept, group in zip(pool, groups, strict=True)
+        if id(kept) not in waiting
+    ]
+    pool[:] = [kept for kept, _ in kept_groups]
     if axis is not None:
         room = (drawn_cells(phase, retried=retried - excess) or 0) // len(axis.values) - len(begun)
         begun.add(None)
         begun |= set([*dict.fromkeys(group for group in groups if group not in begun)][:room])
-        pool[:] = [kept for kept, group in zip(pool, groups, strict=True) if group in begun]
+        pool[:] = [kept for kept, group in kept_groups if group in begun]
     return True
 
 
