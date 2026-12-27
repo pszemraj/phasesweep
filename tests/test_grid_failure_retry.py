@@ -455,6 +455,29 @@ def test_the_target_a_stopped_phase_names_after_a_search_edit_launches_what_it_s
 
 
 @pytest.mark.integration
+def test_a_retry_without_a_result_owes_nothing_once_a_later_one_crashed(tmp_path: Path) -> None:
+    """Two of three values crash. The first one's retry leaves no result, so it runs again and crashes, and the second one's retry crashes too. A corrected metric launches nothing. A raise by one beside an earlier phase that trains the second value launches that training alone: the phase takes it as its next trial and owes the first value no further run."""
+    trainer, calls = _scripted_trainer(tmp_path, "FF.NFF")
+    extractor = LogRegexExtractor(type="log_regex", pattern=r"^x=(?P<value>[\d.]+)")
+
+    def launched(target: int, *, corrected: bool = True, lent: bool = False) -> int:
+        experiment = _shaped(tmp_path, trainer, target, limit=9, high=3)
+        phase = experiment.phases[0]
+        space = {"x": IntParam(type="int", low=2, high=2)}
+        lender = phase.model_copy(update={"name": "a", "n_trials": 1, "search_space": space})
+        update: dict[str, object] = {"phases": [lender, phase] if lent else [phase]}
+        if corrected:
+            update["metric"] = Metric(extractor=extractor, max=1.0)
+        before = len(calls.read_text().splitlines()) if calls.exists() else 0
+        run_experiment(experiment.model_copy(update=update))
+        return len(calls.read_text().splitlines()) - before
+
+    assert launched(5, corrected=False) == 6
+    assert launched(5) == 0
+    assert launched(6, lent=True) == 1
+
+
+@pytest.mark.integration
 def test_a_replaced_value_leaves_the_trials_spent_before_it(tmp_path: Path) -> None:
     """Two of three values crash twice each, and a fourth value takes the trial of one retry. Replacing it with a fifth and raising ``n_trials`` by two launches that value and one retry, as adding the fifth at once does."""
     trainer, calls = _scripted_trainer(tmp_path, "FF.FF..FF")

@@ -6,6 +6,7 @@ import copy
 import math
 from collections import Counter
 from collections.abc import Callable, Collection, Mapping, Sequence
+from datetime import datetime
 from operator import itemgetter
 from typing import NamedTuple
 
@@ -121,6 +122,21 @@ def _by_fit(candidates: list[_Candidate], *, by_result: bool) -> list[_Candidate
     return [*own, *lent, *(kept for kept in candidates if not kept.measured)]
 
 
+def _last_launches(
+    phase: Phase, rows: Sequence[optuna.trial.FrozenTrial]
+) -> dict[str, tuple[datetime, int]]:
+    """Find when a study last launched each draw.
+
+    :param Phase phase: The phase.
+    :param Sequence[optuna.trial.FrozenTrial] rows: The rows the study holds.
+    :return dict[str, tuple[datetime, int]]: The latest launch by draw.
+    """
+    launches = [
+        (configuration_id(phase.search_space, row.params), _launched_at(row)) for row in rows
+    ]
+    return dict(sorted(launches, key=itemgetter(1)))
+
+
 def _drop_continued(
     phase: Phase, rows: Sequence[optuna.trial.FrozenTrial], pool: list[_Candidate]
 ) -> None:
@@ -132,11 +148,9 @@ def _drop_continued(
     :param Sequence[optuna.trial.FrozenTrial] rows: The rows the study holds.
     :param list[_Candidate] pool: The kept attempts, reduced in place.
     """
-    held = [(configuration_id(phase.search_space, row.params), _launched_at(row)) for row in rows]
+    in_study = _last_launches(phase, rows)
     own = [(kept.draw, _launched_at(kept.owner.trial)) for kept in pool if not kept.lent]
-    in_study, anywhere = (
-        dict(sorted(launches, key=itemgetter(1))) for launches in (held, held + own)
-    )
+    anywhere = dict(sorted([*in_study.items(), *own], key=itemgetter(1)))
     pool[:] = [
         kept
         for kept in pool
@@ -240,19 +254,28 @@ def _charged(
     return [kept._replace(queued=kept.queued and newest.get(kept.draw) is kept) for kept in charged]
 
 
-def _owed_retries(pool: Sequence[_Candidate]) -> dict[str, _Candidate]:
+def _owed_retries(
+    phase: Phase, rows: Sequence[optuna.trial.FrozenTrial], pool: Sequence[_Candidate]
+) -> dict[str, _Candidate]:
     """Find the attempts whose trial the phase owes a rerun: interrupted ones, and those that left nothing to score and spent no trial for it.
 
+    :param Phase phase: The phase.
+    :param Sequence[optuna.trial.FrozenTrial] rows: The rows the study holds.
     :param Sequence[_Candidate] pool: The kept attempts.
-    :return dict[str, _Candidate]: The newest attempt of each draw where that one is such.
+    :return dict[str, _Candidate]: The newest attempt of each draw where that one is such and the study launched none after it.
     """
+    in_study = _last_launches(phase, rows)
     return {
         draw: kept
         for draw, kept in _newest_tries(pool).items()
-        if not kept.terminal
-        or (
-            not kept.counted and kept.owner.trial.user_attrs.get(LEFT_NOTHING_TO_SCORE_ATTR) is True
+        if (
+            not kept.terminal
+            or (
+                not kept.counted
+                and kept.owner.trial.user_attrs.get(LEFT_NOTHING_TO_SCORE_ATTR) is True
+            )
         )
+        and (at := _launched_at(kept.owner.trial)) >= in_study.get(draw, at)
     }
 
 
@@ -305,7 +328,7 @@ def _hold_spent(phase: Phase, history: DrawHistory, pool: list[_Candidate]) -> b
     :return bool: Whether it does.
     """
     cells = distinct_trials(phase)
-    owed = _owed_retries(pool)
+    owed = _owed_retries(phase, history.trials, pool)
     retried = history.retried + _retries_ahead(phase, history, pool, owed)
     axis = repeat_axis(phase.repeats, phase.search_space) if draws_whole_groups(phase) else None
     begun: set[str | None] = set()

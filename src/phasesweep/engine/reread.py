@@ -932,7 +932,7 @@ def walk(
     if replay is None and not replayed:
         _leave_out(experiment, phase, rows, pool, read)
     held = {configuration_id(phase.search_space, row.params) for row in rows}
-    retrying = _owed_retries(pool)
+    retrying = _owed_retries(phase, rows, pool)
     by_result = retries_failures(phase)
     whole_groups = draws_whole_groups(phase)
     launching: set[int] = set()
