@@ -387,17 +387,34 @@ def test_a_raise_after_crashes_starts_the_failure_count_anew(
 
 
 @pytest.mark.integration
-def test_a_raise_with_an_edit_undone_launches_one_trial(tmp_path: Path) -> None:
-    """Two of three values crash, and one of them again in a raise by one with another metric. The metric goes back in one edit with the next raise, which retries the other value alone."""
+@pytest.mark.parametrize("edit", ["metric", "singleton-added", "choices-reversed", "sampler"])
+@pytest.mark.parametrize("targets", [[4, 5], [5]], ids=["then-raised", "beside-a-raise"])
+def test_an_edit_undone_leaves_the_trials_spent_under_it(
+    tmp_path: Path, edit: str, targets: list[int]
+) -> None:
+    """Two of three values crash, and one of them again in a raise by one with an edit that changes no trainer input. Undoing that edit launches nothing, and the next raise by one retries the other value alone, whether they come together or apart."""
     trainer, calls = _scripted_trainer(tmp_path, "FF.F")
-    extractor = LogRegexExtractor(type="log_regex", pattern=r"^x=(?P<value>[\d.]+)")
 
-    for target in (3, 4, 5):
+    def shaped(target: int, *, edited: bool = False) -> Experiment:
         experiment = _shaped(tmp_path, trainer, target, limit=9, high=3)
-        if target == 4:
-            metric = Metric(extractor=extractor, max=1.0)
-            experiment = experiment.model_copy(update={"metric": metric})
-        run_experiment(experiment)
+        choices = [3, 2, 1] if edited and edit == "choices-reversed" else [1, 2, 3]
+        space: dict[str, SearchParam] = {"x": CategoricalParam(type="categorical", choices=choices)}
+        update: dict[str, object] = {"search_space": space}
+        if edited and edit == "singleton-added":
+            space["w"] = CategoricalParam(type="categorical", choices=[1])
+        if edited and edit == "sampler":
+            update["sampler"] = Sampler(type="random", seed=0)
+        phase = experiment.phases[0].model_copy(update=update)
+        experiment = experiment.model_copy(update={"trainer_config": {"w": 1}, "phases": [phase]})
+        if edited and edit == "metric":
+            extractor = LogRegexExtractor(type="log_regex", pattern=r"^x=(?P<value>[\d.]+)")
+            return experiment.model_copy(update={"metric": Metric(extractor=extractor, max=1.0)})
+        return experiment
+
+    run_experiment(shaped(3))
+    run_experiment(shaped(4, edited=True))
+    for target in targets:
+        run_experiment(shaped(target))
         assert len(calls.read_text().splitlines()) == target
 
 

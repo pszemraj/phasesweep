@@ -14,7 +14,14 @@ import pytest
 
 from phasesweep import run_experiment
 from phasesweep.config.models import ExecutionContext, Experiment, Metric, Phase
-from phasesweep.config.search import CategoricalParam, FloatParam, IntParam, Repeats, Sampler
+from phasesweep.config.search import (
+    CategoricalParam,
+    FloatParam,
+    IntParam,
+    Repeats,
+    Sampler,
+    SearchParam,
+)
 from phasesweep.engine import reread as reread_ops
 from phasesweep.engine.errors import (
     NoFeasibleTrialError,
@@ -437,6 +444,110 @@ def test_an_edit_keeps_the_trials_of_interrupted_repeat_retries(
     assert winner.params["x"] == min(
         float(line.split()[0]) for line in launches.read_text().splitlines()
     )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "edit",
+    [
+        "repeats-reversed",
+        "singleton-added",
+        "untried-value-removed",
+        "values-added",
+        "key-changed-and-phase-added",
+    ],
+)
+@pytest.mark.parametrize("crashed", [1, 2])
+@pytest.mark.parametrize("cut", [False, True], ids=["finished", "interrupted"])
+def test_an_edit_beside_a_raise_gives_no_repeat_retry_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cut: bool, crashed: int, edit: str
+) -> None:
+    """A member of one or of both groups drawn from twenty values crashes and is retried, or the phase deadline cuts the first retry after a checkpoint. The next raise pays for no other group, so it finishes those retries alone, although the edit beside it starts another search or adds a phase that trains the last member first."""
+    members = crashed + 1
+    crashes = (1, members + 1)[:crashed]
+    launches, started = tmp_path / "launches", tmp_path / "started"
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        f"""
+        import argparse, json, signal, sys
+        from pathlib import Path
+
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--out", type=Path)
+        parser.add_argument("--x", type=int)
+        parser.add_argument("--seed", type=int)
+        args, _ = parser.parse_known_args()
+        launches, step = Path({str(launches)!r}), args.out.with_name("step")
+        calls = launches.read_text().splitlines() if launches.exists() else []
+        with launches.open("a") as handle:
+            print(args.x, args.seed, step.exists(), file=handle)
+        if len(calls) in {crashes}:
+            sys.exit(1)
+        step.touch()
+        if {cut} and len(calls) == {2 * members}:
+            {announce_start(started)}
+            signal.pause()
+        args.out.write_text(json.dumps({{"loss": args.x, "alt": args.x}}))
+        """,
+    )
+    values = list(range(20))
+
+    def shaped(target: int, *, edited: bool = False, budget: float | None = None) -> Experiment:
+        tried = [line.split() for line in launches.read_text().splitlines()] if edited else []
+        choices, seeds, phases = values, list(range(members)), []
+        space: dict[str, SearchParam] = {}
+        if edited and edit == "repeats-reversed":
+            seeds = seeds[::-1]
+        elif edited and edit == "singleton-added":
+            space["w"] = CategoricalParam(type="categorical", choices=[1])
+        elif edited and edit == "untried-value-removed":
+            untried = max({*values} - {int(x) for x, *_ in tried})
+            choices = [value for value in values if value != untried]
+        elif edited and edit == "values-added":
+            choices = [*values, 20, 21]
+        elif edited:
+            x, seed, _ = tried[crashes[-1]]
+            member = CategoricalParam(type="categorical", choices=[int(x)])
+            phases = [
+                Phase(
+                    name="a",
+                    n_trials=1,
+                    gpu_policy="none",
+                    sampler=Sampler(type="grid"),
+                    search_space={"x": member},
+                    fixed_overrides={"seed": int(seed)},
+                )
+            ]
+        phase = Phase(
+            name="p",
+            n_trials=target,
+            gpu_policy="none",
+            timeout_seconds_per_phase=budget,
+            sampler=Sampler(type="random", seed=12),
+            search_space={"x": CategoricalParam(type="categorical", choices=choices), **space},
+            repeats=Repeats(key="seed", values=[*seeds]),
+        )
+        config = _config(tmp_path, trainer, phase, "alt" if phases else "loss")
+        return config.model_copy(update={"trainer_config": {"w": 1}, "phases": [*phases, phase]})
+
+    with contextlib.suppress(NoFeasibleTrialError):
+        run_experiment(shaped(2 * members))
+    if cut:
+        trial = cut_trial_at_phase_deadline(monkeypatch, trial_id=2 * members, started=started)
+        with pytest.raises(PhaseTimeoutError):
+            run_experiment(shaped(2 * members + crashed, budget=30))
+        assert killed_while_training(trial)
+    else:
+        run_experiment(shaped(2 * members + crashed))
+    before = launches.read_text().splitlines()
+
+    winner = run_experiment(shaped(2 * members + crashed + 1, edited=True))["p"]
+
+    launched = launches.read_text().splitlines()
+    assert len(launched) - len(before) == (crashed if cut else 0)
+    resumed = f"{before[-1].rsplit(' ', 1)[0]} True" in launched[len(before) :]
+    assert resumed == (cut and not (crashed == 1 and edit == "key-changed-and-phase-added"))
+    assert winner.params["x"] == min(int(line.split()[0]) for line in before)
 
 
 @pytest.mark.integration

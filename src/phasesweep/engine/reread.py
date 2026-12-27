@@ -44,6 +44,7 @@ from phasesweep.engine.candidates import (
     _by_fit,
     _Candidate,
     _charge_score,
+    _charged,
     _drop_continued,
     _hold_spent,
     _leave_out,
@@ -409,11 +410,12 @@ def kept_attempts(
     :return list[_Candidate]: The terminal and interrupted attempts whose input a draw of this study trains.
     """
     present: set[object] = set()
+    given_back: set[object] = set()
     for trial in study.get_trials(deepcopy=False):
-        present |= {
-            trial.user_attrs.get(ATTEMPT_ID_ATTR),
-            *trial.user_attrs.get(PASSED_OVER_ATTR, ()),
-        }
+        present.add(trial.user_attrs.get(ATTEMPT_ID_ATTR))
+        # A finished trainer's row settles those it names. A crash names those whose trials went to other draws.
+        named = given_back if _trainer_seconds(trial) is None else present
+        named.update(trial.user_attrs.get(PASSED_OVER_ATTR, ()))
     lent = [
         _Candidate(
             owner=owner,
@@ -424,8 +426,7 @@ def kept_attempts(
             measurements=measurements,
             lent=True,
             # A renamed phase goes on with the trials its search spent under the other name.
-            paid=(continued := _same_search(study, owner.study)),
-            counted=continued,
+            counted=_same_search(study, owner.study),
             unasked=unasked,
         )
         for owner, recorded, unasked, measurements in lending.attempts
@@ -517,28 +518,7 @@ def kept_attempts(
         if finished and reached and _released_trials(trials) <= rerun:
             # A taken trial has another number here than in the study that launched it.
             ended.append((max(map(_launched_at, finished))[0], _accepted_trial_target(other)))
-    # The study of this search that holds the most of these attempts says which of them its trials went to, taken ones among them. Without one, that of any search says what the phase spent.
-    pooled = {each.owner.trial.user_attrs[ATTEMPT_ID_ATTR] for each in pool}
-    spent: set[object] = set()
-    counted: set[object] = set()
-    queued: set[object] = set()
-    for other in others:
-        trials = other.get_trials(deepcopy=False)
-        ids = {row.user_attrs.get(ATTEMPT_ID_ATTR) for row in _finished_trials(trials)} & pooled
-        if ids and same_search[other.study_name] and len(ids) >= len(spent):
-            spent = ids
-        elif spent or len(ids) < len(counted):
-            continue
-        counted = ids
-        queued = {
-            trials[number].user_attrs.get(ATTEMPT_ID_ATTR)
-            for row in trials
-            if row.state == optuna.trial.TrialState.WAITING
-            and isinstance(number := row.user_attrs.get(RERUN_OF_ATTR), int)
-        }
-    last = {
-        each.draw: each for each in sorted(pool, key=lambda kept: _launched_at(kept.owner.trial))
-    }
+    pool = _charged(pool, others, given_back=given_back)
     tried_under = {}
     for each in pool:
         if each.terminal:
@@ -547,12 +527,7 @@ def kept_attempts(
     return [
         each._replace(
             tried_under=tried_under.get(each.draw, 0),
-            paid=each.paid or each.owner.trial.user_attrs[ATTEMPT_ID_ATTR] in spent,
-            counted=each.counted or each.owner.trial.user_attrs[ATTEMPT_ID_ATTR] in counted,
-            queued=draws_whole_groups(phase)
-            and each.terminal
-            and last[each.draw] is each
-            and each.owner.trial.user_attrs[ATTEMPT_ID_ATTR] in queued,
+            queued=each.queued and draws_whole_groups(phase),
         )
         for each in pool
     ]
@@ -936,7 +911,7 @@ def walk(
                 # An interrupted retry is in the study before any launch, so its trial counts. A
                 # result that spent no trial of the phase takes only one that nothing else needs.
                 if (replayed and (kept.counted or kept is retrying.get(kept.draw))) or (
-                    kept.terminal and (kept.paid or left > undrawn + ahead)
+                    kept.terminal and (kept.counted or left > undrawn + ahead)
                 ):
                     retry = Slot(source)
                     # A failure streak stands only in the order the trials ran.
@@ -1054,10 +1029,10 @@ def walk(
         # While the target holds them all, the attempts that spent a trial fill their slots before
         # the score does. A score settles what is left, and without one an owed retry stays for the
         # slot that continues it.
-        settled = [
+        others = [
             kept
-            for kept in fits
-            if finished
+            for kept in (fits if finished else pool)
+            if kept.draw == match.draw
             and kept is not match
             and kept is not scorer
             and (
@@ -1065,9 +1040,11 @@ def walk(
                 or not ((replayed and kept.counted) or kept is retrying.get(match.draw))
             )
         ]
-        if settled:
+        # A crash settles nothing. It names the attempts whose trials the target has no room for.
+        settled = others if finished else []
+        if others:
             row.user_attrs[PASSED_OVER_ATTR] = [
-                kept.owner.trial.user_attrs[ATTEMPT_ID_ATTR] for kept in settled
+                kept.owner.trial.user_attrs[ATTEMPT_ID_ATTR] for kept in others
             ]
         if row.state == optuna.trial.TrialState.COMPLETE:
             row.system_attrs.update(tpe_feasibility(phase, experiment, row))
@@ -1106,7 +1083,7 @@ def walk(
         held.add(match.draw)
         if continued:
             _record_recovery_boundary(mirror, phase)
-        queued = replayed and match.queued and row.state != _COMPLETE
+        queued = replayed and match.queued and scorer is None
         if queued:
             queue_rerun(mirror, row)
         yield Adopt(match, row, slot.waiting, abort, continued, spends, queued)
