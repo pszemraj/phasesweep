@@ -13,7 +13,7 @@ import pytest
 
 from phasesweep import run_experiment
 from phasesweep.config.models import ExecutionContext, Experiment, Phase
-from phasesweep.config.search import CategoricalParam, FloatParam, Sampler
+from phasesweep.config.search import CategoricalParam, FloatParam, Repeats, Sampler
 from phasesweep.engine.cleanup import LeftTrials, stale_running_notice
 from phasesweep.engine.errors import (
     LaunchEnvironmentError,
@@ -32,6 +32,7 @@ from phasesweep.engine.read import inspect_status, read_trial_tables
 from phasesweep.engine.state import ATTEMPT_ID_ATTR, FAILURE_REASON_ATTR, _trial_attempt_dir
 from phasesweep.errors import PhaseSweepError
 from phasesweep.evidence.models import RequiredFileGate
+from phasesweep.runtime.json import JsonValue
 from phasesweep.runtime.reaper import PROCESS_IDENTITY_FILE
 from phasesweep.runtime.supervisor import ATTEMPT_LIFECYCLE_FILE
 from tests.conftest import (
@@ -799,6 +800,56 @@ def test_a_childs_trainer_is_judged_by_what_its_parent_selects_now(
         harness.complete(config)
     assert (_WAITING in harness.log.read_text()) == kept
     assert _launches(harness) == before + launches
+
+
+def test_a_phase_without_a_search_rules_out_no_trainer_of_another(harness: RerunHarness) -> None:
+    """A phase repeats one configuration, and an independent search is killed while it trains its last value. A third phase inherits from both. The edit adds a repeat, a value and a bound that leaves out one of the recorded repeats, so the first phase has no winner. That says nothing about the search, whose trainer the run waits for. Once the bound is dropped, only what the edit added is trained."""
+
+    def chain(seeds: list[JsonValue], decays: list[JsonValue]) -> list[Phase]:
+        repeated = _PHASE.model_copy(
+            update={
+                "n_trials": len(seeds),
+                "sampler": Sampler(type="grid"),
+                "search_space": {},
+                "fixed_overrides": {"optimizer.lr": 3e-4},
+                "repeats": Repeats(key="seed", values=seeds),
+            }
+        )
+        decay = CategoricalParam(type="categorical", choices=decays)
+        search = _rates(3e-4, name="q").model_copy(
+            update={"n_trials": len(decays), "search_space": {"optimizer.weight_decay": decay}}
+        )
+        dropout = CategoricalParam(type="categorical", choices=[0.1])
+        child = search.model_copy(
+            update={
+                "name": "r",
+                "inherits": ["p", "q"],
+                "n_trials": 1,
+                "search_space": {"model.dropout": dropout},
+            }
+        )
+        return [repeated, search, child]
+
+    experiment = harness.experiment("killed", chain([1, 2], [0.0, 0.01, 0.1])[0])
+    killed = experiment.model_copy(update={"phases": chain([1, 2], [0.0, 0.01, 0.1])})
+    harness.interrupt(harness.config(killed), 2, signal.SIGKILL)
+    low, high = sorted(trial.value for trial in phase_trials(killed, "p") if trial.value)
+    metric = killed.metric.model_copy(update={"max": (low + high) / 2})
+    grown = killed.model_copy(update={"phases": chain([1, 2, 3], [0.0, 0.01, 0.1, 0.2])})
+    bounded = grown.model_copy(update={"metric": metric})
+    assert read_trial_tables(bounded).unsettled_trials == LeftTrials(running=1, wanted=1)
+
+    run = harness.spawn(harness.config(bounded))
+    while _WAITING not in harness.log.read_text():
+        assert run.poll() is None, harness.log.read_text()
+        time.sleep(0.05)
+    harness.release()
+    assert run.wait(timeout=60) != 0
+    harness.complete(harness.config(grown))
+
+    held = addressed_phase_study(grown, "q").trials
+    assert sorted(row.params["optimizer.weight_decay"] for row in held) == [0.0, 0.01, 0.1, 0.2]
+    assert _launches(harness) == 3 + 4 + 1
 
 
 def test_a_better_kept_result_settles_the_parent_before_recovery(

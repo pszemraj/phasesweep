@@ -20,6 +20,7 @@ from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import (
     SearchParam,
     distinct_trials,
+    draws_whole_space,
     inheritance_cell,
     inherited_start,
 )
@@ -85,6 +86,8 @@ class LentAttempt(NamedTuple):
     unasked: bool
     #: Gate verdicts from every study that read it.
     measurements: Sequence[GateMeasurement] = ()
+    #: Whether the phase spent this trial itself, in this very search under a name it had before.
+    continued: bool = False
 
 
 class Lending(NamedTuple):
@@ -98,16 +101,6 @@ class Lending(NamedTuple):
 
 
 NOTHING_LENT = Lending()
-
-
-def draws_whole_space(phase: Phase) -> bool:
-    """Say whether a phase draws every configuration its search space holds.
-
-    :param Phase phase: The phase.
-    :return bool: ``False`` for an endless space, or more configurations than ``n_trials``.
-    """
-    cells = distinct_trials(phase)
-    return cells is not None and phase.n_trials >= cells
 
 
 def counted_takes(study: optuna.Study) -> Counter[str]:
@@ -223,7 +216,12 @@ def lend(
         )
         for attempt, params, unasked in matches
     )
-    return Lending([each for each in lent if each is not None], pool.studies, left_out)
+    attempts = [
+        each._replace(continued=_attempt_id(each.owner.trial) in exact)
+        for each in lent
+        if each is not None
+    ]
+    return Lending(attempts, pool.studies, left_out)
 
 
 def possible_takes(

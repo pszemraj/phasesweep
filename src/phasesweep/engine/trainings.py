@@ -370,15 +370,21 @@ class ParentLayer(NamedTuple):
         }
 
     def rules_out(self, trained: TrainedInput) -> bool:
-        """Say whether an input holds values that a parent can no longer select.
+        """Say whether an input needs a selection that can no longer be made.
 
         :param TrainedInput trained: What a trial's trainer received.
-        :return bool: Whether it holds those of one of its trials in :attr:`ruled_out`.
+        :return bool: Whether it needs one of :attr:`ruled_out`.
         """
         values = flatten_trainer_config(trained.values)
+        needed = {
+            mark: values[key]
+            for key, mark in self.values.items()
+            if isinstance(mark, str) and mark in self.marks and key in values
+        }
         return any(
-            all(key in values and _same_value(values[key], params[key]) for key in params)
-            for params in self.ruled_out
+            each.keys() <= needed.keys()
+            and all(_same_value(needed[mark], value) for mark, value in each.items())
+            for each in self.ruled_out
         )
 
 

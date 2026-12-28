@@ -230,7 +230,7 @@ def rank_study(
 def _only_taken_is_left(
     trials: Sequence[optuna.trial.FrozenTrial], taken: Container[int], phase: Phase | None
 ) -> bool:
-    """Say whether a phase launched trials, none of whose trainers finished, beside one taken configuration.
+    """Say whether a phase launched trials, none of whose trainers finished, for values that still have no result, beside one taken configuration.
 
     A phase that trains the configuration it inherits learns from it whether the trainer still works. One that takes that result does not, so it needs another trial whose trainer finished before later phases build on it. Results of several configurations are a search, which a new value that crashes does not undo. A phase of one configuration has no other trial to learn from, so the taken result is its winner.
 
@@ -241,10 +241,12 @@ def _only_taken_is_left(
     """
     if phase is not None and space_size(phase.search_space) == 1:
         return False
-    finished = _finished_trials(trials)
+    draws = DrawHistory(trials)
+    finished = draws.finished
     own = [trial for trial in finished if trial.number not in taken]
     return (
-        0 < len(own) < len(finished)
+        len(own) < len(finished)
+        and any(draws.positions[trial.number] not in draws.measured for trial in own)
         and not any(map(_trainer_finished, own))
         and not _took_a_search(finished, taken, phase)
     )

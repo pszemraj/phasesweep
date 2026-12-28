@@ -25,6 +25,7 @@ from phasesweep.config.search import (
     conditional_retries,
     distinct_trials,
     draws_adaptively,
+    draws_whole_space,
 )
 from phasesweep.engine.adoption_plan import AdoptionPlan, plan_adoption
 from phasesweep.engine.artifact_roots import (
@@ -112,7 +113,7 @@ from phasesweep.engine.study_policy import (
     _validate_study_direction,
     validate_adopted_environment,
 )
-from phasesweep.engine.taking import NOTHING_LENT, Lending, counted_takes, draws_whole_space
+from phasesweep.engine.taking import NOTHING_LENT, Lending, counted_takes
 from phasesweep.engine.trainings import NO_PARENT, ParentLayer, training_pool
 from phasesweep.engine.trial import EnvironmentIdentity, _environment_identity
 from phasesweep.errors import PhaseSweepError
@@ -914,12 +915,13 @@ def _replay_phases(
         elif phase.name in needed:
             winners[phase.name] = stand_in
             missing[phase.name] = missing_values | (phase.search_space.keys() - observed.keys())
-            trainings.leave_open(phase, inherited_winners)
-            trainings.ruled_out[phase.name] = [
-                {key: json_value(row.params[key]) for key in phase.search_space}
+            selected = trainings.leave_open(phase, inherited_winners)
+            outside = [
+                {str(mark): json_value(row.params[key]) for key, mark in selected.items()}
                 for row in held
                 if _trial_count_state(row, experiment) == "INFEASIBLE"
             ]
+            trainings.ruled_out.update({str(mark): outside for mark in selected.values()})
     return StudyAddresses(addresses, unresolved, winners, layers, recorded, refusals)
 
 

@@ -128,6 +128,7 @@ from phasesweep.engine.study_policy import (
     _rerun_slots,
     _retire_partial_decision,
     _settled_trial_count,
+    _standing_abort,
     _streak_outside_bounds,
     _validate_recorded_adoption_target,
     _validate_study_direction,
@@ -1057,8 +1058,8 @@ def _finish_phase(run: _PhaseExecution, *, phase_fingerprint: str) -> Winner:
     timed_out_incomplete = run.deadline_exhausted and incomplete
     accepted_partial_timeout = phase.allow_incomplete_on_timeout and timed_out_incomplete
     if run.aborted and not timed_out_incomplete and not ended:
-        abort = _load_phase_policy_state(study, experiment).abort
-        assert abort is not None  # an aborted run recorded its abort with the tripping outcome
+        abort, _ = _standing_abort(phase, study, _load_phase_policy_state(study, experiment))
+        assert abort is not None  # The run stopped on it.
         raise (
             PhaseTrialsInfeasibleError
             if _streak_outside_bounds(experiment, study, abort)
@@ -1413,7 +1414,8 @@ def _run_phase(
                             run.resume_from(state)
                             draws = DrawHistory(study.get_trials(deepcopy=False))
                             run.finished_trials = len(draws.finished)
-                            if state.abort is not None:
+                            abort, retired = _standing_abort(phase, study, state)
+                            if abort is not None and not retired:
                                 run.abort_recorded = True
                                 run.stop_launches()
                                 break

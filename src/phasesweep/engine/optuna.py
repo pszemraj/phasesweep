@@ -33,6 +33,7 @@ from phasesweep.config.search import (
     SearchParam,
     configuration_id,
     drawn_cells,
+    draws_whole_space,
     grid_search_space,
     nearest_untried,
     phase_draws,
@@ -346,7 +347,8 @@ class DrawHistory:
         left = phase.n_trials - len(self.finished)
         cells = drawn_cells(phase, retried=self.retried)
         if cells is not None:
-            left = min(left, cells - len(self.tries))
+            untried = cells - len(self.tries)
+            left = untried if draws_whole_space(phase) else min(left, untried)
         return max(0, left)
 
     def target(self, phase: Phase) -> int:
@@ -360,13 +362,17 @@ class DrawHistory:
         :param Phase phase: Phase whose ``n_trials`` is judged.
         :return int: Finished trials at which the phase is complete.
         """
+        finished = len(self.finished)
         ceiling = retry_target_ceiling(
-            phase,
-            finished=len(self.finished),
-            settled=len(self.settled(phase)),
-            retried=self.retried,
+            phase, finished=finished, settled=len(self.settled(phase)), retried=self.retried
         )
-        return phase.n_trials if ceiling is None else min(phase.n_trials, ceiling)
+        if ceiling is None:
+            return phase.n_trials
+        wanted = phase.n_trials
+        if draws_whole_space(phase):
+            # Retries never take the first trial of a value, such as one that an edit added.
+            wanted = max(wanted, finished + self.untried(phase))
+        return min(wanted, ceiling)
 
 
 def holds_published_history(studies: Sequence[optuna.Study], expected: _TrialRef | None) -> bool:

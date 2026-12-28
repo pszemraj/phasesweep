@@ -24,6 +24,7 @@ from phasesweep.config.search import (
     configuration_id,
     distinct_trials,
     draws_adaptively,
+    draws_whole_space,
     inherited_start,
     sampler_search_space,
 )
@@ -52,7 +53,6 @@ from phasesweep.engine.state import (
 from phasesweep.engine.study_policy import _rerun_slots
 from phasesweep.engine.taking import (
     Lending,
-    draws_whole_space,
     lend,
     possible_takes,
     winning_attempts,
@@ -354,14 +354,8 @@ class PlannedTrainings:
         """
         values = effective_inherited(phase, self._inherited(phase, winners))
         texts = {value for value in values.values() if isinstance(value, str)}
-        ruled_out = [
-            params
-            for name, measured in self.ruled_out.items()
-            for params in measured
-            # A phase that sets one of the keys itself trains one input under several selections.
-            if all(values.get(key) == self.exports[name][key] for key in params)
-        ]
         marks = {mark: self.marks[mark] for mark in texts & self.marks.keys()}
+        ruled_out = [each for mark in marks for each in self.ruled_out.get(mark, ())]
         return ParentLayer(values, marks, ruled_out)
 
     def _inherited(self, phase: Phase, winners: Mapping[str, Winner]) -> dict[str, JsonValue]:

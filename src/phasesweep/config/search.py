@@ -500,12 +500,16 @@ def search_space_warnings(phase: Phase) -> list[str]:
 
 
 def draws_whole_groups(phase: Phase) -> bool:
-    """Return whether a phase draws whole repeat groups: seeded random with ``repeats``.
+    """Say whether a phase finishes one repeat group before the next: seeded random with ``repeats`` whose ``n_trials`` leaves part of the space undrawn.
 
     :param Phase phase: Phase to inspect.
     :return bool: ``True`` when ``n_trials`` beyond whole groups only retries failed members.
     """
-    return phase.sampler.type == "random" and phase.repeats is not None
+    return (
+        phase.sampler.type == "random"
+        and phase.repeats is not None
+        and not draws_whole_space(phase)
+    )
 
 
 def retries_failures(phase: Phase) -> bool:
@@ -576,6 +580,16 @@ def drawn_cells(phase: Phase, *, retried: int) -> int | None:
     count = len(phase.repeats.values)
     groups = max(0, phase.n_trials - retried) // count * count
     return groups if distinct is None else min(groups, distinct)
+
+
+def draws_whole_space(phase: Phase) -> bool:
+    """Say whether a phase draws every configuration its search space holds, so that the rest of ``n_trials`` only retries failures.
+
+    :param Phase phase: The phase.
+    :return bool: ``False`` for an endless space, or more configurations than ``n_trials``.
+    """
+    cells = distinct_trials(phase)
+    return cells is not None and phase.n_trials >= cells
 
 
 def retry_target_ceiling(phase: Phase, *, finished: int, settled: int, retried: int) -> int | None:

@@ -360,7 +360,7 @@ _FAMILY = Step([_p(), _c()], 3 + 1)
                 Step([_p()], 3, crash_x=(1, 2)),
                 Step([_p(n_trials=5)], 2, crash_x=(1, 2)),
                 Step([_p(1, 2, 4, 5, n_trials=5)], 1),
-                Step([_p(1, 2, 4, 5, n_trials=7)], 2),
+                Step([_p(1, 2, 4, 5, n_trials=8)], 2),
             ],
             id="both-values-that-crashed-twice-retried-after-one-was-added",
         ),
@@ -369,7 +369,7 @@ _FAMILY = Step([_p(), _c()], 3 + 1)
                 Step([_p(1, 2, 4, 5)], 4, crash_x=(1, 2)),
                 Step([_p(1, 2, 4, 5, n_trials=6)], 2, crash_x=(1, 2)),
                 Step([_p()], 0),
-                Step([_p(n_trials=5)], 2),
+                Step([_p(n_trials=7)], 2),
             ],
             id="both-values-that-crashed-twice-retried-after-one-was-removed",
         ),
@@ -429,9 +429,9 @@ _FAMILY = Step([_p(), _c()], 3 + 1)
                 Step([_p(1, 2, 4)], 3, crash_x=(4,)),
                 Step([_p(1, 2, 4, n_trials=4)], 1, crash_x=(4,)),
                 Step([_p(1, 2, 4, 5)], 1, crash_x=(4,)),
-                Step([_p(1, 2, 4, 5, n_trials=5)], 1, key="loss2"),
+                Step([_p(1, 2, 4, 5, n_trials=6)], 1, key="loss2"),
             ],
-            id="value-that-crashed-twice-retried-by-a-raise-after-a-widening-left-one-crash-out",
+            id="value-that-crashed-twice-retried-by-a-raise-after-a-widening",
         ),
         pytest.param(
             [
@@ -850,15 +850,14 @@ def test_fewer_trials_of_an_unchanged_search_are_its_best(tmp_path: Path) -> Non
 def test_a_child_is_left_open_while_unread_results_rank_its_parents_trials(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Five trials fit a target of three, so two of them have no saved result under the changed metric. The dry run does not know which three stay once the goal turns, so it leaves open what the child launches."""
+    """No run has read the parent's trials under the changed metric and goal. The dry run does not know which one wins, so it leaves open what the child launches."""
     caplog.set_level(logging.INFO)
     _trainer(tmp_path)
     run_experiment(_experiment(tmp_path, Step([_drawn("random", 4.0, 5), _c()], 6)))
-    fewer = _experiment(tmp_path, Step([_drawn("random", 4.0, 3), _c()], 0, key="loss2"))
-    run_experiment(fewer)
     before = len(_launched(tmp_path))
-    metric = fewer.metric.model_copy(update={"goal": "maximize"})
-    turned = fewer.model_copy(update={"metric": metric})
+    edited = _experiment(tmp_path, Step([_drawn("random", 4.0, 3), _c()], 0, key="loss2"))
+    metric = edited.metric.model_copy(update={"goal": "maximize"})
+    turned = edited.model_copy(update={"metric": metric})
 
     least, most = _counted(turned, caplog)
     run_experiment(turned)
@@ -972,7 +971,7 @@ def test_an_added_value_leaves_a_recorded_score_standing(tmp_path: Path) -> None
 @pytest.mark.integration
 @pytest.mark.parametrize("edit", ["key-corrected", "gate-added"])
 def test_a_raise_trains_a_value_whose_attempts_were_all_read(tmp_path: Path, edit: str) -> None:
-    """The current settings refuse both attempts at a value, the first of which may have scored before. A wider search keeps one of them and is done with the other, so prune need not wait for a run, and once the trainer is fixed a raise by one trains the value."""
+    """The current settings refuse both attempts at a value, the first of which may have scored before. A wider search keeps both, so prune need not wait for a run, and once the trainer is fixed a target one above the trials spent trains the value."""
     late = edit == "gate-added"
     _, launches = write_launching_trainer(
         tmp_path,
@@ -994,7 +993,7 @@ def test_a_raise_trains_a_value_whose_attempts_were_all_read(tmp_path: Path, edi
     plan_prune(wider)
 
     (tmp_path / "fixed").touch()
-    raised = Step([_grid("p", "y", 1, 2, 3, 4, n_trials=5, **gated)], 1, key=key)
+    raised = Step([_grid("p", "y", 1, 2, 3, 4, n_trials=6, **gated)], 1, key=key)
     assert run_experiment(_experiment(tmp_path, raised))["p"].params["y"] == 2
     assert count_launches(launches) == 6
 
@@ -1575,10 +1574,10 @@ def test_values_dropped_after_an_interruption_are_not_trained(tmp_path: Path) ->
         pytest.param(
             (1, 5),
             [_p(1, 2), _p(1, 2, n_trials=3), _p(1, 2, 5)],
-            _p(1, 2, 5, n_trials=5),
-            [1, 5],
-            Step([_p(1, 2, 5, n_trials=5)], 1, key="loss2"),
-            [5],
+            _p(1, 2, 5, n_trials=6),
+            [5, 1],
+            Step([_p(1, 2, 5, n_trials=6)], 1, key="loss2"),
+            [1],
             id="metric-key-changed-after-an-older-study-crashed",
         ),
     ],

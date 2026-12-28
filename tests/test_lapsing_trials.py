@@ -487,11 +487,11 @@ def test_a_changed_goal_keeps_the_retries_that_completed_a_groups_members(
     tmp_path: Path, twice: str
 ) -> None:
     """A kept retry left out would leave its slot to a new group, and one that failed again, taken too early, would launch a third before the results still to be placed."""
-    trainer, launches = _trainer(tmp_path, "1 0 2", "2 0 2", "3 0 2", twice)
+    trainer, launches = _trainer(tmp_path, "1 0 2", "2 0 2", "3 0 2", "4 0 2", twice)
     shape = {
         "sampler": {"type": "random", "seed": 0},
         "repeats": {"key": "seed", "values": [1, 2]},
-        "search_space": {"x": {"type": "int", "low": 1, "high": 3}},
+        "search_space": {"x": {"type": "int", "low": 1, "high": 4}},
     }
 
     def tune(n_trials: int, goal: str = "minimize") -> Experiment:

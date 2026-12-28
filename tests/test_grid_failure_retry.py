@@ -55,6 +55,7 @@ from tests.conftest import (
     addressed_phase_study,
     bounded_metric,
     count_launches,
+    held_run,
     invoke_cli_boundary,
     json_key_metric,
     make_experiment,
@@ -416,9 +417,9 @@ def test_a_lowered_target_gives_no_trial_back(
 @pytest.mark.parametrize(
     ("targets", "choices", "singleton", "edited", "named"),
     [
-        ([3, 6], [1, 2, 3, 4], False, 4, (8, 4)),
+        ([3, 6], [1, 2, 3, 4], False, 4, (11, 4)),
         ([4], [1, 2, 3, 4, 5], False, 4, (8, 4)),
-        ([5], [1, 2, 3], True, 3, (6, 3)),
+        ([5], [1, 2, 3], True, 3, (8, 3)),
     ],
     ids=["value-added", "more-values-than-trials", "singleton-added"],
 )
@@ -452,6 +453,68 @@ def test_the_target_a_stopped_phase_names_after_a_search_edit_launches_what_it_s
     run(edited, choices, single=singleton)
     assert f"n_trials={named[0]} runs the {named[1]} missing results." in texts[-1]
     assert run(named[0], choices, single=singleton) == named[1]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("lowered", [1, 2])
+@pytest.mark.parametrize("sampler", ["grid", "tpe", "random"])
+def test_the_target_named_after_an_edit_finds_the_best_value_once_the_trainer_works(
+    tmp_path: Path, sampler: Literal["grid", "tpe", "random"], lowered: int
+) -> None:
+    """Every trial crashes, one value of the finite search twice. The metric is corrected and ``n_trials`` lowered in one edit, and the trainer is fixed afterwards. The target that the stopped phase names measures as many values as it says, all that ``n_trials`` covers, so the best one wins and the child inherits it. An endless search trains on at the target it names."""
+    calls, fixed = tmp_path / "calls.log", tmp_path / "fixed"
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        f"""
+        import sys
+        from pathlib import Path
+
+        args = dict(arg.lstrip("-").split("=", 1) for arg in sys.argv[1:] if "=" in arg)
+        with Path({str(calls)!r}).open("a") as log:
+            log.write(args["x"] + "\\n")
+        if not Path({str(fixed)!r}).exists():
+            sys.exit(1)
+        print("x=" + str(3 - float(args["x"])))
+        """,
+    )
+    child = Phase(
+        name="q",
+        inherits=["p"],
+        n_trials=1,
+        sampler=Sampler(type="grid"),
+        search_space={"y": CategoricalParam(type="categorical", choices=[7])},
+    )
+
+    def chain(target: int, metric: Metric) -> Experiment:
+        experiment = _shaped(
+            tmp_path,
+            trainer,
+            target,
+            limit=9,
+            sampler=sampler,
+            high=None if sampler == "random" else 2,
+            allow_partial_grid=sampler == "grid",
+        )
+        phases = [*experiment.phases, child]
+        return experiment.model_copy(update={"phases": phases, "metric": metric})
+
+    with pytest.raises(NoFeasibleTrialError):
+        run_experiment(chain(3, _EITHER_NAME))
+    with pytest.raises(NoFeasibleTrialError) as stopped:
+        run_experiment(chain(lowered, _ANY_VALUE))
+    named = re.search(r"n_trials(?:=| is at least )(\d+)(?: runs the (\d+))?", str(stopped.value))
+    assert named is not None
+    fixed.touch()
+    before = count_launches(calls)
+
+    winners = run_experiment(chain(int(named[1]), _ANY_VALUE))
+
+    trained = [float(line) for line in calls.read_text().splitlines()[before:]]
+    assert trained[-1] == winners["p"].params["x"] == max(trained[:-1])
+    if sampler != "random":
+        assert len(trained[:-1]) == int(named[2]) >= lowered
+    run_experiment(chain(int(named[1]), _ANY_VALUE))
+    assert count_launches(calls) == before + len(trained)
 
 
 @pytest.mark.integration
@@ -589,9 +652,9 @@ def test_a_corrected_metric_keeps_the_streak_that_stopped_a_phase(tmp_path: Path
 
 
 def _ordered_trainer(
-    tmp_path: Path, order: list[tuple[int, str]], *, workers: int
+    tmp_path: Path, order: list[tuple[int, str]], *, workers: int, held: bool = False
 ) -> tuple[Path, Path]:
-    """Write a trainer whose trials, listed by number, end in this order, each once every worker has its next one: ``F`` crashes, ``N`` prints no metric, ``Y`` prints it as ``y`` and any other letter as ``x``. A trial that is not listed scores at once."""
+    """Write a trainer whose trials, listed by number, end in this order, each once every worker has its next one: ``F`` crashes, ``N`` prints no metric, ``Y`` prints it as ``y`` and any other letter as ``x``. A trial that is not listed scores at once, or with ``held`` hangs once all of those ended and crashes after the test wrote ``released``."""
     calls = tmp_path / "calls.log"
     trainer = write_trainer(
         tmp_path / "trainer.py",
@@ -606,6 +669,13 @@ def _ordered_trainer(
         ends = dict(order)
         trial = int(os.environ["PHASESWEEP_TRIAL_ID"])
         ledger = Path({str(tmp_path / "studies.journal")!r})
+        if {held} and trial not in ends:
+            while ledger.read_text().count({TRIAL_OUTCOME_ATTR!r}) < len(order):
+                time.sleep(0.05)
+            while not Path({str(tmp_path / "released")!r}).exists():
+                Path({str(tmp_path / "started")!r}).touch()
+                time.sleep(0.05)
+            sys.exit(1)
         ahead = [number for number, _ in order].index(trial) if trial in ends else 0
         started = min(ahead + {workers}, len(order))
         while (
@@ -656,8 +726,8 @@ def test_a_changed_metric_keeps_the_stop_that_a_parallel_trial_outlived(
     if written is not None:
         write = reread_ops._write_adopted
 
-        def cut(study: optuna.Study, step: reread_ops.Adopt, *, launch_follows: bool) -> None:
-            write(study, step, launch_follows=launch_follows)
+        def cut(study: optuna.Study, step: reread_ops.Adopt) -> None:
+            write(study, step)
             if len(study.get_trials(deepcopy=False)) == written:
                 raise KeyboardInterrupt
 
@@ -709,6 +779,39 @@ def test_a_changed_metric_counts_failures_in_the_order_the_trials_ended(
     run_experiment(grid(cells + 2, _ANY_VALUE))
 
     assert count_launches(calls) == cells + launched
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("workers", "order", "launched"),
+    [
+        (1, [(0, "."), (1, "Y"), (2, "F")], 0),
+        (1, [(0, "."), (1, "F"), (2, "Y")], 0),
+        (1, [(0, "Y"), (1, "."), (2, "F")], 1),
+        (2, [(1, "F"), (0, "."), (2, "F")], 1),
+        (2, [(1, "."), (0, "Y"), (2, "F")], 0),
+        (3, [(0, "F"), (2, "."), (1, "F")], 1),
+    ],
+)
+def test_the_failure_limit_after_an_edit_counts_every_result_before_a_ctrl_c(
+    tmp_path: Path, workers: int, order: list[tuple[int, str]], launched: int
+) -> None:
+    """Ctrl-C stops a search before two failures in a row did. The metric is then edited so that it no longer reads one of the results, and each further trial crashes. The phase stops after the second failure in a row, counted in the order the trials ended, those before the edit among them."""
+    trainer, calls = _ordered_trainer(tmp_path, order, workers=workers, held=True)
+    config = write_experiment_config(
+        tmp_path / "experiment.yaml",
+        _grid(tmp_path, trainer, 8, cells=8, n_jobs=workers, metric=_EITHER_NAME),
+    )
+    with held_run(tmp_path, config):
+        pass
+    (tmp_path / "released").touch()
+    before = count_launches(calls)
+    edited = _grid(tmp_path, trainer, 8, cells=8, metric=_ANY_VALUE)
+
+    for _ in range(2):
+        with pytest.raises(PhaseSweepError, match="2 consecutive trials failed"):
+            run_experiment(edited)
+        assert count_launches(calls) == before + launched
 
 
 @pytest.mark.integration

@@ -22,7 +22,6 @@ from phasesweep.engine.attempts import _cleanup_uncertain_trials
 from phasesweep.engine.errors import (
     StudyFingerprintMismatchError,
     StudySchemaMismatchError,
-    TrialTargetRefusedError,
 )
 from phasesweep.engine.evidence import _validate_selection_evidence
 from phasesweep.engine.fingerprints import (
@@ -55,7 +54,6 @@ from phasesweep.engine.state import (
     RERUN_OF_ATTR,
     STUDY_SCHEMA_ATTR,
     TRIAL_OUTCOME_ATTR,
-    TRIAL_TARGET_ATTR,
     Winner,
     _failure_reason_starts,
     _finished_trials,
@@ -253,7 +251,7 @@ def _standing_abort(
             phase,
             consecutive_failures=policy_state.consecutive_failures,
             completion_sequence=policy_state.max_sequence,
-            trial_target=_accepted_trial_target(study),
+            trial_target=_replayed_target(phase, study, policy_state),
         )
     if _awaits_cleanup_recovery(study, abort):
         return abort, False
@@ -264,6 +262,22 @@ def _standing_abort(
         or (streak is not None and phase.max_consecutive_failures > streak)
     )
     return abort, retired
+
+
+def _replayed_target(phase: Phase, study: optuna.Study, policy_state: _PhasePolicyState) -> int:
+    """Return the ``n_trials`` that a failure streak stopped at when no run recorded that it did.
+
+    Only a raise past a crash of the streak follows a fix of the trainer (:func:`raised_after_crashes`).
+
+    :param Phase phase: The phase whose settings make the streak an abort.
+    :param optuna.Study study: Its study.
+    :param _PhasePolicyState policy_state: The study's replayed failure-policy state.
+    :return int: The target.
+    """
+    trials = study.get_trials(deepcopy=False)
+    crashed = [trials[number] for number in policy_state.streak]
+    crashed = [trial for trial in crashed if not _trainer_finished(trial)]
+    return min((tried_under(phase, trial) for trial in crashed), default=phase.n_trials)
 
 
 def _target_raised(phase: Phase, abort: Mapping[str, object]) -> bool:
@@ -588,41 +602,6 @@ def _validate_study_direction(
     )
 
 
-def _accepted_trial_target(study: optuna.Study) -> int:
-    """Return the target a study's last run went toward, or more where its records hold more.
-
-    A failure streak that only the current limit or bounds make an abort stopped at this target,
-    and a draw that failed up to it has used up the raise when an edit starts another study.
-
-    :param optuna.Study study: Study whose accepted trial target is read.
-    :return int: The largest of the stored target attr, the recovery target and the finished count.
-    :raises StudySchemaMismatchError: The stored target or the recovery record is malformed.
-    """
-    finished = len(_finished_trials(study.get_trials(deepcopy=False)))
-    stored = study.user_attrs.get(TRIAL_TARGET_ATTR)
-    if stored is not None and (type(stored) is not int or stored < 1):
-        raise _malformed_record(study, TRIAL_TARGET_ATTR)
-    recovery = _load_recovery_record(study)
-    return max(stored or 0, finished, 0 if recovery is None else recovery.trial_target)
-
-
-def _validate_trial_target(study: optuna.Study, phase: Phase) -> None:
-    """Reject a target below the trials a study finished.
-
-    A stop is no floor: it refuses a target it does not allow itself, and names the one that continues.
-
-    :param optuna.Study study: Existing study whose trials are counted.
-    :param Phase phase: Phase config supplying the requested ``n_trials`` target.
-    :raises TrialTargetRefusedError: The target is below the finished trials.
-    """
-    finished = len(_finished_trials(study.get_trials(deepcopy=False)))
-    if phase.n_trials < finished:
-        raise TrialTargetRefusedError(
-            f"Phase {phase.name!r} already has {plural(finished, 'finished trial')}; "
-            f"the config requests n_trials={phase.n_trials}."
-        )
-
-
 def _validate_recorded_adoption_target(
     experiment: Experiment,
     phase: Phase,
@@ -639,7 +618,6 @@ def _validate_recorded_adoption_target(
     :param optuna.Study study: The addressed study, after recovery or its projection.
     :param Sequence[optuna.Study] siblings: The phase's studies from the same ledger.
     :param Lending lending: What other phases trained for the phase.
-    :raises TrialTargetRefusedError: The target does not fit the projected study.
     :raises StudyFingerprintMismatchError: The projected study mixes two trainer environments.
     :return AdoptionPlan | None: The projection, if the study has compatible kept attempts.
     """
@@ -654,7 +632,6 @@ def _validate_recorded_adoption_target(
         study_name=study.study_name,
         lending=lending,
     )
-    _validate_trial_target(study if plan is None else plan.failed, phase)
     if plan is not None:
         validate_adopted_environment(experiment, phase, plan, launching=plan.least_launches > 0)
     return plan
@@ -676,7 +653,6 @@ def validate_recorded_adoption(
     :param optuna.Study study: The addressed study, or an empty one.
     :param Sequence[optuna.Study] siblings: Every study of the phase.
     :param TrainingPool pool: What the experiment trained.
-    :raises TrialTargetRefusedError: The target does not fit the projected study.
     :raises StudyFingerprintMismatchError: The projected study mixes two trainer environments.
     :return AdoptionPlan | None: The projection, if the study has compatible kept attempts.
     """

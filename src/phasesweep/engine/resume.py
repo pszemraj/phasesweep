@@ -51,7 +51,6 @@ from phasesweep.engine.state import (
 from phasesweep.engine.study_policy import (
     _PhasePolicyState,
     _standing_abort,
-    _validate_trial_target,
     _verify_reached_identities,
 )
 from phasesweep.errors import OperatorAction
@@ -510,13 +509,11 @@ def _judge_recorded_phase(
     :param _PhasePolicyState policy_state: The study's replayed failure-policy state.
     :param str phase_fingerprint: Fingerprint carried on a replayed winner.
     :param bool verify_evidence: Whether this is the run's own judgement, which re-proves a replayed winner's evidence and reports its advisories, rather than a preview's.
-    :raises TrialTargetRefusedError: ``phase.n_trials`` is below the study's finished trials.
     :raises PhaseAbortRefusedError: A recorded abort or failure streak still stops the phase.
     :raises StudySchemaMismatchError: Durable phase state contradicts the study's trials.
     :raises TrialEvidenceMissingError: A replayed winner's evidence is missing or altered.
     :return _PhaseResume | Winner: The validated state, or the replayed partial-timeout winner.
     """
-    _validate_trial_target(study, phase)
     partial_decision = accepted_partial(study, experiment, phase)
     if partial_decision is not None:
         trials = study.get_trials(deepcopy=False)

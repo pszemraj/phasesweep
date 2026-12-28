@@ -126,13 +126,13 @@ def test_grown_grid_resumed_after_an_interruption_covers_each_new_cell_once(
 
 @pytest.mark.integration
 @pytest.mark.parametrize(
-    ("repeats", "crashes", "targets", "added", "given_back"),
+    ("repeats", "crashes", "targets", "added", "beyond"),
     [
         (0, (0, 2), (4, 5, 5), 1, 0),
-        (0, (0, 2), (4, 5, 4), 1, 1),
+        (0, (0, 2), (4, 5, 4), 1, 0),
         (2, (1, 4), (6, 7, 8), 1, 0),
-        (2, (1, 4), (6, 7, 7), 1, 1),
-        (2, (1, 4), (5, 6, 6), 1, 2),
+        (2, (1, 4), (6, 7, 7), 1, 0),
+        (2, (1, 4), (5, 6, 6), 1, 1),
         (3, (1, 3), (5, 6, 8), 0, 0),
     ],
     ids=[
@@ -150,9 +150,9 @@ def test_an_interrupted_retry_goes_on_beside_the_values_that_an_edit_adds(
     crashes: tuple[int, int],
     targets: tuple[int, int, int],
     added: int,
-    given_back: int,
+    beyond: int,
 ) -> None:
-    """One value crashed in both its tries, and Ctrl-C cut the third. The next target has room for that retry and for every draw that a value or a raise adds, so one run trains them all. Where it has no room for the crashes as well, those give their trials back."""
+    """One value crashed in both its tries, and Ctrl-C cut the third. The next run trains every draw that a value or a raise adds, beyond ``n_trials`` if the crashes used it up, and that retry where ``n_trials`` has room for it."""
     values = [1e-4, 3e-4, 1e-3][: 3 - added]
 
     def config(target: int, *more: float) -> Path:
@@ -178,7 +178,7 @@ def test_an_interrupted_retry_goes_on_beside_the_values_that_an_edit_adds(
     harness.complete(config(targets[2], *[1e-2][:added]))
 
     launched = len(list((harness.gate / "launches").glob("*/*")))
-    assert launched == targets[2] + 1 + given_back
+    assert launched == targets[2] + 1 + beyond
 
 
 @pytest.mark.integration
@@ -244,7 +244,7 @@ def test_a_spent_retry_leaves_the_added_values_their_trials(tmp_path: Path) -> N
 
 @pytest.mark.integration
 def test_a_value_added_without_a_raise_trains_alone(tmp_path: Path) -> None:
-    """All three values of a grid crashed, and ``n_trials`` paid for retries of two, which scored. A fourth value under the same ``n_trials`` takes the trial of a retry. The other retry keeps its own, so the third value gets none before a raise."""
+    """All three values of a grid crashed, and ``n_trials`` paid for retries of two, which scored. A fourth value trains alone under the same ``n_trials``, which the retries had used up. The third value is retried once ``n_trials`` is above the six trials spent."""
     trainer, calls = write_flaky_trainer(tmp_path, failures=3)
 
     def launched(values: list[float], n_trials: int) -> int:
@@ -255,7 +255,8 @@ def test_a_value_added_without_a_raise_trains_alone(tmp_path: Path) -> None:
 
     assert launched(_ORIGINAL[:3], 5) == 5
     assert launched(_ORIGINAL, 5) == 1
-    assert launched(_ORIGINAL, 6) == 1
+    assert launched(_ORIGINAL, 6) == 0
+    assert launched(_ORIGINAL, 7) == 1
 
 
 @pytest.mark.integration
