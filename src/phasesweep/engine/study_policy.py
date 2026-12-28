@@ -39,9 +39,9 @@ from phasesweep.engine.ledger import refuse_unsupported_schemas
 from phasesweep.engine.optuna import (
     DrawHistory,
     _counted_outcome,
-    _launch_target,
     _trial_count_state,
     _trial_run_state,
+    left_target,
     study_named,
 )
 from phasesweep.engine.paths import _experiment_dir
@@ -284,7 +284,7 @@ def streak_target(phase: Phase, study: optuna.Study, policy_state: _PhasePolicyS
     if unread == len(streak) or unread >= phase.max_consecutive_failures:
         return phase.n_trials
     launched = [trial for trial in trials if trial.datetime_start is not None]
-    return _launch_target(phase, max(launched, key=_launched_at))
+    return left_target(phase, max(launched, key=_launched_at))
 
 
 def _target_raised(phase: Phase, abort: Mapping[str, object]) -> bool:
@@ -1204,7 +1204,7 @@ def _verify_reached_identities(
             continue
         inherited = _inherited_override_payload(phase, winners)
         found = studies.get(phase.name, ())
-        study = study_named(found, phase_study_name(experiment, phase, inherited))
+        study = study_named(found, phase_study_name(experiment, phase, inherited, found))
         if study is None or not study.get_trials(deepcopy=False):
             # A search edit can give the phase an empty address beside incompatible training.
             refuse_changed_training(experiment, phase, inherited, found)
@@ -1260,9 +1260,8 @@ def _reached_study_refusals(
                     continue
                 # An edit can open a new address for an existing phase. Before recovery
                 # can stop a trainer, project that phase's launches from its kept work.
-                study = open_preview_study(
-                    experiment, phase, study_name=phase_study_name(experiment, phase, inherited)
-                )
+                name = phase_study_name(experiment, phase, inherited, found)
+                study = open_preview_study(experiment, phase, study_name=name)
             plan = validate_recorded_adoption(experiment, phase, inherited, study, found, pool)
             judged = study if plan is None else plan.failed
             needs_new_trials = trials_left(judged, experiment, phase) and (

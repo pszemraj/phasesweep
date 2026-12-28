@@ -219,9 +219,11 @@ ATTEMPT_ID_ATTR = "phasesweep_attempt_id"
 # beside a payload it does not describe.
 PHASE_IDENTITY_ATTR = "phasesweep_phase_identity"
 STUDY_SCHEMA_ATTR = "phasesweep_study_schema_version"
-# On a study, the ``n_trials`` of its latest run; on a trial, the one it launched under. A study that
-# an edit opens gives a trial that of a later run that left it alone, which used up the raise.
+# On a study, the ``n_trials`` of its latest run; on a trial, the one it launched under.
 TRIAL_TARGET_ATTR = "phasesweep_trial_target"
+# On a trial taken from an earlier study, the highest ``n_trials`` at which a later run left it
+# alone, which used up the raise. Only one above its own target is recorded.
+LEFT_UNDER_ATTR = "phasesweep_left_under"
 # On a trial taken from another study, the IDs of the other attempts at its input that got no row of
 # their own. Its study does not read them again, so no raise is spent on one.
 PASSED_OVER_ATTR = "phasesweep_passed_over"
@@ -288,6 +290,9 @@ FAILURE_REASON_ATTR = "phasesweep_failure_reason"
 # (:func:`phasesweep.engine.trial_dirs._rerun_directory_sources`), where nothing predates the
 # attempt, so the same verdict cannot recur.
 LEFT_NOTHING_TO_SCORE_ATTR = "phasesweep_left_nothing_to_score"
+# ``True`` on a trial of an earlier study that finished and only keeps the slot it spent, since
+# another attempt with its values counts. It fails unread and is no failure of its trainer.
+SPENT_ONLY_ATTR = "phasesweep_spent_only"
 # ``True`` on a measured trial whose value evidence includes a file or captured stream an earlier
 # attempt of the trial wrote; its reason line says so.
 EARLIER_ATTEMPT_RESULT_ATTR = "phasesweep_earlier_attempt_result"

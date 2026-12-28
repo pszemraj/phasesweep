@@ -26,6 +26,7 @@ from phasesweep.engine.state import (
     LEFT_NOTHING_TO_SCORE_ATTR,
     OBJECTIVE_PROVENANCE_ATTR,
     OBSERVED_PREFIX,
+    SPENT_ONLY_ATTR,
     TRIAL_OUTCOME_ATTR,
     _parsed_trial_outcome,
     _trainer_ended,
@@ -51,7 +52,7 @@ class _Candidate(NamedTuple):
     measurements: Sequence[GateMeasurement]
     #: Whether another phase trained it, or this one under a former name.
     lent: bool = False
-    #: The highest ``n_trials`` at which a study of the phase ran to its end since it was launched.
+    #: The highest ``n_trials`` at which a study that holds it ran to its end.
     left_under: int = 0
     #: Whether one of the phase's studies spent a trial on it, one that another phase trained included.
     counted: bool = False
@@ -310,6 +311,7 @@ def _spent_only(kept: _Candidate) -> optuna.trial.FrozenTrial:
         and not key.startswith((CONSTRAINT_PREFIX, OBSERVED_PREFIX))
     }
     row.user_attrs[FAILURE_REASON_ATTR] = reason
+    row.user_attrs[SPENT_ONLY_ATTR] = True
     row.user_attrs[TRIAL_OUTCOME_ATTR] = _trial_outcome_payload(
         outcome.sequence, "failure", metric=None, cause=reason
     )

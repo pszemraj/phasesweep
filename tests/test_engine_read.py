@@ -85,7 +85,7 @@ def test_a_journal_that_lost_published_trials_is_readable_and_never_trained_on(
 
 @pytest.mark.integration
 def test_trial_table_marks_only_rows_in_the_winners_selecting_study(tmp_path: Path) -> None:
-    """After a changed goal, the table of the new reading stars its own winner, and the old reading's table stars none of its rows."""
+    """After a changed goal, the table of the new reading stars its own winner. The old reading has no table until a run goes back to it, which stars the winner it had."""
     metric = Metric(extractor=LogRegexExtractor(type="log_regex", pattern=r"x=(?P<value>[0-9]+)"))
     phase = Phase(
         name="p",
@@ -108,8 +108,12 @@ def test_trial_table_marks_only_rows_in_the_winners_selecting_study(tmp_path: Pa
 
     starred = [row["trial"] for row in read_trial_tables(changed).phases[0].rows if row["winner"]]
     assert starred == [latest.trial_number]
-    historical = read_trial_tables(experiment).phases[0].rows
-    assert [row["winner"] for row in historical] == ["", ""]
+    assert not read_trial_tables(experiment).phases[0].rows
+    run_experiment(experiment)
+    starred = [
+        row["trial"] for row in read_trial_tables(experiment).phases[0].rows if row["winner"]
+    ]
+    assert starred == [first.trial_number]
 
 
 def test_published_result_is_not_reinterpreted_by_config_drift(tmp_path: Path) -> None:

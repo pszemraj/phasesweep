@@ -28,6 +28,7 @@ from phasesweep.engine.errors import (
     PhaseTimeoutError,
     StudyFingerprintMismatchError,
 )
+from phasesweep.engine.ledger import phase_studies_for
 from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.read import read_trial_tables
 from phasesweep.engine.state import (
@@ -680,7 +681,7 @@ def test_a_corrected_metric_opens_no_repeat_group_the_target_has_no_room_for(
 def test_rereading_an_interrupted_stepped_float_completes_its_repeat_group(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Select the repeat group whose local and re-read members spell the same step differently."""
+    """Select the repeat group whose members trained the same step spelled differently."""
     launches, started = tmp_path / "launches", tmp_path / "started"
     trainer = write_trainer(
         tmp_path / "trainer.py",
@@ -728,7 +729,8 @@ def test_rereading_an_interrupted_stepped_float_completes_its_repeat_group(
     rows = addressed_phase_study(original).trials
     members = winner.repeats["members"]
     assert [member["repeat"] for member in members] == [0, 1]
-    assert [rows[member["trial_number"]].params["x"] for member in members] == [0.1 * 3, 0.3]
+    trained = [rows[member["trial_number"]].params["x"] for member in members]
+    assert trained == pytest.approx([0.3, 0.3])
     (table,) = read_trial_tables(original).phases
     assert [(group.n, group.eligible) for group in table.groups] == [(2, True), (2, True)]
 
@@ -790,7 +792,7 @@ def _child_launches(launches: Path) -> list[tuple[float, float]]:
 
 
 def test_an_adopted_attempt_belongs_to_the_study_that_launched_it(tmp_path: Path) -> None:
-    """Adoption copies no allocation context, so each attempt resolves to its launching study."""
+    """Adoption copies no allocation context, so each attempt resolves to its launching study, also beside a third one that launched nothing."""
     trainer, _ = _trainer(tmp_path)
     phase = _phase("grid", 1)
     first = _config(tmp_path, trainer, phase)
@@ -798,20 +800,19 @@ def test_an_adopted_attempt_belongs_to_the_study_that_launched_it(tmp_path: Path
     second = _config(tmp_path, trainer, phase.model_copy(update={"n_trials": 2}), "acc")
     run_experiment(second)
     run_experiment(_config(tmp_path, trainer, phase.model_copy(update={"n_trials": 2})))
+    studies = phase_studies_for(addressed_phase_study(first))
     launched_by = {
         study.study_name: {
             row.user_attrs[ATTEMPT_ID_ATTR]
             for row in study.trials
             if row.user_attrs[GENERATION_ID_ATTR] in _allocated_generations(study)
         }
-        for study in (addressed_phase_study(first), addressed_phase_study(second))
+        for study in studies
     }
 
-    owners = producing_attempts(
-        (addressed_phase_study(first), addressed_phase_study(second)), root=_experiment_dir(first)
-    )
+    owners = producing_attempts(studies, root=_experiment_dir(first))
 
-    assert all(len(attempts) == 1 for attempts in launched_by.values())
+    assert [len(attempts) for attempts in launched_by.values()] == [1, 1, 0]
     assert {attempt_id: owner.study.study_name for attempt_id, owner in owners.items()} == {
         attempt_id: name for name, ids in launched_by.items() for attempt_id in ids
     }
@@ -821,7 +822,7 @@ def test_an_adopted_attempt_belongs_to_the_study_that_launched_it(tmp_path: Path
 def test_a_raised_target_replaces_an_older_partial_decision(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Replay the accepted sibling target after the original study accepted a smaller one."""
+    """Replay the target that a later study accepted after the original one accepted a smaller one. The interrupted trial whose rerun finished takes no row."""
     original_started, donor_started = tmp_path / "original-started", tmp_path / "donor-started"
     trainer = write_trainer(
         tmp_path / "trainer.py",
@@ -874,7 +875,7 @@ def test_a_raised_target_replaces_an_older_partial_decision(
     rows = addressed_phase_study(returning).trials
     donor_rows = addressed_phase_study(donor).trials
     assert [row.user_attrs[ATTEMPT_ID_ATTR] for row in rows] == [
-        row.user_attrs[ATTEMPT_ID_ATTR] for row in donor_rows
+        donor_rows[number].user_attrs[ATTEMPT_ID_ATTR] for number in (0, 2, 3)
     ]
 
 

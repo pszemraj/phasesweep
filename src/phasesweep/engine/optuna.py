@@ -46,7 +46,9 @@ from phasesweep.engine.bounds import bound_violations, recorded_constraints, tri
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     GENERATION_ID_ATTR,
+    LEFT_UNDER_ATTR,
     RERUN_OF_ATTR,
+    SPENT_ONLY_ATTR,
     TAKEN_FROM_ATTR,
     TRIAL_OUTCOME_ATTR,
     TRIAL_STATE_NAMES,
@@ -169,8 +171,10 @@ def _counted_outcome(
     :param float | None metric: The metric a ``success`` recorded.
     :param optuna.trial.FrozenTrial trial: The trial, whose constraint values are read.
     :param Experiment experiment: Config supplying the current bounds.
-    :return str: ``"failure"`` for a success outside the bounds, otherwise ``outcome``.
+    :return str: ``"failure"`` for a success outside the bounds, ``"interrupted"``, which leaves the streak as it is, for a trial that only keeps its slot, otherwise ``outcome``.
     """
+    if trial.user_attrs.get(SPENT_ONLY_ATTR) is True:
+        return "interrupted"
     if outcome != "success" or metric is None:
         return outcome
     violations = bound_violations(metric, recorded_constraints(trial, experiment), experiment)
@@ -227,7 +231,7 @@ def _measured_trial_count(trials: Iterable[optuna.trial.FrozenTrial]) -> int:
 
 
 def _launch_target(phase: Phase, trial: optuna.trial.FrozenTrial) -> int:
-    """Return the ``n_trials`` a trial counts under: the one it was launched under or another phase's was first taken at, or a later one that left it alone before an edit.
+    """Return the ``n_trials`` a trial was launched under, or another phase's was first taken at.
 
     :param Phase phase: The trial's phase.
     :param optuna.trial.FrozenTrial trial: Its row. That of a launch to come records none yet.
@@ -235,6 +239,17 @@ def _launch_target(phase: Phase, trial: optuna.trial.FrozenTrial) -> int:
     """
     target = trial.user_attrs.get(TRIAL_TARGET_ATTR)
     return target if isinstance(target, int) else phase.n_trials
+
+
+def left_target(phase: Phase, trial: optuna.trial.FrozenTrial) -> int:
+    """Return the highest ``n_trials`` that a trial has stood under: its own, or a later one that left it alone before an edit.
+
+    :param Phase phase: The trial's phase.
+    :param optuna.trial.FrozenTrial trial: Its row.
+    :return int: The target, which a raise has to pass to try the trial's draw again.
+    """
+    left = trial.user_attrs.get(LEFT_UNDER_ATTR)
+    return max(_launch_target(phase, trial), left if isinstance(left, int) else 0)
 
 
 class DrawHistory:
@@ -312,6 +327,8 @@ class DrawHistory:
     def reopened(self, phase: Phase) -> set[int]:
         """Find draws a raised target can retry after paying for new values first.
 
+        A raise counts from any target the phase stood at since the draw's last attempt. So a slot that lapsed under a lower one takes nothing from a later raise.
+
         :param Phase phase: Phase whose ``n_trials`` is judged.
         :return set[int]: Positions last tried under a lower target, measured ones among them.
         """
@@ -322,14 +339,19 @@ class DrawHistory:
         last_under: dict[int, int] = {}
         for trial in self.finished:
             position = self.positions[trial.number]
-            last_under[position] = max(_launch_target(phase, trial), last_under.get(position, 0))
-        # Count draws first tried after each attempt without rescanning every draw per position.
+            last_under[position] = max(left_target(phase, trial), last_under.get(position, 0))
         first_targets = sorted(drawn_under.values())
-        return {
-            position
-            for position, last in last_under.items()
-            if raised - (len(first_targets) - bisect_right(first_targets, last)) > last
-        }
+        stood_at = {_launch_target(phase, trial) for trial in self.trials} | {*last_under.values()}
+        # The highest target from which the raise leaves a slot after the draws first tried above it.
+        passed = max(
+            (
+                target
+                for target in stood_at
+                if raised - (len(first_targets) - bisect_right(first_targets, target)) > target
+            ),
+            default=0,
+        )
+        return {position for position, last in last_under.items() if last <= passed}
 
     def settled(self, phase: Phase) -> set[int]:
         """Return draws that need no retry under this target.

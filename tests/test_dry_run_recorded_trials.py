@@ -18,7 +18,7 @@ from phasesweep.engine.errors import (
 )
 from phasesweep.engine.fingerprints import (
     _inherited_override_payload,
-    phase_study_name,
+    study_address,
 )
 from phasesweep.engine.locking import _experiment_lock
 from phasesweep.engine.paths import _attempt_dir, _trial_dir_for
@@ -129,7 +129,7 @@ def test_finished_phase_previews_a_replay_and_hands_its_child_the_real_winner(
     appended = _persistent(tmp_path, first, _phase("b", 2, inherits=("a",)), maximize=True)
     assert finished["a"].params["a_x"] != 0
     child = appended.phases[1]
-    addressed = phase_study_name(
+    addressed = study_address(
         appended, child, _inherited_override_payload(child, {"a": finished["a"]})
     )
 

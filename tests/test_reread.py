@@ -659,7 +659,7 @@ def test_a_goal_flip_names_the_goal_beside_a_trial_it_reads_again(
 def test_status_names_the_trials_that_an_earlier_search_gets_from_a_later_one(
     tmp_path: Path, crashing: bool
 ) -> None:
-    """Going back to an earlier seed finds its study with three trials, and the two that the other seed trained join them. ``status`` counts both before that run, crashes included, and nothing trains."""
+    """Going back to an earlier seed goes on from its three trials and the two that the other seed trained. ``status`` counts all five before that run, crashes included, and nothing trains."""
     trainer, launches = write_launching_trainer(
         tmp_path,
         f"""
@@ -683,7 +683,7 @@ def test_status_names_the_trials_that_an_earlier_search_gets_from_a_later_one(
     run_experiment(experiment(1, 5))
     back = experiment(0, 3)
     notice = inspect_status(back, validate_ledger(back)).refusals["p"]
-    assert "the next run adds up to 2 finished trials" in str(notice)
+    assert "the next run reuses up to 5 finished trials" in str(notice)
 
     assert run_experiment(back)["p"].metric == 1.0
     assert _launches(launches) == len(addressed_phase_study(back).trials) == 5

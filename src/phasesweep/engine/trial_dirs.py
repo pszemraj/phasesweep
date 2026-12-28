@@ -16,7 +16,7 @@ from optuna.trial import FrozenTrial
 from phasesweep.config.models import Experiment
 from phasesweep.engine.attempts import _attempt_process_resolution
 from phasesweep.engine.errors import WinnerIntegrityError
-from phasesweep.engine.fingerprints import _recorded_inheritance, phase_study_name
+from phasesweep.engine.fingerprints import _recorded_inheritance, addressed_by, study_address
 from phasesweep.engine.optuna import _study_phase, taken_from
 from phasesweep.engine.paths import (
     _attempt_dir,
@@ -150,7 +150,9 @@ def _generation_addresses(
     except WinnerIntegrityError:
         return False
     return any(
-        phase_study_name(producing, phase, _recorded_inheritance(identity)) == study.study_name
+        addressed_by(
+            study.study_name, study_address(producing, phase, _recorded_inheritance(identity))
+        )
         for phase in producing.phases
         if _study_phase(study.study_name) == (producing.experiment, phase.name)
     )

@@ -340,7 +340,7 @@ The host lock directory holds [GPU leases](#gpu-isolation) and sweep markers nam
 
 ### Inspect the ledger with Optuna
 
-The ledger is an ordinary Optuna journal. It names each study `<experiment>::<phase>::<digest>`, and `optuna studies` lists them all. `phasesweep status <config>` prints its real path, with symlinks resolved, as `ledger_path` (`null` for `storage: null`). Optuna's CLI reads the journal in place without writing to it, so these commands are safe while a sweep runs:
+The ledger is an ordinary Optuna journal. It names each study `<experiment>::<phase>::<digest>`, with `::2` and so on added for a search you came back to, and `optuna studies` lists them all. `phasesweep status <config>` prints its real path, with symlinks resolved, as `ledger_path` (`null` for `storage: null`). Optuna's CLI reads the journal in place without writing to it, so these commands are safe while a sweep runs:
 
 ```bash
 optuna studies --storage <ledger_path> --storage-class JournalFileBackend
@@ -475,7 +475,7 @@ A refusal names the first skipped phase that has to run. With persistent storage
 
 ![What a rerun does with finished trials after five kinds of change: changed limits, labels or bounds keep them all; more trials, more grid numbers or a wider range train only the new ones; a changed way of reading results reads their saved files again; a changed trainer command or setting stops the run and shows the old and new values; a parent's new winner trains with the new values and keeps the old trials.](images/edit-and-rerun.svg)
 
-A phase's study records the inputs its trials ran with. Its address includes the phase's effective inherited values, its [reading settings](#correct-a-reading-setting) and what decides its draws: `sampler`, `search_space`, `repeats` and `fixed_overrides`. A change to any of these starts a new study, which keeps every trial the phase spent on a value it still searches, failures and [retries](#retry-fixed-configurations-and-grids) included, and trains only the rest. Kept trials count toward `n_trials`. When they already meet or exceed it, the best of all of them wins and nothing trains but [an added value or repeat that `n_trials` covers](#retry-fixed-configurations-and-grids). Going back to an earlier search returns to its study, and the next run adds what the phase trained since. You can change the following and continue the same study:
+A phase's study records the inputs its trials ran with. Its address includes the phase's effective inherited values, its [reading settings](#correct-a-reading-setting) and what decides its draws: `sampler`, `search_space`, `repeats` and `fixed_overrides`. A change to any of these starts a new study, which keeps every trial the phase spent on a value it still searches, failures and [retries](#retry-fixed-configurations-and-grids) included, and trains only the rest. Kept trials count toward `n_trials`. When they already meet or exceed it, the best of all of them wins and nothing trains but [an added value or repeat that `n_trials` covers](#retry-fixed-configurations-and-grids). Going back to an earlier search starts a new study too, with everything the phase trained since. You can change the following and continue the same study:
 
 - **Run controls:** `n_trials`, `n_jobs`, `comment`, `cost_key`, `max_consecutive_failures`, the run, phase and trial timeouts, `allow_concurrent_sweeps`, every phase `allow_*` key, `observe`, `execution.record_env`, and `sampler.n_startup_trials`, which only steers later draws. `gpu_ids` can change too, under `gpu_policy: whole_node` only to the same number of devices.
 - **Bounds and `repeats.reduce`:** they only rank recorded results, so the next run selects again under the new ones.
@@ -521,7 +521,7 @@ The dry run prints the same line with `would re-read` and `keep`, counting every
 
 For a new reading, both status formats check that the kept trials share one [tracked environment](#resolve-a-changed-study-or-trainer-environment) before suggesting a re-read, even if the new study is empty. When every kept score is recorded, status also reports evidence missing from a trial directory that still exists.
 
-A returning study shows the rows it already holds, and a notice says how many finished trials from other settings the next run adds to them. The number is an upper bound, as in `the next run reuses up to 3 finished trials`, because a parent's next winner can give a child other values. If the parent is refused, status shows that refusal. For a pending re-read, or for trials that a rename or an inserted or removed phase moves to a new study, MCP status gives the phase a [`reread_pending`](mcp.md#reading-status-responses) with its count.
+After an edit that starts a new study, a notice says how many finished trials from earlier settings the next run adds to it. The number is an upper bound, as in `the next run reuses up to 3 finished trials`, because a parent's next winner can give a child other values. If the parent is refused, status shows that refusal. For a pending re-read, or for trials that a rename or an inserted or removed phase moves to a new study, MCP status gives the phase a [`reread_pending`](mcp.md#reading-status-responses) with its count.
 
 ### Run in stages
 
@@ -533,7 +533,7 @@ A run can raise the target or change the search space of a finished phase with d
 
 When the inherited values change, the dependent starts a new study. If the trainer still receives the same input, the new study reuses the finished trials: inserting or removing a phase whose winner equals the `trainer_config` value, or replacing a phase with its winner's value in `fixed_overrides`, retrains nothing in the phases after it. The exception is trials that ran under other values of the [tracked variables](config.md#trainer-contract), which train again unless you restore the values the run names. Otherwise the run reports the new values, and the old ones if the phase has one earlier study and a published winner.
 
-An earlier study stays in the ledger and its trials stay on disk; a later winner that supplies the earlier values again reuses it. If you change shared settings such as the trainer command or provenance, [start a fresh study](#storage-and-locks); a changed metric extractor, goal or constraint list is [re-read](#correct-a-reading-setting) for every phase instead. Use `--from-phase NAME` to select where to start.
+An earlier study stays in the ledger and its trials stay on disk; when a later winner supplies the earlier values again, the phase reuses them. If you change shared settings such as the trainer command or provenance, [start a fresh study](#storage-and-locks); a changed metric extractor, goal or constraint list is [re-read](#correct-a-reading-setting) for every phase instead. Use `--from-phase NAME` to select where to start.
 
 ### Retry fixed configurations and grids
 

@@ -159,6 +159,16 @@ def _prune(experiment: Experiment) -> prune_ops.PrunePlan:
     )
 
 
+def _prune_back_at(experiment: Experiment) -> prune_ops.PrunePlan:
+    """Prune by a config that the phase ran before its latest one. The run that comes first trains nothing.
+
+    :param Experiment experiment: The experiment to prune.
+    :return prune_ops.PrunePlan: The plan carried out.
+    """
+    run_experiment(experiment)
+    return _prune(experiment)
+
+
 def test_report_only_changes_nothing_and_says_what_a_deletion_costs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -790,7 +800,7 @@ def test_pruned_trial_keeps_a_gate_pass_from_a_later_reading(
     checked = _experiment(tmp_path, gates=[checkpoint], **{**grid, **narrow})
     run_experiment(checked)
     expected = {row.user_attrs[ATTEMPT_ID_ATTR]: 2 * row.params["x"] for row in _rows(checked)}
-    _prune(original)
+    _prune_back_at(original)
     assert all(not _directory(trial).exists() for trial in losers)
     (unchecked,) = [row for row in losers if row.user_attrs[ATTEMPT_ID_ATTR] not in expected]
     expected[unchecked.user_attrs[ATTEMPT_ID_ATTR]] = None
@@ -964,7 +974,7 @@ def test_prune_keeps_a_file_only_another_readings_observation_read(tmp_path: Pat
     )
     run_experiment(observed)
 
-    _prune(original)
+    _prune_back_at(original)
 
     assert not _directory(loser).exists()
     scored = original.model_copy(update={"metric": Metric(goal="maximize", extractor=score)})
@@ -992,7 +1002,7 @@ def test_prune_keeps_changed_files_measured_only_by_a_sibling(tmp_path: Path) ->
     assert run_experiment(sibling)["p"].metric == 1
     result = _directory(loser) / "eval.json"
     result.write_text(json.dumps({**json.loads(result.read_text()), "notes": "checked"}))
-    _prune(experiment)
+    _prune_back_at(experiment)
     assert not _directory(loser).exists()
     corrected = experiment.model_copy(
         update={
@@ -1024,9 +1034,9 @@ def test_prune_keeps_an_interrupted_extension_beyond_the_saved_target(tmp_path: 
     ):
         run_experiment(extended)
     assert len(_rows(extended)) == 3
-    assert not _prune(original).deletions
+    assert not _prune_back_at(original).deletions
     assert run_experiment(extended)["p"].metric == 4
-    assert len(_prune(original).deletions) == 1
+    assert len(_prune_back_at(original).deletions) == 1
 
 
 def test_prune_keeps_an_interrupted_readings_saved_repeat_winner(tmp_path: Path) -> None:
@@ -1110,7 +1120,7 @@ def test_prune_preserves_the_winner_of_an_interrupted_reading(tmp_path: Path, ch
     expected = {"goal": 3, "add-constraint": 2, "remove-constraint": 1}[change]
     selected = next(row for row in _rows(changed) if row.value == expected)
     assert first.metric != expected
-    plan = _prune(original)
+    plan = _prune_back_at(original)
     assert not plan.deletions
     assert any(
         entry.path == _directory(selected)
@@ -1119,7 +1129,7 @@ def test_prune_preserves_the_winner_of_an_interrupted_reading(tmp_path: Path, ch
     )
     assert _directory(selected).is_dir()
     assert run_experiment(changed)["p"].metric == expected
-    assert len(_prune(original).deletions) == 1
+    assert len(_prune_back_at(original).deletions) == 1
 
 
 @pytest.mark.parametrize(
@@ -1667,7 +1677,7 @@ def test_prune_preserves_json_gate_inputs_from_an_unpublished_reading(tmp_path: 
         run_experiment(checked)
     assert {row.params["x"]: row.value for row in _rows(checked)} == {1: 1.0, 2: None, 3: 3.0}
 
-    plan = _prune(original)
+    plan = _prune_back_at(original)
     assert _directory(loser) in {entry.path for entry in plan.deletions}
     assert not _directory(loser).exists()
 
@@ -1746,7 +1756,7 @@ def test_prune_keeps_files_measured_through_a_symlinked_gate_directory(
             run_experiment(checked)
         assert [row.value for row in _rows(checked)] == [1.0, 0.0]
 
-    plan = _prune(experiment)
+    plan = _prune_back_at(experiment)
 
     kept = {entry.path: entry.kept for entry in plan.phases[0].entries}
     assert kept[loser] == f"{tmp_path / 'shared' / 'weights'} links into it"

@@ -623,8 +623,8 @@ def _drawn_running(
     if record is None:
         return trials, len(trials)
     inherited = layer.supposing(_recorded_inheritance(record))
-    name = phase_study_name(experiment, phase, inherited)
     siblings = studies.get(phase.name, ())
+    name = phase_study_name(experiment, phase, inherited, siblings)
     addressed = study_named(siblings, name)
     remaining = phase.n_trials if addressed is None else trials_left(addressed, experiment, phase)
     if remaining and study.study_name != name:

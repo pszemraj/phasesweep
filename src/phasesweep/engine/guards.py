@@ -16,7 +16,7 @@ from phasesweep.engine.errors import (
     StudySchemaMismatchError,
     StudyStorageUnavailableError,
 )
-from phasesweep.engine.fingerprints import _recorded_goal, phase_study_name
+from phasesweep.engine.fingerprints import _recorded_goal, addressed_by, study_address
 from phasesweep.engine.ledger import (
     ClaimedLedger,
     claim_ledger,
@@ -53,7 +53,7 @@ def _validate_known_study_direction(
     if (
         goal is None
         and not phase.inherits
-        and study.study_name == phase_study_name(experiment, phase, {})
+        and addressed_by(study.study_name, study_address(experiment, phase, {}))
     ):
         goal = experiment.metric.goal
     if goal is not None:

@@ -55,11 +55,12 @@ from phasesweep.engine.evidence import (
 from phasesweep.engine.fingerprints import (
     _identity_payload,
     _recorded_inheritance,
-    phase_study_name,
+    addressed_by,
     reading_settings,
     recorded_gates,
     recorded_reading,
     same_extraction,
+    study_address,
 )
 from phasesweep.engine.generation import _recorded_generation
 from phasesweep.engine.ledger import (
@@ -858,8 +859,10 @@ def _refuse_unplaced_trials(
                 and (
                     (record := _recorded_identity(study)) is None
                     or address is None
-                    or phase_study_name(experiment, phase, _recorded_inheritance(record))
-                    != address.name
+                    or not addressed_by(
+                        address.name,
+                        study_address(experiment, phase, _recorded_inheritance(record)),
+                    )
                 )
                 for study in phase_studies
             )

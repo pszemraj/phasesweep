@@ -55,8 +55,10 @@ from phasesweep.engine.fingerprints import (
     _phase_fingerprint,
     _recorded_inheritance,
     _verify_recorded_identity,
+    addressed_by,
     phase_study_name,
     reading_settings,
+    study_address,
 )
 from phasesweep.engine.guards import _checked_studies, _raise_collected_errors
 from phasesweep.engine.launch_environment import (
@@ -291,7 +293,7 @@ def _addressed_study(
 
     inherited = _inherited_override_payload(phase, inherited_winners)
     # No study is addressed while a value that names it is still to be selected.
-    name = unnamed if stand_ins else phase_study_name(experiment, phase, inherited)
+    name = unnamed if stand_ins else phase_study_name(experiment, phase, inherited, siblings)
     study = study_named(siblings, name)
     if study is not None:
         _validate_study_direction(study, experiment.metric.goal)
@@ -851,7 +853,8 @@ def _replay_phases(
             unresolved[phase.name] = tuple(stand_ins)
         if not missing_values:
             inherited = _inherited_override_payload(phase, inherited_winners)
-            name = phase_study_name(experiment, phase, inherited)
+            found = studies.get(phase.name, ())
+            name = phase_study_name(experiment, phase, inherited, found)
             addresses[phase.name] = StudyAddress(name, inherited)
         observed = latest.get(phase.name, {})
         samples = _placeholder_values_for(phase.search_space)
@@ -933,7 +936,7 @@ def _ruled_out(
         # Under other draws or reading settings the phase measures the value anew.
         if not (
             marks.keys() <= ran.keys()
-            and phase_study_name(experiment, phase, ran) == study.study_name
+            and addressed_by(study.study_name, study_address(experiment, phase, ran))
         ):
             continue
         for row in study.get_trials(deepcopy=False):

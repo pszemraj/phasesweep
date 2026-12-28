@@ -34,6 +34,7 @@ from tests.conftest import (
     make_experiment,
     parent_child_experiment,
     write_experiment_config,
+    write_launching_trainer,
     write_trainer,
 )
 from tests.plan_helpers import most_launches, plan_text, plan_total
@@ -537,6 +538,37 @@ def test_a_lowered_target_names_no_raise_once_every_repeat_was_measured(tmp_path
 
     assert inspect_status(bounded, validate_ledger(bounded)).refusals.keys() == {"p"}
     assert len(_launched(launches)) == 4
+
+
+def test_a_key_restored_after_a_repeats_retry_gives_the_trial_back_to_no_member(
+    tmp_path: Path,
+) -> None:
+    """One of two repeat groups left out the key that the config read for a while, which retried that member. Back at the first key five trials are spent, and the sixth holds no whole group."""
+    trainer, launches = write_launching_trainer(
+        tmp_path,
+        """
+        score = {"loss": launch, "alt": launch}
+        if launch == 2:
+            del score["alt"]
+        out.write_text(json.dumps(score))
+        """,
+    )
+
+    def tune(key: str, n_trials: int) -> Experiment:
+        shape: JsonObject = {
+            "sampler": {"type": "random", "seed": 1},
+            "repeats": {"key": "seed", "values": [1, 2]},
+            "search_space": {"x": {"type": "float", "low": 1, "high": 9}},
+        }
+        tuned = _experiment(tmp_path, trainer, "grid", n_trials, **shape)
+        return tuned.model_copy(update={"metric": json_key_metric(key)})
+
+    first = run_experiment(tune("loss", 4))["p"]
+    run_experiment(tune("alt", 5))
+    assert len(_launched(launches)) == 5
+
+    assert run_experiment(tune("loss", 6))["p"].metric == first.metric
+    assert len(_launched(launches)) == 5
 
 
 def test_a_changed_reading_launches_nothing_for_a_crash_its_retry_made_good(tmp_path: Path) -> None:

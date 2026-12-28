@@ -1190,10 +1190,9 @@ def _run_phase(
     # A run claims its generation when its first trial launches.
     deadline = _phase_deadline(phase, run_deadline, trained=generation.claimed)
     inherited = _inherited_override_payload(phase, inherited_winners)
-    study_name = phase_study_name(experiment, phase, inherited)
-    siblings = [
-        other for other in ledger.studies.get(phase.name, ()) if other.study_name != study_name
-    ]
+    recorded = ledger.studies.get(phase.name, ())
+    study_name = phase_study_name(experiment, phase, inherited, recorded)
+    siblings = [other for other in recorded if other.study_name != study_name]
     study = open_phase_study(ledger, phase, study_name)
     _validate_study_direction(study, experiment.metric.goal)
     _validate_study_schema(study)

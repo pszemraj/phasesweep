@@ -96,7 +96,7 @@ class Step(NamedTuple):
     phases: list[JsonObject]
     #: The launches it needs, given the steps before it.
     needed: int
-    #: Whether a value an earlier phase has yet to select leaves the dry run with an upper bound instead of the count.
+    #: Whether a value an earlier phase has yet to select, or a result to read again, leaves the dry run with an upper bound instead of the count.
     open: bool = False
     trainer_config: JsonObject = _BASE
     key: str = "loss"
@@ -232,6 +232,11 @@ _REFUSES_4: JsonObject = {
 _KEEPS_2: JsonObject = {
     "gates": [{"type": "json_scalar_bound", "path": "r.json", "key": "loss", "max": 1.0}]
 }
+#: Refuse all but x=2 and 2.2, and all but x=2.2.
+_LOOSE, _TIGHT = (
+    {"gates": [{"type": "json_scalar_bound", "path": "r.json", "key": "loss", "max": bound}]}
+    for bound in (0.1, 0.01)
+)
 _FAMILY = Step([_p(), _c()], 3 + 1)
 
 
@@ -387,9 +392,9 @@ _FAMILY = Step([_p(), _c()], 3 + 1)
                 Step([_p()], 3, crash_x=(1,)),
                 Step([_p(n_trials=4)], 1, crash_x=(1,)),
                 Step([_p(2, 5, n_trials=5)], 1),
-                Step([_p(1, 2, n_trials=5)], 0),
+                Step([_p(1, 2, n_trials=5)], 1),
             ],
-            id="value-that-crashed-twice-left-alone-when-it-comes-back",
+            id="value-that-crashed-twice-tried-again-when-it-comes-back-under-a-raise",
         ),
         pytest.param(
             [
@@ -575,6 +580,41 @@ _FAMILY = Step([_p(), _c()], 3 + 1)
                 Step([_p(n_trials=5)], 1, crash_x=(4,)),
             ],
             id="metric-changed-back-after-a-raise-retried-the-crash",
+        ),
+        *(
+            pytest.param(
+                [
+                    Step([_p(1, 2, 2.2, **_LOOSE, max_consecutive_failures=2)], 3),
+                    Step([_p(1, 2, 2.2, **_TIGHT, n_trials=4)], 1, open=True),
+                    Step([_p(*back, **_LOOSE, n_trials=4, max_consecutive_failures=2)], 0),
+                    Step([_p(*back, **_LOOSE, n_trials=5, max_consecutive_failures=2)], 1),
+                ],
+                id=f"gate-restored-after-a-retry-{name}",
+            )
+            for back, name in (((1, 2, 2.2), "undone"), ((2.2, 2, 1), "in-another-order"))
+        ),
+        *(
+            pytest.param(
+                [
+                    Step([_p(1, 2, **_LOOSE)], 2),
+                    *([Step([_p(2, 5, 6, **_LOOSE)], 2)] if between else []),
+                    Step([_p(*back, **_LOOSE, n_trials=3)], 1),
+                ],
+                id=f"refused-value-back-under-a-raise-{name}",
+            )
+            for back, between, name in (
+                ((1, 2), True, "after-a-search-without-it"),
+                ((2, 1), True, "in-another-order"),
+                ((1, 2), False, "at-once"),
+            )
+        ),
+        pytest.param(
+            [
+                Step([_p(1, 2, **_LOOSE)], 2),
+                Step([_p(1, 2, 5, **_LOOSE)], 1),
+                Step([_p(1, 2, **_LOOSE, n_trials=3)], 0),
+            ],
+            id="refused-value-left-alone-by-a-raise-that-a-removed-value-used",
         ),
         pytest.param(
             [

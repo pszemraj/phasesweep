@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import platform
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Literal, NamedTuple, TypedDict
 
@@ -743,13 +743,50 @@ def current_draws(phase: Phase) -> JsonObject:
     return draw_settings(_semantic_phase_dump(phase, ranking=False))
 
 
-def phase_study_name(experiment: Experiment, phase: Phase, inherited: Mapping[str, object]) -> str:
-    """Return the name of the study holding a phase's trials under the current draws and reading settings.
+def phase_study_name(
+    experiment: Experiment,
+    phase: Phase,
+    inherited: Mapping[str, object],
+    studies: Iterable[optuna.Study],
+) -> str:
+    """Return the name of the study a phase goes on in: its newest one if that ran under the current draws and reading settings, else a new one.
+
+    An edit never leads back into an earlier study, also when it undoes the one before. Every new study starts from all that the phase tried, whereas an earlier one lacks what the phase spent since.
 
     :param Experiment experiment: Experiment supplying the namespace and the reading settings.
     :param Phase phase: The phase.
     :param Mapping[str, object] inherited: The parent layer of the phase's overrides.
+    :param Iterable[optuna.Study] studies: Every study of the phase, oldest first.
     :return str: The study name.
+    """
+    address = study_address(experiment, phase, inherited)
+    names = [study.study_name for study in studies]
+    used = [study.study_name for study in studies if study.get_trials(deepcopy=False)]
+    # A run that was refused before its first trial leaves an empty study, which only the next one may fill, so that the ledger lists the studies in the order they ran.
+    for newest in (*used[-1:], *names[-1:]):
+        if addressed_by(newest, address):
+            return newest
+    earlier = sum(addressed_by(name, address) for name in names)
+    return f"{address}::{earlier + 1}" if earlier else address
+
+
+def addressed_by(study_name: str, address: str) -> bool:
+    """Say whether a study ran under the settings that an address stands for.
+
+    :param str study_name: The study's name.
+    :param str address: The address (:func:`study_address`).
+    :return bool: Whether it is the first or a later study of that address.
+    """
+    return study_name == address or study_name.startswith(f"{address}::")
+
+
+def study_address(experiment: Experiment, phase: Phase, inherited: Mapping[str, object]) -> str:
+    """Return the address of a phase's trials under the current draws and reading settings, which names the first study that ran under them.
+
+    :param Experiment experiment: Experiment supplying the namespace and the reading settings.
+    :param Phase phase: The phase.
+    :param Mapping[str, object] inherited: The parent layer of the phase's overrides.
+    :return str: The address.
     """
     namespace = _phase_namespace(experiment.experiment, phase.name)
     digest = canonical_json_sha256(

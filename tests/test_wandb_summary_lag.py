@@ -33,10 +33,10 @@ from phasesweep.evidence.models import MlflowExtractor, WandbExtractor, WandbSum
 from phasesweep.runtime.process import ATTEMPT_LIFECYCLE_FILE
 from tests.conftest import (
     ManualClock,
+    addressed_phase_study,
     install_manual_clock,
     make_experiment,
     make_trial_context,
-    phase_study,
     phase_trials,
     write_trainer,
 )
@@ -116,7 +116,6 @@ def test_sibling_retry_replaces_tracker_history_before_recovery_and_reread(
 
     with pytest.raises(NoFeasibleTrialError):
         run_experiment(config(_KEY, 1))
-    original_study = phase_study(config(_KEY, 1))
     with pytest.raises(NoFeasibleTrialError):
         run_experiment(config("eval/loss.max", 2))
 
@@ -164,12 +163,12 @@ def test_sibling_retry_replaces_tracker_history_before_recovery_and_reread(
     returned = config(_KEY, 3)
     with pytest.raises(TrackingTargetUnavailableError):
         run_experiment(returned)
-    pending = original_study.trials[-1]
+    pending = addressed_phase_study(returned).trials[-1]
     assert pending.state.name == "RUNNING"
     before_recovery = launches.read_text().splitlines()
     winner = run_experiment(returned)["p"]
     assert winner.metric == pytest.approx(0.20)
-    recovered = original_study.trials[-1]
+    recovered = addressed_phase_study(returned).trials[-1]
     assert recovered.state.name == "COMPLETE"
     assert recovered.user_attrs[ATTEMPT_ID_ATTR] == pending.user_attrs[ATTEMPT_ID_ATTR]
     assert run_experiment(returned)["p"] == winner

@@ -47,7 +47,7 @@ from phasesweep.engine.artifact_roots import (
     _check_artifact_root_binding,
     _write_artifact_root_binding,
 )
-from phasesweep.engine.fingerprints import _judge_record, phase_study_name
+from phasesweep.engine.fingerprints import _judge_record, addressed_by, study_address
 from phasesweep.engine.ledger import _resolve_storage
 from phasesweep.engine.optuna import _measured_trial_count
 from phasesweep.engine.paths import _last_successful_generation_path, _run_log_path
@@ -387,8 +387,8 @@ def study_name(
     phase_name: str = "p",
     inherited: Mapping[str, object] | None = None,
 ) -> str:
-    """Return the name of the study that holds a phase's trials, given the values it inherits."""
-    return phase_study_name(experiment, experiment.phase(phase_name), inherited or {})
+    """Return the name of the first study that holds a phase's trials, given the values it inherits."""
+    return study_address(experiment, experiment.phase(phase_name), inherited or {})
 
 
 def new_phase_study(experiment: Experiment, phase_name: str) -> optuna.Study:
@@ -403,11 +403,15 @@ def new_phase_study(experiment: Experiment, phase_name: str) -> optuna.Study:
 
 
 def addressed_phase_study(experiment: Experiment, phase_name: str = "p") -> optuna.Study:
-    """Open the configured reading of a phase with no inherited values, even among sibling studies."""
-    return optuna.load_study(
-        study_name=study_name(experiment, phase_name),
-        storage=_resolve_storage(experiment.resolved_storage),
+    """Open the newest study of the configured reading of a phase with no inherited values, even among sibling studies."""
+    storage, address = (
+        _resolve_storage(experiment.resolved_storage),
+        study_name(experiment, phase_name),
     )
+    names = [
+        name for name in optuna.get_all_study_names(storage=storage) if addressed_by(name, address)
+    ]
+    return optuna.load_study(study_name=names[-1] if names else address, storage=storage)
 
 
 def phase_study(experiment: Experiment, phase_name: str = "p") -> optuna.Study:

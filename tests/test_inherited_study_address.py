@@ -19,7 +19,7 @@ from phasesweep.engine.fingerprints import (
     _identity_payload,
     _inherited_override_payload,
     _phase_fingerprint,
-    phase_study_name,
+    study_address,
 )
 from phasesweep.engine.ledger import _resolve_storage, validate_ledger
 from phasesweep.engine.prune import PruneRefusedError, plan_prune
@@ -140,7 +140,7 @@ def test_a_parent_change_to_a_key_the_child_replaces_keeps_the_child_study() -> 
         layer = _inherited_override_payload(child, winners)
         return (
             effective_inherited(child, layer),
-            phase_study_name(experiment, child, layer),
+            study_address(experiment, child, layer),
             _phase_fingerprint(experiment, child, winners),
         )
 
@@ -150,10 +150,10 @@ def test_a_parent_change_to_a_key_the_child_replaces_keeps_the_child_study() -> 
 
 
 @pytest.mark.integration
-def test_a_changed_parent_winner_runs_the_child_in_a_new_study_and_a_reverted_one_reuses_the_old(
+def test_a_changed_parent_winner_runs_the_child_in_a_new_study_and_a_reverted_one_trains_nothing(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A grown parent with a new winner runs the child again in a second study and says so, keeps the first study's trials, and a renamed parent whose winner is the first one again launches nothing."""
+    """A grown parent with a new winner runs the child again in a second study and says so, keeps the first study's trials, and a renamed parent whose winner is the first one again gives it a third study from the trials of the first, which launches nothing."""
     trainer, calls = _trainer(tmp_path)
     run_experiment(_plan(tmp_path, trainer, [3, 5]))
     ((first_name, first),) = _child_studies(_plan(tmp_path, trainer, [3, 5])).items()
@@ -175,7 +175,7 @@ def test_a_changed_parent_winner_runs_the_child_in_a_new_study_and_a_reverted_on
     before = len(_calls(calls))
     assert run_experiment(reverted)["child"].effective_overrides["x"] == 3
     assert _calls(calls)[before:] == []
-    assert sorted(len(trials) for trials in _child_studies(reverted).values()) == [2, 2]
+    assert sorted(len(trials) for trials in _child_studies(reverted).values()) == [2, 2, 2]
 
 
 def _chain(

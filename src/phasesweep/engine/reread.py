@@ -10,6 +10,7 @@ import copy
 import heapq
 import logging
 import time
+from collections import Counter
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import NamedTuple
@@ -96,6 +97,7 @@ from phasesweep.engine.state import (
     CONSTRAINT_PREFIX,
     DURATION_ATTR,
     FAILURE_REASON_ATTR,
+    LEFT_UNDER_ATTR,
     OVERRIDES_ATTR,
     PASSED_OVER_ATTR,
     PHASE_RECOVERY_ATTR,
@@ -479,7 +481,7 @@ def kept_attempts(
         )
     # Lent ones first, so that they never break off a failure streak the phase's own trials end on.
     pool = [*lent, *_allocation_order(pool)]
-    ended = []
+    left_under: Counter[object] = Counter()
     spent: set[object] = set()
     queued: set[object] = set()
     for other in (*lending.former, *others):
@@ -489,10 +491,12 @@ def kept_attempts(
         # An interrupted study leaves the failures it had not reached to the next one.
         reached = all(row.state.is_finished() for row in trials)
         if finished and reached and _released_trials(trials) <= rerun:
-            # A taken trial has another number here than in the study that launched it.
             target = other.user_attrs.get(TRIAL_TARGET_ATTR)
             assert target is None or isinstance(target, int)
-            ended.append((max(map(_launched_at, finished))[0], target or 0))
+            for row in finished:
+                attrs = row.user_attrs
+                for attempt in (attrs.get(ATTEMPT_ID_ATTR), *attrs.get(PASSED_OVER_ATTR, ())):
+                    left_under[attempt] = max(left_under[attempt], target or 0)
         spent.update(row.user_attrs.get(ATTEMPT_ID_ATTR) for row in finished)
         queued.update(
             trials[number].user_attrs.get(ATTEMPT_ID_ATTR)
@@ -503,10 +507,7 @@ def kept_attempts(
     whole_groups = draws_whole_groups(phase)
     return [
         each._replace(
-            left_under=max(
-                (target for at, target in ended if at >= _launched_at(each.owner.trial)[0]),
-                default=0,
-            ),
+            left_under=left_under[each.owner.trial.user_attrs[ATTEMPT_ID_ATTR]],
             counted=each.owner.trial.user_attrs[ATTEMPT_ID_ATTR] in spent,
             queued=whole_groups and each.owner.trial.user_attrs[ATTEMPT_ID_ATTR] in queued,
         )
@@ -917,7 +918,10 @@ def _add_adopted(
     measured = _parsed_trial_outcome(content.user_attrs.get(TRIAL_OUTCOME_ATTR))
     assert measured is not None  # kept_attempts takes only attempts with an outcome.
     row = _adopted_row(phase, mirror, slot, content, asked, measured, sequence, abort)
-    row.user_attrs[TRIAL_TARGET_ATTR] = max(_launch_target(phase, row), match.left_under)
+    launched_under = row.user_attrs[TRIAL_TARGET_ATTR] = _launch_target(phase, row)
+    row.user_attrs.pop(LEFT_UNDER_ATTR, None)
+    if match.left_under > launched_under:
+        row.user_attrs[LEFT_UNDER_ATTR] = match.left_under
     if passed:
         row.user_attrs[PASSED_OVER_ATTR] = [
             kept.owner.trial.user_attrs[ATTEMPT_ID_ATTR] for kept in passed

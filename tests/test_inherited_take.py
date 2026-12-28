@@ -18,7 +18,6 @@ import pytest
 from phasesweep import load_experiment, run_experiment
 from phasesweep.config.models import ExecutionContext, Experiment, Phase
 from phasesweep.engine import reread as reread_ops
-from phasesweep.engine.adoption_plan import PendingNotice
 from phasesweep.engine.errors import (
     PhaseTimeoutError,
     ReplayWithoutFeasibleTrialError,
@@ -544,30 +543,28 @@ def test_a_refused_environment_adds_no_take_to_the_childs_study(
 def test_status_judges_a_phase_with_what_another_phase_trained(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A phase goes back to its wider search, which lacks one value that another phase trained. From a shell where a tracked variable differs nothing launches, so ``status`` does not ask for the old value."""
+    """A phase trained one of two values and another phase the other one. A raise to both from a shell where a tracked variable differs launches nothing, so ``status`` does not ask for the old value."""
     trainer, launches = _trainer(tmp_path)
     execution = ExecutionContext(inherit_env=["TAKE_PROBE"])
 
-    def search(*cells: int, other: int | None = None, n_trials: int | None = None) -> Experiment:
-        cell = _grid(*cells, n_trials=n_trials or len(cells), allow_partial_grid=True)
+    def search(n_trials: int, other: int | None = None) -> Experiment:
+        cell = _grid(1, 2, n_trials=n_trials, allow_partial_grid=True)
         both = _experiment(tmp_path, trainer, child={"inherits": [], **cell}, execution=execution)
         fixed = {"name": "q", "n_trials": 1, "gpu_policy": "none", "fixed_overrides": {"y": other}}
         added = [] if other is None else [Phase.model_validate(fixed)]
         return both.model_copy(update={"phases": [both.phase("c"), *added]})
 
     monkeypatch.setenv("TAKE_PROBE", "first")
-    run_experiment(search(1, 2, 3, n_trials=1))
-    drawn = phase_trials(search(1, 2, 3), "c")[0].params["y"]
-    second, third = (cell for cell in (1, 2, 3) if cell != drawn)
-    run_experiment(search(second, other=third))
+    run_experiment(search(1))
+    other = 3 - phase_trials(search(1), "c")[0].params["y"]
+    run_experiment(search(1, other))
     monkeypatch.setenv("TAKE_PROBE", "second")
-    wider = search(1, 2, 3, other=third)
+    raised = search(2, other)
 
-    refusals = inspect_status(wider, validate_ledger(wider)).refusals
-    assert [type(each) for each in refusals.values()] == [PendingNotice]
-    run_experiment(wider)
+    assert not inspect_status(raised, validate_ledger(raised)).refusals
+    run_experiment(raised)
 
-    assert count_launches(launches) == 3
+    assert count_launches(launches) == 2
 
 
 def test_a_phase_of_one_value_wins_with_the_result_it_took(tmp_path: Path) -> None:
