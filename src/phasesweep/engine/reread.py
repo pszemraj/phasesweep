@@ -818,7 +818,7 @@ def _place_history(
 ) -> Iterator[Adopt | Launch]:
     """Give the study the trials that the phase spent elsewhere (:func:`phasesweep.engine.candidates.phase_history`), with the order in which they ended.
 
-    Nothing is judged before all of them are in. The study takes the aborts and the recovery boundary of the one it goes on from as well. A changed search starts the failure count anew. Neither passes a result that is read under these settings for the first time: a mistyped metric key stops the phase, whatever else was edited and when.
+    Nothing is judged before all of them are in. The study takes the recovery boundary of the one it goes on from as well, and the aborts after it. A changed search starts the failure count anew. Neither reaches a failure that is read under these settings for the first time, so a mistyped metric key stops the phase, whatever else was edited and when.
 
     :param Experiment experiment: Current config.
     :param Phase phase: The phase.
@@ -847,9 +847,9 @@ def _place_history(
         numbers = {outcome.sequence for outcome, _ in _recorded_outcome_events(mirror)[0]}
         sequence, abort = max({reserved, *numbers}) + 1, None
         if ended is not None and after + ended.sequence not in numbers:
-            sequence, abort = after + ended.sequence, ended.abort
-            if abort is not None:
-                abort = {**abort, "completion_sequence": sequence}
+            sequence = after + ended.sequence
+            if ended.abort is not None and ended.sequence > boundary:
+                abort = {**ended.abort, "completion_sequence": sequence}
         # It retries or continues the last row of its draw, whose queued rerun it stands for.
         last = waiting = None
         for each in mirror.get_trials(deepcopy=False):
@@ -864,7 +864,8 @@ def _place_history(
         )
         placed = True
         if (
-            kept.rereads
+            row.state != _COMPLETE
+            and kept.rereads
             and not place.spent
             and not any(same_extraction(each, current) for each in kept.readings)
         ):
@@ -876,14 +877,14 @@ def _place_history(
         if queued:
             yield Launch(Slot(row), None, waits=True)
     if placed and (founding if origin is None else boundary):
-        answered = [
-            outcome.sequence
-            for outcome, row in _recorded_outcome_events(mirror)[0]
-            if row.user_attrs.get(ATTEMPT_ID_ATTR) not in first_read
-            and (origin is None or outcome.sequence <= after + boundary)
-        ]
-        if answered:
-            _record_recovery_boundary(mirror, phase, upto=max(answered))
+        upto = 0
+        for outcome, row in _recorded_outcome_events(mirror)[0]:
+            if row.user_attrs.get(ATTEMPT_ID_ATTR) in first_read:
+                break
+            if origin is None or outcome.sequence <= after + boundary:
+                upto = outcome.sequence
+        if upto:
+            _record_recovery_boundary(mirror, phase, upto=upto)
 
 
 def _add_adopted(

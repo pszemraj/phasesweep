@@ -418,9 +418,7 @@ def _pending_notice(
         condition = f" if {and_list([repr(parent) for parent in unsettled])} {keep}"
     reuses = f"the next run reuses up to {plural(rereads, 'finished trial')}{condition}."
     if not changes.keys:
-        text = (
-            f"Phase {phase!r} has not run since its search or a phase before it changed; {reuses}"
-        )
+        text = f"Phase {phase!r} has not run under the current config; {reuses}"
         return PendingRereadNotice(message=text, statement=text, finished_trials=rereads)
     opening = f"Phase {phase!r} has not started under the current reading settings"
     statement = f"{opening} ({changes.keys} changed); {reuses}"

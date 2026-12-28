@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -13,6 +15,7 @@ from phasesweep.engine import phase as phase_module
 from phasesweep.engine.errors import (
     NoFeasibleTrialError,
     PhaseAbortRefusedError,
+    PhaseTrialsFailedError,
 )
 from phasesweep.engine.paths import _last_successful_generation_path
 from phasesweep.errors import PhaseSweepError
@@ -262,3 +265,70 @@ def test_a_raise_that_already_launched_trials_answers_no_later_stop(tmp_path: Pa
     with pytest.raises(PhaseSweepError, match="3 consecutive trials"):
         run_experiment(search(9, 0.1))
     assert count_launches(launches) == 9
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("script", "values", "streak"),
+    [("FXXXXX", 7, 5), ("XXXXXF", 11, 6)],
+    ids=["crash-first", "crash-last"],
+)
+def test_a_mistyped_metric_beside_added_values_names_what_continues_the_phase(
+    tmp_path: Path, script: str, values: int, streak: int
+) -> None:
+    """Five of six trials scored and one crashed, first or last. Values are added and the pattern is mistyped in one edit. Nothing launches, also after a raise, and the text names the failure limit, which does continue the phase."""
+    trainer, launches = _scripted_trainer(tmp_path, script)
+    run_experiment(_search(tmp_path, trainer, 6, _EITHER_NAME, values=6, limit=5))
+    mistyped = r"never=(?P<value>.+)"
+    for n_trials in (values, values + 1):
+        with pytest.raises(PhaseAbortRefusedError) as stopped:
+            run_experiment(_search(tmp_path, trainer, n_trials, mistyped, values=values, limit=5))
+        assert f"max_consecutive_failures above {streak} runs the rest" in str(stopped.value)
+        assert "n_trials=" not in str(stopped.value)
+    assert count_launches(launches) == 6
+
+    with pytest.raises(PhaseSweepError):
+        run_experiment(_search(tmp_path, trainer, values, mistyped, values=values, limit=20))
+    assert count_launches(launches) == values
+    corrected = _search(tmp_path, trainer, values, _EITHER_NAME, values=values, limit=5)
+    assert run_experiment(corrected)["p"].metric == 0.5
+    assert count_launches(launches) == values
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(("targets", "limits"), [((8, 9), (2, 2)), ((8, 8), (2, 3))])
+def test_another_mistyped_pattern_launches_nothing_after_an_answered_stop(
+    tmp_path: Path, targets: tuple[int, int], limits: tuple[int, int]
+) -> None:
+    """A stop on unread results is answered by a raise or a higher limit, and the phase stops again. A second pattern that reads none of them either finds the later stop standing, not only the answered one."""
+    trainer, launches = _scripted_trainer(tmp_path, "")
+    for n_trials, limit in zip(targets, limits, strict=True):
+        with pytest.raises(PhaseTrialsFailedError):
+            run_experiment(
+                _search(tmp_path, trainer, n_trials, r"never=(?P<value>.+)", limit=limit)
+            )
+    before = count_launches(launches)
+
+    with pytest.raises(PhaseAbortRefusedError):
+        run_experiment(
+            _search(tmp_path, trainer, targets[1], r"nor=(?P<value>.+)", limit=limits[1])
+        )
+    assert count_launches(launches) == before
+
+
+@pytest.mark.integration
+def test_the_target_named_at_a_lowered_n_trials_launches(tmp_path: Path) -> None:
+    """One value scored and the other crashed, and its retry was interrupted. A lowered ``n_trials`` and a bound that refuses the score leave the phase without a winner at its target. The ``n_trials`` its text names passes the streak those trials form."""
+    trainer, launches = _scripted_trainer(tmp_path, ".FH")
+    run = partial(_search, tmp_path, trainer, pattern=_EITHER_NAME, values=2)
+    with held_run(tmp_path, write_experiment_config(tmp_path / "held.yaml", run(3))):
+        pass
+    with pytest.raises(PhaseSweepError) as stopped:
+        run_experiment(run(2, high=0.4))
+    named = re.search(r"n_trials=(\d+) runs the 1 missing result", str(stopped.value))
+    assert named is not None
+    assert count_launches(launches) == 3
+
+    with pytest.raises(PhaseSweepError):
+        run_experiment(run(int(named[1]), high=0.4))
+    assert count_launches(launches) == 4

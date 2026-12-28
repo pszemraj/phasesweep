@@ -268,7 +268,7 @@ def _standing_abort(
 def streak_target(phase: Phase, study: optuna.Study, policy_state: _PhasePolicyState) -> int:
     """Return the ``n_trials`` past which a raise starts the failure count anew: the one the phase last launched a trainer under.
 
-    A raise can follow a fix of a trainer that crashed, or ask for more measurements when none so far is inside the bounds. It answers no results that the settings do not read, since they read no other one either.
+    A raise can follow a fix of a trainer that crashed, or ask for more measurements when none so far is inside the bounds. It answers no results that the settings do not read, since they read no other one either: the streak stands when it holds nothing else, or enough of them to stop the phase.
 
     :param Phase phase: The phase.
     :param optuna.Study study: Its study.
@@ -277,10 +277,11 @@ def streak_target(phase: Phase, study: optuna.Study, policy_state: _PhasePolicyS
     """
     trials = study.get_trials(deepcopy=False)
     streak = [trials[number] for number in policy_state.streak]
-    if not any(
-        trial.state == optuna.trial.TrialState.COMPLETE or not _trainer_finished(trial)
+    unread = sum(
+        trial.state != optuna.trial.TrialState.COMPLETE and _trainer_finished(trial)
         for trial in streak
-    ):
+    )
+    if unread == len(streak) or unread >= phase.max_consecutive_failures:
         return phase.n_trials
     launched = [trial for trial in trials if trial.datetime_start is not None]
     return _launch_target(phase, max(launched, key=_launched_at))
@@ -1071,7 +1072,14 @@ def with_next_launch(
         )
     draws = DrawHistory(study.get_trials(deepcopy=False))
     finished = draws.finished
-    raised = _raised_target(phase, draws, abort)
+    stop = abort
+    if abort is None:
+        # A phase at its target reports no stop, but a raise has to pass the one its streak gives.
+        more = phase.model_copy(update={"n_trials": max(phase.n_trials, len(finished)) + 1})
+        state = _load_phase_policy_state(study, experiment)
+        stop, launches = _standing_abort(more, study, state)
+        stop = None if launches else stop
+    raised = _raised_target(phase, draws, stop)
     if raised is not None:
         ended = _ending_trials(experiment, study, draws, abort)
         failed = [trial for trial in ended if trial.state == optuna.trial.TrialState.FAIL]
@@ -1088,7 +1096,7 @@ def with_next_launch(
         elif any(map(_trainer_finished, failed)):
             text = f"{text} {_unread_results(ended)}"
             # Corrected settings read what finished, so a raise is named only for configurations
-            # that do not fit the target, and only if it trains no finished one again.
+            # that do not fit the target, and only if it launches and trains no finished one again.
             positions = draws.positions
             read = {positions[trial.number] for trial in finished if _trainer_finished(trial)}
             covering = _covering_target(phase, draws, read) if raised.missing else None
@@ -1096,7 +1104,9 @@ def with_next_launch(
                 named = _retrying_target(phase, draws, abort, read, covering)
                 rest = phase.model_copy(update={"n_trials": named})
                 again = [positions[each.number] in read for each in _failed_draws(rest, draws)]
-                if again == sorted(again) and draws.target(rest) == covering:
+                state = _load_phase_policy_state(study, experiment)
+                launches = _standing_abort(rest, study, state)[1]
+                if launches and again == sorted(again) and draws.target(rest) == covering:
                     return f"{text} {key}={named} runs the rest."
             if streak is not None:
                 return f"{text} If the settings are right, {limit}"

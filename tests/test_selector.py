@@ -130,7 +130,9 @@ def _add_group(study: optuna.Study, x: int, values: list[float]) -> None:
     :param list[float] values: Objective values in seed order.
     """
     for seed, value in enumerate(values):
-        add_synthetic_trial(study, value, allocated=True, params={"x": x, "seed": seed})
+        add_synthetic_trial(
+            study, value, allocated=True, params={"x": x, "seed": seed}, outcome="success"
+        )
 
 
 @pytest.mark.parametrize(("reduce", "winner_x"), [("mean", 2), ("median", 1)])
@@ -211,7 +213,7 @@ def test_a_group_short_of_its_crashed_member_names_the_target_that_retries_it(
         experiment = _with_bounds(experiment, max=0.1)
     study = _make_study()
     _add_group(study, 1, [0.5, 0.6])
-    add_synthetic_trial(study, params={"x": 1, "seed": 2})
+    add_synthetic_trial(study, params={"x": 1, "seed": 2}, outcome="failure")
 
     with pytest.raises(NoFeasibleTrialError) as refused:
         select_winner(study, _repeats(experiment, sampler="random"), phase_name="p")
@@ -229,7 +231,7 @@ def test_a_crashed_group_beside_an_infeasible_one_is_offered_its_retry(tmp_path:
     study = _make_study()
     _add_group(study, 1, [0.5, 0.6, 0.7])
     _add_group(study, 2, [0.05, 0.06])
-    add_synthetic_trial(study, params={"x": 2, "seed": 2})
+    add_synthetic_trial(study, params={"x": 2, "seed": 2}, outcome="failure")
 
     with pytest.raises(NoFeasibleTrialError, match=r"n_trials is at least 7\.$"):
         select_winner(study, _repeats(experiment, sampler="random"), phase_name="p")
