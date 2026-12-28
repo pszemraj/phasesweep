@@ -111,6 +111,7 @@ from phasesweep.engine.selection import (
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     GENERATION_ID_ATTR,
+    TRIAL_TARGET_ATTR,
     _finished_trials,
     _recorded_identity,
     _recorded_trial_dir,
@@ -521,12 +522,13 @@ def _read_rows(
     ):
         key = current if reading is None else json_text(reading)
         # An interrupted re-read can commit rows before claiming a generation.
-        # A shorter snapshot cannot supply the bounds for an interrupted extension.
+        # A snapshot with a lower target cannot supply the bounds for an interrupted extension.
         trials = study.get_trials(deepcopy=False)
+        target = study.user_attrs.get(TRIAL_TARGET_ATTR)
         rank_with: tuple[Experiment, ...]
         if key == current:
             rank_with = (experiment,)
-        elif key in siblings and saved_targets[key] >= len(_finished_trials(trials)):
+        elif key in siblings and isinstance(target, int) and saved_targets[key] >= target:
             carried = same_extraction(reading, settings_now)
             rank_with = (*((experiment,) if carried else ()), *siblings[key].values())
         else:

@@ -18,6 +18,7 @@ import pytest
 from phasesweep import load_experiment, run_experiment
 from phasesweep.config.models import ExecutionContext, Experiment, Phase
 from phasesweep.engine import reread as reread_ops
+from phasesweep.engine.adoption_plan import PendingNotice
 from phasesweep.engine.errors import (
     PhaseTimeoutError,
     ReplayWithoutFeasibleTrialError,
@@ -83,10 +84,10 @@ def _stop_at_take(number: int) -> AbstractContextManager[object]:
     write = reread_ops._write_adopted
     calls = itertools.count(1)
 
-    def stop(study: optuna.Study, step: reread_ops.Adopt, *, launch_follows: bool) -> None:
+    def stop(study: optuna.Study, step: reread_ops.Adopt) -> None:
         if step.candidate.lent and next(calls) == number:
             raise PhaseSweepShutdown(signal.SIGINT, ShutdownCleanupReport(signal.SIGINT, True, ()))
-        write(study, step, launch_follows=launch_follows)
+        write(study, step)
 
     return patch.object(reread_ops, "_write_adopted", stop)
 
@@ -562,7 +563,8 @@ def test_status_judges_a_phase_with_what_another_phase_trained(
     monkeypatch.setenv("TAKE_PROBE", "second")
     wider = search(1, 2, 3, other=third)
 
-    assert inspect_status(wider, validate_ledger(wider)).refusals == {}
+    refusals = inspect_status(wider, validate_ledger(wider)).refusals
+    assert [type(each) for each in refusals.values()] == [PendingNotice]
     run_experiment(wider)
 
     assert count_launches(launches) == 3

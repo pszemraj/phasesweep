@@ -175,7 +175,7 @@ Most phases run one trial per configuration; [Noisy objectives and small budgets
 `repeats` runs one trial per value of a key, often a trainer seed. It ranks complete, feasible groups by their configured mean or median. `N` configurations with `R` repeat values need `N * R` initial trials. An empty `search_space` is one configuration.
 
 - With `grid`, the target must cover every cell and repeat. Trials above that retry failed members.
-- With seeded `random`, the target must be at least `R`. One that covers every configuration and repeat works as with `grid`. Below that, each full set of `R` slots that no retry has used covers one group, and spare slots can retry failed members.
+- With seeded `random`, the target must be at least `R`. One that covers every configuration and repeat works as with `grid`. Below that, each full set of `R` slots that no retry has used covers one group, and spare slots can retry failed members. Groups that already started are completed whatever their retries cost, as many as `n_trials` holds whole.
 
 Only these two samplers support repeats, and both reject `allow_partial_grid` with them. See [retry rules](runtime.md#retry-fixed-configurations-and-grids).
 

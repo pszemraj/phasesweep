@@ -714,7 +714,8 @@ def _adopted_row(
         metric=measured.metric,
         cause=measured.cause,
         policy=measured.policy,
-        abort=abort,
+        # An attempt that left nothing to score ends no streak under the settings that say so.
+        abort=None if measured.outcome == "interrupted" else abort,
     )
     attrs = {**content.user_attrs, TRIAL_OUTCOME_ATTR: outcome}
     attrs.pop(PASSED_OVER_ATTR, None)
@@ -830,7 +831,7 @@ def _place_history(
 ) -> Iterator[Adopt | Launch]:
     """Give the study the trials that the phase spent elsewhere (:func:`phasesweep.engine.candidates.phase_history`), with the order in which they ended.
 
-    Nothing is judged before all of them are in. A study that launched nothing yet takes the aborts and the recovery boundary of the one it goes on from as well. A changed search starts the failure count anew.
+    Nothing is judged before all of them are in. The study takes the aborts and the recovery boundary of the one it goes on from as well. A changed search starts the failure count anew. Neither passes a result that is read under these settings for the first time: a mistyped metric key stops the phase, whatever else was edited and when.
 
     :param Experiment experiment: Current config.
     :param Phase phase: The phase.
@@ -848,6 +849,8 @@ def _place_history(
     # The rows this study already launched ended before the ones that join them.
     after = 0 if founding else _recorded_outcome_sequence(mirror)
     reserved = after + max((outcome.sequence for outcome in told.values()), default=0)
+    current = reading_settings(experiment, phase)
+    first_read: set[object] = set()
     placed = False
     for place in phase_history(experiment, phase, mirror, pool, read):
         kept = place.kept
@@ -856,7 +859,9 @@ def _place_history(
         numbers = {outcome.sequence for outcome, _ in _recorded_outcome_events(mirror)[0]}
         sequence, abort = max({reserved, *numbers}) + 1, None
         if ended is not None and after + ended.sequence not in numbers:
-            sequence, abort = after + ended.sequence, ended.abort if founding else None
+            sequence, abort = after + ended.sequence, ended.abort
+            if abort is not None:
+                abort = {**abort, "completion_sequence": sequence}
         # It retries or continues the last row of its draw, whose queued rerun it stands for.
         last = waiting = None
         for each in mirror.get_trials(deepcopy=False):
@@ -870,20 +875,28 @@ def _place_history(
             experiment, phase, mirror, slot, kept, content, None, sequence, abort, place.passed
         )
         placed = True
+        if (
+            kept.rereads
+            and not place.spent
+            and not any(same_extraction(each, current) for each in kept.readings)
+        ):
+            first_read.add(kept.owner.trial.user_attrs[ATTEMPT_ID_ATTR])
         queued = kept.queued and row.state != _COMPLETE
         if queued:
             queue_rerun(mirror, row)
         yield Adopt(kept, row, waiting, place.spent, queued)
         if queued:
             yield Launch(Slot(row), None, waits=True)
-    if placed and founding:
-        if origin is None:
-            _record_recovery_boundary(mirror, phase)
-        elif (recovery := _load_recovery_record(origin)) is not None:
-            # The trials that ended before the boundary can all have left the search.
-            record = json_object(origin.user_attrs[PHASE_RECOVERY_ATTR])
-            upto = min(recovery.start_after_sequence, _recorded_outcome_sequence(mirror))
-            mirror.set_user_attr(PHASE_RECOVERY_ATTR, {**record, "start_after_sequence": upto})
+    recovery = None if origin is None else _load_recovery_record(origin)
+    if placed and (founding if origin is None else recovery is not None):
+        answered = [
+            outcome.sequence
+            for outcome, row in _recorded_outcome_events(mirror)[0]
+            if row.user_attrs.get(ATTEMPT_ID_ATTR) not in first_read
+            and (recovery is None or outcome.sequence <= after + recovery.start_after_sequence)
+        ]
+        if answered:
+            _record_recovery_boundary(mirror, phase, upto=max(answered))
 
 
 def _add_adopted(
@@ -1145,15 +1158,16 @@ def _evidence_reader(
         """
         nonlocal deadline
         trial = candidate.owner.trial
+        attempt_id = trial.user_attrs[ATTEMPT_ID_ATTR]
+        # What was read is saved even past the deadline.
+        if attempt_id in done:
+            return done[attempt_id]
         # A rerun goes on from the rows this run wrote and makes every other read again.
         if deadline is not None and len(study.get_trials(deepcopy=False)) > before:
             deadline = deadline._replace(finished=True)
         _require_reread_time(experiment, phase, deadline)
         if not candidate.rereads:
             return candidate.content
-        attempt_id = trial.user_attrs[ATTEMPT_ID_ATTR]
-        if attempt_id in done:
-            return done[attempt_id]
         log.info(
             "Phase %s re-reading trial %d of study %s.",
             phase.name,

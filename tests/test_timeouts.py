@@ -786,3 +786,54 @@ def test_a_deadline_beside_the_last_trainer_leaves_the_failure_limits_stop_stand
             run_experiment(experiment)
         assert count_launches(launches) == 3
     assert killed_while_training(cut)
+
+
+@pytest.mark.integration
+def test_the_failure_limits_stop_stands_once_a_partial_result_is_no_longer_accepted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two crashes stop a phase that has a result, and the phase deadline cuts its last trainer, so the partial result is accepted. Without ``allow_incomplete_on_timeout`` the phase then refuses with the stop and launches nothing."""
+    started, launches = tmp_path / "started", tmp_path / "launches"
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        f"""
+        import os, sys, time
+        from pathlib import Path
+
+        with Path({str(launches)!r}).open("a") as log:
+            log.write("run\\n")
+        trial = os.environ["PHASESWEEP_TRIAL_ID"]
+        if trial in "23":
+            sys.exit(1)
+        if trial == "1":
+            ledger = Path({str(tmp_path / "studies.journal")!r})
+            while ledger.read_text().count({TRIAL_OUTCOME_ATTR!r}) < 3:
+                time.sleep(0.05)
+            {announce_start(started)}
+            time.sleep(60)
+        print("x=0.5")
+        """,
+    )
+
+    def experiment(partial: bool) -> Experiment:
+        phase = Phase(
+            name="p",
+            n_trials=8,
+            n_jobs=2,
+            allow_no_gpu_isolation=True,
+            max_consecutive_failures=2,
+            timeout_seconds_per_phase=600,
+            allow_incomplete_on_timeout=partial,
+            sampler=Sampler(type="grid", seed=0),
+            search_space={"x": IntParam(type="int", low=1, high=8)},
+        )
+        return make_experiment(persistent=tmp_path, trainer=trainer, phases=[phase])
+
+    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=1, started=started)
+    assert run_experiment(experiment(True))["p"].completion["incomplete"] is True
+    assert killed_while_training(cut) and count_launches(launches) == 4
+
+    with pytest.raises(PhaseAbortRefusedError, match="2 consecutive trials failed"):
+        run_experiment(experiment(False))
+    assert run_experiment(experiment(True))["p"].completion["incomplete"] is True
+    assert count_launches(launches) == 4

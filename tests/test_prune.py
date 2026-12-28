@@ -767,7 +767,7 @@ def test_a_pruned_trial_keeps_its_rank_and_rereads_from_its_copies(
 def test_pruned_trial_keeps_a_gate_pass_from_a_later_reading(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A gate verified between training and prune still counts when the metric changes."""
+    """A gate that a run over two of the three values verified between training and prune still counts when the metric changes. The third value's checkpoint is gone unverified, so it cannot pass."""
     grid = {
         "search_space": {"x": IntParam(type="int", low=1, high=3)},
         "sampler": Sampler(type="grid", seed=1),
@@ -777,7 +777,8 @@ def test_pruned_trial_keeps_a_gate_pass_from_a_later_reading(
     original = _experiment(tmp_path, **grid)
     losers = _losers(original)
     checkpoint = ArtifactSizeGate(type="artifact_size", source="file", path="ckpt.bin", min_bytes=1)
-    checked = _experiment(tmp_path, gates=[checkpoint], **{**grid, "n_trials": 2})
+    narrow = {"n_trials": 2, "search_space": {"x": IntParam(type="int", low=1, high=2)}}
+    checked = _experiment(tmp_path, gates=[checkpoint], **{**grid, **narrow})
     run_experiment(checked)
     expected = {row.user_attrs[ATTEMPT_ID_ATTR]: 2 * row.params["x"] for row in _rows(checked)}
     _prune(original)
@@ -1335,16 +1336,13 @@ def test_prune_refuses_a_changed_reading_beside_a_changed_tmpdir(tmp_path: Path)
 
 
 def test_prune_names_the_extractor_of_the_trials_that_need_rereading(tmp_path: Path) -> None:
-    """A newer study supplying one carried score cannot explain the other two re-reads."""
-    grid = {
-        "storage": "auto",
-        "search_space": {"x": IntParam(type="int", low=1, high=3)},
-        "sampler": Sampler(type="grid", seed=5),
-        "allow_partial_grid": True,
-    }
-    run_experiment(_experiment(tmp_path, n_trials=3, **grid))
-    run_experiment(_experiment(tmp_path, key="aux.double", n_trials=1, **grid))
-    edited = _experiment(tmp_path, key="aux.double", n_trials=3, **grid)
+    """The one score that a newer study of a single value supplies cannot explain the re-reads of the other two."""
+    grid = {"storage": "auto", "sampler": Sampler(type="grid", seed=5)}
+    three = {"x": IntParam(type="int", low=1, high=3)}
+    one = {"x": IntParam(type="int", low=2, high=2)}
+    run_experiment(_experiment(tmp_path, n_trials=3, search_space=three, **grid))
+    run_experiment(_experiment(tmp_path, key="aux.double", n_trials=1, search_space=one, **grid))
+    edited = _experiment(tmp_path, key="aux.double", n_trials=3, search_space=three, **grid)
     edited = edited.model_copy(
         update={"metric": edited.metric.model_copy(update={"goal": "maximize"})}
     )
@@ -1597,9 +1595,9 @@ def test_prune_refuses_until_a_run_reads_a_killed_runners_finished_trials(
 def test_prune_refuses_until_a_run_carries_the_trials_of_a_corrected_goal(tmp_path: Path) -> None:
     """A run places the recorded scores a corrected goal carries, and which of them wins follows from that.
 
-    The first run maximizes by mistake. Corrected with a target of two, the grid keeps the best two,
-    ``x=1`` and ``x=2``. Prune and its preview refuse, deleting nothing, and after that run prune
-    keeps ``x=1``, which wins.
+    The first run maximizes by mistake. Corrected with a target of two, the grid still compares all
+    three scores. Prune and its preview refuse, deleting nothing, and after that run prune keeps
+    ``x=1``, which wins.
     """
     grid = {"sampler": Sampler(type="grid", seed=8), "allow_partial_grid": True}
     three = {"x": IntParam(type="int", low=1, high=3)}
@@ -1615,14 +1613,14 @@ def test_prune_refuses_until_a_run_carries_the_trials_of_a_corrected_goal(tmp_pa
         with pytest.raises(prune_ops.PruneRefusedError) as refused:
             attempt(corrected)
         assert str(refused.value) == (
-            "The reading settings of phase 'p' changed since 2 finished trials were scored "
+            "The reading settings of phase 'p' changed since 3 finished trials were scored "
             '(metric.goal: "maximize" -> "minimize"), so prune cannot tell which trial the next '
             "run selects."
         )
     assert all(directory.is_dir() for directory in directories.values())
 
     assert run_experiment(corrected)["p"].metric == 1
-    assert {row.params["x"] for row in _rows(corrected)} == {1, 2}
+    assert {row.params["x"]: row.value for row in _rows(corrected)} == {1: 1, 2: 2, 3: 3}
     assert directories[1] not in {entry.path for entry in _prune(corrected).deletions}
     assert run_experiment(corrected)["p"].metric == 1
 
@@ -1658,7 +1656,7 @@ def test_prune_preserves_json_gate_inputs_from_an_unpublished_reading(tmp_path: 
         pytest.raises(KeyboardInterrupt),
     ):
         run_experiment(checked)
-    assert {row.params["x"]: row.value for row in _rows(checked)} == {1: 1.0, 3: 3.0}
+    assert {row.params["x"]: row.value for row in _rows(checked)} == {1: 1.0, 2: None, 3: 3.0}
 
     plan = _prune(original)
     assert _directory(loser) in {entry.path for entry in plan.deletions}

@@ -292,11 +292,16 @@ def test_a_read_stopped_at_the_deadline_leaves_every_trial_to_the_rerun(tmp_path
 def test_a_budget_too_short_to_rank_the_kept_trials_is_raised_rather_than_retried(
     tmp_path: Path,
 ) -> None:
-    """Four trials fit a target of two, so all are read before one is saved. A deadline within those reads leaves a rerun at the same point, so the refusal names the budget."""
+    """An added repeat value leaves room to finish one of two groups, so all four results are read to find the better one before any is saved. A deadline within those reads leaves a rerun at the same point, so the refusal names the budget. With enough of it the better group trains its missing repeat."""
     trainer, launches = _trainer(tmp_path)
-    run_experiment(_config(tmp_path, trainer, _phase("tpe", 4)))
-    fewer = _phase("tpe", 2).model_copy(update={"timeout_seconds_per_phase": 60})
-    target = _config(tmp_path, trainer, fewer, "acc")
+
+    def repeated(n_trials: int, *values: int) -> Phase:
+        update = {"repeats": Repeats(key="y", values=list(values))}
+        return _phase("random", n_trials).model_copy(update=update)
+
+    first_run = run_experiment(_config(tmp_path, trainer, repeated(4, 0, 1)))
+    extended = repeated(3, 0, 1, 2).model_copy(update={"timeout_seconds_per_phase": 60})
+    target = _config(tmp_path, trainer, extended, "acc")
     first = Mock(side_effect=reread_ops.read_finished_attempt)
 
     def read(*args: object, **kwargs: object) -> TrialResult:
@@ -315,8 +320,35 @@ def test_a_budget_too_short_to_rank_the_kept_trials_is_raised_rather_than_retrie
     assert stopped.value.remediation == "Raise `timeout_seconds_per_phase`."
     assert first.call_count == 2
     assert not addressed_phase_study(target).trials
-    run_experiment(target)
-    assert len(addressed_phase_study(target).trials) == 2
+    assert _launches(launches) == 4
+    assert run_experiment(target)["p"].params == first_run["p"].params
+    assert _launches(launches) == 5
+
+
+@pytest.mark.integration
+def test_a_deadline_within_the_re_reads_keeps_what_it_read(tmp_path: Path) -> None:
+    """Four finished trials stay beside a target lowered to two. A deadline within their re-reads keeps the one that was read, and the rerun reads the other three and trains nothing."""
+    trainer, launches = _trainer(tmp_path)
+    first_run = run_experiment(_config(tmp_path, trainer, _phase("tpe", 4)))
+    fewer = _phase("tpe", 2).model_copy(update={"timeout_seconds_per_phase": 60})
+    target = _config(tmp_path, trainer, fewer, "acc")
+    read_attempt = Mock(side_effect=reread_ops.read_finished_attempt)
+
+    def read(*args: object, **kwargs: object) -> TrialResult:
+        result = read_attempt(*args, **kwargs)
+        assert isinstance(result, TrialResult)
+        if read_attempt.call_count != 2:
+            return result
+        return replace(result, metric=None, failure_reason="deadline", deadline_exhausted=True)
+
+    with patch.object(reread_ops, "read_finished_attempt", read):
+        with pytest.raises(PhaseTimeoutError, match="A rerun continues it with a fresh budget"):
+            run_experiment(target)
+        assert len(addressed_phase_study(target).trials) == 1
+        winner = run_experiment(target)["p"]
+
+    assert winner.params == first_run["p"].params
+    assert read_attempt.call_count == 2 + 3
     assert _launches(launches) == 4
 
 
@@ -627,12 +659,12 @@ def test_a_corrected_metric_opens_no_repeat_group_the_target_has_no_room_for(
         )
 
     for target in (4, 5, 6):
-        config = _config(tmp_path, trainer, group("p", 1, 2, 3, target=target))
+        config = _config(tmp_path, trainer, group("p", 1, 2, 3, 4, target=target))
         with contextlib.suppress(NoFeasibleTrialError):
             run_experiment(config)
     drawn = {row.params["y"] for row in addressed_phase_study(config).trials}
-    (third,) = {1, 2, 3} - drawn
-    phases = [group("a", third, target=2), group("p", 1, 2, 3, target=6)]
+    third, _ = sorted({1, 2, 3, 4} - drawn)
+    phases = [group("a", third, target=2), group("p", 1, 2, 3, 4, target=6)]
     first, second = (
         run_experiment(
             _config(tmp_path, trainer, phases[0], key).model_copy(update={"phases": phases})

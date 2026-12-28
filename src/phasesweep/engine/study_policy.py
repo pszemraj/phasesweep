@@ -39,10 +39,10 @@ from phasesweep.engine.ledger import refuse_unsupported_schemas
 from phasesweep.engine.optuna import (
     DrawHistory,
     _counted_outcome,
+    _launch_target,
     _trial_count_state,
     _trial_run_state,
     study_named,
-    tried_under,
 )
 from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.repeats import standing_repeat_attempts
@@ -64,6 +64,7 @@ from phasesweep.engine.state import (
     _unique_trial_outcomes,
     _unreplaced_attempts,
 )
+from phasesweep.engine.trainings import _launched_at
 from phasesweep.engine.trial import (
     _environment_identity,
 )
@@ -265,25 +266,24 @@ def _standing_abort(
 
 
 def streak_target(phase: Phase, study: optuna.Study, policy_state: _PhasePolicyState) -> int:
-    """Return the lowest ``n_trials`` that a failure of the current streak was tried under, where a raise past it starts the failure count anew.
+    """Return the ``n_trials`` past which a raise starts the failure count anew: the one the phase last launched a trainer under.
 
-    A raise can follow a fix of a trainer that crashed, or ask for more measurements when none so far is inside the bounds. It cannot follow a result that the settings do not read, since they read no other one either.
+    A raise can follow a fix of a trainer that crashed, or ask for more measurements when none so far is inside the bounds. It answers no results that the settings do not read, since they read no other one either.
 
     :param Phase phase: The phase.
     :param optuna.Study study: Its study.
     :param _PhasePolicyState policy_state: The study's replayed failure-policy state.
-    :return int: The target, the current one for a streak of unread results.
+    :return int: The target, the current one without a streak that a raise answers.
     """
     trials = study.get_trials(deepcopy=False)
     streak = [trials[number] for number in policy_state.streak]
-    return min(
-        (
-            tried_under(phase, trial)
-            for trial in streak
-            if trial.state == optuna.trial.TrialState.COMPLETE or not _trainer_finished(trial)
-        ),
-        default=phase.n_trials,
-    )
+    if not any(
+        trial.state == optuna.trial.TrialState.COMPLETE or not _trainer_finished(trial)
+        for trial in streak
+    ):
+        return phase.n_trials
+    launched = [trial for trial in trials if trial.datetime_start is not None]
+    return _launch_target(phase, max(launched, key=_launched_at))
 
 
 def _target_raised(phase: Phase, abort: Mapping[str, object]) -> bool:
@@ -531,11 +531,12 @@ def _load_phase_policy_state(study: optuna.Study, experiment: Experiment) -> _Ph
     )
 
 
-def _record_recovery_boundary(study: optuna.Study, phase: Phase) -> None:
+def _record_recovery_boundary(study: optuna.Study, phase: Phase, upto: int | None = None) -> None:
     """Record the boundary past a recovered abort and the raised ``phase.n_trials`` in one write.
 
     :param optuna.Study study: Study whose recovery boundary is written.
     :param Phase phase: Phase whose ``n_trials`` the recovery runs toward.
+    :param int | None upto: The last outcome that stops counting, defaults to the last recorded one.
     :raises StudySchemaMismatchError: The study's durable failure-policy state is malformed.
     """
     max_sequence = _recorded_outcome_sequence(study)
@@ -543,7 +544,7 @@ def _record_recovery_boundary(study: optuna.Study, phase: Phase) -> None:
         PHASE_RECOVERY_ATTR,
         {
             "schema_version": PHASE_RECOVERY_SCHEMA_VERSION,
-            "start_after_sequence": max_sequence,
+            "start_after_sequence": max_sequence if upto is None else upto,
             "trial_target": phase.n_trials,
         },
     )

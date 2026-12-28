@@ -367,7 +367,7 @@ def test_reread_scores_a_retried_value_once_and_keeps_the_retry_budget(tmp_path:
 def test_a_crashed_retry_leaves_the_finished_attempts_result_readable_after_a_prune(
     tmp_path: Path,
 ) -> None:
-    """A mistyped key left every trainer's result unread, and the retry of the first value wrote another result before it crashed. The corrected key scores the attempt that finished, also after a prune, and trains nothing."""
+    """A mistyped key left every trainer's result unread, and the retry of the first value wrote another result before it crashed. The corrected key scores the attempt that finished, also after a prune, counts the crash as a trial spent and trains nothing."""
     launches = tmp_path / "launches.txt"
     trainer = write_trainer(
         tmp_path / "trainer.py",
@@ -398,8 +398,8 @@ def test_a_crashed_retry_leaves_the_finished_attempts_result_readable_after_a_pr
     corrected = _experiment(tmp_path, trainer, _metric("loss"))
     assert run_experiment(corrected)["p"].metric == 1
     trials = addressed_phase_study(corrected).get_trials()
-    assert [trial.value for trial in trials] == [1, 2, 3]
-    assert _launches(launches) == 4
+    assert sorted(trial.value for trial in trials if trial.value is not None) == [1, 2, 3]
+    assert len(trials) == _launches(launches) == 4
 
 
 @pytest.mark.integration
@@ -488,6 +488,76 @@ def test_a_dry_run_leaves_open_every_launch_a_failing_re_read_can_stop(
     with pytest.raises(PhaseAbortRefusedError):
         run_experiment(changed)
     assert _launches(launches) == 3
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("n_trials", [8, 10])
+def test_a_typo_beside_a_changed_search_stops_before_the_first_launch(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, n_trials: int
+) -> None:
+    """A changed search starts the failure count anew for what earlier runs judged. Results that a mistyped metric key leaves without a score are judged for the first time, in the study that the search edit opened and in the one after it, so the phase stops before it trains more under a key that nothing can read."""
+    trainer, launches = _counting_trainer(tmp_path)
+    phase = _random_phase("p", 6)
+    run_experiment(_experiment(tmp_path, trainer, _metric("loss"), phases=[phase]))
+    wider = {"x": IntParam(type="int", low=1, high=120)}
+    edited = phase.model_copy(update={"search_space": wider, "n_trials": n_trials})
+    if n_trials == 10:
+        added = edited.model_copy(update={"n_trials": 7})
+        run_experiment(_experiment(tmp_path, trainer, _metric("loss"), phases=[added]))
+    before = _launches(launches)
+    typo = _experiment(tmp_path, trainer, _metric("never_written"), phases=[edited])
+    caplog.set_level(logging.INFO)
+
+    run_experiment(typo, dry_run=True)
+
+    most = n_trials - before
+    assert f"p  would launch 0 to {most} trials, depending on the re-read results" in plan_lines(
+        caplog
+    )
+    with pytest.raises(PhaseAbortRefusedError):
+        run_experiment(typo)
+    assert _launches(launches) == before
+
+
+@pytest.mark.integration
+def test_a_dry_run_leaves_no_room_for_what_crashed_trials_spent(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A search that its results steer may launch less than its budget, since another phase trained some of the values it could draw, and never more. Two of its six trials crashed, so after a corrected metric key eight trials leave room for two."""
+    trainer, launches = write_launching_trainer(
+        tmp_path,
+        """
+        if launch in (5, 7):
+            raise SystemExit(1)
+        out.write_text(json.dumps({"loss": launch, "alt": launch}))
+        """,
+    )
+    cells = {"x": CategoricalParam(type="categorical", choices=[5, 10, 15])}
+    lender = Phase(
+        name="a", n_trials=3, gpu_policy="none", sampler=Sampler(type="grid"), search_space=cells
+    )
+    steered = lender.model_copy(
+        update={
+            "name": "p",
+            "sampler": Sampler(type="tpe", seed=1, n_startup_trials=2),
+            "search_space": {"x": IntParam(type="int", low=0, high=30)},
+        }
+    )
+
+    def config(key: str, n_trials: int) -> Experiment:
+        phases = [lender, steered.model_copy(update={"n_trials": n_trials})]
+        return _experiment(tmp_path, trainer, _metric(key), phases=phases)
+
+    run_experiment(config("loss", 6))
+    before = _launches(launches)
+    caplog.set_level(logging.INFO)
+
+    run_experiment(config("alt", 8), dry_run=True)
+
+    verdict = "p  would launch 0 to 2 trials, depending on the values its sampler draws"
+    assert verdict in plan_lines(caplog)
+    run_experiment(config("alt", 8))
+    assert _launches(launches) <= before + 2
 
 
 @pytest.mark.integration

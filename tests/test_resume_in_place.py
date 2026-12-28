@@ -17,7 +17,7 @@ import pytest
 from phasesweep import run_experiment
 from phasesweep.config.models import CategoricalParam, Constraint, Experiment, Metric, Sampler
 from phasesweep.config.search import FloatParam
-from phasesweep.engine.errors import NoFeasibleTrialError
+from phasesweep.engine.errors import NoFeasibleTrialError, PhaseTrialsFailedError
 from phasesweep.engine.paths import _attempt_dir, _experiment_dir
 from phasesweep.engine.prune import prune_trial_directories
 from phasesweep.engine.read import read_result
@@ -578,6 +578,39 @@ def test_a_value_in_a_carried_partial_result_counts_with_its_last_score(
     assert corrected.metric == 4
     assert corrected.completion["finished_trials"] == 4
     assert count_launches(launches) == 5
+
+
+@pytest.mark.integration
+def test_a_partial_result_accepted_past_n_trials_stands_in_later_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two values crash twice and use up ``n_trials``. Two added values are owed their first trial beyond it, and the phase deadline cuts the second one. The partial result counts five of six trials, and later runs, a corrected metric included, go on from it without a launch."""
+    started = tmp_path / "started"
+    trainer, launches = write_launching_trainer(
+        tmp_path,
+        f"""
+        if launch <= 4:
+            raise SystemExit(1)
+        if launch == 6:
+            Path({str(started)!r}).touch()
+            time.sleep(60)
+        out.write_text(json.dumps({{"loss": launch, "loss2": launch}}))
+        """,
+    )
+    with pytest.raises(PhaseTrialsFailedError):
+        run_experiment(_grid_run(tmp_path, trainer, 2, 4, "loss"))
+    deadline = {"timeout_seconds_per_phase": 600, "allow_incomplete_on_timeout": True}
+    widened = _grid_run(tmp_path, trainer, 4, 4, "loss", **deadline)
+    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=5, started=started)
+    partial = run_experiment(widened)["p"]
+    assert killed_while_training(cut)
+    completion = partial.completion
+    assert (completion["finished_trials"], completion["requested_trials"]) == (5, 6)
+
+    for key in ("loss", "loss2"):
+        again = run_experiment(_grid_run(tmp_path, trainer, 4, 4, key, **deadline))["p"]
+        assert (again.params, again.completion["finished_trials"]) == (partial.params, 5)
+    assert count_launches(launches) == 6
 
 
 @pytest.mark.integration

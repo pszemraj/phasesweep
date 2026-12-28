@@ -1099,7 +1099,6 @@ def _finish_phase(run: _PhaseExecution, *, phase_fingerprint: str) -> Winner:
             "finished trials without a timeout or abort."
         )
     current_policy_state = _load_phase_policy_state(study, experiment)
-    recorded_abort = current_policy_state.abort
     if accepted_partial_timeout and has_partial:
         assert run.timeout_source is not None  # Only a deadline accepts a partial result.
         _record_accepted_partial_decision(
@@ -1110,8 +1109,6 @@ def _finish_phase(run: _PhaseExecution, *, phase_fingerprint: str) -> Winner:
             measured_trials=measured_after,
             timeout_scope=run.timeout_source,
         )
-    if recorded_abort is not None and timed_out_incomplete:
-        _record_recovery_boundary(study, phase)
     if accepted_partial_timeout and not has_partial:
         # Nothing was recorded as accepted, so the phase stays open for a later run.
         raise no_result_timeout(
