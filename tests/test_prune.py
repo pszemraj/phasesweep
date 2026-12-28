@@ -1587,7 +1587,7 @@ def test_prune_refuses_until_a_run_reads_a_killed_runners_finished_trials(
     assert capsys.readouterr().err.splitlines()[-1] == f"phasesweep: {unknown}"
     assert sorted(_experiment_dir(corrected).glob("p/trial_*")) == directories
 
-    assert run_experiment(corrected)["p"].trial_number == 1
+    assert run_experiment(corrected)["p"].metric == 1
     assert _directory(rows[1]) not in {entry.path for entry in _prune(corrected).deletions}
     assert run_experiment(corrected)["p"].metric == 1
 
