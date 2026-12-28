@@ -133,7 +133,7 @@ from phasesweep.engine.study_policy import (
     _streak_outside_bounds,
     _validate_study_direction,
     _validate_study_schema,
-    raised_after_crashes,
+    streak_target,
     with_next_launch,
 )
 from phasesweep.engine.taking import (
@@ -1340,7 +1340,8 @@ def _run_phase(
         finished_trials=finished,
     )
     run.resume_from(resume.policy_state)
-    if resume.recovery_abort is not None or raised_after_crashes(phase, study, resume.policy_state):
+    raised = streak_target(phase, study, resume.policy_state) < phase.n_trials
+    if resume.recovery_abort is not None or raised:
         _record_recovery_boundary(study, phase)
         run.resume_from(_load_phase_policy_state(study, experiment))
     _record_target(study, phase)

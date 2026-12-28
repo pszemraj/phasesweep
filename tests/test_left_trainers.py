@@ -14,6 +14,7 @@ import pytest
 from phasesweep import run_experiment
 from phasesweep.config.models import ExecutionContext, Experiment, Phase
 from phasesweep.config.search import CategoricalParam, FloatParam, Repeats, Sampler
+from phasesweep.engine.adoption_plan import PendingNotice
 from phasesweep.engine.cleanup import LeftTrials, stale_running_notice
 from phasesweep.engine.errors import (
     LaunchEnvironmentError,
@@ -61,6 +62,12 @@ _PAIR = _PHASE.model_copy(update={"n_trials": 3, "n_jobs": 2, "allow_no_gpu_isol
 def _launches(harness: RerunHarness) -> int:
     """Count the trainings started so far."""
     return len(list((harness.gate / "launches").glob("*/*")))
+
+
+def _only_notices(experiment: Experiment) -> bool:
+    """Say whether ``status`` refuses no phase."""
+    refusals = inspect_status(experiment, validate_ledger(experiment)).refusals
+    return all(isinstance(each, PendingNotice) for each in refusals.values())
 
 
 def _finish_during_the_wait(harness: RerunHarness, config: Path, *, waiting: int) -> None:
@@ -388,7 +395,7 @@ def test_a_crash_is_no_final_refusal_while_a_later_child_trains_that_value(
     started = _launches(harness)
     restored = experiment.model_copy(update={"phases": [phase, parent, child]})
 
-    assert inspect_status(restored, validate_ledger(restored)).refusals == {}
+    assert _only_notices(restored)
     caplog.set_level(logging.INFO)
     run_experiment(restored, dry_run=True)
     assert plan_lines(caplog)[0].startswith("p  launch count unresolved until the results")
@@ -914,7 +921,7 @@ def test_a_result_no_run_has_read_joins_an_accepted_partial_result(
     while "exited" not in (attempt / ATTEMPT_LIFECYCLE_FILE).read_text():
         time.sleep(0.05)
 
-    assert inspect_status(first, validate_ledger(first)).refusals == {}
+    assert _only_notices(first)
     harness.complete(harness.config(first))
     assert _launches(harness) == 3
 
@@ -1018,7 +1025,7 @@ def test_status_does_not_refuse_another_shell_that_only_waits(
 
     monkeypatch.setenv("MODE", "b")
 
-    assert inspect_status(raised, validate_ledger(raised)).refusals == {}
+    assert _only_notices(raised)
     _finish_during_the_wait(harness, harness.config(raised), waiting=1)
     assert _launches(harness) == 3
 

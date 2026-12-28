@@ -552,8 +552,7 @@ def next_slot(
 ) -> Slot | None:
     """Return the trial a run of the study allocates next: the one budget rule.
 
-    A queued rerun runs first, then the reruns :func:`_scheduled_reruns` owes, then a new draw,
-    and every slot spends one trial of the target. A study an accepted partial result ends
+    An interrupted draw that no trial finished runs first, then a queued rerun, then the other reruns :func:`_scheduled_reruns` owes, then a new draw, and every slot spends one trial of the target. A study an accepted partial result ends
     (:func:`phasesweep.engine.selection.accepted_partial`) allocates nothing.
 
     :param optuna.Study study: A live study or an in-memory copy of one.
@@ -573,6 +572,11 @@ def next_slot(
         or accepted_partial(study, experiment, phase) is not None
     ):
         return None
+    scheduled = [
+        trial for trial in _scheduled_reruns(draws, phase) if trial.number not in launching
+    ]
+    if scheduled and draws.positions[scheduled[0].number] not in draws.tries:
+        return Slot(scheduled[0])
     by_number = {trial.number: trial for trial in trials}
     for trial in trials:
         if trial.state == optuna.trial.TrialState.WAITING and RERUN_OF_ATTR in trial.user_attrs:
@@ -580,9 +584,6 @@ def next_slot(
             assert type(source) is int  # _draw_positions validated the link.
             if source not in launching:
                 return Slot(by_number[source], trial)
-    scheduled = [
-        trial for trial in _scheduled_reruns(draws, phase) if trial.number not in launching
-    ]
     return Slot(scheduled[0]) if scheduled else Slot(None)
 
 

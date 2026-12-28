@@ -65,6 +65,7 @@ from tests.conftest import (
     trial_outcome,
     write_experiment_config,
     write_flaky_trainer,
+    write_launching_trainer,
     write_trainer,
     write_xy_trainer,
 )
@@ -870,19 +871,61 @@ def test_a_dry_run_names_the_abort_that_a_changed_gate_leaves_standing(tmp_path:
 
 
 @pytest.mark.integration
-def test_results_outside_the_bounds_keep_counting_when_the_target_is_raised(tmp_path: Path) -> None:
-    """An endless search whose every result is outside the bounds reaches the failure limit over two targets, and the stop then names the bound alone rather than one more raise."""
+@pytest.mark.parametrize("tightened", [False, True], ids=["bound-kept", "bound-added"])
+def test_a_raise_measures_on_past_results_outside_the_bounds(
+    tmp_path: Path, tightened: bool
+) -> None:
+    """Two trials end outside the bounds, which hits the failure limit, or an edit moves the bounds past both. Either way a raised ``n_trials`` goes on until two more in a row end outside."""
     trainer, calls = _scripted_trainer(tmp_path, "IIIIII")
 
-    def shaped(target: int) -> Experiment:
-        return _shaped(tmp_path, trainer, target, limit=5, sampler="tpe", high=None)
+    def shaped(target: int, high: float = 1.0) -> Experiment:
+        return _shaped(
+            tmp_path, trainer, target, limit=2, sampler="tpe", high=None, metric_max=high
+        )
 
+    if tightened:
+        run_experiment(shaped(2, 1000.0))
+    with pytest.raises(NoFeasibleTrialError, match="corrected bound judges them again"):
+        run_experiment(shaped(2))
+    assert count_launches(calls) == 2
     with pytest.raises(NoFeasibleTrialError):
-        run_experiment(shaped(4))
-    with pytest.raises(PhaseSweepError, match=re.escape(_ALL_OUTSIDE) + "$"):
-        run_experiment(shaped(6))
+        run_experiment(shaped(3))
+    assert count_launches(calls) == 3
+    with pytest.raises(PhaseSweepError, match="2 consecutive trials"):
+        run_experiment(shaped(9))
 
-    assert len(calls.read_text().splitlines()) == 5
+    assert count_launches(calls) == 5
+
+
+@pytest.mark.integration
+def test_a_value_interrupted_twice_trains_before_the_queued_retries(tmp_path: Path) -> None:
+    """Two of three values crash and Ctrl-C stops the third, twice. Its next run goes before the retries that ``n_trials`` pays for, and at an ``n_trials`` lowered to the three values it is the only one."""
+    trainer, launches = write_launching_trainer(
+        tmp_path,
+        f"""
+        if launch < 3:
+            raise SystemExit(1)
+        if launch < 5:
+            Path({str(tmp_path / "started")!r}).touch()
+            time.sleep(60)
+        print(f"x={{launch / 10}}")
+        """,
+    )
+
+    def shaped(target: int) -> Experiment:
+        return _shaped(tmp_path, trainer, target, limit=9, high=3)
+
+    config = write_experiment_config(tmp_path / "experiment.yaml", shaped(5))
+    for _ in range(2):
+        with held_run(tmp_path, config):
+            pass
+        (tmp_path / "started").unlink()
+    assert count_launches(launches) == 4
+
+    assert run_experiment(shaped(3))["p"].metric == 0.5
+    assert count_launches(launches) == 5
+    run_experiment(shaped(5))
+    assert count_launches(launches) == 7
 
 
 @pytest.mark.integration

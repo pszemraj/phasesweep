@@ -18,7 +18,7 @@ from phasesweep.config.models import (
     Phase,
 )
 from phasesweep.config.search import distinct_trials, drawn_cells, draws_whole_groups
-from phasesweep.engine.attempts import _cleanup_uncertain_trials
+from phasesweep.engine.attempts import _cleanup_uncertain_trials, _settle_waiting
 from phasesweep.engine.errors import (
     StudyFingerprintMismatchError,
     StudySchemaMismatchError,
@@ -251,7 +251,7 @@ def _standing_abort(
             phase,
             consecutive_failures=policy_state.consecutive_failures,
             completion_sequence=policy_state.max_sequence,
-            trial_target=_replayed_target(phase, study, policy_state),
+            trial_target=streak_target(phase, study, policy_state),
         )
     if _awaits_cleanup_recovery(study, abort):
         return abort, False
@@ -264,20 +264,26 @@ def _standing_abort(
     return abort, retired
 
 
-def _replayed_target(phase: Phase, study: optuna.Study, policy_state: _PhasePolicyState) -> int:
-    """Return the ``n_trials`` that a failure streak stopped at when no run recorded that it did.
+def streak_target(phase: Phase, study: optuna.Study, policy_state: _PhasePolicyState) -> int:
+    """Return the lowest ``n_trials`` that a failure of the current streak was tried under, where a raise past it starts the failure count anew.
 
-    Only a raise past a crash of the streak follows a fix of the trainer (:func:`raised_after_crashes`).
+    A raise can follow a fix of a trainer that crashed, or ask for more measurements when none so far is inside the bounds. It cannot follow a result that the settings do not read, since they read no other one either.
 
-    :param Phase phase: The phase whose settings make the streak an abort.
+    :param Phase phase: The phase.
     :param optuna.Study study: Its study.
     :param _PhasePolicyState policy_state: The study's replayed failure-policy state.
-    :return int: The target.
+    :return int: The target, the current one for a streak of unread results.
     """
     trials = study.get_trials(deepcopy=False)
-    crashed = [trials[number] for number in policy_state.streak]
-    crashed = [trial for trial in crashed if not _trainer_finished(trial)]
-    return min((tried_under(phase, trial) for trial in crashed), default=phase.n_trials)
+    streak = [trials[number] for number in policy_state.streak]
+    return min(
+        (
+            tried_under(phase, trial)
+            for trial in streak
+            if trial.state == optuna.trial.TrialState.COMPLETE or not _trainer_finished(trial)
+        ),
+        default=phase.n_trials,
+    )
 
 
 def _target_raised(phase: Phase, abort: Mapping[str, object]) -> bool:
@@ -543,27 +549,6 @@ def _record_recovery_boundary(study: optuna.Study, phase: Phase) -> None:
     )
 
 
-def raised_after_crashes(phase: Phase, study: optuna.Study, state: _PhasePolicyState) -> bool:
-    """Say whether ``n_trials`` was raised since a crash in the current failure streak.
-
-    The raise follows a fix of the trainer, as the one past an abort does, so the failures before
-    it stop counting toward ``max_consecutive_failures``. A streak of results that the settings
-    refused goes on: training more changes nothing about a wrong bound or gate, and the stop names
-    it.
-
-    :param Phase phase: The phase about to launch.
-    :param optuna.Study study: Its study.
-    :param _PhasePolicyState state: The study's replayed failure-policy state.
-    :return bool: Whether the failure count starts anew.
-    """
-    trials = study.get_trials(deepcopy=False)
-    return any(
-        not _trainer_finished(trials[number])
-        and tried_under(phase, trials[number]) < phase.n_trials
-        for number in state.streak
-    )
-
-
 def _validate_study_schema(study: optuna.Study) -> None:
     """Validate the study's schema stamp and failure-policy state.
 
@@ -774,9 +759,7 @@ def _rerun_slots(
 ) -> list[optuna.trial.FrozenTrial]:
     """Return the rows whose reruns a phase's next run launches, in launch order.
 
-    As in :func:`phasesweep.engine.reread.next_slot`, queued reruns launch first in trial-number
-    order, then the reruns :func:`_scheduled_reruns` owes, and each spends one trial of the
-    target. A rerun past the remaining target stays queued or owed until a raised target reaches it.
+    As in :func:`phasesweep.engine.reread.next_slot`, the interrupted draws that no trial finished launch first, then queued reruns in trial-number order, then the others that :func:`_scheduled_reruns` owes. Each spends one trial of the target. A rerun past the remaining target stays queued or owed until a raised target reaches it.
 
     :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of one study.
     :param Phase | None phase: Phase whose remaining target bounds the slots and may retry a
@@ -789,7 +772,9 @@ def _rerun_slots(
         if trial.state == optuna.trial.TrialState.WAITING and RERUN_OF_ATTR in trial.user_attrs
     ]
     draws = DrawHistory(trials)
-    slots = [*queued, *_scheduled_reruns(draws, phase, after_undrawn=True)]
+    owed = _scheduled_reruns(draws, phase, after_undrawn=True)
+    first = sum(draws.positions[row.number] not in draws.tries for row in owed)
+    slots = [*owed[:first], *queued, *owed[first:]]
     if phase is None:
         return slots
     return slots[: max(0, draws.target(phase) - len(draws.finished))]
@@ -1179,12 +1164,21 @@ def queue_rerun(study: optuna.Study, source: optuna.trial.FrozenTrial) -> None:
 def _record_reruns(study: optuna.Study, phase: Phase | None) -> list[int]:
     """Queue WAITING reruns for interrupted trials and the retries a raised target permits.
 
+    Optuna launches them in trial-number order, so retries that an earlier run queued are queued again behind a draw that no trial finished.
+
     :param optuna.Study study: Study about to allocate work.
     :param Phase | None phase: Phase whose target above its draws may retry failed ones.
     :return list[int]: Newly queued trial numbers, interrupted sources first.
     """
     trials = study.get_trials(deepcopy=False)
-    sources = _scheduled_reruns(DrawHistory(trials), phase)
+    draws = DrawHistory(trials)
+    sources = _scheduled_reruns(draws, phase)
+    if sources and draws.positions[sources[0].number] not in draws.tries:
+        for row in trials:
+            if row.state == optuna.trial.TrialState.WAITING:
+                _settle_waiting(study, row.number, "queued again behind a value no trial finished")
+        trials = study.get_trials(deepcopy=False)
+        sources = _scheduled_reruns(DrawHistory(trials), phase)
     first = len(trials)
     for source in sources:
         queue_rerun(study, source)
