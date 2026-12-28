@@ -20,6 +20,7 @@ from phasesweep.engine.state import RERUN_OF_ATTR, Winner
 from phasesweep.evidence.models import RequiredFileGate
 from phasesweep.runtime.json import JsonObject, JsonValue
 from tests.conftest import (
+    addressed_phase_study,
     make_experiment,
     parent_child_experiment,
     write_flaky_trainer,
@@ -63,9 +64,13 @@ def _phase(values: list[float], key: str = "lr", **fields: JsonValue) -> Phase:
     return Phase(
         name="p",
         gpu_policy="none",
-        sampler=Sampler(type="grid", seed=0),
         search_space={key: CategoricalParam(type="categorical", choices=values)},
-        **{"n_trials": len(values), "max_consecutive_failures": 3, **fields},
+        **{
+            "sampler": Sampler(type="grid", seed=0),
+            "n_trials": len(values),
+            "max_consecutive_failures": 3,
+            **fields,
+        },
     )
 
 
@@ -373,3 +378,66 @@ def test_a_stop_past_the_retries_that_used_n_trials_up_counts_every_value(tmp_pa
         run_experiment(grown)
 
     assert len(_calls(calls)) == 6
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("values", "crashes", "target", "edited", "added", "finished"),
+    [
+        ([1.0, 2.0, 3.0, 4.0], [4, 5], 5, 3, 1, 3),
+        ([1.0, 2.0, 3.0, 4.0, 5.0], [1], 9, 9, 3, 10),
+    ],
+    ids=["room-for-one-configuration", "room-for-three"],
+)
+def test_an_added_repeat_value_trains_only_the_missing_repeat_of_the_best_configurations(
+    tmp_path: Path,
+    values: list[float],
+    crashes: list[int],
+    target: int,
+    edited: int,
+    added: int,
+    finished: int,
+) -> None:
+    """Seeded random retried a crash and then gains a repeat value. As many of the best configurations as ``n_trials`` holds whole get their missing repeat, beyond ``n_trials`` by what the retries cost, and no pair of configuration and repeat that scored trains again."""
+    calls = tmp_path / "calls.log"
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        f"""
+        import argparse, sys
+        from pathlib import Path
+        ap = argparse.ArgumentParser()
+        ap.add_argument("--lr", type=float)
+        ap.add_argument("--seed", type=int)
+        args, _ = ap.parse_known_args()
+        with Path({str(calls)!r}).open("a+") as log:
+            log.seek(0)
+            launch = len(log.readlines()) + 1
+            print(args.lr, args.seed, file=log)
+        if launch in {crashes!r}:
+            sys.exit(1)
+        print(f"x={{args.lr}}")
+        """,
+    )
+
+    def experiment(n_trials: int, seeds: int) -> Experiment:
+        phase = _phase(
+            values,
+            n_trials=n_trials,
+            max_consecutive_failures=9,
+            sampler={"type": "random", "seed": 0},
+            repeats={"key": "seed", "values": [*range(seeds)]},
+        )
+        return make_experiment(persistent=tmp_path, trainer=trainer, phases=[phase])
+
+    run_experiment(experiment(target, 2))
+    before = calls.read_text().splitlines()
+    assert len(before) == target
+    grown = experiment(edited, 3)
+    winner = run_experiment(grown)["p"]
+
+    launched = calls.read_text().splitlines()[target:]
+    assert len(launched) == added and {line.split()[1] for line in launched} == {"2"}
+    assert winner.params["lr"] == min(float(line.split()[0]) for line in launched)
+    assert len(addressed_phase_study(grown).trials) == finished
+    run_experiment(grown)
+    assert len(calls.read_text().splitlines()) == target + added

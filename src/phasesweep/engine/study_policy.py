@@ -740,7 +740,7 @@ def _scheduled_reruns(
     if phase is None:
         return sources
     undrawn = draws.undrawn(phase)
-    cells = drawn_cells(phase, retried=draws.retried)
+    cells = draws.cells(phase)
     if undrawn and not after_undrawn and distinct_trials(phase) is not None:
         if not draws_whole_groups(phase):
             # A retry that was interrupted waits as well. A new group starts only behind it.

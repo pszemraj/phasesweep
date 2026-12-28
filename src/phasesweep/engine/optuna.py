@@ -33,6 +33,7 @@ from phasesweep.config.search import (
     SearchParam,
     configuration_id,
     drawn_cells,
+    draws_whole_groups,
     draws_whole_space,
     grid_search_space,
     nearest_untried,
@@ -283,13 +284,36 @@ class DrawHistory:
         self.owed = len(self.pending)
         self.retried = len(self.finished) + self.owed - len(self.tries.keys() | set(self.pending))
 
+    def begun(self, phase: Phase) -> int:
+        """Count the repeat groups that hold a trial, each configuration one.
+
+        :param Phase phase: The phase.
+        :return int: The count.
+        """
+        space = phase.search_space
+        return len(
+            {
+                configuration_id(space, {name: row.params[name] for name in space})
+                for row in self.trials
+                if space.keys() <= row.params.keys()  # A trial that starts right now may lack some.
+            }
+        )
+
+    def cells(self, phase: Phase) -> int | None:
+        """Return the draws that the target makes before the rest of it only retries failed ones (:func:`phasesweep.config.search.drawn_cells`).
+
+        :param Phase phase: Phase whose ``n_trials`` is judged.
+        :return int | None: The draws, or ``None`` when every slot of the target draws.
+        """
+        return drawn_cells(phase, retried=self.retried, begun=self.begun(phase))
+
     def undrawn(self, phase: Phase) -> int:
         """Count the draws the target owes that hold no position yet.
 
         :param Phase phase: Current phase, whose search space or target may have grown.
         :return int: Unallocated draws, or zero when every slot draws.
         """
-        cells = drawn_cells(phase, retried=self.retried)
+        cells = self.cells(phase)
         return 0 if cells is None else max(0, cells - len(set(self.positions.values())))
 
     def reopened(self, phase: Phase) -> set[int]:
@@ -339,16 +363,17 @@ class DrawHistory:
         return self.measured | (failed - self.reopened(phase))
 
     def untried(self, phase: Phase) -> int:
-        """Count the draws the phase's ``n_trials`` still pays for that no finished attempt tried.
+        """Count the draws that the phase's ``n_trials`` still pays for and no finished attempt tried.
 
         :param Phase phase: Phase whose ``n_trials`` is judged.
         :return int: The draws whose trainer never ran to an end, failed or not.
         """
         left = phase.n_trials - len(self.finished)
-        cells = drawn_cells(phase, retried=self.retried)
+        cells = self.cells(phase)
         if cells is not None:
             untried = cells - len(self.tries)
-            left = untried if draws_whole_space(phase) else min(left, untried)
+            whole = draws_whole_space(phase) or draws_whole_groups(phase)
+            left = untried if whole else min(left, untried)
         return max(0, left)
 
     def target(self, phase: Phase) -> int:
@@ -364,14 +389,18 @@ class DrawHistory:
         """
         finished = len(self.finished)
         ceiling = retry_target_ceiling(
-            phase, finished=finished, settled=len(self.settled(phase)), retried=self.retried
+            phase,
+            finished=finished,
+            settled=len(self.settled(phase)),
+            retried=self.retried,
+            begun=self.begun(phase),
         )
         if ceiling is None:
             return phase.n_trials
-        wanted = phase.n_trials
-        if draws_whole_space(phase):
-            # Retries never take the first trial of a value, such as one that an edit added.
-            wanted = max(wanted, finished + self.untried(phase))
+        wanted, untried = phase.n_trials, self.untried(phase)
+        if untried or draws_whole_space(phase):
+            # Retries never take the first trial of a value or a repeat, such as one that an edit added.
+            wanted = max(wanted, finished + untried)
         return min(wanted, ceiling)
 
     def requested(self, phase: Phase) -> int:

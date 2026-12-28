@@ -562,24 +562,23 @@ def inherited_start(phase: Phase, baselines: JsonObject) -> JsonObject | None:
     return start if held else None
 
 
-def drawn_cells(phase: Phase, *, retried: int) -> int | None:
+def drawn_cells(phase: Phase, *, retried: int, begun: int = 0) -> int | None:
     """Return the draws a phase's target makes before the rest of it only retries failed draws.
 
     A phase draws its :func:`distinct_trials`. Seeded random with ``repeats`` draws of them only
-    the whole repeat groups that ``n_trials`` buys beyond the retries its study already spent,
-    none when a lowered target leaves no room past them, so a remainder never starts a partial
-    group.
+    the whole repeat groups that ``n_trials`` buys beyond the retries its study already spent, so a remainder never starts a partial group. It also finishes the groups it has begun, as many as ``n_trials`` buys whatever the retries cost.
 
     :param Phase phase: Phase whose target is split into draws and retries.
     :param int retried: Attempts beyond the first at their draw position, finished or still owed.
+    :param int begun: Repeat groups its study holds, defaults to 0.
     :return int | None: The draws, or ``None`` when every slot of the target draws.
     """
     distinct = distinct_trials(phase)
     if phase.repeats is None or not phase.search_space or not draws_whole_groups(phase):
         return distinct
     count = len(phase.repeats.values)
-    groups = max(0, phase.n_trials - retried) // count * count
-    return groups if distinct is None else min(groups, distinct)
+    groups = max(max(0, phase.n_trials - retried) // count, min(begun, phase.n_trials // count))
+    return groups * count if distinct is None else min(groups * count, distinct)
 
 
 def draws_whole_space(phase: Phase) -> bool:
@@ -592,7 +591,9 @@ def draws_whole_space(phase: Phase) -> bool:
     return cells is not None and phase.n_trials >= cells
 
 
-def retry_target_ceiling(phase: Phase, *, finished: int, settled: int, retried: int) -> int | None:
+def retry_target_ceiling(
+    phase: Phase, *, finished: int, settled: int, retried: int, begun: int = 0
+) -> int | None:
     """Return the most finished trials a phase can use when it holds a bounded number of draws, one more per unmeasured draw.
 
     A lowered target that buys fewer draws than the study has measured leaves zero unmeasured draws. Seeded random repeats also stop below the next whole group, since a target that reaches it draws that group instead of retrying.
@@ -601,9 +602,10 @@ def retry_target_ceiling(phase: Phase, *, finished: int, settled: int, retried: 
     :param int finished: Finished attempts its study holds, interrupted ones left out.
     :param int settled: Draws no further attempt is owed.
     :param int retried: Attempts beyond the first at their draw position, finished or still owed.
+    :param int begun: Repeat groups its study holds, defaults to 0.
     :return int | None: The ceiling, or ``None`` when the phase is unrestricted.
     """
-    cells = drawn_cells(phase, retried=retried)
+    cells = drawn_cells(phase, retried=retried, begun=begun)
     if cells is None:
         return None
     unsettled = max(0, cells - settled)

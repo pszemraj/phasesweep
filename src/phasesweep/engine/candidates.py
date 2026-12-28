@@ -13,7 +13,6 @@ import optuna
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import (
     configuration_id,
-    drawn_cells,
     draws_whole_groups,
     retries_failures,
 )
@@ -214,7 +213,7 @@ def _without_room(
     tries: Mapping[str, Sequence[_Candidate]],
     read: Reader,
 ) -> list[str]:
-    """Find the draws of unfinished repeat groups that seeded random with ``repeats`` has no trials left to finish, so that it finishes the best ones.
+    """Find the draws of unfinished repeat groups that seeded random with ``repeats`` has no trials for, so that it finishes the best ones: ``n_trials`` pays for its number of whole groups, whatever their retries cost (:func:`phasesweep.config.search.drawn_cells`).
 
     Only a group that still has to train a member can lack room, as after an edit that adds a repeat value. A result that ranks goes before one outside the bounds, the best first within either, since a corrected bound judges both again. Then come a finished trainer without a score, which other settings may read, and a crash. A missing repeat goes last, since only it trains.
 
@@ -232,7 +231,6 @@ def _without_room(
     groups: dict[str, list[str]] = {}
     for draw, each in tries.items():
         groups.setdefault(group_key(each[0].owner.trial.params, axis), []).append(draw)
-    history = DrawHistory(rows)
     opened = {group_key(row.params, axis) for row in rows if axis.key in row.params}
     unfinished = [
         group
@@ -240,13 +238,8 @@ def _without_room(
         if group not in opened
         and sum(any(kept.terminal for kept in tries[draw]) for draw in draws) < size
     ]
-    held = {configuration_id(phase.search_space, row.params) for row in rows}
-    retried = history.retried + sum(
-        max(0, sum(kept.counted for kept in each) - (draw not in held))
-        for draw, each in tries.items()
-    )
     begun = len(opened | groups.keys()) - len(unfinished)
-    room = max(0, (drawn_cells(phase, retried=retried) or 0) // size - begun)
+    room = max(0, phase.n_trials // size - begun)
     if len(unfinished) <= room:
         return []
     sign = 1.0 if experiment.metric.goal == "minimize" else -1.0
@@ -307,8 +300,7 @@ def _next_kept(
     axis = repeat_axis(phase.repeats, phase.search_space)
     if fresh and axis is not None and draws_whole_groups(phase):
         opened = {group_key(row.params, axis) for row in history.trials if axis.key in row.params}
-        cells = drawn_cells(phase, retried=history.retried) or 0
-        if len(opened) * len(axis.values) >= cells:
+        if len(opened) * len(axis.values) >= (history.cells(phase) or 0):
             fresh = [kept for kept in fresh if group_key(kept.owner.trial.params, axis) in opened]
     # An offer may fill a draw the phase made even when it cannot choose the next draw.
     return [kept for kept in offers if kept.draw == fresh[0].draw] if fresh else []
