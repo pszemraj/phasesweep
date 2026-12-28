@@ -1208,7 +1208,7 @@ def test_lowered_target_counts_only_unmeasured_draws(
 def test_status_under_a_lowered_target_counts_the_trials_it_holds(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """``status`` read under an n_trials below the retries a seeded random study spent shows that target beside its refusal, never a target below it."""
+    """Under an n_trials below the retries a seeded random study spent, ``status`` counts every trial and refuses nothing, and the run keeps the winner without a launch."""
     trainer, calls = write_flaky_trainer(tmp_path, failures=3)
 
     def experiment(target: int) -> Experiment:
@@ -1233,9 +1233,12 @@ def test_status_under_a_lowered_target_counts_the_trials_it_holds(
     capsys.readouterr()
     argv = ["status", str(config), "--trials", "--set", "phases[p].n_trials=2"]
     invoke_cli_boundary(argv, monkeypatch)
-    shown = capsys.readouterr().out
-    assert "Phase 'p' already has 5 finished trials; the config requests n_trials=2." in shown
-    assert "\np: 5 of 2 trials, objective" in shown
+    heading, below = capsys.readouterr().out.split("\np: ")[1].splitlines()[:2]
+    assert heading == "5 trials (n_trials=2), objective (lower is better)"
+    assert below.split()[0] == "trial"
+
+    assert run_experiment(experiment(2))["p"].metric == 1.0
+    assert len(calls.read_text().splitlines()) == 5
 
 
 @pytest.mark.integration
@@ -1260,7 +1263,7 @@ def test_status_under_a_lowered_target_with_two_measured_groups(
     capsys.readouterr()
     argv = ["status", str(config), "--trials", "--set", f"phases[p].n_trials={lowered}"]
     invoke_cli_boundary(argv, monkeypatch)
-    assert f"\np: {finished} of {lowered} trials, objective" in capsys.readouterr().out
+    assert f"\np: {finished} trials (n_trials={lowered}), objective" in capsys.readouterr().out
 
 
 @pytest.mark.integration

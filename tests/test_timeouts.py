@@ -293,6 +293,54 @@ def test_a_deadline_before_any_result_accepts_nothing_and_the_rerun_finishes_the
 
 
 @pytest.mark.integration
+def test_a_partial_result_past_the_retries_that_used_n_trials_up_is_replayed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two values crash twice under ``n_trials: 4``, and a deadline cuts the last of two added ones. The accepted result counts 5 of the 6 trials that try every value, and the next run and its dry run replay it without a launch."""
+    started = tmp_path / "started"
+    trainer, launches = write_launching_trainer(
+        tmp_path,
+        f"""
+        if launch <= 4:
+            raise SystemExit(1)
+        if launch == 6:
+            {announce_start(started)}
+            time.sleep(60)
+        out.write_text(json.dumps({{"loss": 1}}))
+        """,
+    )
+
+    def experiment(values: list[int]) -> Experiment:
+        parent: JsonObject = {
+            "n_trials": 4,
+            "search_space": {"x": {"type": "categorical", "choices": values}},
+            "max_consecutive_failures": 9,
+            "timeout_seconds_per_phase": 60.0,
+            "allow_incomplete_on_timeout": True,
+        }
+        return parent_child_experiment(tmp_path, trainer, parent=parent, parent_only=True)
+
+    with pytest.raises(NoFeasibleTrialError):
+        run_experiment(experiment([1, 2]))
+    grown = experiment([1, 2, 3, 4])
+    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=5, started=started)
+    accepted = run_experiment(grown)["p"]
+    assert killed_while_training(cut)
+
+    preview = invoke_cli(
+        ["run", str(write_experiment_config(tmp_path / "exp.yaml", grown)), "--dry-run"]
+    )
+    assert "accepted a partial result at 5 of 6 trials" in preview.output
+    for winner in (accepted, run_experiment(grown)["p"]):
+        assert winner.completion["incomplete"] is True
+        assert (winner.completion["finished_trials"], winner.completion["requested_trials"]) == (
+            5,
+            6,
+        )
+    assert count_launches(launches) == 6
+
+
+@pytest.mark.integration
 def test_a_partial_result_no_trial_can_win_any_more_lets_the_phase_finish(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

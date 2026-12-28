@@ -21,9 +21,9 @@ from phasesweep.engine.errors import (
     ReplayWithoutFeasibleTrialError,
     ResumeSelectionChangedError,
     RunRequestError,
+    StudyFingerprintMismatchError,
     StudyStorageUnavailableError,
     TrackingSyncRefusedError,
-    TrialTargetRefusedError,
 )
 from phasesweep.engine.guards import _raise_collected_errors
 from phasesweep.engine.prune import PruneRefusedError
@@ -39,11 +39,11 @@ from tests.conftest import cli_refusal_text
 @pytest.mark.contract
 def test_collected_refusals_print_one_per_line_and_a_step_only_when_all_share_it() -> None:
     """Collected refusals print each distinct text once, and a step only when it is right for all of them."""
-    raised = TrialTargetRefusedError("phase a", remediation="Raise the target.")
-    same = TrialTargetRefusedError("phase c", remediation="Raise the target.")
-    with pytest.raises(TrialTargetRefusedError) as shared:
+    raised = StudyFingerprintMismatchError("phase a", remediation="Restore the value.")
+    same = StudyFingerprintMismatchError("phase c", remediation="Restore the value.")
+    with pytest.raises(StudyFingerprintMismatchError) as shared:
         _raise_collected_errors([raised, same])
-    assert cli_refusal_text(shared.value).endswith("phase a\nphase c\nfix: Raise the target.")
+    assert cli_refusal_text(shared.value).endswith("phase a\nphase c\nfix: Restore the value.")
 
     with pytest.raises(PhaseSweepError) as refused:
         _raise_collected_errors([raised, StudyStorageUnavailableError("phase b"), raised])
@@ -116,7 +116,6 @@ _FORWARDED: set[type[PhaseSweepError]] = {
     PhaseTrialsInfeasibleError,
     PublishedStudyMissingError,
     ReplayWithoutFeasibleTrialError,
-    TrialTargetRefusedError,
 }
 
 

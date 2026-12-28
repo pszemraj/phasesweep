@@ -77,7 +77,7 @@ phases: list[object] (required)
   - name: string (required)
 
     # Target finished trials, an integer >= 1. COMPLETE, INFEASIBLE and FAIL count, including results taken from another phase. Interrupted attempts do not.
-    # When the target is reached with no eligible feasible attempt, the phase fails. Persistent storage refuses it below the finished trials.
+    # When the target is reached with no eligible feasible attempt, the phase fails. A target below the finished trials keeps them and launches nothing.
     # Recommended: one trial per configuration, spending the budget on more distinct values, such as 7 to 8 log-spaced learning rates.
     # See: ../../docs/runtime.md#timeouts-cleanup-and-continuation for raising it, retries, aborts and partial results.
     n_trials: int (required)
@@ -106,7 +106,7 @@ phases: list[object] (required)
     # Empty without repeats: a fixed configuration, which draws nothing and runs fixed_overrides as they are.
     # Empty with repeats: a seed audit, one configuration run once per repeat value.
     # A key whose last component is seed, data_seed or random_state, matched case-sensitively, fails config load, because a searched seed lets noise win.
-    # With storage set, an edited search keeps finished trials that still fit, up to n_trials. Raise it for more. See ../../docs/config.md#search-spaces-and-samplers
+    # With storage set, an edited search keeps the trials of values still in it, toward n_trials. See ../../docs/config.md#search-spaces-and-samplers
     search_space: map[string, categorical | float | int] = {}
       # Example dotted trainer key; replace optimizer.lr with your parameter name.
       optimizer.lr: categorical | float | int (required)

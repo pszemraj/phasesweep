@@ -374,6 +374,14 @@ class DrawHistory:
             wanted = max(wanted, finished + self.untried(phase))
         return min(wanted, ceiling)
 
+    def requested(self, phase: Phase) -> int:
+        """Return the finished trials that a text about a phase stopped short counts toward.
+
+        :param Phase phase: Phase whose ``n_trials`` is judged.
+        :return int: ``n_trials``, or more when retries used it up before every value was tried.
+        """
+        return max(phase.n_trials, self.target(phase))
+
 
 def holds_published_history(studies: Sequence[optuna.Study], expected: _TrialRef | None) -> bool:
     """Check the published winner and completion counts in the study that selected it.

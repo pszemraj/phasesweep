@@ -403,8 +403,15 @@ def _phase_lines(
     elif not table.rows:
         count = "no trials yet"
     else:
-        count = f"{table.finished} of {plural(table.target, 'trial')}"
+        # A phase keeps the trials it finished when n_trials is lowered below them.
+        past = table.finished > table.target
+        count = (
+            plural(table.finished, "trial")
+            if past
+            else f"{table.finished} of {plural(table.target, 'trial')}"
+        )
         facts = [
+            *([f"n_trials={table.target}"] if past else []),
             *([taken_clause(dict(table.taken))] if table.taken else []),
             *(f"{rows} {state.lower()}" for state, rows in table.uncounted),
         ]

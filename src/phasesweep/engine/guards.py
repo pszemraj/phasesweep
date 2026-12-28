@@ -15,7 +15,6 @@ from phasesweep.engine.errors import (
     StudyFingerprintMismatchError,
     StudySchemaMismatchError,
     StudyStorageUnavailableError,
-    TrialTargetRefusedError,
 )
 from phasesweep.engine.fingerprints import _recorded_goal, phase_study_name
 from phasesweep.engine.ledger import (
@@ -75,7 +74,8 @@ def _preflight_existing_studies(
     :param _PreflightCleanupReport | None cleanup_report: Optional shared report to
         accumulate cleanup evidence into; a fresh one is created if omitted.
     :param str | None from_phase: Optional resume point. Recovery and schema checks
-        still cover every phase; trial-target validation starts at this reached phase.
+        still cover every phase; :func:`phasesweep.engine.study_policy._reached_study_refusals`
+        starts at this phase.
     :param bool after_run: Claim the ledger afresh first, keeping ``ledger``'s in-memory
         studies, to reconcile what the ending run left, defaults to False.
     :return dict[str, tuple[optuna.Study, ...]]: Every checked study of each phase, oldest
@@ -88,8 +88,6 @@ def _preflight_existing_studies(
         be read while its stale trials were recovered.
     :raises StudySchemaMismatchError: A phase's study uses an incompatible
         storage schema.
-    :raises TrialTargetRefusedError: A phase's study already finished more
-        trials than the current config requests.
     :raises ProcessCleanupUncertainError: Stale-trial cleanup could not be
         confirmed safe for a phase's study.
     :raises StudyFingerprintMismatchError: A reached study recorded another experiment or
@@ -203,7 +201,6 @@ def _raise_collected_errors(errors: Sequence[Exception]) -> None:
     :raises StudySchemaMismatchError: Every collected refusal is one, or the only one.
     :raises StudyFingerprintMismatchError: Every collected refusal is one.
     :raises StudyStorageUnavailableError: Every collected refusal is one.
-    :raises TrialTargetRefusedError: Every collected refusal is one.
     :raises LaunchEnvironmentError: Every collected refusal is one.
     :raises ForeignPidNamespaceError: At least one collected refusal is one.
     :raises UnsafeProcessCleanupError: Every collected refusal is one.
@@ -245,7 +242,6 @@ def _raise_collected_errors(errors: Sequence[Exception]) -> None:
         StudySchemaMismatchError,
         StudyFingerprintMismatchError,
         StudyStorageUnavailableError,
-        TrialTargetRefusedError,
         LaunchEnvironmentError,
         UnsafeProcessCleanupError,
     ):

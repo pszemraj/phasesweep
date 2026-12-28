@@ -13,13 +13,7 @@ from typing import TYPE_CHECKING, Literal, TypeAlias, TypedDict, get_args
 from optuna.trial import TrialState
 from pydantic import TypeAdapter
 
-from phasesweep.config.search import (
-    Repeats,
-    SearchParam,
-    configuration_id,
-    sampler_search_space,
-    space_size,
-)
+from phasesweep.config.search import Repeats, SearchParam, configuration_id
 from phasesweep.engine.optuna import _draw_positions
 from phasesweep.engine.paths import _parse_trial_dir_reference
 from phasesweep.engine.state import (
@@ -251,21 +245,6 @@ def study_repeat_axis(study: Study | None, phase: Phase | None) -> RepeatAxis | 
     if phase is not None and phase.repeats is not None:
         repeats = repeats.model_copy(update={"reduce": phase.repeats.reduce})
     return repeat_axis(repeats, _SEARCH_SPACE.validate_python(recorded["search_space"]))
-
-
-def recorded_draws(study: Study) -> float:
-    """Count the draws of the search a study recorded, each repeat value one.
-
-    :param Study study: A phase's study with a recorded identity.
-    :return float: The count, infinite for an endless search.
-    """
-    record = _recorded_identity(study)
-    assert record is not None  # Only a study with an identity holds trials.
-    phase = json_object(record["payload"]["phase"])
-    repeats = None if phase["repeats"] is None else Repeats.model_validate(phase["repeats"])
-    space = _SEARCH_SPACE.validate_python(phase["search_space"])
-    size = space_size(sampler_search_space(space, repeats))
-    return math.inf if size is None else size
 
 
 def repeat_axis(

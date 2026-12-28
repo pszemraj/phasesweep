@@ -1049,6 +1049,7 @@ def _finish_phase(run: _PhaseExecution, *, phase_fingerprint: str) -> Winner:
     trials_after = study.get_trials(deepcopy=False)
     draws = DrawHistory(trials_after)
     finished_after = len(draws.finished)
+    requested = draws.requested(phase)
     measured_after = _measured_trial_count(trials_after)
     ended = run.aborted and retries_ended(study, experiment, phase)
     unspent = finished_after < draws.target(phase)
@@ -1068,7 +1069,7 @@ def _finish_phase(run: _PhaseExecution, *, phase_fingerprint: str) -> Winner:
             else PhaseTrialsFailedError
         )(
             with_next_launch(
-                f"Phase {phase.name!r} stopped after {finished_after} of {phase.n_trials} trials: "
+                f"Phase {phase.name!r} stopped after {finished_after} of {requested} trials: "
                 f"{as_sentence(abort['cause'])}",
                 experiment,
                 phase,
@@ -1088,13 +1089,13 @@ def _finish_phase(run: _PhaseExecution, *, phase_fingerprint: str) -> Winner:
         interrupted = len(_rerun_slots(study.get_trials(deepcopy=False), None))
         if interrupted:
             raise PhaseSweepError(
-                f"Phase {phase.name!r} stopped after {finished_after}/{phase.n_trials} "
+                f"Phase {phase.name!r} stopped after {finished_after}/{requested} "
                 f"finished trials with {plural(interrupted, 'interrupted trial')} left to rerun.",
                 action=OperatorAction.RETRY,
                 remediation="Run the same command again.",
             )
         raise RuntimeError(
-            f"Phase {phase.name!r} stopped after {finished_after}/{phase.n_trials} "
+            f"Phase {phase.name!r} stopped after {finished_after}/{requested} "
             "finished trials without a timeout or abort."
         )
     current_policy_state = _load_phase_policy_state(study, experiment)
@@ -1118,7 +1119,7 @@ def _finish_phase(run: _PhaseExecution, *, phase_fingerprint: str) -> Winner:
         )
     if timed_out_incomplete and not phase.allow_incomplete_on_timeout:
         raise phase_timeout(
-            f"after {finished_after} of {phase.n_trials} trials",
+            f"after {finished_after} of {requested} trials",
             scope=run.timeout_source,
             experiment=experiment,
             phase=phase,
@@ -1131,7 +1132,7 @@ def _finish_phase(run: _PhaseExecution, *, phase_fingerprint: str) -> Winner:
         study,
         phase_fingerprint=phase_fingerprint,
         completion=_winner_completion(
-            requested_trials=phase.n_trials,
+            requested_trials=requested,
             finished_trials=finished_after,
             measured_trials=measured_after,
             incomplete=accepted_partial_timeout,

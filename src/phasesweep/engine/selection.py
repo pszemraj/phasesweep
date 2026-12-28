@@ -141,7 +141,9 @@ def _phase_refusal(
         lead = "launches no trial"
     else:
         finished = sum(ASSUMED_ATTR not in row.user_attrs for row in _finished_trials(trials))
-        lead = f"stopped in an earlier run after {finished} of {abort['trial_target']} trials"
+        stopped_at = phase.model_copy(update={"n_trials": abort["trial_target"]})
+        requested = DrawHistory(trials).requested(stopped_at)
+        lead = f"stopped in an earlier run after {finished} of {requested} trials"
 
     def stopped(cause: object) -> str:
         """Say what stops the phase and what launches it again.

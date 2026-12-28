@@ -359,7 +359,6 @@ def _load_accepted_partial_decision(
         or outcome_sequence < 0
         or type(finished_trials) is not int
         or finished_trials < 0
-        or finished_trials >= trial_target
         or type(measured_trials) is not int
         or measured_trials < 0
         or measured_trials > finished_trials

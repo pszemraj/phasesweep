@@ -113,7 +113,7 @@ echo "$out" | jq '.run'
 
 `get_run_status` and `await_run` report process state, phase progress and winner presence. They report failures under `run.failure`. `get_run_results` reports completeness, a top-level `failure` and winner details under the [visibility policy](#security-boundary). The tool output schemas give each field's type and describe most of them.
 
-- `target_finished_trials` is the effective target. It is below the configured `n_trials` when no failure needs the extra [retries](runtime.md#retry-fixed-configurations-and-grids). When `trial_data_available` is false, trial counts, `remaining_trials` and `target_already_satisfied` are null. A confirmed empty study reports zero counts.
+- `target_finished_trials` is the effective target. It is below the configured `n_trials` when no failure needs the extra [retries](runtime.md#retry-fixed-configurations-and-grids), and above it when retries used `n_trials` up before every value of a finite search was tried. When `trial_data_available` is false, trial counts, `remaining_trials` and `target_already_satisfied` are null. A confirmed empty study reports zero counts.
 - Finished counts include `COMPLETE`, `INFEASIBLE` and `FAIL`. Remaining work includes scheduled reruns. `attempts_this_run` includes attempts stopped before their trainer launched. `taken_trials` counts the finished trials that another phase's result filled without training, in this run or an earlier one. They are never in `attempts_this_run` or `finished_trials_before_run`, so `finished_trials_before_run`, `finished_trials_this_run` and `taken_trials` add up to `finished_trials_total`. `target_already_satisfied` means no trial needed training in this run: the trials finished before it, with any taken from another phase, met the target. See the [trial states](runtime.md#inspection-commands) for details.
 - Counts describe the study addressed by the [reading settings](runtime.md#correct-a-reading-setting) and inherited values. When a re-read is pending, `reread_pending.statement` names the changed settings, or says that the phases before this one changed. `reread_pending.finished_trials` counts finished trials the next run can reuse by carrying their outcome or reading their evidence again.
 
@@ -141,6 +141,7 @@ If a phase cannot select a [winner from its own or reused trials](runtime.md#reu
 - `trials_failed` means a failed trial contributed to the refusal or the streak that stopped the phase. Causes include a trainer crash, a missing or non-finite metric and a failed gate.
 - `trials_infeasible` means bound violations alone prevented selection or tripped the failure limit.
 - `replay_without_feasible_trial` means recorded trials already met the target and replay found no winner.
+- `phase_stopped` means the failure limit or a fatal error stopped the phase in an earlier run, and the config still does not let it continue.
 
 A deadline that leaves no eligible result reports `timeout`. For individual trial reasons, read the launching run's log or use `phasesweep status CONFIG --trials` on the host.
 

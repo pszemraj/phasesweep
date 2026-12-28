@@ -310,12 +310,6 @@ def phase_timeout(
     return PhaseTimeoutError(f"{reached} {progress}. {rerun}.")
 
 
-class TrialTargetRefusedError(PhaseSweepError):
-    """A phase's ``n_trials`` is below the trials its study finished."""
-
-    default_action: ClassVar[OperatorAction] = OperatorAction.FIX_CONFIG
-
-
 class TrackingTargetUnavailableError(PhaseSweepError):
     """A tracker gave no answer that new work or finished training needs, or is not where the tree's runs are."""
 

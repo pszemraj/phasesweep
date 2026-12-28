@@ -214,9 +214,9 @@ TRIAL_DIR_ATTR = "phasesweep_trial_dir"
 GENERATION_ID_ATTR = "phasesweep_generation_id"
 ATTEMPT_ID_ATTR = "phasesweep_attempt_id"
 # A phase study's identity: its fingerprint, the canonical payload that fingerprint digests
-# (so a refusal can name which keys changed instead of two opaque hashes), and every search
-# space the study has run under with the draw position each took effect at. One attr, so a
-# crash cannot leave a fingerprint beside a payload or history it does not describe.
+# (so a refusal can name which keys changed instead of two opaque hashes), and the
+# configuration a finite search draws first. One attr, so a crash cannot leave a fingerprint
+# beside a payload it does not describe.
 PHASE_IDENTITY_ATTR = "phasesweep_phase_identity"
 STUDY_SCHEMA_ATTR = "phasesweep_study_schema_version"
 # On a study, the ``n_trials`` of its latest run; on a trial, the one it launched under.
@@ -224,9 +224,8 @@ TRIAL_TARGET_ATTR = "phasesweep_trial_target"
 # On a trial taken from another study, the ``n_trials`` its configuration was last tried under, or
 # that of a study of the phase that ran to its end since, which used up the raise.
 TRIED_UNDER_ATTR = "phasesweep_tried_under"
-# On such a trial, the IDs of the other attempts at its input that it was chosen over. Its study
-# does not read them again, so no raise is spent on one. On a crash, those whose trials an
-# edit of the search gave back.
+# On such a trial, the IDs of the other attempts at its input that got no row of their own. Its
+# study does not read them again, so no raise is spent on one.
 PASSED_OVER_ATTR = "phasesweep_passed_over"
 # Ordered terminal outcome used to reconstruct the failure circuit breaker
 # after a restart. Every terminal trial in a current-schema study has one. The

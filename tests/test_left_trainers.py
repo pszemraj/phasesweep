@@ -23,7 +23,6 @@ from phasesweep.engine.errors import (
     ReplayWithoutFeasibleTrialError,
     ResumeWinnerMissingError,
     StudyFingerprintMismatchError,
-    TrialTargetRefusedError,
 )
 from phasesweep.engine.ledger import validate_ledger
 from phasesweep.engine.optuna import _trial_run_state
@@ -207,7 +206,7 @@ def test_a_refused_run_leaves_the_trainer_running(harness: RerunHarness) -> None
     assert _launches(harness) == 2
 
 
-@pytest.mark.parametrize("refusal", ["target", "parent", "environment", "earlier", "removed"])
+@pytest.mark.parametrize("refusal", ["parent", "environment", "earlier", "removed"])
 def test_a_refused_chain_leaves_its_child_trainer_running(
     harness: RerunHarness, monkeypatch: pytest.MonkeyPatch, refusal: str
 ) -> None:
@@ -243,7 +242,7 @@ def test_a_refused_chain_leaves_its_child_trainer_running(
                     }
                 )
             )
-    elif refusal in ("environment", "removed"):
+    else:
         monkeypatch.setenv("MODE", "b")
         phases = (
             [parent.model_copy(update={"n_trials": 2})]
@@ -255,12 +254,6 @@ def test_a_refused_chain_leaves_its_child_trainer_running(
                 experiment.model_copy(update={"phases": phases, "timeout_seconds_per_run": 5.0})
             )
         monkeypatch.setenv("MODE", "a")
-    else:
-        lowered = child.model_copy(update={"n_trials": 1})
-        with pytest.raises(
-            TrialTargetRefusedError, match="Phase 'q' already has 2 finished trials"
-        ):
-            run_experiment(experiment.model_copy(update={"phases": [parent, lowered]}))
 
     assert _trial_run_state(phase_trials(experiment, "q")[2]) == "RUNNING"
     _finish_during_the_wait(harness, config, waiting=1)
@@ -1046,22 +1039,24 @@ def test_a_dry_run_counts_which_results_of_a_renamed_phase_can_be_used(
     assert _launches(harness) == 4
 
 
+@pytest.mark.parametrize("finished", [1, 2])
 def test_a_trainer_past_a_lowered_target_is_stopped(
-    harness: RerunHarness, caplog: pytest.LogCaptureFixture
+    harness: RerunHarness, caplog: pytest.LogCaptureFixture, finished: int
 ) -> None:
-    """The run does not wait for a trial the lowered target has no slot for, and publishes the winner it has. The dry run and ``status`` say so."""
-    config = harness.config(harness.experiment("killed", _PHASE))
-    harness.interrupt(config, 1, signal.SIGKILL)
+    """The run does not wait for a trial the lowered target has no slot for, also a target below the finished trials, and publishes the winner it has. The dry run and ``status`` say so."""
+    started = _PHASE.model_copy(update={"n_trials": finished + 1})
+    config = harness.config(harness.experiment("killed", started))
+    harness.interrupt(config, finished, signal.SIGKILL)
     lowered = harness.experiment("killed", _PHASE.model_copy(update={"n_trials": 1}))
     caplog.set_level(logging.INFO)
     run_experiment(lowered, dry_run=True)
     assert any(_STOPS in line for line in plan_lines(caplog))
     assert _STOPS in stale_running_notice(read_trial_tables(lowered).unsettled_trials)
 
-    assert run_experiment(lowered)["p"].trial_number == 0
+    assert run_experiment(lowered)["p"].completion["finished_trials"] == finished
 
-    assert _trial_run_state(phase_trials(lowered)[1]) == "INTERRUPTED"
-    assert _launches(harness) == 2
+    assert _trial_run_state(phase_trials(lowered)[finished]) == "INTERRUPTED"
+    assert _launches(harness) == finished + 1
 
 
 @pytest.mark.parametrize("ended", [False, True], ids=["both-live", "one-ended"])

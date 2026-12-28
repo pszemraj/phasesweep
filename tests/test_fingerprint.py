@@ -15,7 +15,6 @@ from phasesweep.engine.errors import (
     ArtifactRootConflictError,
     ResumeSelectionChangedError,
     StudyFingerprintMismatchError,
-    TrialTargetRefusedError,
 )
 from phasesweep.engine.fingerprints import _experiment_semantic_fingerprint
 from phasesweep.engine.paths import _experiment_dir
@@ -29,6 +28,7 @@ from tests.conftest import (
     phase_study,
     phase_trials,
     write_constant_trainer,
+    write_param_echo_trainer,
     write_yaml,
 )
 from tests.ledger_fixtures import materialize, tree_snapshot
@@ -103,20 +103,22 @@ def test_a_changed_trainer_value_names_what_trains_again(
 
 
 @pytest.mark.integration
-def test_a_target_below_the_finished_trials_is_refused_with_their_count(tmp_path: Path) -> None:
-    """A target below the trials already finished is refused, naming how many finished."""
+def test_a_target_below_the_finished_trials_keeps_them_and_launches_nothing(tmp_path: Path) -> None:
+    """Lowering n_trials below the finished trials trains nothing, drops no result and selects the same winner, and raising it back trains nothing either."""
     experiment = make_experiment(
         persistent=tmp_path,
-        trainer=write_constant_trainer(tmp_path),
+        trainer=write_param_echo_trainer(tmp_path),
         n_trials=3,
         sampler=Sampler(type="random", seed=0),
     )
-    run_experiment(experiment)
+    best = run_experiment(experiment)["p"]
+    # A winner the lower target would leave out if it kept only the first trial.
+    assert best.trial_number == 1
 
-    with pytest.raises(TrialTargetRefusedError, match="already has 3 finished trials"):
-        run_experiment(_with_trial_target(experiment, 1))
-
-    assert len(phase_trials(experiment)) == 3
+    for n_trials in (1, 3):
+        winner = run_experiment(_with_trial_target(experiment, n_trials))["p"]
+        assert (winner.trial_number, winner.metric) == (best.trial_number, best.metric)
+        assert winner.completion["finished_trials"] == len(phase_trials(experiment)) == 3
 
 
 @pytest.mark.integration

@@ -572,7 +572,9 @@ def _nothing_to_run(
     :return str: Such as ``nothing to run, 2 trials already finished, 1 taken from depth``.
     """
     if partial:
-        accepted = f"accepted a partial result at {finished} of {phase.n_trials} trials"
+        assert study is not None  # It holds the partial result.
+        requested = DrawHistory(study.get_trials(deepcopy=False)).requested(phase)
+        accepted = f"accepted a partial result at {finished} of {requested} trials"
         return f"nothing to run{condition}, {accepted}"
     taken: Counter[str] = Counter() if study is None else counted_takes(study)
     return ", ".join(nothing_to_run_clauses(finished - sum(taken.values()), taken, condition))

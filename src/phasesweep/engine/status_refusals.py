@@ -16,7 +16,6 @@ from phasesweep.engine.errors import (
     StudyFingerprintMismatchError,
     StudySchemaMismatchError,
     TrialEvidenceMissingError,
-    TrialTargetRefusedError,
 )
 from phasesweep.engine.evidence import _selection_evidence
 from phasesweep.engine.fingerprints import (
@@ -39,7 +38,6 @@ PhaseRefusal: TypeAlias = (
     | PendingNotice
     | ProcessCleanupUncertainError
     | TrialEvidenceMissingError
-    | TrialTargetRefusedError
 )
 
 
@@ -51,7 +49,7 @@ def _study_diagnostics(
     siblings: Sequence[optuna.Study],
     pool: TrainingPool,
 ) -> PhaseRefusal | None:
-    """Report the identity, target, environment or evidence refusal for a known study.
+    """Report the identity, environment or evidence refusal for a known study.
 
     :param Experiment experiment: Current config.
     :param Phase phase: The phase the study belongs to.
@@ -71,7 +69,6 @@ def _study_diagnostics(
         StudyFingerprintMismatchError,
         StudySchemaMismatchError,
         TrialEvidenceMissingError,
-        TrialTargetRefusedError,
     ) as exc:
         return exc
 

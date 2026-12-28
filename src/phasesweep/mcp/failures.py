@@ -34,7 +34,6 @@ from phasesweep.engine.errors import (
     StudyStorageUnavailableError,
     TrackingTargetUnavailableError,
     TrialEvidenceMissingError,
-    TrialTargetRefusedError,
     WinnerIntegrityError,
 )
 from phasesweep.errors import (
@@ -71,7 +70,7 @@ FailureCode: TypeAlias = Literal[
     "storage_unavailable",
     "tracking_unavailable",
     "published_study_missing",
-    "trial_target_refused",
+    "phase_stopped",
     "launch_environment_invalid",
     "experiment_busy",
     "trials_failed",
@@ -522,8 +521,7 @@ _FAILURE_CODES: tuple[_Route, ...] = (
         "launch_environment_invalid",
         _logged("The tracker worker's cache directory cannot be prepared."),
     ),
-    _Route(TrialTargetRefusedError, "trial_target_refused", _forwarded),
-    _Route(PhaseAbortRefusedError, "trial_target_refused", _stopped_phase_wording),
+    _Route(PhaseAbortRefusedError, "phase_stopped", _stopped_phase_wording),
     _Route(LaunchEnvironmentError, "launch_environment_invalid", _environment_wording),
     _Route(AmbientCudaVisibilityError, "launch_environment_invalid", _environment_wording),
     _Route(GpuConfigurationError, "launch_environment_invalid", _environment_wording),

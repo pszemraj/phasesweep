@@ -353,3 +353,23 @@ def test_values_added_to_a_stopped_phase_continue_it_once(tmp_path: Path) -> Non
             run_experiment(experiment(_GROWN))
 
     assert len(_calls(calls)) == len(set(_calls(calls))) == 4
+
+
+@pytest.mark.integration
+def test_a_stop_past_the_retries_that_used_n_trials_up_counts_every_value(tmp_path: Path) -> None:
+    """Four crashes of two values use ``n_trials`` up, and two of three added values crash. The stop counts its six trials against the seven that try every value."""
+    trainer, calls = _trainer(tmp_path, *_GROWN)
+
+    def experiment(values: list[float], limit: int) -> Experiment:
+        phase = _phase(values, n_trials=5, max_consecutive_failures=limit)
+        return make_experiment(persistent=tmp_path, trainer=trainer, phases=[phase])
+
+    with pytest.raises(NoFeasibleTrialError):
+        run_experiment(experiment(_ORIGINAL[:2], 9))
+    grown = experiment(_GROWN[:5], 2)
+    with pytest.raises(NoFeasibleTrialError, match="stopped after 6 of 7 trials"):
+        run_experiment(grown)
+    with pytest.raises(PhaseAbortRefusedError, match="earlier run after 6 of 7 trials"):
+        run_experiment(grown)
+
+    assert len(_calls(calls)) == 6

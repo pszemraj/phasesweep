@@ -160,7 +160,7 @@ A search space is finite if each key is categorical, an integer range or a float
 
 See `phasesweep explain 'phases[].sampler'` for valid settings and [Noisy objectives and small budgets](#noisy-objectives-and-small-budgets) for choosing a sampler.
 
-With persistent storage you can edit a phase's `search_space`, `sampler`, `repeats` and `fixed_overrides`, or rename the phase, between runs. The phase then starts a [new study](runtime.md#resolve-a-changed-study-or-trainer-environment) that keeps every finished trial it would still draw (after a rename, every one whose trainer finished), and only the rest trains:
+With persistent storage you can edit a phase's `search_space`, `sampler`, `repeats` and `fixed_overrides`, or rename the phase, between runs. The phase then starts a [new study](runtime.md#resolve-a-changed-study-or-trainer-environment) that keeps every trial spent on a value it still searches, failures included (after a rename, only those whose trainer finished), and only the rest trains:
 
 - **Finite search space:** added values train, and removed ones leave the ranking. An added key with one choice, equal to the value the trials ran at, trains nothing.
 - **Endless range:** the finished trials inside the new range count toward `n_trials`. Raise it to draw more.
@@ -175,7 +175,7 @@ Most phases run one trial per configuration; [Noisy objectives and small budgets
 `repeats` runs one trial per value of a key, often a trainer seed. It ranks complete, feasible groups by their configured mean or median. `N` configurations with `R` repeat values need `N * R` initial trials. An empty `search_space` is one configuration.
 
 - With `grid`, the target must cover every cell and repeat. Trials above that retry failed members.
-- With seeded `random`, the target must be at least `R`. Count retries already spent against the target first. Each full set of `R` remaining slots covers one group, and spare slots can retry failed members. No two groups of a finite search space share a configuration, so slots above all its groups are for retries. An empty `search_space` is one group.
+- With seeded `random`, the target must be at least `R`. One that covers every configuration and repeat works as with `grid`. Below that, each full set of `R` slots that no retry has used covers one group, and spare slots can retry failed members.
 
 Only these two samplers support repeats, and both reject `allow_partial_grid` with them. See [retry rules](runtime.md#retry-fixed-configurations-and-grids).
 

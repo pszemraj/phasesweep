@@ -31,6 +31,7 @@ from phasesweep.engine.errors import (
 from phasesweep.engine.fingerprints import _inherited_override_payload
 from phasesweep.engine.launch_environment import _launch_preflight
 from phasesweep.engine.optuna import (
+    DrawHistory,
     _measured_trial_count,
     study_named,
     winning_trial,
@@ -500,7 +501,7 @@ def _judge_recorded_phase(
     phase_fingerprint: str,
     verify_evidence: bool,
 ) -> _PhaseResume | Winner:
-    """Apply the trial-target, partial-decision and abort rules to a phase's recorded study.
+    """Apply the partial-decision and abort rules to a phase's recorded study.
 
     :param Experiment experiment: Parsed experiment config.
     :param Phase phase: The phase being judged.
@@ -533,7 +534,7 @@ def _judge_recorded_phase(
             study,
             phase_fingerprint=phase_fingerprint,
             completion=_winner_completion(
-                requested_trials=partial_decision.trial_target,
+                requested_trials=DrawHistory(trials).requested(phase),
                 finished_trials=partial_decision.finished_trials,
                 measured_trials=partial_decision.measured_trials,
                 incomplete=True,
@@ -587,7 +588,7 @@ def _replay_met_target(
             study,
             phase_fingerprint=resume.phase_fingerprint,
             completion=_winner_completion(
-                requested_trials=phase.n_trials,
+                requested_trials=DrawHistory(trials).requested(phase),
                 finished_trials=len(_finished_trials(trials)),
                 measured_trials=_measured_trial_count(trials),
                 incomplete=False,
