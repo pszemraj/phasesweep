@@ -121,6 +121,8 @@ def left_trials(
     root = _experiment_dir(experiment)
     for study in studies[phase_name]:
         trials = study.get_trials(deepcopy=False, states=(_RUNNING,))
+        if not trials:
+            continue
         held = len(trials)
         # A damaged study has a refusal of its own.
         with contextlib.suppress(PhaseSweepError):
