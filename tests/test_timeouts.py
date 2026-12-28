@@ -27,6 +27,7 @@ from phasesweep.engine.state import (
     _trial_attempt_dir,
 )
 from phasesweep.engine.trial import ExecutedTrial, extract_trial_result
+from phasesweep.errors import PhaseSweepError
 from phasesweep.evidence.evaluation import TrialContext
 from phasesweep.evidence.models import ObjectiveExtractor, compile_wandb_query
 from phasesweep.mcp.failures import terminal_failure_payload
@@ -694,3 +695,46 @@ def test_a_raised_per_trial_timeout_continues_a_study_its_timeouts_stopped(
         "COMPLETE",
         "COMPLETE",
     ]
+
+
+@pytest.mark.integration
+def test_a_deadline_beside_the_last_trainer_leaves_the_failure_limits_stop_standing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two crashes stop a phase while another trainer runs on, until the phase deadline cuts it. The phase says why it stopped, and the same command does not try two more crashes."""
+    started, launches = tmp_path / "started", tmp_path / "launches"
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        f"""
+        import os, sys, time
+        from pathlib import Path
+
+        with Path({str(launches)!r}).open("a") as log:
+            log.write("run\\n")
+        if os.environ["PHASESWEEP_TRIAL_ID"] != "0":
+            sys.exit(1)
+        ledger = Path({str(tmp_path / "studies.journal")!r})
+        while ledger.read_text().count({TRIAL_OUTCOME_ATTR!r}) < 2:
+            time.sleep(0.05)
+        {announce_start(started)}
+        time.sleep(60)
+        """,
+    )
+    phase = Phase(
+        name="p",
+        n_trials=8,
+        n_jobs=2,
+        allow_no_gpu_isolation=True,
+        max_consecutive_failures=2,
+        timeout_seconds_per_phase=600,
+        sampler=Sampler(type="grid", seed=0),
+        search_space={"x": IntParam(type="int", low=1, high=8)},
+    )
+    experiment = make_experiment(persistent=tmp_path, trainer=trainer, phases=[phase])
+    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=0, started=started)
+
+    for _ in range(2):
+        with pytest.raises(PhaseSweepError, match="2 consecutive trials failed"):
+            run_experiment(experiment)
+        assert count_launches(launches) == 3
+    assert killed_while_training(cut)

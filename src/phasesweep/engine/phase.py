@@ -1057,7 +1057,9 @@ def _finish_phase(run: _PhaseExecution, *, phase_fingerprint: str) -> Winner:
         run.deadline_exhausted |= time.monotonic() >= run.optimize_deadline
     timed_out_incomplete = run.deadline_exhausted and incomplete
     accepted_partial_timeout = phase.allow_incomplete_on_timeout and timed_out_incomplete
-    if run.aborted and not timed_out_incomplete and not ended:
+    has_partial = timed_out_incomplete and has_partial_result(study, experiment, phase)
+    # More time gives a trainer that keeps failing no result, so the stop outlasts the deadline.
+    if run.aborted and not ended and not (accepted_partial_timeout and has_partial):
         abort, _ = _standing_abort(phase, study, _load_phase_policy_state(study, experiment))
         assert abort is not None  # The run stopped on it.
         raise (
@@ -1097,7 +1099,6 @@ def _finish_phase(run: _PhaseExecution, *, phase_fingerprint: str) -> Winner:
         )
     current_policy_state = _load_phase_policy_state(study, experiment)
     recorded_abort = current_policy_state.abort
-    has_partial = timed_out_incomplete and has_partial_result(study, experiment, phase)
     if accepted_partial_timeout and has_partial:
         assert run.timeout_source is not None  # Only a deadline accepts a partial result.
         _record_accepted_partial_decision(
