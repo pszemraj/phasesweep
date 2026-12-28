@@ -175,8 +175,8 @@ class PruneEntry:
     scored: int | None = None
     #: Measured files the ledger records for the attempt that finished here.
     recorded: tuple[_SharedMeasurement, ...] = ()
-    #: The producing row of an attempt measured by any phase, whose value files are copied.
-    measured: optuna.trial.FrozenTrial | None = None
+    #: The attempt measured by any phase, from the one that launched it, whose value files are copied.
+    measured: ProducingAttempt | None = None
     #: Value files a reading of the phase reads: those of every saved config, whose observations
     #: no ledger record names, and those of the JSON gates the attempt passed in recorded studies.
     read_values: frozenset[str] = frozenset()
@@ -725,6 +725,7 @@ def _phase_plan(
     phase: Phase,
     measurements: Mapping[str, _SharedFiles],
     found: _PhaseRows,
+    launched: Mapping[str, ProducingAttempt],
     listed: Sequence[tuple[Path, int]],
     kept: Mapping[str, str],
     kept_sizes: Mapping[str, int],
@@ -737,6 +738,7 @@ def _phase_plan(
     :param Phase phase: The phase.
     :param Mapping[str, _SharedFiles] measurements: What every phase read from each directory.
     :param _PhaseRows found: This phase's rows and their directory references.
+    :param Mapping[str, ProducingAttempt] launched: Every configured phase's attempts by ID. One that another name launched here is among them, as after a rename.
     :param Sequence[tuple[Path, int]] listed: The phase's trial directories (:func:`_list_directories`).
     :param Mapping[str, str] kept: Why each directory of any phase is kept, by reference.
     :param Mapping[str, int] kept_sizes: The size of each kept directory (:func:`_keep_reached`).
@@ -755,11 +757,12 @@ def _phase_plan(
         shown = complete[-1] if complete else named[-1]
         shared = measurements.get(reference, _SharedFiles())
         # A borrower can measure an attempt that failed the producing phase's gates.
+        attempts = [row.user_attrs.get(ATTEMPT_ID_ATTR) for row in reversed(named)]
         measured = next(
             (
-                row
-                for row in reversed(named)
-                if row.user_attrs.get(ATTEMPT_ID_ATTR) in shared.gate_values
+                launched[each]
+                for each in attempts
+                if each in shared.gate_values and each in launched
             ),
             None,
         )
@@ -1067,6 +1070,7 @@ def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
         for phase in experiment.phases
     }
     kept_sizes = _keep_reached(experiment, kept, rows, listed, leftovers, pool.attempts, gate_paths)
+    launched = {key: each for found in rows.values() for key, each in found.attempts.items()}
     plan = PrunePlan(
         tuple(
             _phase_plan(
@@ -1074,6 +1078,7 @@ def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
                 phase,
                 measurements,
                 rows[phase.name],
+                launched,
                 listed[phase.name],
                 kept,
                 kept_sizes,
@@ -1219,13 +1224,11 @@ def _remove_tree(path: Path) -> None:
 
 
 def _retain_results(
-    phase: Phase,
     entry: PruneEntry,
     producing_config: Callable[[str], Experiment],
 ) -> None:
     """Copy into the attempt's retained evidence what a later reading reads from a directory.
 
-    :param Phase phase: The phase, whose name locates it in the producing config.
     :param PruneEntry entry: A directory to delete, with the value files its phase's readings read.
     :param Callable[[str], Experiment] producing_config: This prune's cached loader of a
         generation's config.
@@ -1235,15 +1238,14 @@ def _retain_results(
     _preserve_shared_measurements(entry.path, entry.recorded)
     if entry.measured is None:
         return
-    producing = producing_config(entry.measured.user_attrs[GENERATION_ID_ATTR])
+    attempt = entry.measured.trial.user_attrs
+    producing = producing_config(attempt[GENERATION_ID_ATTR])
     # Gates that test artifacts without reading a value from them stay with the directory.
-    paths = read_paths(producing, producing.phase(phase.name))
+    paths = read_paths(producing, producing.phase(entry.measured.phase))
     values = {path.relative for path in paths if path.kind == "value"}
     values.update(entry.read_values)
     values.update(item.path for item in entry.recorded if not item.trainer_input)
-    changed = _preserve_attempt_files(
-        entry.path, entry.measured.user_attrs[ATTEMPT_ID_ATTR], values
-    )
+    changed = _preserve_attempt_files(entry.path, attempt[ATTEMPT_ID_ATTR], values)
     if changed:
         raise PruneRefusedError(
             f"{changed[0]} changed while prune copied it, so trial {entry.trial}'s directory "
@@ -1286,7 +1288,7 @@ def prune_trial_directories(
             for entry in phase.entries:
                 if entry.kept is not None:
                     continue
-                _retain_results(phase.phase, entry, producing_config)
+                _retain_results(entry, producing_config)
                 pruning.mkdir(exist_ok=True)
                 moved = pruning / entry.path.name
                 entry.path.rename(moved)
