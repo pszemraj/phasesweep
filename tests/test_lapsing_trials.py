@@ -14,7 +14,13 @@ from optuna.trial import TrialState
 import phasesweep.engine.phase as phase_ops
 from phasesweep import run_experiment
 from phasesweep.config.models import Experiment, Phase
-from phasesweep.engine.errors import PhaseTimeoutError, PhaseTrialsFailedError
+from phasesweep.engine.errors import (
+    PhaseTimeoutError,
+    PhaseTrialsFailedError,
+    ReplayWithoutFeasibleTrialError,
+)
+from phasesweep.engine.ledger import validate_ledger
+from phasesweep.engine.read import inspect_status
 from phasesweep.errors import PhaseSweepError
 from phasesweep.runtime.json import JsonObject, JsonValue
 from phasesweep.runtime.shutdown import PhaseSweepShutdown
@@ -510,6 +516,27 @@ def test_a_changed_goal_keeps_the_retries_that_completed_a_groups_members(
     kept = addressed_phase_study(tune(6, "maximize")).get_trials(states=[TrialState.COMPLETE])
     assert sorted(trial.value for trial in kept) == sorted(trial.value for trial in measured)
     assert winner.params["x"] in {trial.params["x"] for trial in kept}
+
+
+def test_a_lowered_target_names_no_raise_once_every_repeat_was_measured(tmp_path: Path) -> None:
+    """Every repeat of both values finished, then the target is lowered to one group and a bound leaves out both. No raise launches a trial, so the refusals of the dry run and the run name none, and ``status`` reads on."""
+    trainer, launches = _trainer(tmp_path)
+    shape = {
+        "sampler": {"type": "random", "seed": 0},
+        "repeats": {"key": "seed", "values": [1, 2]},
+        "search_space": {"x": {"type": "categorical", "choices": [1, 2]}},
+    }
+    run_experiment(_experiment(tmp_path, trainer, "grid", 4, **shape))
+    lowered = _experiment(tmp_path, trainer, "grid", 2, **shape)
+    bounded = lowered.model_copy(update={"metric": lowered.metric.model_copy(update={"max": 0.5})})
+
+    for dry_run in (True, False):
+        with pytest.raises(ReplayWithoutFeasibleTrialError) as refused:
+            run_experiment(bounded, dry_run=dry_run)
+        assert "n_trials" not in str(refused.value)
+
+    assert inspect_status(bounded, validate_ledger(bounded)).refusals.keys() == {"p"}
+    assert len(_launched(launches)) == 4
 
 
 def test_a_changed_reading_launches_nothing_for_a_crash_its_retry_made_good(tmp_path: Path) -> None:

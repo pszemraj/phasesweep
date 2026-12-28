@@ -964,18 +964,18 @@ def _raised_target(
     lowest = _lowest_raise(phase, abort)
     finished = len(draws.finished)
     distinct = distinct_trials(phase)
+    measured = draws.measured
+    if distinct is not None and len(measured) >= distinct:
+        return None
     if distinct is None or draws_whole_groups(phase):
         raises = (phase.model_copy(update={"n_trials": n}) for n in itertools.count(lowest))
         launching = next(raised for raised in raises if draws.target(raised) > finished)
         return _RaisedTarget(launching.n_trials, 0)
-    measured = draws.measured
     covering = _covering_target(phase, draws, measured)
     if covering is not None:
         named = _retrying_target(phase, draws, abort, measured, covering)
         raised = phase.model_copy(update={"n_trials": named})
         return _RaisedTarget(named, draws.target(raised) - finished)
-    if len(measured) >= distinct:
-        return None
     return _RaisedTarget(max(lowest, finished + 1), 0)
 
 
