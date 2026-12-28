@@ -931,7 +931,7 @@ def _add_adopted(
     measured = _parsed_trial_outcome(content.user_attrs.get(TRIAL_OUTCOME_ATTR))
     assert measured is not None  # kept_attempts takes only attempts with an outcome.
     row = _adopted_row(phase, mirror, slot, content, asked, measured, sequence, abort)
-    row.user_attrs[TRIED_UNDER_ATTR] = min(phase.n_trials, match.tried_under)
+    row.user_attrs[TRIED_UNDER_ATTR] = match.tried_under
     if passed:
         row.user_attrs[PASSED_OVER_ATTR] = [
             kept.owner.trial.user_attrs[ATTEMPT_ID_ATTR] for kept in passed

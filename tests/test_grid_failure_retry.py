@@ -391,11 +391,12 @@ def test_a_raise_after_crashes_starts_the_failure_count_anew(
 
 @pytest.mark.integration
 @pytest.mark.parametrize("sampler", ["grid", "tpe"])
-@pytest.mark.parametrize("lowered", [2, 3, 4])
+@pytest.mark.parametrize(("target", "retries"), [(5, 1), (6, 2)], ids=["used-up", "one-lapsed"])
+@pytest.mark.parametrize("lowered", [2, 4])
 def test_a_lowered_target_gives_no_trial_back(
-    tmp_path: Path, lowered: int, sampler: Literal["grid", "tpe"]
+    tmp_path: Path, lowered: int, target: int, retries: int, sampler: Literal["grid", "tpe"]
 ) -> None:
-    """Two of three values crash twice each. An edit that also lowers ``n_trials`` launches nothing, and neither does the return to the earlier target. The next raise by one launches one retry."""
+    """Two of three values crash twice each, which uses up five trials. An edit that also lowers ``n_trials`` launches nothing, and neither does the return to the earlier target, also when that was above five. The next raise by one launches as many retries as it makes room for."""
     trainer, calls = _scripted_trainer(tmp_path, "FF.FFF")
 
     def shaped(target: int, *, edited: bool) -> Experiment:
@@ -408,9 +409,9 @@ def test_a_lowered_target_gives_no_trial_back(
         extractor = LogRegexExtractor(type="log_regex", pattern=r"^x=(?P<value>[\d.]+)")
         return experiment.model_copy(update={"metric": Metric(extractor=extractor, max=1.0)})
 
-    run_experiment(shaped(5, edited=False))
-    for target, launched in ((lowered, 5), (5, 5), (6, 6)):
-        run_experiment(shaped(target, edited=True))
+    run_experiment(shaped(target, edited=False))
+    for n_trials, launched in ((lowered, 5), (target, 5), (target + 1, 5 + retries)):
+        run_experiment(shaped(n_trials, edited=True))
         assert len(calls.read_text().splitlines()) == launched
 
 
