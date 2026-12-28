@@ -5,7 +5,7 @@ from __future__ import annotations
 import itertools
 import logging
 from collections import Counter
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import NamedTuple
@@ -53,6 +53,7 @@ from phasesweep.engine.fingerprints import (
     _inherited_override_payload,
     _judge_study,
     _phase_fingerprint,
+    _recorded_inheritance,
     _verify_recorded_identity,
     phase_study_name,
     reading_settings,
@@ -102,6 +103,7 @@ from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     Winner,
     _finished_trials,
+    _recorded_identity,
 )
 from phasesweep.engine.study_policy import (
     _awaits_cleanup_recovery,
@@ -907,8 +909,45 @@ def _replay_phases(
                 for row in held
                 if _trial_count_state(row, experiment) == "INFEASIBLE"
             ]
+            if stand_ins:
+                found = studies.get(phase.name, ())
+                outside += _ruled_out(experiment, phase, found, layers[phase.name], selected)
             trainings.ruled_out.update({str(mark): outside for mark in selected.values()})
     return StudyAddresses(addresses, unresolved, winners, layers, recorded, refusals)
+
+
+def _ruled_out(
+    experiment: Experiment,
+    phase: Phase,
+    studies: Sequence[optuna.Study],
+    layer: ParentLayer,
+    selected: JsonObject,
+) -> Iterator[JsonObject]:
+    """List the selections a phase can no longer make while its parents have yet to select: each pairs the parent values one of its studies ran under with what that study measured outside the bounds.
+
+    :param Experiment experiment: Config the next run would use.
+    :param Phase phase: The phase.
+    :param Sequence[optuna.Study] studies: Its studies.
+    :param ParentLayer layer: What it inherits, a mark in place of each open value.
+    :param JsonObject selected: The mark of each key it searches.
+    :return Iterator[JsonObject]: The values by mark.
+    """
+    marks = {key: str(mark) for key, mark in layer.values.items() if mark in [*layer.marks]}
+    for study in studies:
+        record = _recorded_identity(study)
+        ran = {} if record is None else _recorded_inheritance(record)
+        # Under other draws or reading settings the phase measures the value anew.
+        if not (
+            marks.keys() <= ran.keys()
+            and phase_study_name(experiment, phase, ran) == study.study_name
+        ):
+            continue
+        for row in study.get_trials(deepcopy=False):
+            if _trial_count_state(row, experiment) == "INFEASIBLE":
+                yield {
+                    **{mark: ran[key] for key, mark in marks.items()},
+                    **{str(mark): json_value(row.params[key]) for key, mark in selected.items()},
+                }
 
 
 def replay_before_recovery(

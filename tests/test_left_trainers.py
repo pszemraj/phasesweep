@@ -804,6 +804,44 @@ def test_a_childs_trainer_is_judged_by_what_its_parent_selects_now(
     assert _launches(harness) == before + launches
 
 
+def test_a_grandchilds_trainer_is_stopped_once_its_parents_choice_is_ruled_out(
+    harness: RerunHarness,
+) -> None:
+    """The run was killed in the last phase of a chain. The first phase gets another value, so it has yet to select, and a bound leaves out the trial that the second had selected. Whatever the first selects, the second cannot select that trial again, so the run stops the trainer and trains the last phase under the other."""
+
+    def chain(*rates: float) -> list[Phase]:
+        first = _rates(*rates).model_copy(
+            update={"fixed_overrides": {"optimizer.weight_decay": 0.5}}
+        )
+        decays = CategoricalParam(type="categorical", choices=[0.05, 0.25])
+        second = _rates(1.0, 2.0, name="q").model_copy(
+            update={"inherits": ["p"], "search_space": {"optimizer.weight_decay": decays}}
+        )
+        dropout = FloatParam(type="float", low=0.0, high=0.5)
+        third = _PHASE.model_copy(
+            update={
+                "name": "r",
+                "inherits": ["q"],
+                "n_trials": 4,
+                "search_space": {"model.dropout": dropout},
+            }
+        )
+        return [first, second, third]
+
+    experiment = harness.experiment("killed", chain(3e-4, 1e-4)[0])
+    killed = experiment.model_copy(update={"phases": chain(3e-4, 1e-4)})
+    harness.interrupt(harness.config(killed), 3, signal.SIGKILL)
+    before = _launches(harness)
+    metric = killed.metric.model_copy(update={"min": 0.35})
+    edited = killed.model_copy(update={"phases": chain(3e-4, 1e-4, 1e-5), "metric": metric})
+    assert read_trial_tables(edited).unsettled_trials == LeftTrials(running=1, wanted=0)
+
+    harness.complete(harness.config(edited))
+
+    assert _WAITING not in harness.log.read_text()
+    assert _launches(harness) == before + 1 + 4
+
+
 def test_a_phase_without_a_search_rules_out_no_trainer_of_another(harness: RerunHarness) -> None:
     """A phase repeats one configuration, and an independent search is killed while it trains its last value. A third phase inherits from both. The edit adds a repeat, a value and a bound that leaves out one of the recorded repeats, so the first phase has no winner. That says nothing about the search, whose trainer the run waits for. Once the bound is dropped, only what the edit added is trained."""
 
