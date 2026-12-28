@@ -582,3 +582,39 @@ def test_a_goal_flip_names_the_goal_beside_a_trial_it_reads_again(
     (line,) = (each for each in caplog.messages if "reading settings changed" in each)
     assert '(metric.goal: "minimize" -> "maximize"): re-read 1 finished trial, kept 2' in line
     assert _launches(launches) == 3
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("crashing", [False, True], ids=["measured", "crashed"])
+def test_status_names_the_trials_that_an_earlier_search_gets_from_a_later_one(
+    tmp_path: Path, crashing: bool
+) -> None:
+    """Going back to an earlier seed finds its study with three trials, and the two that the other seed trained join them. ``status`` counts both before that run, crashes included, and nothing trains."""
+    trainer, launches = write_launching_trainer(
+        tmp_path,
+        f"""
+        if {crashing} and launch > 3:
+            raise SystemExit(1)
+        out.write_text(json.dumps({{"loss": launch}}))
+        """,
+    )
+
+    def experiment(seed: int, n_trials: int) -> Experiment:
+        phase = Phase(
+            name="p",
+            n_trials=n_trials,
+            max_consecutive_failures=9,
+            sampler=Sampler(type="random", seed=seed),
+            search_space={"x": FloatParam(type="float", low=0, high=1)},
+        )
+        return _experiment(tmp_path, trainer, _metric("loss"), phases=[phase])
+
+    run_experiment(experiment(0, 3))
+    run_experiment(experiment(1, 5))
+    back = experiment(0, 3)
+    notice = inspect_status(back, validate_ledger(back)).refusals["p"]
+    assert "the next run adds up to 2 finished trials" in str(notice)
+
+    assert run_experiment(back)["p"].metric == 1.0
+    assert _launches(launches) == len(addressed_phase_study(back).trials) == 5
+    assert not inspect_status(back, validate_ledger(back)).refusals

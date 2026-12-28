@@ -1,4 +1,4 @@
-"""Choose which kept attempt fills a draw of a phase's study, and which stay when more fit than its target holds."""
+"""Place what a phase already trained in its study: the phase's own trials in the order they ran, then results of other phases in the slots that stay open."""
 
 from __future__ import annotations
 

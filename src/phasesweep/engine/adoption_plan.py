@@ -168,7 +168,7 @@ def plan_adoption(
         # measurement releases.
         run = complete.whole_run
         certain = {taken_from(each.owner.trial) for each in lending.attempts if each.unasked}
-        spent += run.rereads + run.carried
+        spent += run.finished
         spent += sum(source in certain for source in run.taken.values())
         most_launches = (max(0, phase.n_trials - spent), 0)
     else:
@@ -464,9 +464,7 @@ def pending_reread(
         return None
     validate_adopted_environment(experiment, phase, projected.plan)
     reused = projected.plan.whole_run
-    finished = reused.rereads + reused.carried
-    if not finished:
-        # Failed and interrupted rows alone leave the next run no finished trial to reuse.
+    if not reused.finished:
         return None
     if not reused.rereads and not unsettled:
         # Every score is recorded, so the run selects from the carried rows and refuses as
@@ -477,7 +475,7 @@ def pending_reread(
             )
         except TrialEvidenceMissingError as exc:
             return exc
-    return _pending_notice(finished, projected.changes, phase.name, unsettled)
+    return _pending_notice(reused.finished, projected.changes, phase.name, unsettled)
 
 
 class AddressedAdoption(NamedTuple):

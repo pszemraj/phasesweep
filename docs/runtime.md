@@ -521,7 +521,7 @@ The dry run prints the same line with `would re-read` and `keep`, counting every
 
 For a new reading, both status formats check that the kept trials share one [tracked environment](#resolve-a-changed-study-or-trainer-environment) before suggesting a re-read, even if the new study is empty. When every kept score is recorded, status also reports evidence missing from a trial directory that still exists.
 
-A returning study shows the rows it already holds. The notice gives the finished trials the next run reuses as an upper bound, as in `the next run reuses up to 3 finished trials`, because a parent's next winner can give a child other values. If the parent is refused, status shows that refusal. For a pending re-read, or for trials that an inserted or removed phase moves to a new study, MCP status gives the phase a [`reread_pending`](mcp.md#reading-status-responses) with its count.
+A returning study shows the rows it already holds, and a notice says how many finished trials from other settings the next run adds to them. The notice gives the finished trials the next run reuses as an upper bound, as in `the next run reuses up to 3 finished trials`, because a parent's next winner can give a child other values. If the parent is refused, status shows that refusal. For a pending re-read, or for trials that an inserted or removed phase moves to a new study, MCP status gives the phase a [`reread_pending`](mcp.md#reading-status-responses) with its count.
 
 ### Run in stages
 

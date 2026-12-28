@@ -167,7 +167,6 @@ log = logging.getLogger(__name__)
 #: Outcomes of attempts another study can take: a fatal outcome is no training result.
 _ADOPTED_OUTCOMES = frozenset({"success", "failure", "interrupted"})
 #: The identity payload's sources of the trainer's input beside the phase's own ``fixed_overrides``.
-_TRAINER_INPUT_KEYS = ("trainer_config", "inherited_effective_overrides")
 _COMPLETE = optuna.trial.TrialState.COMPLETE
 
 
@@ -1307,6 +1306,11 @@ class Adoption:
     def total(self) -> int:
         """Return the number of the phase's own kept rows appended."""
         return self.rereads + self.carried + self.failures + self.interrupted
+
+    @property
+    def finished(self) -> int:
+        """Return the number of those rows that count toward ``n_trials``."""
+        return self.total - self.interrupted
 
     def count(self, step: Adopt, experiment: Experiment, phase: Phase) -> None:
         """Count one adopted row.

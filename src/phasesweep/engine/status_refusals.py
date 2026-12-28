@@ -28,7 +28,7 @@ from phasesweep.engine.study_policy import validate_recorded_adoption
 from phasesweep.engine.trainings import TrainingPool
 from phasesweep.errors import ProcessCleanupUncertainError
 from phasesweep.runtime.json import JsonObject
-from phasesweep.runtime.terminal import and_list
+from phasesweep.runtime.terminal import and_list, plural
 
 PhaseRefusal: TypeAlias = (
     NoFeasibleTrialError
@@ -49,7 +49,7 @@ def _study_diagnostics(
     siblings: Sequence[optuna.Study],
     pool: TrainingPool,
 ) -> PhaseRefusal | None:
-    """Report the identity, environment or evidence refusal for a known study.
+    """Report the identity, environment or evidence refusal for a known study, else the finished trials the next run adds to it.
 
     :param Experiment experiment: Current config.
     :param Phase phase: The phase the study belongs to.
@@ -57,13 +57,12 @@ def _study_diagnostics(
     :param JsonObject inherited: The parent layer that addresses it.
     :param Sequence[optuna.Study] siblings: Every study of the phase.
     :param TrainingPool pool: What the experiment trained, which can fill a draw that would launch.
-    :return PhaseRefusal | None: The refusal, or ``None``.
+    :return PhaseRefusal | None: The refusal or notice, or ``None``.
     """
     try:
         _verify_recorded_identity(study, experiment, phase)
-        validate_recorded_adoption(experiment, phase, inherited, study, siblings, pool)
+        plan = validate_recorded_adoption(experiment, phase, inherited, study, siblings, pool)
         _selection_evidence(experiment, phase, study, siblings=siblings)
-        return None
     except (
         ProcessCleanupUncertainError,
         StudyFingerprintMismatchError,
@@ -71,6 +70,13 @@ def _study_diagnostics(
         TrialEvidenceMissingError,
     ) as exc:
         return exc
+    added = 0 if plan is None else plan.whole_run.finished
+    if not added:
+        return None
+    return PendingNotice(
+        f"Phase {phase.name!r} has trials from other settings that count here too; the next run "
+        f"adds up to {plural(added, 'finished trial')}."
+    )
 
 
 def _pending_study_notices(

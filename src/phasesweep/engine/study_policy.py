@@ -601,7 +601,7 @@ def _validate_study_direction(
     )
 
 
-def _validate_recorded_adoption_target(
+def _checked_adoption(
     experiment: Experiment,
     phase: Phase,
     inherited: Mapping[str, JsonValue],
@@ -609,10 +609,10 @@ def _validate_recorded_adoption_target(
     siblings: Sequence[optuna.Study],
     lending: Lending,
 ) -> AdoptionPlan | None:
-    """Check an addressed study's target after projecting its kept attempts.
+    """Project what a study adopts, and refuse one that would mix trainer environments.
 
     :param Experiment experiment: Current experiment config.
-    :param Phase phase: Phase whose requested target is checked.
+    :param Phase phase: The phase.
     :param Mapping[str, JsonValue] inherited: The parent layer the phase inherits now.
     :param optuna.Study study: The addressed study, after recovery or its projection.
     :param Sequence[optuna.Study] siblings: The phase's studies from the same ledger.
@@ -647,7 +647,7 @@ def validate_recorded_adoption(
     """Check a study before its phase starts, with what the phase takes from the others: the one judgement for a run, a dry run and ``status``.
 
     :param Experiment experiment: Current experiment config.
-    :param Phase phase: Phase whose requested target is checked.
+    :param Phase phase: The phase.
     :param Mapping[str, JsonValue] inherited: The parent layer the phase inherits now.
     :param optuna.Study study: The addressed study, or an empty one.
     :param Sequence[optuna.Study] siblings: Every study of the phase.
@@ -660,9 +660,7 @@ def validate_recorded_adoption(
 
     environment = reusable_studies(experiment, phase, inherited, study, siblings).environment
     lending = lend(experiment, phase, inherited, pool, environment)
-    return _validate_recorded_adoption_target(
-        experiment, phase, inherited, study, siblings, lending
-    )
+    return _checked_adoption(experiment, phase, inherited, study, siblings, lending)
 
 
 def validate_adopted_environment(
@@ -996,7 +994,7 @@ def _raised_target(
     lowest = _lowest_raise(phase, abort)
     finished = len(draws.finished)
     distinct = distinct_trials(phase)
-    if distinct is None or (draws_whole_groups(phase) and phase.n_trials < distinct):
+    if distinct is None or draws_whole_groups(phase):
         raises = (phase.model_copy(update={"n_trials": n}) for n in itertools.count(lowest))
         launching = next(raised for raised in raises if draws.target(raised) > finished)
         return _RaisedTarget(launching.n_trials, 0)
@@ -1239,7 +1237,7 @@ def _reached_study_refusals(
     winners: Mapping[str, Winner] | None = None,
     unresolved: Collection[str] = (),
 ) -> list[Exception]:
-    """Check each reached study before any phase runs: identity, target, launch, then evidence.
+    """Check each reached study before any phase runs: identity, launch, then evidence.
 
     A changed config is returned alone, for the first study in phase order that recorded another.
 

@@ -117,6 +117,7 @@ from phasesweep.engine.state import (
 )
 from phasesweep.engine.study_policy import (
     _abort_decision,
+    _checked_adoption,
     _load_phase_policy_state,
     _next_consecutive_failures,
     _pending_reruns,
@@ -130,7 +131,6 @@ from phasesweep.engine.study_policy import (
     _settled_trial_count,
     _standing_abort,
     _streak_outside_bounds,
-    _validate_recorded_adoption_target,
     _validate_study_direction,
     _validate_study_schema,
     raised_after_crashes,
@@ -1220,10 +1220,7 @@ def _run_phase(
     )
     plan = None
     if lending.attempts or others:
-        # Rows taken or kept before a refused target would count against the one the user restores.
-        plan = _validate_recorded_adoption_target(
-            experiment, phase, inherited, study, others, lending
-        )
+        plan = _checked_adoption(experiment, phase, inherited, study, others, lending)
     takes = adopt_kept_attempts(
         experiment,
         phase,
