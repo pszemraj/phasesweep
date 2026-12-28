@@ -405,8 +405,8 @@ class PhaseStatusPayload(_ToolPayload):
     taken_trials: int | None = Field(
         ge=0,
         description=(
-            "Finished trials whose result another phase of the experiment had trained, taken in "
-            "this run or an earlier one; null when unavailable."
+            "Finished trials that another phase of the experiment, or this one under a former "
+            "name, had trained, taken in this run or an earlier one; null when unavailable."
         ),
     )
     winner_present: bool = Field(description="Whether this phase has a winner.")
@@ -421,8 +421,8 @@ class PhaseStatusPayload(_ToolPayload):
     reread_pending: RereadPendingSnapshot | None = Field(
         default=None,
         description=(
-            "Set when changed reading settings or changed earlier phases leave the counts empty "
-            "until the next run; null otherwise."
+            "Set when an edit, such as changed reading settings, a changed search or a new phase "
+            "name, leaves the counts empty until the next run; null otherwise."
         ),
     )
 

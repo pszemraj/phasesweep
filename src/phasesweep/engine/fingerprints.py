@@ -734,6 +734,15 @@ def draw_settings(phase: JsonObject) -> JsonObject:
     return {key: phase[key] for key in _DRAW_SETTINGS}
 
 
+def current_draws(phase: Phase) -> JsonObject:
+    """Return the settings that say what a phase of the config draws, as a study records them.
+
+    :param Phase phase: The phase.
+    :return JsonObject: Its :func:`draw_settings`.
+    """
+    return draw_settings(_semantic_phase_dump(phase, ranking=False))
+
+
 def phase_study_name(experiment: Experiment, phase: Phase, inherited: Mapping[str, object]) -> str:
     """Return the name of the study holding a phase's trials under the current draws and reading settings.
 
@@ -746,7 +755,7 @@ def phase_study_name(experiment: Experiment, phase: Phase, inherited: Mapping[st
     digest = canonical_json_sha256(
         {
             "inherited": _inherited_values(phase, inherited),
-            "draws": draw_settings(_semantic_phase_dump(phase, ranking=False)),
+            "draws": current_draws(phase),
             "reading": reading_settings(experiment, phase),
         }
     )

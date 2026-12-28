@@ -73,7 +73,7 @@ metric: object (required)
 # Ordered list of phase objects, at least one. Preview the plan and its warnings with run --dry-run. See ../../docs/runtime.md#validate-and-preview
 phases: list[object] (required)
   # Phase name, for example learning_rate: nonempty, with only A-Z a-z 0-9 _ and -, unique ignoring case, and not attempts, generations or tracking in any case.
-  # Renaming a phase starts a new study, which keeps the trials whose trainer finished and trains the others again.
+  # Renaming a phase starts a new study that goes on from its trials, unless the trainer input holds {phase} or {trial_id}.
   - name: string (required)
 
     # Target finished trials, an integer >= 1. COMPLETE, INFEASIBLE and FAIL count, including results taken from another phase. Interrupted attempts do not.

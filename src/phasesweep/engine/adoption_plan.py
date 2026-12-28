@@ -58,7 +58,8 @@ from phasesweep.engine.study_policy import (
     _standing_abort,
     validate_adopted_environment,
 )
-from phasesweep.engine.taking import NOTHING_LENT, Lending
+from phasesweep.engine.taking import NOTHING_LENT, Lending, lend
+from phasesweep.engine.trainings import TrainingPool
 from phasesweep.runtime.json import JsonValue
 from phasesweep.runtime.terminal import and_list, plural
 
@@ -87,7 +88,7 @@ class AdoptionPlan:
     open_draws: bool
     #: Whether a compatible study's accepted partial boundary carries over if every re-read measures.
     partial: bool
-    #: The phase's other studies, which own the attempts the projections adopt.
+    #: The phase's other studies, which own the attempts the projections adopt beside those it goes on from under a former name (:attr:`phasesweep.engine.taking.Lending.former`).
     siblings: tuple[optuna.Study, ...]
     #: Whether the run reads a result again, to place it or to choose which ones stay.
     unread: bool
@@ -155,6 +156,8 @@ def plan_adoption(
         pool,
         optuna.trial.TrialState.FAIL,
     )
+    # The phase runs a taken trial that waits for its rerun itself.
+    waiting = _released_trials([*complete.study.get_trials(deepcopy=False), *complete.later])
     open_draws = complete.open_draws or failed.open_draws
     if open_draws:
         rows = () if study is None else study.get_trials(deepcopy=False)
@@ -169,12 +172,12 @@ def plan_adoption(
         run = complete.whole_run
         certain = {taken_from(each.owner.trial) for each in lending.attempts if each.unasked}
         spent += run.finished
-        spent += sum(source in certain for source in run.taken.values())
+        spent += sum(
+            source in certain for number, source in run.taken.items() if number not in waiting
+        )
         most_launches = (max(0, phase.n_trials - spent), 0)
     else:
         most_launches = _most_launches(phase, complete, failed)
-    # The phase runs a taken trial that waits for its rerun itself.
-    waiting = _released_trials([*complete.study.get_trials(deepcopy=False), *complete.later])
     taken = complete.whole_run.taken
     return AdoptionPlan(
         taken=Counter(taken[number].phase for number in taken.keys() - waiting),
@@ -436,15 +439,17 @@ def pending_reread(
     phase: Phase,
     address: StudyAddress,
     studies: Sequence[optuna.Study],
+    pool: TrainingPool,
     *,
     unsettled: Sequence[str] = (),
 ) -> PendingRereadNotice | TrialEvidenceMissingError | None:
-    """Say that a phase's addressed study holds no rows yet and would re-read kept attempts.
+    """Say that a phase's addressed study holds no rows yet and would re-read kept attempts, also those of the phase's former name.
 
     :param Experiment experiment: Current config.
     :param Phase phase: The phase.
     :param StudyAddress address: The study it addresses.
     :param Sequence[optuna.Study] studies: Every study of the phase, oldest first.
+    :param TrainingPool pool: What the experiment trained.
     :param Sequence[str] unsettled: Parents whose winner the next run selects again first,
         defaults to none.
     :raises StudyFingerprintMismatchError: The training identity changed or the kept trials
@@ -457,23 +462,39 @@ def pending_reread(
     addressed = study_named(studies, address.name)
     if addressed is not None and addressed.get_trials(deepcopy=False):
         return None
-    projected = addressed_adoption(experiment, phase, address, studies)
+    environment = reusable_studies(
+        experiment, phase, address.inherited, addressed, studies
+    ).environment
+    lending = lend(experiment, phase, address.inherited, pool, environment)
+    # The result that a trainer still running will leave is no finished trial.
+    former = [
+        each
+        for each in lending.attempts
+        if each.continued and ASSUMED_ATTR not in each.owner.trial.user_attrs
+    ]
+    projected = addressed_adoption(
+        experiment, phase, address, studies, lending=lending._replace(attempts=former)
+    )
     if projected is None:
         return None
     validate_adopted_environment(experiment, phase, projected.plan)
     reused = projected.plan.whole_run
-    if not reused.finished:
+    finished = reused.finished + sum(projected.plan.taken.values())
+    if not finished:
         return None
-    if not reused.rereads and not unsettled:
+    if not (reused.rereads or reused.taken_rereads or unsettled):
         # Every score is recorded, so the run selects from the carried rows and refuses as
         # ``run --dry-run`` does when the winner's evidence is gone or changed.
         try:
             _selection_evidence(
-                experiment, phase, projected.plan.failed, siblings=projected.plan.siblings
+                experiment,
+                phase,
+                projected.plan.failed,
+                siblings=(*lending.former, *projected.plan.siblings),
             )
         except TrialEvidenceMissingError as exc:
             return exc
-    return _pending_notice(reused.finished, projected.changes, phase.name, unsettled)
+    return _pending_notice(finished, projected.changes, phase.name, unsettled)
 
 
 class AddressedAdoption(NamedTuple):
@@ -490,6 +511,7 @@ def addressed_adoption(
     address: StudyAddress,
     studies: Sequence[optuna.Study],
     *,
+    lending: Lending = NOTHING_LENT,
     any_shell: bool = False,
 ) -> AddressedAdoption | None:
     """Project what the next run adopts into the study it addresses, whether or not that study holds rows.
@@ -500,6 +522,7 @@ def addressed_adoption(
     :param Phase phase: The phase.
     :param StudyAddress address: The study the run addresses.
     :param Sequence[optuna.Study] studies: Every study of the phase, oldest first.
+    :param Lending lending: What other phases trained for the phase, defaults to nothing.
     :param bool any_shell: Whether the run may start from another shell than this one
         (:func:`reusable_studies`), defaults to False.
     :raises StudyFingerprintMismatchError: See :func:`phasesweep.engine.fingerprints.refuse_changed_training`.
@@ -512,6 +535,7 @@ def addressed_adoption(
         study_named(studies, address.name),
         studies,
         study_name=address.name,
+        lending=lending,
         any_shell=any_shell,
     )
     if plan is None:

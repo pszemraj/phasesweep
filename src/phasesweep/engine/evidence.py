@@ -20,7 +20,7 @@ from phasesweep.config.models import Experiment, Phase
 from phasesweep.engine.errors import TrialEvidenceMissingError
 from phasesweep.engine.fingerprints import recorded_gates, recorded_reading
 from phasesweep.engine.optuna import taken_from
-from phasesweep.engine.paths import _attempt_dir, _experiment_dir, _phase_dir, _trial_dir_reference
+from phasesweep.engine.paths import _attempt_dir, _experiment_dir, _trial_dir_reference
 from phasesweep.engine.repeats import evidence_members
 from phasesweep.engine.state import (
     ASSUMED_ATTR,
@@ -856,7 +856,7 @@ def _selection_evidence(
         generated trainer input, or recorded objective source are no longer in this tree.
     :raises PhaseSweepError: A trial directory's path could not be inspected.
     """
-    from phasesweep.engine.ledger import phase_studies_for
+    from phasesweep.engine.ledger import phase_studies_for, producer_studies_for
 
     root = _experiment_dir(experiment)
     verification = _EvidenceVerification(experiment, phase)
@@ -880,13 +880,17 @@ def _selection_evidence(
         expected_name = recorded if taken else _expected_trial_dir_name(trials, trial)
         if expected_name != recorded:
             if attempts is None:
-                studies = phase_studies_for(study) if siblings is None else (*siblings, study)
+                studies = (
+                    phase_studies_for(study)
+                    if siblings is None
+                    else producer_studies_for((*siblings, study))
+                )
                 attempts = producing_attempts(studies, root=root)
             expected_name = _expected_trial_dir_name(trials, trial, attempts=attempts)
         if expected_name != recorded:
             raise _damaged_evidence(subject)
         # A taken row's directory is under the parent phase that trained it.
-        trial_dir = _phase_dir(experiment, recorded_dir.parent.name) / expected_name
+        trial_dir = _required_trial_dir(trial, root)
         if _unavailable_trial_directory(trial_dir) is not None:
             continue
         verification.verify_trial(

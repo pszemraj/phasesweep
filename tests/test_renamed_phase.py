@@ -1,0 +1,487 @@
+"""A renamed phase goes on from what its former name left, as it does under an unchanged name."""
+
+from __future__ import annotations
+
+import json
+import logging
+import signal
+import time
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+
+from phasesweep import run_experiment
+from phasesweep.config.models import Experiment, Phase
+from phasesweep.engine.errors import (
+    PhaseAbortRefusedError,
+    PhaseTrialsFailedError,
+    ReplayWithoutFeasibleTrialError,
+)
+from phasesweep.engine.ledger import validate_ledger
+from phasesweep.engine.optuna import _trial_run_state
+from phasesweep.engine.read import inspect_status
+from tests.conftest import (
+    json_key_metric,
+    make_experiment,
+    phase_trials,
+    write_experiment_config,
+    write_trainer,
+)
+from tests.plan_helpers import plan_total
+from tests.recovery_helpers import PhasesweepRuns
+
+pytestmark = pytest.mark.integration
+
+
+class _Sweep(PhasesweepRuns):
+    """Runs of a trainer that crashes at chosen values, waits at others and keeps a checkpoint."""
+
+    def __init__(self, root: Path) -> None:
+        super().__init__(root)
+        self.trainer = write_trainer(
+            root / "trainer.py",
+            f"""
+            import argparse, json, os, sys, time
+            from pathlib import Path
+            ap = argparse.ArgumentParser()
+            ap.add_argument("--out", required=True)
+            ap.add_argument("--x", type=json.loads, default=0)
+            ap.add_argument("--seed")
+            ap.add_argument("--optimizer")
+            args = ap.parse_args()
+            root, checkpoint = Path({str(root)!r}), Path(args.out).with_name("checkpoint")
+            with open(root / "launches", "a") as handle:
+                handle.write(json.dumps([args.x, checkpoint.exists()]) + "\\n")
+            checkpoint.touch()
+            if (root / f"crash-{{args.x}}").exists():
+                sys.exit(1)
+            while (root / f"hold-{{args.x}}").exists():
+                (root / f"reached-{{args.x}}").touch()
+                time.sleep(0.05)
+            Path(args.out).write_text(json.dumps({{"loss": args.x}}))
+            """,
+        )
+
+    def experiment(self, *phases: Phase) -> Experiment:
+        """Build the experiment, whose ledger and artifact root every config of a test shares."""
+        return make_experiment(
+            persistent=self.root / "sweep",
+            trainer=self.trainer,
+            trainer_config={"x": 0},
+            metric=json_key_metric("loss"),
+            phases=[*phases],
+        )
+
+    def stop_at(self, experiment: Experiment, sig: signal.Signals, *values: float) -> None:
+        """Run until the trainers of these values wait, then stop the run."""
+        for value in values:
+            (self.root / f"hold-{value}").touch()
+        self.interrupt_when(
+            write_experiment_config(self.root / "exp.yaml", experiment),
+            lambda: all((self.root / f"reached-{value}").exists() for value in values),
+            sig,
+            waiting_for=f"x={values}",
+        )
+
+    def finish_waiting(self, experiment: Experiment) -> None:
+        """Run while a left trainer still holds, let it finish once the run waits for it, and end the run."""
+        run = self.spawn(write_experiment_config(self.root / "exp.yaml", experiment))
+        deadline = time.monotonic() + 60
+        while "waiting for its result" not in self.log.read_text():
+            assert run.poll() is None and time.monotonic() < deadline, self.log.read_text()
+            time.sleep(0.05)
+        self.release()
+        assert run.wait(timeout=60) == 0, self.log.read_text()
+
+    def release(self) -> None:
+        """Let every waiting trainer finish."""
+        for hold in self.root.glob("hold-*"):
+            hold.unlink()
+
+    def launches(self) -> list[tuple[float, bool]]:
+        """List each launch's value and whether it found a checkpoint."""
+        rows = (self.root / "launches").read_text().splitlines()
+        return [(value, found) for value, found in map(json.loads, rows)]
+
+
+@pytest.fixture
+def sweep(tmp_path: Path) -> Iterator[_Sweep]:
+    """Yield the runs and kill whatever they leave alive."""
+    built = _Sweep(tmp_path)
+    try:
+        yield built
+    finally:
+        built.kill_survivors()
+
+
+def _grid(name: str, *values: int, n_trials: int | None = None, **fields: object) -> Phase:
+    """Search the values of ``x``, one trial each unless ``n_trials`` pays for more."""
+    return Phase.model_validate(
+        {
+            "name": name,
+            "n_trials": n_trials or len(values),
+            "gpu_policy": "none",
+            "sampler": {"type": "grid"},
+            "search_space": {"x": {"type": "categorical", "choices": [*values]}},
+            **fields,
+        }
+    )
+
+
+def _range(name: str, low: float, high: float, *seeds: int) -> Phase:
+    """Draw four values of ``x`` from a continuous range, each once or under every seed."""
+    x = {"type": "float", "low": low, "high": high}
+    return Phase.model_validate(
+        {
+            "name": name,
+            "n_trials": 4 * max(1, len(seeds)),
+            "gpu_policy": "none",
+            "sampler": {"type": "random", "seed": 0},
+            "search_space": {"x": x},
+            "repeats": {"key": "seed", "values": [*seeds], "reduce": "mean"} if seeds else None,
+        }
+    )
+
+
+def _order(sweep: _Sweep, *phases: Phase) -> list[float]:
+    """Train the phases in a ledger of their own and list the values in launch order."""
+    root = sweep.root / "order"
+    root.mkdir()
+    other = _Sweep(root)
+    run_experiment(other.experiment(*phases))
+    return [value for value, _ in other.launches()]
+
+
+@pytest.mark.parametrize("name", ["lr", "rate"], ids=["same-name", "renamed"])
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGKILL])
+def test_a_renamed_phase_goes_on_from_its_former_names_trials(
+    sweep: _Sweep, caplog: pytest.LogCaptureFixture, name: str, sig: signal.Signals
+) -> None:
+    """The second value crashed and the run is stopped while the third trains. The next run reruns the third from its checkpoint, or waits for the trainer that outlived the run, and does not train the crashed value again until ``n_trials`` pays for it."""
+    first, crashed, held, last = _order(sweep, _grid("lr", 1, 2, 3, 4))
+    (sweep.root / f"crash-{crashed}").touch()
+    sweep.stop_at(sweep.experiment(_grid("lr", 1, 2, 3, 4)), sig, held)
+    (sweep.root / f"crash-{crashed}").unlink()
+    before = [(first, False), (crashed, False), (held, False)]
+    assert sweep.launches() == before
+    experiment = sweep.experiment(_grid(name, 1, 2, 3, 4))
+    if name == "rate":
+        notice = inspect_status(experiment, validate_ledger(experiment)).refusals[name]
+        assert str(notice).endswith("the next run reuses up to 2 finished trials.")
+    caplog.set_level(logging.INFO)
+
+    run_experiment(experiment, dry_run=True)
+    counted = "across 1 phase" + (" and take 2 from lr" if name == "rate" else "")
+    assert plan_total(caplog) == f"would launch 2 trials (1 rerun) {counted}"
+    if sig == signal.SIGKILL:
+        sweep.finish_waiting(experiment)
+        needed = [(last, False)]
+    else:
+        sweep.release()
+        run_experiment(experiment)
+        needed = [(held, True), (last, False)]
+
+    assert sweep.launches() == before + needed
+    run_experiment(sweep.experiment(_grid(name, 1, 2, 3, 4, n_trials=5)))
+    assert [value for value, _ in sweep.launches()[len(before + needed) :]] == [crashed]
+
+
+def test_a_rerun_under_the_new_name_can_itself_be_stopped_and_renamed_back(sweep: _Sweep) -> None:
+    """The trial's directory stays the one its first launch opened, whichever name continues it, and holds one finished training in the end."""
+    first, held, last = _order(sweep, _grid("lr", 1, 2, 3))
+    for name in ("lr", "rate"):
+        sweep.stop_at(sweep.experiment(_grid(name, 1, 2, 3)), signal.SIGINT, held)
+        (sweep.root / f"reached-{held}").unlink()
+    sweep.release()
+    restored = sweep.experiment(_grid("lr", 1, 2, 3))
+
+    winner = run_experiment(restored)["lr"]
+
+    assert sweep.launches() == [
+        (first, False),
+        (held, False),
+        (held, True),
+        (held, True),
+        (last, False),
+    ]
+    assert winner.params == {"x": 1}
+    (finished,) = [
+        trial
+        for trial in phase_trials(restored, "lr")
+        if trial.params == {"x": held} and _trial_run_state(trial) == "COMPLETE"
+    ]
+    opened = {
+        Path(str(trial.user_attrs["phasesweep_trial_dir"]))
+        for trial in phase_trials(restored, "lr")
+        if trial.params == {"x": held}
+    }
+    assert len(opened) == 1 and next(iter(opened)).parent.name == "lr"
+    assert finished.number == max(
+        trial.number for trial in phase_trials(restored, "lr") if trial.params == {"x": held}
+    )
+
+
+@pytest.mark.parametrize("narrow_draws_the_crash", [True, False])
+def test_a_coarse_search_goes_on_under_a_new_name_beside_a_new_search_under_the_old_one(
+    sweep: _Sweep, narrow_draws_the_crash: bool
+) -> None:
+    """``lr`` is renamed to ``coarse`` while ``lr`` now refines some of its values. The interrupted value goes on from its checkpoint in ``coarse`` and the crashed one has spent its trial there, whether or not ``lr`` still draws it, so only the new value and the last coarse one train."""
+    first, crashed, held, last = _order(sweep, _grid("lr", 1, 2, 3, 4))
+    (sweep.root / f"crash-{crashed}").touch()
+    sweep.stop_at(sweep.experiment(_grid("lr", 1, 2, 3, 4)), signal.SIGINT, held)
+    (sweep.root / f"crash-{crashed}").unlink()
+    sweep.release()
+    before = sweep.launches()
+
+    narrow = _grid("lr", first, held, 7, *([crashed] if narrow_draws_the_crash else []))
+
+    run_experiment(sweep.experiment(_grid("coarse", 1, 2, 3, 4), narrow))
+
+    assert sweep.launches() == [*before, (held, True), (last, False), (7, False)]
+
+
+@pytest.mark.parametrize("narrow", ["lr", "fine"])
+@pytest.mark.parametrize("coarse_first", [True, False])
+@pytest.mark.parametrize("seeds", [(), (0, 1)])
+def test_an_interrupted_trial_that_two_phases_draw_trains_once(
+    sweep: _Sweep, coarse_first: bool, seeds: tuple[int, ...], narrow: str
+) -> None:
+    """``lr`` is renamed to ``coarse`` while a narrower phase is added, as ``lr`` or under a new name too, and both continuous ranges hold the interrupted value. The phase that runs first goes on from its checkpoint and trains the seeds that value lacks, and the other takes the scores."""
+    held = _order(sweep, _range("lr", 1, 9, *seeds))[max(1, len(seeds))]
+    sweep.stop_at(sweep.experiment(_range("lr", 1, 9, *seeds)), signal.SIGINT, held)
+    sweep.release()
+    phases = [_range("coarse", 1, 9, *seeds), _range(narrow, 1, held + 0.5, *seeds)]
+    experiment = sweep.experiment(*(phases if coarse_first else reversed(phases)))
+
+    run_experiment(experiment)
+
+    launched = [value for value, _ in sweep.launches()]
+    assert sweep.launches().count((held, True)) == 1
+    assert len(launched) == len({*launched}) * max(1, len(seeds)) + 1
+    run_experiment(experiment)
+    assert len(sweep.launches()) == len(launched)
+
+
+def test_the_renamed_half_of_a_split_search_waits_for_the_trainer_only_it_can_use(
+    sweep: _Sweep,
+) -> None:
+    """The controller is killed while a value trains that the new ``lr`` no longer draws. ``coarse``, which runs the old search, waits for its trainer."""
+    first, held, *rest = _order(sweep, _grid("lr", 1, 2, 3))
+    sweep.stop_at(sweep.experiment(_grid("lr", 1, 2, 3)), signal.SIGKILL, held)
+
+    sweep.finish_waiting(sweep.experiment(_grid("coarse", 1, 2, 3), _grid("lr", first, 7)))
+
+    assert [value for value, _ in sweep.launches()] == [first, held, *rest, 7]
+
+
+@pytest.mark.parametrize("names", [("lr_adam", "lr_muon"), ("lr_adam", "rate"), ("a", "b")])
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGKILL])
+def test_a_branch_goes_on_from_its_own_trials_beside_one_with_the_same_search(
+    sweep: _Sweep, sig: signal.Signals, names: tuple[str, str]
+) -> None:
+    """Two optimizers have a phase of their own each, over the same values. The second one's run crashed at a value and was stopped at another. After a rename, or a value added under the same name, that branch counts the crash and goes on with the stopped trial or its trainer, though the first branch runs the very search it ran."""
+
+    def branches(adam: str, muon: str, *more: int) -> list[Phase]:
+        optimizers = [
+            Phase.model_validate(
+                {
+                    "name": name,
+                    "n_trials": 1,
+                    "gpu_policy": "none",
+                    "fixed_overrides": {"optimizer": name},
+                }
+            )
+            for name in ("adam", "muon")
+        ]
+        return [
+            *optimizers,
+            _grid(adam, 1, 2, 3, inherits=["adam"]),
+            _grid(muon, 1, 2, 3, *more, inherits=["muon"]),
+        ]
+
+    old = branches("lr_adam", "lr_muon")
+    crashed, held, last = _order(sweep, *old)[-3:]
+    run_experiment(sweep.experiment(*old[:-1]))
+    (sweep.root / f"crash-{crashed}").touch()
+    sweep.stop_at(sweep.experiment(*old), sig, held)
+    (sweep.root / f"crash-{crashed}").unlink()
+    before = sweep.launches()
+    added = [4] if names == ("lr_adam", "lr_muon") else []
+    experiment = sweep.experiment(*branches(*names, *added))
+
+    if sig == signal.SIGKILL:
+        sweep.finish_waiting(experiment)
+    else:
+        sweep.release()
+        run_experiment(experiment)
+
+    resumed = [(held, True)] if sig == signal.SIGINT else []
+    assert sorted(sweep.launches()[len(before) :]) == sorted(
+        [*resumed, (last, False), *((value, False) for value in added)]
+    )
+
+
+def test_a_crash_spends_a_trial_of_one_new_phase(sweep: _Sweep) -> None:
+    """Two phases now run the dropped name's search. The first goes on from it, so its crash stands, and the second trains the crashed value as a phase of its own does."""
+    first, crashed = _order(sweep, _grid("lr", 1, 2))
+    (sweep.root / f"crash-{crashed}").touch()
+    run_experiment(sweep.experiment(_grid("lr", 1, 2)))
+    (sweep.root / f"crash-{crashed}").unlink()
+
+    run_experiment(sweep.experiment(_grid("one", 1, 2), _grid("two", 1, 2)))
+
+    assert [value for value, _ in sweep.launches()] == [first, crashed, crashed]
+
+
+def test_a_crash_is_not_counted_by_a_phase_that_stood_beside_it(sweep: _Sweep) -> None:
+    """``other`` runs the same search as ``lr`` and was in the config when ``lr`` crashed, so an edit of ``lr`` does not make it a new name of ``lr``. It trains the crashed value for itself."""
+    first, crashed = _order(sweep, _grid("lr", 1, 2))
+    between, other = _grid("between", 9), _grid("other", 1, 2)
+    (sweep.root / f"crash-{crashed}").touch()
+    sweep.stop_at(sweep.experiment(_grid("lr", 1, 2), between, other), signal.SIGINT, 9)
+    (sweep.root / f"crash-{crashed}").unlink()
+    sweep.release()
+    before = sweep.launches()
+
+    run_experiment(sweep.experiment(_grid("lr", 1, 2, 3), between, other))
+
+    assert before == [(first, False), (crashed, False), (9, False)]
+    assert sweep.launches() == [*before, (3, False), (9, True), (crashed, False)]
+
+
+def test_a_widened_phase_waits_for_its_trainer_beside_one_with_its_old_search(
+    sweep: _Sweep,
+) -> None:
+    """The controller was killed while ``lr`` trained. ``other`` still runs the search that ``lr`` had, but one finished result is all it takes, so ``lr`` waits for the trainer."""
+    other = _range("other", 1, 9).model_copy(update={"n_trials": 1})
+    held = _order(sweep, _range("lr", 1, 9))[2]
+    sweep.stop_at(sweep.experiment(_range("lr", 1, 9), other), signal.SIGKILL, held)
+
+    sweep.finish_waiting(sweep.experiment(_range("lr", 1, 12), other))
+
+    launched = [value for value, _ in sweep.launches()]
+    assert launched.count(held) == 1 and len(launched) == 4
+
+
+def test_a_failure_limit_stands_under_a_new_name(sweep: _Sweep) -> None:
+    """The streak that stopped the phase still stops it after a rename, and a raise trains on."""
+    limited = {"max_consecutive_failures": 2}
+    order = _order(sweep, _grid("lr", 1, 2, 3, 4))
+    for value in order[1:3]:
+        (sweep.root / f"crash-{value}").touch()
+    with pytest.raises(PhaseTrialsFailedError):
+        run_experiment(sweep.experiment(_grid("lr", 1, 2, 3, 4, **limited)))
+    for value in order[1:3]:
+        (sweep.root / f"crash-{value}").unlink()
+
+    with pytest.raises(PhaseAbortRefusedError):
+        run_experiment(sweep.experiment(_grid("rate", 1, 2, 3, 4, **limited)))
+    assert len(sweep.launches()) == 3
+    run_experiment(sweep.experiment(_grid("rate", 1, 2, 3, 4, n_trials=6, **limited)))
+    assert sorted(value for value, _ in sweep.launches()) == sorted([*order, *order[1:3]])
+
+
+def test_a_result_from_before_the_rename_wins_when_every_later_trainer_crashes(
+    sweep: _Sweep,
+) -> None:
+    """The phase measured that result itself, so it ends in a winner as it would under its old name. A result borrowed from another phase would not do alone."""
+    first, held, *rest = _order(sweep, _grid("lr", 1, 2, 3))
+    sweep.stop_at(sweep.experiment(_grid("lr", 1, 2, 3)), signal.SIGINT, held)
+    sweep.release()
+    for value in (held, *rest):
+        (sweep.root / f"crash-{value}").touch()
+
+    winner = run_experiment(sweep.experiment(_grid("rate", 1, 2, 3)))["rate"]
+
+    assert winner.params == {"x": first}
+    assert [value for value, _ in sweep.launches()] == [first, held, held, *rest]
+
+
+def test_a_split_that_also_changes_the_sampler_goes_on_from_the_checkpoint(sweep: _Sweep) -> None:
+    """``coarse`` searches what ``lr`` did with another sampler, and a new ``lr`` stays beside it. The stopped trial goes on in ``coarse``."""
+    first, held, last = _order(sweep, _grid("lr", 1, 2, 3))
+    sweep.stop_at(sweep.experiment(_grid("lr", 1, 2, 3)), signal.SIGINT, held)
+    sweep.release()
+    coarse = _grid("coarse", 1, 2, 3, sampler={"type": "random", "seed": 0})
+
+    run_experiment(sweep.experiment(coarse, _grid("lr", first, 7)))
+
+    launched = [(first, False), (held, False), (held, True), (last, False), (7, False)]
+    assert sorted(sweep.launches()) == sorted(launched)
+
+
+def test_a_crash_that_an_edit_carried_stays_spent_after_the_split(sweep: _Sweep) -> None:
+    """``lr`` crashed at a value and was then widened. ``coarse`` continues the widened search beside a new ``lr`` that no longer draws the value, and counts the crash."""
+    crashed, *others = _order(sweep, _grid("lr", 1, 2, 3))
+    (sweep.root / f"crash-{crashed}").touch()
+    run_experiment(sweep.experiment(_grid("lr", 1, 2, 3)))
+    run_experiment(sweep.experiment(_grid("lr", 1, 2, 3, 4)))
+    before = sweep.launches()
+
+    run_experiment(sweep.experiment(_grid("coarse", 1, 2, 3, 4), _grid("lr", *others)))
+
+    assert sweep.launches() == before
+
+
+@pytest.mark.parametrize("edit", ["goal turned round", "raised beside a lending phase"])
+def test_a_renamed_phase_is_previewed_from_the_evidence_under_its_former_name(
+    sweep: _Sweep, caplog: pytest.LogCaptureFixture, edit: str
+) -> None:
+    """The renamed phase finished a trial in the old name's directory, under another trial number. After a further edit the dry run finds that evidence and launches what the run does."""
+
+    def drawn(name: str, n_trials: int, *values: int) -> Phase:
+        return _grid(name, *values, n_trials=n_trials, sampler={"type": "random", "seed": 0})
+
+    values = [1, 2, 3, 4, 5]
+    first, held, _ = _order(sweep, drawn("lr", 3, *values))
+    sweep.stop_at(sweep.experiment(drawn("lr", 3, *values)), signal.SIGINT, held)
+    sweep.release()
+    kept = [value for value in values if value != first]
+    run_experiment(sweep.experiment(drawn("rate", 2, *kept)))
+    before = len(sweep.launches())
+    if edit == "goal turned round":
+        edited = sweep.experiment(drawn("rate", 2, *kept)).model_copy(
+            update={"metric": json_key_metric("loss", "maximize")}
+        )
+    else:
+        edited = sweep.experiment(_grid("p", *kept), drawn("rate", 3, *kept))
+    caplog.set_level(logging.INFO)
+
+    run_experiment(edited, dry_run=True)
+    planned = plan_total(caplog)
+    run_experiment(edited)
+
+    launched = len(sweep.launches()) - before
+    assert planned.startswith(f"would launch {launched} trial")
+
+
+def test_a_stopped_trial_that_the_renamed_phase_finished_can_win_alone_under_the_old_name(
+    sweep: _Sweep,
+) -> None:
+    """``lr`` crashed at one value and was stopped at another. ``coarse`` continues its search, and the narrower ``lr`` draws just these two. ``coarse`` finishes the stopped trial, which ``lr`` opened, so ``lr`` has a trial of its own to win with."""
+    crashed, held, _ = _order(sweep, _grid("lr", 1, 2, 3))
+    (sweep.root / f"crash-{crashed}").touch()
+    sweep.stop_at(sweep.experiment(_grid("lr", 1, 2, 3)), signal.SIGINT, held)
+    sweep.release()
+
+    winners = run_experiment(sweep.experiment(_grid("coarse", 1, 2, 3), _grid("lr", held, crashed)))
+
+    assert winners["lr"].params == {"x": held}
+
+
+@pytest.mark.parametrize("name", ["child", "renamed"])
+def test_a_result_borrowed_before_the_rename_does_not_win_alone_after_it(
+    sweep: _Sweep, name: str
+) -> None:
+    """The child took its parent's result and its own trainer crashed, so it has no winner under either name."""
+    parent, child = _grid("lr", 1, 2), _grid("child", 1, 3)
+    (sweep.root / "crash-3").touch()
+    with pytest.raises(PhaseTrialsFailedError):
+        run_experiment(sweep.experiment(parent, child))
+    launched = sweep.launches()
+
+    with pytest.raises(ReplayWithoutFeasibleTrialError, match="every trial it trained failed"):
+        run_experiment(sweep.experiment(parent, child.model_copy(update={"name": name})))
+
+    assert sweep.launches() == launched

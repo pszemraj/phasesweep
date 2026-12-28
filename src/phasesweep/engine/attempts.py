@@ -422,21 +422,23 @@ def _load_attempt_entry(entry_path: Path, experiment: Experiment) -> _Registered
             )
         if kind != "trial" or not generation_id or "experiment" not in payload:
             raise ValueError
-        trial_dir = Path(json_required(payload["trial_dir"], str, label="trial_dir")).name
-        # The phase and attempt ID become path components under the current tree.
+        recorded_dir = Path(json_required(payload["trial_dir"], str, label="trial_dir"))
+        # The directory's phase and the attempt ID become path components under the current tree.
         if (
             not attempt_dir
-            or not trial_dir
+            or not recorded_dir.name
+            or not SAFE_NAME_PATTERN.fullmatch(recorded_dir.parent.name)
             or not SAFE_NAME_PATTERN.fullmatch(phase)
             or not SAFE_NAME_PATTERN.fullmatch(attempt_id)
         ):
             raise ValueError
-        phase_dir = _phase_dir(experiment, phase)
+        # A phase that goes on from its trials under a former name trains in that name's directory.
+        phase_dir = _phase_dir(experiment, recorded_dir.parent.name)
         return _RegisteredAttempt(
             _AttemptRecord(
                 attempt_id,
                 _attempt_dir(phase_dir, attempt_id),
-                phase_dir / trial_dir,
+                phase_dir / recorded_dir.name,
                 generation_id,
                 phase,
                 json_required(payload["trial_number"], int, label="trial_number"),

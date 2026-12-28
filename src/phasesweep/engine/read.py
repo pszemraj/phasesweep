@@ -136,6 +136,7 @@ from phasesweep.engine.status_refusals import (
     _pending_study_notices,
     _phase_refusals,
 )
+from phasesweep.engine.taking import continuing_phases, counted_takes
 from phasesweep.engine.trial_dirs import producing_attempts, removed_directory_notes
 from phasesweep.errors import (
     OperatorAction,
@@ -290,7 +291,7 @@ class StatusCapture:
     addressed: Mapping[str, optuna.Study] = field(compare=False)
     #: Pending re-read or refusal notices by phase.
     pending: Mapping[str, PhaseRefusal] = field(compare=False)
-    #: RUNNING trials in every study of the configured phases.
+    #: RUNNING trials in every study of the configured phases, those of a former name included.
     unsettled: LeftTrials = field(compare=False)
     #: What the next run's phases stand on.
     replayed: StudyAddresses = field(compare=False)
@@ -1102,10 +1103,14 @@ def _addressed_phase_studies(
         for phase, address in replayed.addresses.items()
         if (study := study_named(studies.get(phase, ()), address.name)) is not None
     }
-    pending = _pending_study_notices(experiment, studies, replayed.addresses, replayed.unresolved)
+    pool = replayed.recorded.trainings.pool
+    pending = _pending_study_notices(
+        experiment, studies, replayed.addresses, replayed.unresolved, pool
+    )
     left = [
-        left_trials(experiment, phase, studies.get(phase.name, ()), replayed.layers[phase.name])
-        for phase in experiment.phases
+        left_trials(experiment, found, replayed.layers)
+        for found in studies.values()
+        if any(continuing_phases(experiment, study) for study in found)
     ]
     unsettled = LeftTrials(sum(each.running for each in left), sum(each.wanted for each in left))
     return _AddressedPhases(addressed, pending, unsettled, replayed)
@@ -1238,7 +1243,7 @@ def _read_status(
     published_winners = published.winners if experiment.persistent and published is not None else {}
     failures: dict[str, Exception] = {}
     every = (
-        read_every_phase_study(ledger, names, failures=failures)
+        read_every_phase_study(ledger, names, include_unlisted=True, failures=failures)
         if ledger.storage_url is not None
         else {name: [] for name in names}
     )
@@ -1417,7 +1422,7 @@ class TrialTables:
     winner_generations: dict[str, tuple[str, bool]] = field(default_factory=dict)
     #: Winner generations whose recorded config no longer matches the current one.
     historical_generations: frozenset[str] = frozenset()
-    #: RUNNING trials in every study of the configured phases.
+    #: RUNNING trials in every study of the configured phases, those of a former name included.
     unsettled_trials: LeftTrials = LeftTrials(0, 0)
 
 
@@ -1494,7 +1499,7 @@ class StatusInspection:
     refusals: dict[str, PhaseRefusal]
     #: The study each phase's counts and refusal were read from.
     studies: dict[str, optuna.Study]
-    #: RUNNING trials in every study of the configured phases.
+    #: RUNNING trials in every study of the configured phases, those of a former name included.
     unsettled_trials: LeftTrials
 
 
@@ -1724,7 +1729,7 @@ def _trial_table(
         refusal=refusal,
         checkpoint_warnings=() if winner is None else winner.checkpoint_warnings,
         code_states=tuple(code_groups) if len(code_groups) > 1 else (),
-        taken=tuple(sorted(Counter(source.phase for source in taken.values()).items())),
+        taken=() if study is None else tuple(sorted(counted_takes(study).items())),
     )
 
 
@@ -1813,7 +1818,7 @@ def read_trial_tables(experiment: Experiment) -> TrialTables:
     refusals: Mapping[str, PhaseRefusal] = {}
     unsettled = LeftTrials(0, 0)
     try:
-        every = read_every_phase_study(ledger, names)
+        every = read_every_phase_study(ledger, names, include_unlisted=True)
         judge = _identity_judge(experiment, selection.latest_id, every)
         studies, pending, unsettled, replayed = _addressed_phase_studies(judge, every, overrides)
         refusals = _phase_refusals(judge, pending, replayed)

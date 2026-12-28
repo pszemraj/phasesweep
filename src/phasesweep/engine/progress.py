@@ -154,13 +154,24 @@ def log_trial_line(
     )
 
 
+def trial_name(phase: Phase, ran_as: str, number: int) -> str:
+    """Name a trial in a line of a phase, which can hold trials it launched under a former name.
+
+    :param Phase phase: The phase whose line it is.
+    :param str ran_as: The phase name the trial was launched under.
+    :param int number: Its trial number there.
+    :return str: ``trial 2``, or ``lr trial 2`` for a former name.
+    """
+    return f"trial {number}" if ran_as == phase.name else f"{ran_as} trial {number}"
+
+
 def _log_trial_start(
     experiment: Experiment,
     phase: Phase,
     trial: optuna.Trial,
     *,
     gpu: str | None,
-    opened_by: int | None,
+    opened_by: str | None,
 ) -> None:
     """Report a trial whose trainer is about to start, and the trial whose directory a rerun in place uses.
 
@@ -168,13 +179,13 @@ def _log_trial_start(
     :param Phase phase: The phase the trial belongs to.
     :param optuna.Trial trial: The trial about to launch.
     :param str | None gpu: The devices its trainer sees, ``None`` or empty when it leases none.
-    :param int | None opened_by: The trial that opened the directory it continues in, which the
-        directory is named after; ``None`` in a directory of its own.
+    :param str | None opened_by: The trial that opened the directory it continues in (:func:`trial_name`),
+        which the directory is named after; ``None`` in a directory of its own.
     """
     tail = _configuration_tail(phase, trial.params)
     if opened_by is not None:
         # Whether training continues there or starts over is the trainer's doing.
-        tail.append(f"in trial {opened_by}'s directory")
+        tail.append(f"in {opened_by}'s directory")
     head = [f"trial {trial.number}", "RUNNING", *([f"gpu {gpu}"] if gpu else [])]
     report.info(progress_line(experiment, phase, head, tail))
 

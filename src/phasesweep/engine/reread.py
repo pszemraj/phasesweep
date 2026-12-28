@@ -396,24 +396,23 @@ def kept_attempts(
     for trial in study.get_trials(deepcopy=False):
         present.add(trial.user_attrs.get(ATTEMPT_ID_ATTR))
         present.update(trial.user_attrs.get(PASSED_OVER_ATTR, ()))
-    lent = [
+    taken = [
         _Candidate(
             owner=owner,
-            terminal=True,
             draw=configuration_id(phase.search_space, owner.trial.params),
             recorded=recorded,
             measurements=measurements,
-            lent=True,
-            counted=continued,
+            lent=not continued,
             unasked=unasked,
         )
         for owner, recorded, unasked, measurements, continued in lending.attempts
         if owner.trial.user_attrs[ATTEMPT_ID_ATTR] not in present
     ]
+    lent = [kept for kept in taken if kept.lent]
     record = _recorded_identity(study)
     others = [other for other in others if other.study_name != study.study_name]
-    if record is None or not others:
-        return lent
+    if record is None or not (others or lending.former):
+        return taken
     payload = _identity_payload(experiment, phase, _recorded_inheritance(record))
     current = reading_settings(experiment, phase)
     # A row's values were read under its own study's reading (its address), so a study whose
@@ -423,7 +422,7 @@ def kept_attempts(
     measurements: dict[str, list[GateMeasurement]] = {}
     readings: dict[str, list[JsonObject]] = {}
     has_artifacts = any(artifact_path(gate) is not None for gate in phase.gates)
-    pool = []
+    pool = [kept for kept in taken if not kept.lent]
     owners = producing_attempts((study, *others), root=_experiment_dir(experiment))
     for other in (*others, study):
         rows = {trial.number: trial for trial in other.get_trials(deepcopy=False)}
@@ -472,7 +471,6 @@ def kept_attempts(
         pool.append(
             _Candidate(
                 owner=owner._replace(trial=_as_drawn(owner.trial, params, same_search=same)),
-                terminal=_trainer_ended(owner.trial),
                 draw=configuration_id(phase.search_space, params),
                 recorded=kept and (kept[0], _as_drawn(kept[1], params, same_search=same)),
                 measurements=measurements.get(attempt_id, ()),
@@ -484,7 +482,7 @@ def kept_attempts(
     ended = []
     spent: set[object] = set()
     queued: set[object] = set()
-    for other in others:
+    for other in (*lending.former, *others):
         trials = other.get_trials(deepcopy=False)
         finished = _finished_trials(trials)
         rerun = {row.user_attrs.get(RERUN_OF_ATTR) for row in trials if row.state.is_finished()}
@@ -509,7 +507,7 @@ def kept_attempts(
                 (target for at, target in ended if at >= _launched_at(each.owner.trial)[0]),
                 default=0,
             ),
-            counted=each.counted or each.owner.trial.user_attrs[ATTEMPT_ID_ATTR] in spent,
+            counted=each.owner.trial.user_attrs[ATTEMPT_ID_ATTR] in spent,
             queued=whole_groups and each.owner.trial.user_attrs[ATTEMPT_ID_ATTR] in queued,
         )
         for each in pool
@@ -800,7 +798,7 @@ def failure_origin(
     kept = {each.owner.trial.user_attrs[ATTEMPT_ID_ATTR] for each in pool}
     most, origin = 1, None
     # A renamed phase goes on from its study under the other name.
-    for other in (*(each.owner.study for each in pool if each.lent and each.counted), *others):
+    for other in (*(each.owner.study for each in pool if not each.lent), *others):
         rows = other.get_trials(deepcopy=False)
         held = len(kept & {row.user_attrs.get(ATTEMPT_ID_ATTR) for row in rows})
         if held >= most and other.study_name != study.study_name and _same_search(study, other):

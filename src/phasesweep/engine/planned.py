@@ -49,6 +49,7 @@ from phasesweep.engine.state import (
     TRAINER_ENV_DIGEST_ATTR,
     Winner,
     _finished_trials,
+    _trial_interrupted,
 )
 from phasesweep.engine.study_policy import _rerun_slots
 from phasesweep.engine.taking import (
@@ -157,7 +158,11 @@ class PlannedTrainings:
         for attempt, params in possible_takes(
             experiment, phase, payload, others, self.pool.studies, self.marks
         ):
-            if not same_cohort(environment, attempt.owner.trial) or _digest(params) in filled:
+            if (
+                _trial_interrupted(attempt.owner.trial)
+                or not same_cohort(environment, attempt.owner.trial)
+                or _digest(params) in filled
+            ):
                 continue
             if any(isinstance(value, str) and value in self.marks for value in params.values()):
                 unsettled += 1
@@ -282,8 +287,9 @@ class PlannedTrainings:
                     self.chosen.extend(attempts({**drawn, **member}) * phase.n_trials)
             else:
                 # Even when the next new draw is unknown, a rerun has recorded inputs.
+                future = self.chosen if launches is None else self.certain
                 for row in _rerun_slots(study.get_trials(deepcopy=False), phase)[:launches]:
-                    self.chosen.extend(attempts(json_object(row.params)))
+                    future.extend(attempts(json_object(row.params)))
         else:
             pool = (
                 []

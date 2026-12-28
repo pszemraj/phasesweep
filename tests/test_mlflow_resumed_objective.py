@@ -40,6 +40,7 @@ def _rerun(
     own_metrics: dict[str, float] | None = None,
     earlier_status: str = "FINISHED",
     empty_newer: bool = False,
+    renamed: bool = False,
 ) -> tuple[dict[str, str | int], TrialContext]:
     """Bind a rerun in a reused directory whose own run logged ``own_metrics``, over one earlier run.
 
@@ -57,6 +58,7 @@ def _rerun(
     :param str earlier_status: The earlier run's MLflow status, defaults to ``FINISHED``.
     :param bool empty_newer: Add a newer earlier attempt whose run logged nothing, defaults to
         False.
+    :param bool renamed: Bind the earlier run under a former name of the phase, defaults to False.
     :return tuple[dict[str, str | int], TrialContext]: The earlier binding and the rerun's context.
     """
     import mlflow
@@ -70,6 +72,8 @@ def _rerun(
     )
     session.write_record(directory / session.BINDING_FILE, binding)
     prior = {**binding, "run_id": "stopped", "generation_id": "d" * 32, "attempt_id": "e" * 32}
+    if renamed:
+        prior["phase"] = f"former_{binding['phase']}"
     session.write_record(
         session.attempt_tracking_dir(tmp_path, "d" * 32, "e" * 32) / session.BINDING_FILE, prior
     )
@@ -268,3 +272,12 @@ def test_a_stand_in_that_logs_and_finishes_during_capture_is_read_again() -> Non
 
     assert capture["run_state"] == "FINISHED"
     assert capture["observations"][observation_id(spec)]["value"] == 0.25
+
+
+def test_a_renamed_phase_scores_a_rerun_from_the_run_bound_under_its_former_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A rerun that finds its training finished logs nothing, and its objective is in the run the earlier attempt bound before the phase was renamed."""
+    _, ctx = _rerun(tmp_path, monkeypatch, earlier_steps=[(100, 0.25)], renamed=True)
+
+    assert run_extractor(ctx, _OBJECTIVE) == 0.25

@@ -243,8 +243,8 @@ _TRIAL_OUTCOMES = frozenset({"success", "failure", "interrupted", "fatal"})
 # adopted from another study of the phase it names the row of this study the adopted attempt
 # reruns, never a row of the study that launched it.
 RERUN_OF_ATTR = "phasesweep_rerun_of"
-# On a row another phase's trial filled: the phase and trial that trained it, as ``phase`` and
-# ``trial``. The row belongs to the study that took it alone: no other study adopts it, and
+# On a row another phase name's trial filled: the phase and trial that trained it, as ``phase`` and
+# ``trial``, and whether that was this phase under a ``former`` name. The row belongs to the study that took it alone: no other study adopts it, and
 # nothing reads it again.
 TAKEN_FROM_ATTR = "phasesweep_taken_from"
 # The last completion sequence that no longer counts toward the failure limit.

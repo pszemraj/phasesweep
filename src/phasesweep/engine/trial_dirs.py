@@ -20,8 +20,8 @@ from phasesweep.engine.fingerprints import _recorded_inheritance, phase_study_na
 from phasesweep.engine.optuna import _study_phase, taken_from
 from phasesweep.engine.paths import (
     _attempt_dir,
+    _experiment_dir,
     _parse_trial_dir_name,
-    _phase_dir,
     _trial_dir_for,
     _trial_dir_name,
 )
@@ -38,11 +38,12 @@ from phasesweep.engine.state import (
     _required_trial_dir,
     _trainer_never_started,
     _trainer_seconds,
+    _trial_attempt_dir,
+    _trial_lifecycle,
 )
 from phasesweep.errors import OperatorAction, PhaseSweepError, ProcessCleanupUncertainError
 from phasesweep.evidence.baseline import read_evidence_baseline
 from phasesweep.runtime.files import broken_symlink_detail
-from phasesweep.runtime.process import read_attempt_lifecycle
 
 
 class ProducingAttempt(NamedTuple):
@@ -55,7 +56,7 @@ class ProducingAttempt(NamedTuple):
 
     @property
     def phase(self) -> str:
-        """Return the phase that launched the attempt, whose directory and frozen gates are its own."""
+        """Return the phase that launched the attempt, whose frozen gates are its own."""
         named = _study_phase(self.study.study_name)
         assert named is not None  # Only a phase study holds attempts.
         return named[1]
@@ -151,7 +152,7 @@ def _generation_addresses(
     return any(
         phase_study_name(producing, phase, _recorded_inheritance(identity)) == study.study_name
         for phase in producing.phases
-        if phase.name == directory.parent.name
+        if _study_phase(study.study_name) == (producing.experiment, phase.name)
     )
 
 
@@ -327,7 +328,9 @@ def _rerun_chain(
                 )
             seen.add(identity)
             owner = attempts.get(identity)
-            if owner is not None and (current is trial or taken_from(current) is None):
+            if owner is not None and (
+                current is trial or taken_from(current) is None or not _finished_there(current)
+            ):
                 trials, current = owner.rows, owner.trial
         source_number = current.user_attrs.get(RERUN_OF_ATTR)
         source = trials.get(source_number) if type(source_number) is int else None
@@ -463,7 +466,7 @@ def _trial_dir_for_attempt(
     :raises ProcessCleanupUncertainError: The directory's last attempt may still be running,
         or the recorded directory is unusable.
     :raises PhaseSweepError: The directory path could not be inspected.
-    :return TrialDirectory: The directory, rebuilt under the current phase directory, with
+    :return TrialDirectory: The directory, rebuilt in the current tree, with
         the trial number and attempt that opened it and why it started fresh, if applicable.
     """
     sources = list(_rerun_directory_sources(trials, trial))
@@ -477,25 +480,19 @@ def _trial_dir_for_attempt(
             else None
         )
         return TrialDirectory(path, trial.number, attempt_id, restart)
-    phase_dir = _phase_dir(experiment, phase_name)
+    root = _experiment_dir(experiment)
     source = sources[0]
-    source_attempt = source.user_attrs.get(ATTEMPT_ID_ATTR)
     # Without this study's cleanup record, as for an attempt another study launched, the
     # lifecycle decides, so two live processes never write one directory.
     if source.number not in recovered:
-        source_dir = None
-        if isinstance(source_attempt, str) and source_attempt:
-            source_dir = _attempt_dir(phase_dir, source_attempt)
-            try:
-                lifecycle = read_attempt_lifecycle(source_dir, expected_attempt_id=source_attempt)
-            except ValueError:
-                lifecycle = None
-            # Recovery's own rule for an attempt that needs no signal: a process identity is
-            # one it would have to inspect or clean first.
-            settled = _attempt_process_resolution(source_dir, lifecycle) != "identity"
-        else:
-            settled = False
-        if not settled:
+        source_dir = _trial_attempt_dir(source, root)
+        try:
+            lifecycle = _trial_lifecycle(source, root)
+        except ValueError:
+            lifecycle = None
+        # Recovery's own rule for an attempt that needs no signal: a process identity is
+        # one it would have to inspect or clean first.
+        if source_dir is None or _attempt_process_resolution(source_dir, lifecycle) == "identity":
             raise ProcessCleanupUncertainError(
                 f"Trial {source.number} of phase {phase_name!r}: its attempt record"
                 f"{'' if source_dir is None else f' {source_dir}'} does not say that its trainer "
@@ -506,16 +503,16 @@ def _trial_dir_for_attempt(
     if attempts is not None and _required_trial_dir(source).name != _own_directory_name(opener):
         opener = list(_rerun_directory_sources(trials, trial, attempts=attempts))[-1]
     try:
-        name = _required_trial_dir(opener).name
+        path = _required_trial_dir(opener, root)
+        name = path.name
         _, _, opener_attempt = _parse_trial_dir_name(name)
         if name != _own_directory_name(opener):
             raise ValueError(f"{name!r} does not name the trial and attempt that opened it")
     except ValueError as exc:
         raise _unusable_directory_error(opener, exc) from exc
-    # The phase directory may have moved since the opener recorded its path.
-    unavailable = _unavailable_trial_directory(phase_dir / name)
+    unavailable = _unavailable_trial_directory(path)
     if unavailable is None:
-        return TrialDirectory(phase_dir / name, opener.number, opener_attempt)
+        return TrialDirectory(path, opener.number, opener_attempt)
     return fresh_trial_directory(experiment, phase_name, trial, attempt_id, unavailable)
 
 

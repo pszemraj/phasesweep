@@ -774,7 +774,8 @@ def launch_trial(
     :param tuple[int, str] | None opened_by: Trial number and attempt that opened
         ``trial_dir``, whose names ``{trial_id}``, ``{run_name}``, ``PHASESWEEP_TRIAL_ID`` and
         ``PHASESWEEP_RUN_NAME`` carry so a rerun continuing in it runs the same command;
-        defaults to this trial and attempt.
+        defaults to this trial and attempt. ``{phase}`` and ``PHASESWEEP_PHASE`` name the phase
+        whose directory holds it, which a renamed phase had as its name.
     :param tuple[tuple[str, str], ...] earlier_attempts: ``(generation_id, attempt_id)`` of
         the earlier attempts that trained in ``trial_dir``, oldest first, whose tracker
         histories the objective is read over; defaults to none.
@@ -833,7 +834,7 @@ def launch_trial(
     trainer_cwd = experiment.execution.resolved_cwd()
     env["PHASESWEEP_TRIAL_DIR"] = str(trial_dir)
     env["PHASESWEEP_TRIAL_ID"] = str(opener_number)
-    env["PHASESWEEP_PHASE"] = phase_name
+    env["PHASESWEEP_PHASE"] = trial_dir.parent.name
     env["PHASESWEEP_RUN_NAME"] = run_name
     env["PHASESWEEP_GENERATION_ID"] = generation_id
     env["PHASESWEEP_ATTEMPT_ID"] = attempt_id

@@ -603,7 +603,9 @@ def phase_studies_for(study: optuna.Study) -> tuple[optuna.Study, ...]:
     owner = _study_phase(study.study_name)
     if owner is None:
         return (study,)
-    return studies_of_phase(study._storage, owner[0], owner[1], addressed=study)
+    return producer_studies_for(
+        studies_of_phase(study._storage, owner[0], owner[1], addressed=study)
+    )
 
 
 def studies_of_phase(
@@ -644,10 +646,9 @@ def producer_studies_for(studies: Sequence[optuna.Study]) -> tuple[optuna.Study,
         return tuple(studies)
     storage = studies[0]._storage
     names = _study_names_by_phase(storage, owner[0])
-    return (
-        *studies,
-        *(other for name in trainers for other in _phase_studies(storage, names.get(name, ()))),
-    )
+    given = {study.study_name for study in studies}
+    others = [other for name in trainers for other in names.get(name, ()) if other not in given]
+    return (*studies, *_phase_studies(storage, others))
 
 
 def _open_live(storage_url: str, captured: Sequence[optuna.Study]) -> list[optuna.Study]:

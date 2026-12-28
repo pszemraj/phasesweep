@@ -1103,11 +1103,13 @@ def _study_phase(study_name: str) -> tuple[str, str] | None:
 
 
 class TakenFrom(NamedTuple):
-    """The trial that trained a result another phase took."""
+    """The trial that ran an attempt a phase took from another phase name."""
 
     phase: str
     #: Its number in the study that launched it, which its directory and MLflow run carry. :func:`phasesweep.engine.read.source_labels` gives the one to show.
     trial: int
+    #: Whether the phase ran it itself, under a name it had before, or was interrupted at the input that another phase then finished.
+    former: bool = False
 
 
 def taken_from(trial: optuna.trial.FrozenTrial) -> TakenFrom | None:
@@ -1117,8 +1119,8 @@ def taken_from(trial: optuna.trial.FrozenTrial) -> TakenFrom | None:
     :return TakenFrom | None: The trial, or ``None`` for a row the phase trained.
     """
     match trial.user_attrs.get(TAKEN_FROM_ATTR):
-        case {"phase": str(phase), "trial": int(number)}:
-            return TakenFrom(phase, number)
+        case {"phase": str(phase), "trial": int(number), "former": bool(former)}:
+            return TakenFrom(phase, number, former)
     return None
 
 
@@ -1133,6 +1135,15 @@ def taken_rows(study: optuna.Study) -> dict[int, TakenFrom]:
         for trial in study.get_trials(deepcopy=False)
         if (source := taken_from(trial)) is not None
     }
+
+
+def borrowed_rows(study: optuna.Study) -> set[int]:
+    """Find the rows of a phase's study that show nothing about its own trainings: those another phase ran, not the phase itself (:attr:`TakenFrom.former`).
+
+    :param optuna.Study study: A phase study.
+    :return set[int]: The rows' trial numbers.
+    """
+    return {number for number, source in taken_rows(study).items() if not source.former}
 
 
 def _study_namespace(study_name: str) -> str:

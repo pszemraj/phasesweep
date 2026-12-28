@@ -75,7 +75,6 @@ from phasesweep.engine.optuna import (
     _trial_count_state,
     _trial_run_state,
     study_named,
-    taken_rows,
 )
 from phasesweep.engine.paths import (
     _experiment_dir,
@@ -566,7 +565,7 @@ def _read_rows(
                 label = "winner under other settings"
             found.keep_selection(ranking, names, label)
         judged = settled.get_trials(deepcopy=False)
-        if _only_taken_is_left(judged, taken_rows(settled), phase):
+        if _only_taken_is_left(settled, phase):
             # Nothing ranks until a trainer of the phase's own finishes, and the taken trial can win then.
             for trial in judged:
                 if trial.state == optuna.trial.TrialState.COMPLETE:

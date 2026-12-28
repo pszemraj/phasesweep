@@ -22,6 +22,7 @@ from phasesweep.engine.errors import ArtifactRootConflictError
 from phasesweep.engine.ledger import (
     ValidatedLedger,
     open_existing_studies,
+    producer_studies_for,
     refuse_missing_tree,
     repair_incomplete_journal_record,
     validate_ledger,
@@ -893,7 +894,7 @@ def _recover_trial_evidence(
                 _ledger, loaded_studies = _load_recovery_studies(config, needs, confirm=locked)
             root = _experiment_dir(config)
             for phase_name, studies in loaded_studies.items():
-                producers = producing_attempts(studies, root=root)
+                producers = producing_attempts(producer_studies_for(studies), root=root)
                 for attempt_id, owner in producers.items():
                     trial = owner.trial
                     if (

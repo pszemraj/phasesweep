@@ -332,7 +332,7 @@ def test_a_final_refusal_comes_before_a_childs_trainer_is_touched(
 def test_a_crash_is_no_final_refusal_while_an_earlier_phase_trains_that_value(
     harness: RerunHarness, caplog: pytest.LogCaptureFixture, left: str
 ) -> None:
-    """The one value a phase trained crashed. An earlier phase is added that trains it again, and the run is killed there. The next run does not refuse for the crash: it waits for that trainer, reads the one that ended, also of a phase since removed, or launches the value as the killed run would have. The phase takes the result in the crash's place, and nothing trains twice."""
+    """The one value a phase trained crashed. An earlier phase with a search of its own is added that trains it again, and the run is killed there. The next run does not refuse for the crash: it waits for that trainer, reads the one that ended, also of a phase since removed, or launches the value as the killed run would have. The phase takes the result in the crash's place, and nothing trains twice."""
     crash = harness.gate / "crash-0"
     crash.touch()
     with pytest.raises(PhaseTrialsFailedError):
@@ -340,6 +340,8 @@ def test_a_crash_is_no_final_refusal_while_an_earlier_phase_trains_that_value(
     crash.unlink()
     phase = _rates(3e-4, 1e-4, n_trials=1)
     earlier = _rates(*((3e-4, 1e-3) if left == "still-to-launch" else (3e-4,)), name="a")
+    # The phase's very search under a new name would count its crash.
+    earlier = earlier.model_copy(update={"sampler": Sampler(type="grid", seed=2)})
     experiment = harness.experiment("killed", phase)
     both = experiment.model_copy(update={"phases": [earlier, phase]})
     harness.interrupt(harness.config(both), 0, signal.SIGKILL)
@@ -986,10 +988,10 @@ def test_a_dry_run_does_not_count_on_the_trainer_that_a_run_waits_for(
 
 
 @pytest.mark.parametrize("ended", [False, True], ids=["live", "ended"])
-def test_a_dry_run_names_the_trainer_a_renamed_phase_leaves_behind(
+def test_a_dry_run_says_that_a_renamed_phase_waits_for_the_trainer_it_left(
     harness: RerunHarness, caplog: pytest.LogCaptureFixture, ended: bool
 ) -> None:
-    """The next run stops the trainer of a phase the config no longer names, which the plan says before it costs the training. It reads a trainer that has ended by itself, and the renamed phase takes the result, so there the plan does not call it unusable."""
+    """The renamed phase goes on from its trials under the former name, so the next run waits for the trainer, or reads the one that ended by itself, and trains nothing."""
     killed = harness.experiment("killed", _PHASE)
     harness.interrupt(harness.config(killed), 1, signal.SIGKILL)
     if ended:
@@ -1002,10 +1004,12 @@ def test_a_dry_run_names_the_trainer_a_renamed_phase_leaves_behind(
 
     (warning,) = [line for line in plan_warnings(caplog) if "RUNNING" in line]
     assert warning.startswith("phase p: 1 trial is recorded RUNNING")
-    assert (_STOPS in warning) != ended
+    assert _STOPS not in warning
     if ended:
         run_experiment(renamed)
-        assert _launches(harness) == 2
+    else:
+        _finish_during_the_wait(harness, harness.config(renamed), waiting=1)
+    assert _launches(harness) == 2
 
 
 def test_status_does_not_refuse_another_shell_that_only_waits(
@@ -1030,19 +1034,21 @@ def test_status_does_not_refuse_another_shell_that_only_waits(
     assert _launches(harness) == 3
 
 
-def test_a_dry_run_counts_which_results_of_a_renamed_phase_can_be_used(
+def test_a_dry_run_counts_which_results_of_a_dropped_phase_can_be_used(
     harness: RerunHarness, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """One of the renamed phase's two trainers has ended and the next run reads it. The other it stops, which the plan says."""
+    """No phase searches what the dropped one did. One of its two trainers has ended and the next run reads it. The other it stops, which the plan says."""
     _kill_beside_two_trainers(harness, harness.experiment("killed", _PAIR), ended=True)
-    renamed = harness.experiment("killed", _PAIR.model_copy(update={"name": "q"}))
+    space = {"model.dropout": FloatParam(type="float", low=0.0, high=0.5)}
+    other = _PHASE.model_copy(update={"name": "q", "n_trials": 1, "search_space": space})
+    edited = harness.experiment("killed", other)
     caplog.set_level(logging.INFO)
 
-    run_experiment(renamed, dry_run=True)
+    run_experiment(edited, dry_run=True)
 
     (warning,) = [line for line in plan_warnings(caplog) if "RUNNING" in line]
     assert "can use only 1 of their results" in warning
-    harness.complete(harness.config(renamed))
+    harness.complete(harness.config(edited))
     assert _launches(harness) == 4
 
 

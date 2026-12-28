@@ -39,12 +39,13 @@ from phasesweep.engine.evidence import (
     _verify_winner_evidence,
 )
 from phasesweep.engine.launch_environment import _trainer_finished
-from phasesweep.engine.ledger import phase_studies_for, producer_studies_for
+from phasesweep.engine.ledger import phase_studies_for
 from phasesweep.engine.optuna import (
     DrawHistory,
     _draw_positions,
     _trial_count_state,
     _trial_run_state,
+    borrowed_rows,
     taken_rows,
 )
 from phasesweep.engine.paths import (
@@ -215,7 +216,7 @@ def rank_study(
         if groups is None
         else [pair for group in groups.groups for pair in groups.members[group.representative]]
     )
-    if not scored or _only_taken_is_left(trials, taken_rows(study), phase):
+    if not scored or _only_taken_is_left(study, phase):
         return StudyRanking(trials, groups, [], [], None)
     positions = _draw_positions(trials)
     sign = 1.0 if experiment.metric.goal == "minimize" else -1.0
@@ -229,21 +230,19 @@ def rank_study(
     return StudyRanking(trials, groups, scored, groups.members[winning.representative], winning)
 
 
-def _only_taken_is_left(
-    trials: Sequence[optuna.trial.FrozenTrial], taken: Container[int], phase: Phase | None
-) -> bool:
+def _only_taken_is_left(study: optuna.Study, phase: Phase | None) -> bool:
     """Say whether a phase launched trials, none of whose trainers finished, for values that still have no result, beside one taken configuration.
 
     A phase that trains the configuration it inherits learns from it whether the trainer still works. One that takes that result does not, so it needs another trial whose trainer finished before later phases build on it. Results of several configurations are a search, which a new value that crashes does not undo. A phase of one configuration has no other trial to learn from, so the taken result is its winner.
 
-    :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of the phase's study.
-    :param Container[int] taken: The numbers of its trials taken from another phase.
+    :param optuna.Study study: The phase's study.
     :param Phase | None phase: The phase, or ``None`` for a study of no configured phase.
     :return bool: Whether the taken result is all the phase has to select from.
     """
     if phase is not None and space_size(phase.search_space) == 1:
         return False
-    draws = DrawHistory(trials)
+    taken = borrowed_rows(study)
+    draws = DrawHistory(study.get_trials(deepcopy=False))
     finished = draws.finished
     own = [trial for trial in finished if trial.number not in taken]
     return (
@@ -283,7 +282,7 @@ def has_partial_result(study: optuna.Study, experiment: Experiment, phase: Phase
     :param Phase phase: The phase.
     :return bool: Whether a trial the phase trained ranks, or several configurations it took do, in complete groups under repeats.
     """
-    taken = taken_rows(study)
+    taken = borrowed_rows(study)
     scored = [trial for trial, _ in rank_study(study, experiment, phase).scored]
     return any(trial.number not in taken for trial in scored) or _took_a_search(
         scored, taken, phase
@@ -388,7 +387,7 @@ def no_winner_error(
     """
     phase = next((phase for phase in experiment.phases if phase.name == phase_name), None)
     trials = ranking.trials
-    if _only_taken_is_left(trials, taken_rows(study), phase):
+    if _only_taken_is_left(study, phase):
         reason = "every trial it trained failed"
         if phase is not None and space_size(phase.search_space) is not None:
             # A raise trains them again, which never ends for a value that cannot run.
@@ -862,7 +861,7 @@ def _ranked_code_sources(
     if len(ranked) < 2 or not reruns:
         return sources
     by_number = {trial.number: trial for trial in trials}
-    attempts = producing_attempts(producer_studies_for(phase_studies_for(study)), root=root)
+    attempts = producing_attempts(phase_studies_for(study), root=root)
     launches = directory_launches(attempts, root)
     for trial in reruns:
         # A malformed ancestor must not turn a code revision advisory into a refusal.

@@ -1189,14 +1189,14 @@ def test_finished_repeat_groups_go_before_an_interrupted_one(tmp_path: Path) -> 
 def test_a_retained_crash_does_not_supply_a_result_to_a_later_phase(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A grid expansion spends the raised target on its new cell, leaving its old crash for the later phase to train."""
+    """A grid expansion spends the raised target on its new cell, leaving its old crash for the later phase, whose search is its own, to train."""
     caplog.set_level(logging.INFO)
     _trainer(tmp_path)
     crash = tmp_path / "crash"
     crash.write_text("[1]", encoding="utf-8")
     run_experiment(_experiment(tmp_path, Step([_p(1, 2)], 2)))
     crash.unlink()
-    expanded = _experiment(tmp_path, Step([_p(1, 2, 3), _grid("q", "x", 1, 2)], 2))
+    expanded = _experiment(tmp_path, Step([_p(1, 2, 3), _grid("q", "x", 2, 1)], 2))
 
     assert _counted(expanded, caplog) == (2, 2)
     assert "q  would launch 1 trial and take 1 from p" in plan_lines(caplog)
@@ -1259,7 +1259,7 @@ def test_a_reread_previews_the_input_a_later_grid_takes_from_a_rerun(
     x = phase_trials(original)[-1].params["x"]
     edited = _experiment(tmp_path, Step([phase, _grid("q", "x", x)], 1, key="loss2"))
 
-    assert _counted(edited, caplog) == (1, 1 if sampler == "random" else 2)
+    assert _counted(edited, caplog) == (1, 1)
     assert run_experiment(edited)["q"].metric == 8
     assert len(log.read_text().splitlines()) == 4
 

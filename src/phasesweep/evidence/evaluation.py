@@ -1204,12 +1204,13 @@ def _earlier_mlflow_bindings(ctx: TrialContext, binding: RunIdentity) -> list[Ru
     """Collect the bound runs of the earlier attempts that trained in the trial's directory.
 
     An earlier attempt that never bound a run logged nothing to merge. Its trainer-input digest
-    is not compared: it covers ``{trial_dir}`` expanded, which a moved tree changes.
+    is not compared: it covers ``{trial_dir}`` expanded, which a moved tree changes. Nor is its
+    phase, whose name a renamed phase no longer has.
 
     :param TrialContext ctx: Attempt naming its earlier attempts, oldest first.
     :param RunIdentity binding: This attempt's verified binding, or its launch identity when
         its trainer bound no run.
-    :raises ValueError: An earlier binding is unreadable or names another target or trial.
+    :raises ValueError: An earlier binding is unreadable or names another target or attempt.
     :return list[RunBinding]: The earlier bindings, oldest first.
     """
     from phasesweep.tracking.session import BINDING_FILE, attempt_tracking_dir, read_binding
@@ -1224,7 +1225,6 @@ def _earlier_mlflow_bindings(ctx: TrialContext, binding: RunIdentity) -> list[Ru
             prior["attempt_id"] != attempt_id
             or prior["experiment_id"] != binding["experiment_id"]
             or prior["experiment"] != binding["experiment"]
-            or prior["phase"] != binding["phase"]
         ):
             raise ValueError(
                 f"The MLflow run of earlier attempt {attempt_id} was recorded for another "

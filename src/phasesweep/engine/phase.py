@@ -56,6 +56,7 @@ from phasesweep.engine.ledger import (
     ClaimedLedger,
     experiment_studies_for,
     open_phase_study,
+    producer_studies_for,
 )
 from phasesweep.engine.optuna import (
     DrawHistory,
@@ -66,7 +67,6 @@ from phasesweep.engine.optuna import (
 from phasesweep.engine.paths import (
     _attempt_dir,
     _experiment_dir,
-    _phase_dir,
     _trials_csv_path,
 )
 from phasesweep.engine.progress import (
@@ -74,6 +74,7 @@ from phasesweep.engine.progress import (
     _log_trial_start,
     _warn_deferred_extraction,
     log_trial_line,
+    trial_name,
 )
 from phasesweep.engine.repeats import study_repeat_axis
 from phasesweep.engine.reread import (
@@ -664,7 +665,7 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
             reusing_directory, earlier_attempts = False, ()
     trial_dir = directory.path
     opened_by = (directory.opener_number, directory.opener_attempt_id)
-    attempt_dir = _attempt_dir(_phase_dir(experiment, phase.name), attempt_id)
+    attempt_dir = _attempt_dir(trial_dir.parent, attempt_id)
     try:
         trial_dir.mkdir(parents=True, exist_ok=True)
         attempt_dir.mkdir(parents=True, exist_ok=True)
@@ -699,7 +700,7 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
         _refuse_launch_after_deadline(run)
         prepared_input = prepare_trainer_input(
             experiment=experiment,
-            phase_name=phase.name,
+            phase_name=trial_dir.parent.name,
             trial_id=opened_by[0],
             attempt_id=opened_by[1],
             trial_dir=trial_dir,
@@ -734,7 +735,9 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
                 phase,
                 trial,
                 gpu=gpu_assignment.visible_devices,
-                opened_by=directory.opener_number if reusing_directory else None,
+                opened_by=trial_name(phase, trial_dir.parent.name, directory.opener_number)
+                if reusing_directory
+                else None,
             )
             # The directory and attempt attributes are set, so the row shows the running trial.
             _refresh_trials_csv(run, run.study)
@@ -1333,7 +1336,7 @@ def _run_phase(
         optimize_deadline=optimize_deadline,
         timeout_source=None if deadline is None else deadline.scope,
         trained_before=deadline is not None and deadline.finished,
-        other_studies=siblings,
+        other_studies=producer_studies_for((study, *siblings))[1:],
         finished_trials=finished,
     )
     run.resume_from(resume.policy_state)

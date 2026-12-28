@@ -28,6 +28,7 @@ from phasesweep.engine.state import (
     OBSERVED_PREFIX,
     TRIAL_OUTCOME_ATTR,
     _parsed_trial_outcome,
+    _trainer_ended,
     _trainer_seconds,
     _trial_outcome_payload,
 )
@@ -42,15 +43,13 @@ class _Candidate(NamedTuple):
     """A kept attempt another study holds, under the params with which this study draws its input."""
 
     owner: ProducingAttempt
-    #: Whether its trainer ended on its own, also when it is recorded as interrupted for leaving nothing to score.
-    terminal: bool
     #: The digest of its params (:func:`phasesweep.config.search.configuration_id`), which its reruns share.
     draw: str
     #: The study and row recording its result under the current extraction, or ``None``.
     recorded: tuple[optuna.Study, optuna.trial.FrozenTrial] | None
     #: Gate verdicts from the studies that measured this physical attempt.
     measurements: Sequence[GateMeasurement]
-    #: Whether another phase trained it.
+    #: Whether another phase trained it, or this one under a former name.
     lent: bool = False
     #: The highest ``n_trials`` at which a study of the phase ran to its end since it was launched.
     left_under: int = 0
@@ -70,9 +69,14 @@ class _Candidate(NamedTuple):
         return self.owner.trial if self.recorded is None else self.recorded[1]
 
     @property
+    def terminal(self) -> bool:
+        """Say whether its trainer ended on its own, also when it is recorded as interrupted for leaving nothing to score."""
+        return _trainer_ended(self.owner.trial)
+
+    @property
     def measured(self) -> bool:
         """Say whether the attempt holds a finished trainer's result."""
-        return self.terminal and _trainer_seconds(self.owner.trial) is not None
+        return _trainer_seconds(self.owner.trial) is not None
 
     @property
     def rereads(self) -> bool:

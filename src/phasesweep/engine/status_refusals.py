@@ -84,6 +84,7 @@ def _pending_study_notices(
     every: Mapping[str, Sequence[optuna.Study]],
     addresses: Mapping[str, StudyAddress],
     unresolved: Mapping[str, tuple[str, ...]],
+    pool: TrainingPool,
 ) -> dict[str, PhaseRefusal]:
     """Describe pending evidence reads and child studies that depend on a parent's next result.
 
@@ -91,6 +92,7 @@ def _pending_study_notices(
     :param Mapping[str, Sequence[optuna.Study]] every: Every study of each phase, oldest first.
     :param Mapping[str, StudyAddress] addresses: The study each phase addresses.
     :param Mapping[str, tuple[str, ...]] unresolved: Parents that may change the address.
+    :param TrainingPool pool: What the experiment trained.
     :return dict[str, PhaseRefusal]: The notice or study refusal, by phase name.
     """
     pending: dict[str, PhaseRefusal] = {}
@@ -113,7 +115,9 @@ def _pending_study_notices(
             recovery = project_stale_trials(experiment, phase.name, studies)
             if recovery.evidence_pending:
                 continue
-            notice = pending_reread(experiment, phase, address, recovery.studies, unsettled=parents)
+            notice = pending_reread(
+                experiment, phase, address, recovery.studies, pool, unsettled=parents
+            )
         except (
             ProcessCleanupUncertainError,
             StudyFingerprintMismatchError,

@@ -13,6 +13,7 @@ import threading
 import time
 import typing
 from collections.abc import Callable, Iterable, Mapping
+from functools import partial
 from pathlib import Path
 from typing import IO, Required, TypedDict, Unpack
 
@@ -74,8 +75,16 @@ def fail_prepared_snapshot_reads(monkeypatch: pytest.MonkeyPatch, generation_id:
         ledger: engine_ledger.ValidatedLedger,
         phase_names: Iterable[str],
         *,
+        include_unlisted: bool = False,
         failures: dict[str, Exception] | None = None,
     ) -> dict[str, list[optuna.Study]]:
+        read = partial(
+            original_capture,
+            ledger,
+            phase_names,
+            include_unlisted=include_unlisted,
+            failures=failures,
+        )
         if _generation_summary_path(ledger.experiment, generation_id).is_file():
             capture_reads.append(None)
 
@@ -84,9 +93,9 @@ def fail_prepared_snapshot_reads(monkeypatch: pytest.MonkeyPatch, generation_id:
 
             with monkeypatch.context() as capture_patch:
                 capture_patch.setattr(engine_ledger, "_journal_snapshot", locked_read)
-                return original_capture(ledger, phase_names, failures=failures)
+                return read()
 
-        return original_capture(ledger, phase_names, failures=failures)
+        return read()
 
     monkeypatch.setattr("phasesweep.engine.read.read_every_phase_study", transient_capture_failure)
     return capture_reads
