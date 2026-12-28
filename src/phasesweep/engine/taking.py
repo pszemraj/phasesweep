@@ -353,7 +353,7 @@ def former_studies(
 ) -> list[optuna.Study]:
     """Find the studies that a phase ran under another name, whose trials are its own as those of its earlier studies are: the one answer for the trials it counts, the checkpoints it goes on from and the trainers a run waits for.
 
-    Of several, it goes on from those whose search is the closest to its own (:func:`_succession`), if it draws an input of theirs.
+    Of several former names, it goes on from the one with the study whose search is the closest to its own (:func:`_succession`), if it draws an input there, and then from that name's other studies too.
 
     :param Experiment experiment: The config.
     :param Phase phase: The phase.
@@ -362,12 +362,16 @@ def former_studies(
     :return list[optuna.Study]: The studies.
     """
     payload = _identity_payload(experiment, phase, layer.values)
-    found: dict[int, list[optuna.Study]] = defaultdict(list)
-    for study in studies:
-        degree = _succession(experiment, phase, study, studies)
-        if degree is not None and redrawn_params(experiment, study, payload, phase, layer):
-            found[degree].append(study)
-    return found[min(found)] if found else []
+    found = [
+        (study, named[1], degree)
+        for study in studies
+        if (named := _study_phase(study.study_name)) is not None
+        and (degree := _succession(experiment, phase, study, studies)) is not None
+        and redrawn_params(experiment, study, payload, phase, layer)
+    ]
+    best = min((degree for *_, degree in found), default=None)
+    closest = {name for _, name, degree in found if degree == best}
+    return [study for study, name, _ in found if name in closest]
 
 
 def _succession(
@@ -375,13 +379,13 @@ def _succession(
 ) -> int | None:
     """Say how a phase comes to go on from a study of another name.
 
-    The first phase that runs the study's search does, else the first that searches the same values with another sampler, the one of the study's name before the others. So ``lr`` can become ``lr_coarse`` beside a narrower ``lr``. Without either, an edit came with the rename: every phase that is new since goes on from a name that is gone, at the inputs it draws. Phases are compared with those that have the same parents. The others draw other inputs, though they may run the same search under the study's name, as one learning rate phase per optimizer does. A phase that a run held beside the study is no new name of it.
+    The first phase that runs the study's search does, else the first that searches the same values with another sampler, the one of the study's name before the others. So ``lr`` can become ``lr_coarse`` beside a narrower ``lr``. Without either, an edit came with the rename: every phase that is new since and searches a key of the study goes on from a name that is gone, at the inputs it draws, or, under the old parents, from a name that a phase with other parents uses now. Phases are compared with those that have the same parents. The others draw other inputs, though they may run the same search under the study's name, as one learning rate phase per optimizer does. A phase that a run held beside the study is no new name of it.
 
     :param Experiment experiment: The config.
     :param Phase phase: The phase.
     :param optuna.Study study: The study.
     :param Sequence[optuna.Study] studies: Every study of the experiment.
-    :return int | None: 0 for the same search, 1 for the same values, 2 for a name that is gone, or ``None``.
+    :return int | None: 0 for the same search, 1 for the same values, 2 for a new phase after an edit, or ``None``.
     """
     named, record = _study_phase(study.study_name), _recorded_identity(study)
     if named is None or named[1] == phase.name or record is None:
@@ -420,8 +424,12 @@ def _succession(
                 return None
             if not any(each.name in run and run[each.name][0] == draws for run in runs):
                 return degree if each is phase else None
-    kept = any(each.name == named[1] for each in experiment.phases)
-    return None if kept or any(phase.name in run for run in runs) else 2
+    keys, searched = phase.search_space.keys(), json_object(ran["search_space"]).keys()
+    if any(phase.name in run for run in runs) or not (keys & searched or keys == searched):
+        return None
+    namesake = next((each for each in experiment.phases if each.name == named[1]), None)
+    replaced = namesake is None or (namesake.inherits not in parents and phase.inherits in parents)
+    return 2 if replaced else None
 
 
 def _runs(

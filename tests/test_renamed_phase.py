@@ -365,6 +365,49 @@ def test_a_finished_branch_keeps_its_winner_when_its_name_goes_to_another(sweep:
     assert len(sweep.launches()) == launched + 1 + 4
 
 
+def test_a_branch_that_was_widened_as_its_name_went_to_another_counts_its_crash(
+    sweep: _Sweep,
+) -> None:
+    """``lr`` crashed at one of four values under Adam. It is ``lr_adam`` now, with a fifth value, and ``lr`` searches under Muon. ``lr_adam`` trains the fifth value alone."""
+    (sweep.root / "crash-2").touch()
+    run_experiment(sweep.experiment(*_tuned("lr", "adam", continuous=False)))
+    launched = len(sweep.launches())
+    widened = _grid("lr_adam", 1, 2, 3, 4, 5, inherits=["adam"])
+    muon = _tuned("lr", "muon", continuous=False)
+
+    run_experiment(sweep.experiment(_optimizer("adam"), widened, *muon))
+
+    assert len(sweep.launches()) == launched + 1 + 1 + 4
+
+
+def test_a_rename_back_at_an_earlier_search_counts_the_trials_since(sweep: _Sweep) -> None:
+    """``lr`` searched up to 6, then up to 9. As ``rate`` it searches up to 6 again, for as many trials as either search ran there, and trains nothing."""
+    for high in (6, 9):
+        search = _range("lr", 3, high).model_copy(update={"n_trials": high - 2})
+        run_experiment(sweep.experiment(search))
+    launched = [value for value, _ in sweep.launches()]
+    fitting = [value for value in launched if value <= 6]
+    assert len(fitting) > 4
+    back = _range("rate", 3, 6).model_copy(update={"n_trials": len(fitting)})
+
+    winner = run_experiment(sweep.experiment(back))["rate"]
+
+    assert [value for value, _ in sweep.launches()] == launched
+    assert winner.params == {"x": min(fitting)}
+
+
+def test_a_child_added_beside_a_rename_searches_its_own_key_in_full(sweep: _Sweep) -> None:
+    """The parent of a new child is renamed in the same edit. The child searches another key, so it is no new name of the parent, and its range draws as many values as without the rename, though the parent's trials ran inside it."""
+    space = {"optimizer": {"type": "categorical", "choices": ["adam", "muon"]}}
+    run_experiment(sweep.experiment(_grid("optimizer", 1, 2, search_space=space)))
+    launched = len(sweep.launches())
+    child = _range("tune", 0, 2).model_copy(update={"inherits": ["first"]})
+
+    run_experiment(sweep.experiment(_grid("first", 1, 2, search_space=space), child))
+
+    assert len(sweep.launches()) == launched + 4
+
+
 def test_a_rename_leaves_an_equal_search_beside_it_alone(sweep: _Sweep) -> None:
     """``a`` and ``b`` search one range, and the run is stopped in ``a``. Once ``a`` has a new name, ``b`` still trains the values it draws itself, as it does beside ``a``."""
     pair = _range("a", 1, 9), _range("b", 1, 9)
