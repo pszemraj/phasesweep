@@ -66,6 +66,7 @@ from phasesweep.engine.fingerprints import (
     reading_settings,
     recorded_gates,
     recorded_reading,
+    same_address,
     same_extraction,
 )
 from phasesweep.engine.launch_environment import (
@@ -464,9 +465,14 @@ def kept_attempts(
         ):
             continue
         kept = recorded.get(attempt_id)
-        if kept is not None and kept[1].state != _COMPLETE and kept[0].study_name != name:
-            # A failure another study's re-read recorded is no measurement: the evidence is
-            # read again, so a directory restored since then is scored.
+        if (
+            kept is not None
+            and kept[1].state != _COMPLETE
+            and kept[0].study_name != name
+            and not same_address(kept[0].study_name, study.study_name)
+        ):
+            # A failure that a study under other settings re-read is no measurement: the evidence
+            # is read again, so a directory restored since then is scored.
             kept = None
         same = same_search[name]
         read = readings.get(attempt_id, [])

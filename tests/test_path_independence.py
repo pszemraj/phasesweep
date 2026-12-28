@@ -13,7 +13,7 @@ from phasesweep.config.models import Experiment
 from phasesweep.engine.errors import NoFeasibleTrialError
 from phasesweep.runtime.json import JsonObject, JsonValue
 from tests.conftest import parent_child_experiment, write_xy_trainer
-from tests.plan_helpers import most_launches
+from tests.plan_helpers import most_launches, plan_total
 
 pytestmark = pytest.mark.integration
 
@@ -106,3 +106,26 @@ def test_a_slot_that_lapsed_takes_nothing_from_a_later_raise(
     run_experiment(raised)
 
     assert launches.read_text().splitlines() == [*before, "1.0 0.0 0.0"]
+
+
+def test_a_dry_run_counts_the_launches_of_a_gate_put_back(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A gate that refuses x=1 is added, dropped, and put back with one more trial. The gate already refused that result once, so the dry run names the one retry instead of leaving it open."""
+    trainer, launches = write_xy_trainer(tmp_path)
+
+    def config(n_trials: int, limit: float) -> Experiment:
+        parent, _ = _search(1, 2, n_trials=n_trials, limit=limit)
+        return parent_child_experiment(tmp_path, trainer, parent=parent, parent_only=True)
+
+    for limit in (9.0, 1.0, 9.0):
+        run_experiment(config(2, limit))
+    back = config(3, 1.0)
+    with caplog.at_level(logging.INFO):
+        caplog.clear()
+        run_experiment(back, dry_run=True)
+    assert plan_total(caplog).startswith("would launch 1 trial ")
+
+    run_experiment(back)
+
+    assert len(launches.read_text().splitlines()) == 3
