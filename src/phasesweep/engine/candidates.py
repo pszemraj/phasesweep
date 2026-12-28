@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import copy
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
-from datetime import datetime
 from operator import itemgetter
 from typing import NamedTuple
 
@@ -53,8 +52,8 @@ class _Candidate(NamedTuple):
     measurements: Sequence[GateMeasurement]
     #: Whether another phase trained it.
     lent: bool = False
-    #: What its row records as :data:`phasesweep.engine.state.TRIED_UNDER_ATTR`, the same for all of a draw's attempts.
-    tried_under: int = 0
+    #: The highest ``n_trials`` at which a study of the phase ran to its end since it was launched.
+    left_under: int = 0
     #: Whether one of the phase's studies spent a trial on it, one that another phase trained included.
     counted: bool = False
     #: Whether seeded random with ``repeats`` had queued a retry of it that never started.
@@ -107,21 +106,6 @@ def _by_fit(candidates: list[_Candidate], *, by_result: bool) -> list[_Candidate
     return [*own, *lent, *(kept for kept in candidates if not kept.measured)]
 
 
-def _last_launches(
-    phase: Phase, rows: Sequence[optuna.trial.FrozenTrial]
-) -> dict[str, tuple[datetime, int]]:
-    """Find when a study last launched each draw.
-
-    :param Phase phase: The phase.
-    :param Sequence[optuna.trial.FrozenTrial] rows: The rows the study holds.
-    :return dict[str, tuple[datetime, int]]: The latest launch by draw.
-    """
-    launches = [
-        (configuration_id(phase.search_space, row.params), _launched_at(row)) for row in rows
-    ]
-    return dict(sorted(launches, key=itemgetter(1)))
-
-
 class Place(NamedTuple):
     """The next row of a phase's history that its study is missing."""
 
@@ -153,7 +137,6 @@ def phase_history(
     :return Iterator[Place]: The rows.
     """
     rows = mirror.get_trials(deepcopy=False)
-    launched = _last_launches(phase, rows)
     measured = {
         configuration_id(phase.search_space, row.params) for row in rows if row.state == _COMPLETE
     }
@@ -185,10 +168,9 @@ def phase_history(
                 match, content = _read_one(_by_fit(ended, by_result=by_result), read)
                 scorer = match if content.state == _COMPLETE else None
             fill = [kept for kept in own if kept.counted and kept is not scorer]
-            at = _launched_at(newest.owner.trial)
             if scorer is not None:
                 fill.append(scorer)
-            elif not newest.counted and at >= launched.get(draw, at):
+            elif not newest.counted:
                 fill.append(newest)
             named = {id(kept) for kept in fill}
             passed = [kept for kept in at_draw[draw] if id(kept) not in named]
@@ -213,7 +195,7 @@ def _without_room(
     tries: Mapping[str, Sequence[_Candidate]],
     read: Reader,
 ) -> list[str]:
-    """Find the draws of unfinished repeat groups that seeded random with ``repeats`` has no trials for, so that it finishes the best ones: ``n_trials`` pays for its number of whole groups, whatever their retries cost (:func:`phasesweep.config.search.drawn_cells`).
+    """Find the draws of unfinished repeat groups that seeded random with ``repeats`` has no trials for, so that it finishes the best ones: ``n_trials`` pays for its number of whole groups, whatever their retries cost (:meth:`phasesweep.engine.optuna.DrawHistory.cells`).
 
     Only a group that still has to train a member can lack room, as after an edit that adds a repeat value. A result that ranks goes before one outside the bounds, the best first within either, since a corrected bound judges both again. Then come a finished trainer without a score, which other settings may read, and a crash. A missing repeat goes last, since only it trains.
 
@@ -231,7 +213,7 @@ def _without_room(
     groups: dict[str, list[str]] = {}
     for draw, each in tries.items():
         groups.setdefault(group_key(each[0].owner.trial.params, axis), []).append(draw)
-    opened = {group_key(row.params, axis) for row in rows if axis.key in row.params}
+    opened = DrawHistory(rows).begun(phase)
     unfinished = [
         group
         for group, draws in groups.items()
@@ -265,7 +247,7 @@ def _without_room(
 def still_fitting(
     phase: Phase, offers: Sequence[_Candidate], history: DrawHistory
 ) -> list[_Candidate]:
-    """Leave out the results of other phases that cannot score, at the draws that a raised ``n_trials`` tries again: it launches the trials that the text of a stopped phase names.
+    """Leave out the results of other phases that cannot score, at the draws that a raised ``n_trials`` tries again, since the raise asks for another training there.
 
     :param Phase phase: The phase.
     :param Sequence[_Candidate] offers: What other phases trained and this one has not taken yet.
@@ -299,7 +281,7 @@ def _next_kept(
     fresh = [kept for kept in offers if kept.unasked and kept.draw not in held]
     axis = repeat_axis(phase.repeats, phase.search_space)
     if fresh and axis is not None and draws_whole_groups(phase):
-        opened = {group_key(row.params, axis) for row in history.trials if axis.key in row.params}
+        opened = history.begun(phase)
         if len(opened) * len(axis.values) >= (history.cells(phase) or 0):
             fresh = [kept for kept in fresh if group_key(kept.owner.trial.params, axis) in opened]
     # An offer may fill a draw the phase made even when it cannot choose the next draw.

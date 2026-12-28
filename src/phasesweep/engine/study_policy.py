@@ -17,7 +17,7 @@ from phasesweep.config.models import (
     Experiment,
     Phase,
 )
-from phasesweep.config.search import distinct_trials, drawn_cells, draws_whole_groups
+from phasesweep.config.search import distinct_trials, draws_whole_groups
 from phasesweep.engine.attempts import _cleanup_uncertain_trials, _settle_waiting
 from phasesweep.engine.errors import (
     StudyFingerprintMismatchError,
@@ -412,39 +412,26 @@ def _record_accepted_partial_decision(
     )
 
 
-class _RecoveryRecord(NamedTuple):
-    """A validated ``PHASE_RECOVERY_ATTR`` record."""
-
-    start_after_sequence: int
-    trial_target: int
-
-
-def _load_recovery_record(study: optuna.Study) -> _RecoveryRecord | None:
+def _load_recovery_boundary(study: optuna.Study) -> int:
     """Validate the study's recovery record.
 
     :param optuna.Study study: Study whose ``PHASE_RECOVERY_ATTR`` is read.
     :raises StudySchemaMismatchError: The record is malformed.
-    :return _RecoveryRecord | None: The boundary and accepted target, or ``None`` if none.
+    :return int: The last completion sequence that no longer counts toward the failure limit, 0 without a record.
     """
     recovery = study.user_attrs.get(PHASE_RECOVERY_ATTR)
     if recovery is None:
-        return None
+        return 0
     try:
         fields = versioned_object(
             recovery, record="the record", version=PHASE_RECOVERY_SCHEMA_VERSION
         )
     except ValueError as exc:
         raise _malformed_record(study, PHASE_RECOVERY_ATTR) from exc
-    start_after_sequence = fields.get("start_after_sequence")
-    trial_target = fields.get("trial_target")
-    if (
-        type(start_after_sequence) is not int
-        or start_after_sequence < 1
-        or type(trial_target) is not int
-        or trial_target < 1
-    ):
+    boundary = fields.get("start_after_sequence")
+    if type(boundary) is not int or boundary < 1:
         raise _malformed_record(study, PHASE_RECOVERY_ATTR)
-    return _RecoveryRecord(start_after_sequence, trial_target)
+    return boundary
 
 
 def _recorded_outcome_events(
@@ -457,9 +444,7 @@ def _recorded_outcome_events(
         with their trials by sequence, and the recovery boundary's sequence (0 without one).
     :raises StudySchemaMismatchError: A record is malformed, or sequences collide or run past.
     """
-    recovery = _load_recovery_record(study)
-    recovery_boundary = 0 if recovery is None else recovery.start_after_sequence
-
+    recovery_boundary = _load_recovery_boundary(study)
     trials = study.get_trials(deepcopy=False)
     outcomes = _unique_trial_outcomes(study.study_name, trials)
     for trial in trials:
@@ -532,7 +517,7 @@ def _load_phase_policy_state(study: optuna.Study, experiment: Experiment) -> _Ph
 
 
 def _record_recovery_boundary(study: optuna.Study, phase: Phase, upto: int | None = None) -> None:
-    """Record the boundary past a recovered abort and the raised ``phase.n_trials`` in one write.
+    """Start the failure count anew: no outcome up to the recorded boundary counts, nor does an abort recorded with one.
 
     :param optuna.Study study: Study whose recovery boundary is written.
     :param Phase phase: Phase whose ``n_trials`` the recovery runs toward.
@@ -911,9 +896,9 @@ def _covering_target(phase: Phase, draws: DrawHistory, done: Collection[int]) ->
     :param Collection[int] done: The draw positions that have a result.
     :return int | None: The target, or ``None`` when no result is missing.
     """
-    cells = drawn_cells(phase, retried=0)
-    assert cells is not None  # The caller names a finite phase.
-    missing = min(cells, phase.n_trials) - len(done)
+    distinct = distinct_trials(phase)
+    assert distinct is not None  # The caller names a finite phase.
+    missing = min(distinct, phase.n_trials) - len(done)
     return len(draws.finished) + missing if missing > 0 else None
 
 
@@ -935,15 +920,13 @@ def _retrying_target(
     :param int covering: The target with a slot for each missing result (:func:`_covering_target`).
     :return int: The target.
     """
-    missing = covering - len(draws.finished)
+    distinct = distinct_trials(phase)
+    assert distinct is not None  # The caller names a finite phase.
+    closed = distinct - (covering - len(draws.finished))
     target = max(covering, _lowest_raise(phase, abort))
-    while True:
-        raised = phase.model_copy(update={"n_trials": target})
-        cells = drawn_cells(raised, retried=0)
-        assert cells is not None  # The caller names a finite phase.
-        if cells - len(draws.settled(raised) | done) >= missing:
-            return target
+    while len(draws.settled(phase.model_copy(update={"n_trials": target})) | done) > closed:
         target += 1
+    return target
 
 
 def _lowest_raise(phase: Phase, abort: Mapping[str, object] | None) -> int:
@@ -990,8 +973,7 @@ def _raised_target(
         named = _retrying_target(phase, draws, abort, measured, covering)
         raised = phase.model_copy(update={"n_trials": named})
         return _RaisedTarget(named, draws.target(raised) - finished)
-    cells = drawn_cells(phase, retried=0)
-    if cells is not None and len(measured) >= cells:
+    if len(measured) >= distinct:
         return None
     return _RaisedTarget(max(lowest, finished + 1), 0)
 

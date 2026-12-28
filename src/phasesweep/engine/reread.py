@@ -1,9 +1,6 @@
 """Re-read a phase's kept attempts into the study its current reading settings address.
 
-:func:`walk` gives each of the study's next slots, in the order a run fills them, the best
-compatible attempt that trained it (:mod:`phasesweep.engine.candidates`); an interrupted attempt is copied as interrupted so the
-ordinary rerun continues it. Each adopted row is one storage write, so an interruption keeps
-every row written.
+:func:`walk` gives the study a row for each trial the phase spent (:func:`phasesweep.engine.candidates.phase_history`), then fills its open slots with results of other phases. An interrupted attempt is copied as interrupted, so the ordinary rerun continues it. Each row is one storage write, so an interruption keeps every row written.
 """
 
 from __future__ import annotations
@@ -87,13 +84,11 @@ from phasesweep.engine.optuna import (
     _sampling_trial_for_reread,
     _suggest_all,
     _trial_count_state,
-    _trial_run_state,
     taken_from,
     tpe_feasibility,
 )
 from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.provenance import _load_generation_experiment
-from phasesweep.engine.repeats import standing_repeat_attempts
 from phasesweep.engine.selection import accepted_partial, has_partial_result
 from phasesweep.engine.state import (
     ASSUMED_ATTR,
@@ -108,7 +103,6 @@ from phasesweep.engine.state import (
     RETURN_CODE_ATTR,
     TRIAL_OUTCOME_ATTR,
     TRIAL_TARGET_ATTR,
-    TRIED_UNDER_ATTR,
     PhaseIdentityRecord,
     _finished_trials,
     _parsed_trial_outcome,
@@ -126,7 +120,6 @@ from phasesweep.engine.study_policy import (
     _at_accepted_partial_target,
     _load_accepted_partial_decision,
     _load_phase_policy_state,
-    _load_recovery_record,
     _record_accepted_partial_decision,
     _record_recovery_boundary,
     _recorded_outcome_events,
@@ -166,7 +159,6 @@ log = logging.getLogger(__name__)
 
 #: Outcomes of attempts another study can take: a fatal outcome is no training result.
 _ADOPTED_OUTCOMES = frozenset({"success", "failure", "interrupted"})
-#: The identity payload's sources of the trainer's input beside the phase's own ``fixed_overrides``.
 _COMPLETE = optuna.trial.TrialState.COMPLETE
 
 
@@ -409,7 +401,6 @@ def kept_attempts(
             owner=owner,
             terminal=True,
             draw=configuration_id(phase.search_space, owner.trial.params),
-            tried_under=_launch_target(phase, owner.trial),
             recorded=recorded,
             measurements=measurements,
             lent=True,
@@ -491,6 +482,8 @@ def kept_attempts(
     # Lent ones first, so that they never break off a failure streak the phase's own trials end on.
     pool = [*lent, *_allocation_order(pool)]
     ended = []
+    spent: set[object] = set()
+    queued: set[object] = set()
     for other in others:
         trials = other.get_trials(deepcopy=False)
         finished = _finished_trials(trials)
@@ -502,26 +495,20 @@ def kept_attempts(
             target = other.user_attrs.get(TRIAL_TARGET_ATTR)
             assert target is None or isinstance(target, int)
             ended.append((max(map(_launched_at, finished))[0], target or 0))
-    spent: set[object] = set()
-    queued: set[object] = set()
-    for other in others:
-        trials = other.get_trials(deepcopy=False)
-        spent.update(row.user_attrs.get(ATTEMPT_ID_ATTR) for row in _finished_trials(trials))
+        spent.update(row.user_attrs.get(ATTEMPT_ID_ATTR) for row in finished)
         queued.update(
             trials[number].user_attrs.get(ATTEMPT_ID_ATTR)
             for row in trials
             if row.state == optuna.trial.TrialState.WAITING
             and isinstance(number := row.user_attrs.get(RERUN_OF_ATTR), int)
         )
-    tried_under = {}
-    for each in pool:
-        if each.terminal:
-            since = [target for at, target in ended if at >= _launched_at(each.owner.trial)[0]]
-            tried_under[each.draw] = max([_launch_target(phase, each.owner.trial), *since])
     whole_groups = draws_whole_groups(phase)
     return [
         each._replace(
-            tried_under=tried_under.get(each.draw, 0),
+            left_under=max(
+                (target for at, target in ended if at >= _launched_at(each.owner.trial)[0]),
+                default=0,
+            ),
             counted=each.counted or each.owner.trial.user_attrs[ATTEMPT_ID_ATTR] in spent,
             queued=whole_groups and each.owner.trial.user_attrs[ATTEMPT_ID_ATTR] in queued,
         )
@@ -843,8 +830,9 @@ def _place_history(
     """
     founding = not _allocated_generations(mirror)
     told: dict[object, _ParsedTrialOutcome] = {}
+    boundary = 0
     if origin is not None:
-        events, _ = _recorded_outcome_events(origin)
+        events, boundary = _recorded_outcome_events(origin)
         told = {row.user_attrs.get(ATTEMPT_ID_ATTR): outcome for outcome, row in events}
     # The rows this study already launched ended before the ones that join them.
     after = 0 if founding else _recorded_outcome_sequence(mirror)
@@ -887,13 +875,12 @@ def _place_history(
         yield Adopt(kept, row, waiting, place.spent, queued)
         if queued:
             yield Launch(Slot(row), None, waits=True)
-    recovery = None if origin is None else _load_recovery_record(origin)
-    if placed and (founding if origin is None else recovery is not None):
+    if placed and (founding if origin is None else boundary):
         answered = [
             outcome.sequence
             for outcome, row in _recorded_outcome_events(mirror)[0]
             if row.user_attrs.get(ATTEMPT_ID_ATTR) not in first_read
-            and (recovery is None or outcome.sequence <= after + recovery.start_after_sequence)
+            and (origin is None or outcome.sequence <= after + boundary)
         ]
         if answered:
             _record_recovery_boundary(mirror, phase, upto=max(answered))
@@ -931,7 +918,7 @@ def _add_adopted(
     measured = _parsed_trial_outcome(content.user_attrs.get(TRIAL_OUTCOME_ATTR))
     assert measured is not None  # kept_attempts takes only attempts with an outcome.
     row = _adopted_row(phase, mirror, slot, content, asked, measured, sequence, abort)
-    row.user_attrs[TRIED_UNDER_ATTR] = match.tried_under
+    row.user_attrs[TRIAL_TARGET_ATTR] = max(_launch_target(phase, row), match.left_under)
     if passed:
         row.user_attrs[PASSED_OVER_ATTR] = [
             kept.owner.trial.user_attrs[ATTEMPT_ID_ATTR] for kept in passed
@@ -994,40 +981,15 @@ def walk(
         for row in mirror.get_trials(deepcopy=False)
     }
     by_result = retries_failures(phase)
-    whole_groups = draws_whole_groups(phase)
     while offers or through_target:
         trials = mirror.get_trials(deepcopy=False)
         draws = DrawHistory(trials)
         candidates = still_fitting(phase, offers, draws)
         at = max(draws.positions.values(), default=-1) + 1
-        left = phase.n_trials - len(draws.finished) - len(launching)
-        undrawn = draws.undrawn(phase)
-        fresh = _next_kept(phase, candidates, draws, held)
-        retry = None
-        if left > 0 and whole_groups:
-            standing = {
-                configuration_id(phase.search_space, row.params): row
-                for row in standing_repeat_attempts(trials)
-            }
-            for kept in candidates:
-                source = standing.get(kept.draw)
-                # It takes only a trial that nothing else needs.
-                if source is not None and _trial_run_state(source) == "FAIL" and left > undrawn:
-                    retry = Slot(source)
-                    break
-            # Other kept draws come before kept retries, and both before a launch, which would end
-            # the walk or give a kept retry's slot to a new group.
-            if undrawn and fresh:
-                retry = Slot(None)
         slot = next_slot(mirror, experiment, phase, launching, draws=draws)
-        # Settled draws let the target lapse, but their kept retries still fill it.
-        if slot is None and accepted_partial(mirror, experiment, phase) is None:
-            slot = retry
         if slot is None:
             return
         owed = slot.rerun is not None and slot.rerun.number in _released_trials(trials)
-        if retry is not None and slot.waiting is None and not owed:
-            slot = retry
         asked: optuna.trial.FrozenTrial | None = None
         if slot.rerun is not None:
             draw = configuration_id(phase.search_space, slot.rerun.params)
@@ -1035,7 +997,7 @@ def walk(
         else:
             if cells is not None and at >= cells:
                 return
-            fits = fresh
+            fits = _next_kept(phase, candidates, draws, held)
             if not fits and (cells is not None or not draws_adaptively(phase)):
                 asked = ask_draw(mirror, phase)
                 draw = configuration_id(phase.search_space, asked.params)
@@ -1490,18 +1452,14 @@ def _write_adopted(study: optuna.Study, step: Adopt) -> None:
 
 
 def _write_recovery(study: optuna.Study, mirror: optuna.Study) -> None:
-    """Record the failure policy's boundary that a walk set, once the study holds the outcome it names.
+    """Record the failure policy's boundary that a walk set. It sets one only after the rows it covers, which the study then holds.
 
     :param optuna.Study study: The live study.
     :param optuna.Study mirror: Its walked copy.
     """
-    recovery = _load_recovery_record(mirror)
-    if (
-        recovery is not None
-        and recovery != _load_recovery_record(study)
-        and recovery.start_after_sequence <= _recorded_outcome_sequence(study)
-    ):
-        study.set_user_attr(PHASE_RECOVERY_ATTR, mirror.user_attrs[PHASE_RECOVERY_ATTR])
+    recovery = mirror.user_attrs.get(PHASE_RECOVERY_ATTR)
+    if recovery != study.user_attrs.get(PHASE_RECOVERY_ATTR):
+        study.set_user_attr(PHASE_RECOVERY_ATTR, recovery)
 
 
 def accepted_boundary(

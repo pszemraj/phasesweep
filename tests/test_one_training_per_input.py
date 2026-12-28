@@ -740,7 +740,7 @@ def test_a_preview_expects_the_trials_of_a_renamed_child_under_an_open_parent(
 def test_a_widened_search_keeps_the_best_trial_that_fits(
     tmp_path: Path, others: tuple[int, ...], seed: int
 ) -> None:
-    """After a narrower range, more trials fit the wider one than the target holds. The best stays, whichever range drew it and whether the phase trained or took it."""
+    """After a narrower range, more trials fit the wider one than the target holds. The best wins, whichever range drew it and whether the phase trained or took it."""
     _trainer(tmp_path)
     grid = [_p(*others)] if others else []
     sampler: JsonObject = {"type": "tpe", "seed": seed}
@@ -759,7 +759,7 @@ def test_a_widened_search_keeps_the_best_trial_that_fits(
 @pytest.mark.integration
 @pytest.mark.parametrize("change", ["metric", "gate"])
 def test_a_changed_reading_keeps_the_best_trial_that_fits(tmp_path: Path, change: str) -> None:
-    """More trials fit the search than its target holds. They are read under the new settings before the best of them stay."""
+    """More trials fit the search than its target holds. All are read under the new settings, and the best one wins."""
     _trainer(tmp_path)
     for low, high in ((4, 10), (1, 6), (1, 10)):
         space: JsonObject = {"x": {"type": "int", "low": low, "high": high}}
@@ -807,32 +807,8 @@ def test_a_bound_that_refuses_every_trial_keeps_the_best_for_its_correction(tmp_
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("without", ["crash", "metric"])
-def test_a_bound_that_refuses_every_result_keeps_none_of_the_trials_without_one(
-    tmp_path: Path, without: str
-) -> None:
-    """Half of a grid's trials have no result under the edited metric. A search with room for the other half keeps those, also while its bound refuses them, so the corrected bound finds the best."""
-    trainer = _trainer(tmp_path)
-    if without == "crash":
-        (tmp_path / "crash").write_text("[1, 4]", encoding="utf-8")
-    else:
-        script = trainer.read_text(encoding="utf-8")
-        named = script.replace('"loss2": 2', '("loss2" if args.x in (2, 3) else "other"): 2')
-        trainer.write_text(named, encoding="utf-8")
-    run_experiment(_experiment(tmp_path, Step([_p(1, 2, 3, 4)], 4)))
-    search = _p(1, 2, 3, 4, **_RANDOM, n_trials=2)
-    edited = _experiment(tmp_path, Step([search], 0, key="loss" if without == "crash" else "loss2"))
-    metric = edited.metric.model_copy(update={"max": 0.01})
-    with pytest.raises(NoFeasibleTrialError, match="outside the metric bounds"):
-        run_experiment(edited.model_copy(update={"metric": metric}))
-
-    assert run_experiment(edited)["p"].params == {"x": 2}
-    assert len(_launched(tmp_path)) == 4
-
-
-@pytest.mark.integration
 def test_fewer_trials_of_an_unchanged_search_are_its_best(tmp_path: Path) -> None:
-    """Another metric and a lower target in one edit keep the best draws of a seeded search, not its first ones. A higher target then trains only what no trial trained."""
+    """Another metric and a lower target in one edit keep every draw of a seeded search, so the best one wins. A higher target then trains only what no trial trained."""
     _trainer(tmp_path)
     before = run_experiment(_experiment(tmp_path, Step([_drawn("random", 4.0, 8)], 8)))["p"]
     drawn = [json.loads(line)[0] for line in _launched(tmp_path)]
@@ -1121,7 +1097,7 @@ def test_a_raise_does_not_train_in_a_directory_that_holds_a_result(
 
 @pytest.mark.integration
 def test_a_widened_search_keeps_the_retries_of_a_crashed_repeat_group(tmp_path: Path) -> None:
-    """The best group crashed and its retries scored. A wider search with room for two groups keeps the retries, not the crashes."""
+    """The best group crashed and its retries scored. A wider search with room for two groups ranks the group by the retries and trains nothing."""
     _trainer(tmp_path)
     pairs = _p(1, 2, **_RANDOM, seeds=[0, 1])
     (tmp_path / "crash").write_text("[2]", encoding="utf-8")
@@ -1782,6 +1758,25 @@ def test_a_raise_that_launched_nothing_is_spent_for_a_taken_result(tmp_path: Pat
         run_experiment(gated)
 
     assert len(_launched(tmp_path)) == 3
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("retried", ["before-the-take", "after-the-take"])
+def test_a_raise_trains_a_refused_value_that_another_phase_tried_twice(
+    tmp_path: Path, retried: str
+) -> None:
+    """Two phases refuse x=4, and the first one tried it twice. The second took one of those results, so its raise trains the value instead of taking the other one."""
+    _trainer(tmp_path)
+    first = _p(2, 4, **_REFUSES_4)
+    second = _grid("q", "x", 2.5, 4, **(_KEEPS_2 if retried == "before-the-take" else _REFUSES_4))
+    again = {**first, "n_trials": 3}
+    earlier = Step([again], 1) if retried == "before-the-take" else Step([first, second], 1)
+    raised = Step([again, {**second, "n_trials": 3}], 1)
+
+    for step in (Step([first], 2), earlier, Step([again, second], 1), raised):
+        before = len(_launched(tmp_path))
+        run_experiment(_experiment(tmp_path, step))
+        assert len(_launched(tmp_path)) == before + step.needed
 
 
 @pytest.mark.integration

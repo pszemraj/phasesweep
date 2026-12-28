@@ -32,13 +32,12 @@ from phasesweep.config.search import (
     Sampler,
     SearchParam,
     configuration_id,
-    drawn_cells,
+    distinct_trials,
     draws_whole_groups,
     draws_whole_space,
     grid_search_space,
     nearest_untried,
     phase_draws,
-    retry_target_ceiling,
     sampler_search_space,
     space_contains,
     space_size,
@@ -52,7 +51,6 @@ from phasesweep.engine.state import (
     TRIAL_OUTCOME_ATTR,
     TRIAL_STATE_NAMES,
     TRIAL_TARGET_ATTR,
-    TRIED_UNDER_ATTR,
     InterruptedReruns,
     RecoveredTrialState,
     TrialStateName,
@@ -229,7 +227,7 @@ def _measured_trial_count(trials: Iterable[optuna.trial.FrozenTrial]) -> int:
 
 
 def _launch_target(phase: Phase, trial: optuna.trial.FrozenTrial) -> int:
-    """Return the ``n_trials`` a trial was launched under, or another phase's was first taken at.
+    """Return the ``n_trials`` a trial counts under: the one it was launched under or another phase's was first taken at, or a later one that left it alone before an edit.
 
     :param Phase phase: The trial's phase.
     :param optuna.trial.FrozenTrial trial: Its row. That of a launch to come records none yet.
@@ -237,17 +235,6 @@ def _launch_target(phase: Phase, trial: optuna.trial.FrozenTrial) -> int:
     """
     target = trial.user_attrs.get(TRIAL_TARGET_ATTR)
     return target if isinstance(target, int) else phase.n_trials
-
-
-def tried_under(phase: Phase, trial: optuna.trial.FrozenTrial) -> int:
-    """Return the ``n_trials`` a finished trial counts under: a kept one's in the study it came from.
-
-    :param Phase phase: The trial's phase.
-    :param optuna.trial.FrozenTrial trial: Its row.
-    :return int: The target.
-    """
-    recorded = trial.user_attrs.get(TRIED_UNDER_ATTR)
-    return recorded if isinstance(recorded, int) else _launch_target(phase, trial)
 
 
 class DrawHistory:
@@ -281,31 +268,37 @@ class DrawHistory:
                 and self.positions[row.number] not in self.measured
             )
         ]
-        self.owed = len(self.pending)
-        self.retried = len(self.finished) + self.owed - len(self.tries.keys() | set(self.pending))
-
-    def begun(self, phase: Phase) -> int:
-        """Count the repeat groups that hold a trial, each configuration one.
-
-        :param Phase phase: The phase.
-        :return int: The count.
-        """
-        space = phase.search_space
-        return len(
-            {
-                configuration_id(space, {name: row.params[name] for name in space})
-                for row in self.trials
-                if space.keys() <= row.params.keys()  # A trial that starts right now may lack some.
-            }
+        # Attempts beyond the first at their draw, finished or still owed.
+        self.retried = (
+            len(self.finished) + len(self.pending) - len(self.tries.keys() | set(self.pending))
         )
 
+    def begun(self, phase: Phase) -> set[str]:
+        """Find the repeat groups that hold a trial, each configuration one.
+
+        :param Phase phase: The phase.
+        :return set[str]: Their keys (:func:`phasesweep.engine.repeats.group_key`).
+        """
+        space = phase.search_space
+        return {
+            configuration_id(space, {name: row.params[name] for name in space})
+            for row in self.trials
+            if space.keys() <= row.params.keys()  # A trial that starts right now may lack some.
+        }
+
     def cells(self, phase: Phase) -> int | None:
-        """Return the draws that the target makes before the rest of it only retries failed ones (:func:`phasesweep.config.search.drawn_cells`).
+        """Return the draws that the target makes before the rest of it only retries failed ones.
+
+        A phase draws its :func:`phasesweep.config.search.distinct_trials`. Seeded random with ``repeats`` whose ``n_trials`` leaves some of them undrawn draws only whole repeat groups: as many as ``n_trials`` buys beyond the retries already spent, so a remainder never starts a partial group, and the ones it has begun, up to the number that ``n_trials`` buys whatever the retries cost.
 
         :param Phase phase: Phase whose ``n_trials`` is judged.
         :return int | None: The draws, or ``None`` when every slot of the target draws.
         """
-        return drawn_cells(phase, retried=self.retried, begun=self.begun(phase))
+        if phase.repeats is None or not draws_whole_groups(phase):
+            return distinct_trials(phase)
+        size = len(phase.repeats.values)
+        begun = min(len(self.begun(phase)), phase.n_trials // size)
+        return size * max(begun, (phase.n_trials - self.retried) // size)
 
     def undrawn(self, phase: Phase) -> int:
         """Count the draws the target owes that hold no position yet.
@@ -325,15 +318,11 @@ class DrawHistory:
         raised = phase.n_trials - self.undrawn(phase)
         drawn_under: dict[int, int] = {}
         for trial in self.trials:
-            # A trial the study kept from elsewhere is no first draw of its own.
-            kept = TRIED_UNDER_ATTR in trial.user_attrs and taken_from(trial) is None
-            drawn_under.setdefault(
-                self.positions[trial.number], 0 if kept else _launch_target(phase, trial)
-            )
+            drawn_under.setdefault(self.positions[trial.number], _launch_target(phase, trial))
         last_under: dict[int, int] = {}
         for trial in self.finished:
             position = self.positions[trial.number]
-            last_under[position] = max(tried_under(phase, trial), last_under.get(position, 0))
+            last_under[position] = max(_launch_target(phase, trial), last_under.get(position, 0))
         # Count draws first tried after each attempt without rescanning every draw per position.
         first_targets = sorted(drawn_under.values())
         return {
@@ -368,13 +357,10 @@ class DrawHistory:
         :param Phase phase: Phase whose ``n_trials`` is judged.
         :return int: The draws whose trainer never ran to an end, failed or not.
         """
-        left = phase.n_trials - len(self.finished)
         cells = self.cells(phase)
-        if cells is not None:
-            untried = cells - len(self.tries)
-            whole = draws_whole_space(phase) or draws_whole_groups(phase)
-            left = untried if whole else min(left, untried)
-        return max(0, left)
+        if cells is None or cells > phase.n_trials:
+            return max(0, phase.n_trials - len(self.finished))
+        return max(0, cells - len(self.tries))
 
     def target(self, phase: Phase) -> int:
         """Return the finished trials that meet the phase's target: the one completion rule.
@@ -387,19 +373,19 @@ class DrawHistory:
         :param Phase phase: Phase whose ``n_trials`` is judged.
         :return int: Finished trials at which the phase is complete.
         """
-        finished = len(self.finished)
-        ceiling = retry_target_ceiling(
-            phase,
-            finished=finished,
-            settled=len(self.settled(phase)),
-            retried=self.retried,
-            begun=self.begun(phase),
-        )
-        if ceiling is None:
+        cells = self.cells(phase)
+        if cells is None:
             return phase.n_trials
+        finished = len(self.finished)
+        ceiling = finished + max(0, cells - len(self.settled(phase)))
+        if phase.repeats is not None and draws_whole_groups(phase):
+            # A target that reaches the next whole group draws it instead of retrying.
+            ceiling = min(ceiling, self.retried + cells + len(phase.repeats.values) - 1)
         wanted, untried = phase.n_trials, self.untried(phase)
         if untried or draws_whole_space(phase):
             # Retries never take the first trial of a value or a repeat, such as one that an edit added.
+            # A covered search keeps this target once all are tried, so the run that trained the last one
+            # does not read as one that found its target met.
             wanted = max(wanted, finished + untried)
         return min(wanted, ceiling)
 
@@ -407,7 +393,7 @@ class DrawHistory:
         """Return the finished trials that a text about a phase stopped short counts toward.
 
         :param Phase phase: Phase whose ``n_trials`` is judged.
-        :return int: ``n_trials``, or more when retries used it up before every value was tried.
+        :return int: ``n_trials``, or more when retries used it up before every value or repeat was tried.
         """
         return max(phase.n_trials, self.target(phase))
 

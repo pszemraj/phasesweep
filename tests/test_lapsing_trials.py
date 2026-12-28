@@ -486,7 +486,7 @@ def test_the_failure_limit_still_aborts_a_phase_with_values_untried(tmp_path: Pa
 def test_a_changed_goal_keeps_the_retries_that_completed_a_groups_members(
     tmp_path: Path, twice: str
 ) -> None:
-    """A kept retry left out would leave its slot to a new group, and one that failed again, taken too early, would launch a third before the results still to be placed."""
+    """A changed goal keeps both trials of a retried member, also when the retry crashed too, so ``n_trials`` has no slot for a new group or a third try."""
     trainer, launches = _trainer(tmp_path, "1 0 2", "2 0 2", "3 0 2", "4 0 2", twice)
     shape = {
         "sampler": {"type": "random", "seed": 0},

@@ -122,25 +122,6 @@ def test_a_target_below_the_finished_trials_keeps_them_and_launches_nothing(tmp_
 
 
 @pytest.mark.integration
-def test_a_target_lowered_after_an_interruption_runs_only_the_rest(tmp_path: Path) -> None:
-    """A launch records its n_trials before any trial finishes, so after an interruption a lower target that still covers the finished trials continues the study."""
-    experiment = make_experiment(
-        persistent=tmp_path,
-        trainer=write_constant_trainer(tmp_path),
-        n_trials=3,
-        sampler=Sampler(type="random", seed=0),
-    )
-    run_experiment(experiment)
-    # A launch toward six trials interrupted after the third leaves this record.
-    addressed_phase_study(experiment).set_user_attr(TRIAL_TARGET_ATTR, 6)
-
-    winners = run_experiment(_with_trial_target(experiment, 4))
-
-    assert len(phase_trials(experiment)) == 4
-    assert winners["p"].completion["finished_trials"] == 4
-
-
-@pytest.mark.integration
 def test_a_base_value_every_trial_overrides_is_outside_the_study_identity(tmp_path: Path) -> None:
     """A trainer_config value a phase searches or inherits in every trial reaches none of its trials, so editing it continues every study and keeps the published result current; a base value a trial receives still refuses."""
     original = _two_phase_experiment(

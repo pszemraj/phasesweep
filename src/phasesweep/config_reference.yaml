@@ -77,7 +77,7 @@ phases: list[object] (required)
   - name: string (required)
 
     # Target finished trials, an integer >= 1. COMPLETE, INFEASIBLE and FAIL count, including results taken from another phase. Interrupted attempts do not.
-    # When the target is reached with no eligible feasible attempt, the phase fails. A target below the finished trials keeps them and launches nothing.
+    # When the target is reached with no eligible feasible attempt, the phase fails. A target below the finished trials keeps them all.
     # Recommended: one trial per configuration, spending the budget on more distinct values, such as 7 to 8 log-spaced learning rates.
     # See: ../../docs/runtime.md#timeouts-cleanup-and-continuation for raising it, retries, aborts and partial results.
     n_trials: int (required)

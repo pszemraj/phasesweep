@@ -584,7 +584,7 @@ def test_a_value_in_a_carried_partial_result_counts_with_its_last_score(
 def test_a_partial_result_accepted_past_n_trials_stands_in_later_runs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Two values crash twice and use up ``n_trials``. Two added values are owed their first trial beyond it, and the phase deadline cuts the second one. The partial result counts five of six trials, and later runs, a corrected metric included, go on from it without a launch."""
+    """Two values crash twice and use up ``n_trials``. Two added values are owed their first trial beyond it, and the phase deadline cuts the second one. The partial result counts five of six trials, and the dry run and later runs, a corrected metric included, go on from it without a launch."""
     started = tmp_path / "started"
     trainer, launches = write_launching_trainer(
         tmp_path,
@@ -607,9 +607,13 @@ def test_a_partial_result_accepted_past_n_trials_stands_in_later_runs(
     completion = partial.completion
     assert (completion["finished_trials"], completion["requested_trials"]) == (5, 6)
 
+    config = write_experiment_config(tmp_path / "experiment.yaml", widened)
+    preview = invoke_cli(["run", str(config), "--dry-run"]).output
+    assert "accepted a partial result at 5 of 6 trials" in preview
     for key in ("loss", "loss2"):
         again = run_experiment(_grid_run(tmp_path, trainer, 4, 4, key, **deadline))["p"]
         assert (again.params, again.completion["finished_trials"]) == (partial.params, 5)
+        assert again.completion["incomplete"] is True
     assert count_launches(launches) == 6
 
 

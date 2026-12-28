@@ -26,8 +26,6 @@ from phasesweep.config.search import (
     Repeats,
     Sampler,
     SearchParam,
-    drawn_cells,
-    retry_target_ceiling,
 )
 from phasesweep.engine.errors import (
     NoFeasibleTrialError,
@@ -42,7 +40,6 @@ from phasesweep.engine.optuna import (
 from phasesweep.engine.paths import GENERATION_SUMMARY_FILENAME, _experiment_dir
 from phasesweep.engine.state import (
     LEFT_NOTHING_TO_SCORE_ATTR,
-    PHASE_RECOVERY_ATTR,
     RERUN_OF_ATTR,
     TRIAL_OUTCOME_ATTR,
     TRIAL_TARGET_ATTR,
@@ -1217,37 +1214,6 @@ def test_a_member_retry_holds_its_slot_from_the_moment_it_exists(retry: str) -> 
     assert DrawHistory(study.get_trials()).target(phase) == (4 if retry == "FAIL" else 3)
 
 
-@pytest.mark.parametrize(
-    ("repeat_count", "target", "finished", "settled", "retried", "cells", "ceiling"),
-    [
-        pytest.param(4, 4, 9, 4, 5, 0, 8, id="below-spent-retries"),
-        pytest.param(2, 2, 5, 4, 1, 0, 2, id="buys-no-group"),
-        pytest.param(3, 6, 7, 6, 1, 3, 6, id="buys-one-group"),
-    ],
-)
-def test_lowered_target_counts_only_unmeasured_draws(
-    repeat_count: int,
-    target: int,
-    finished: int,
-    settled: int,
-    retried: int,
-    cells: int,
-    ceiling: int,
-) -> None:
-    """When a lowered target buys fewer draws than the study has measured, no draws remain to retry."""
-    phase = Phase(
-        name="p",
-        n_trials=target,
-        sampler=Sampler(type="random", seed=0),
-        search_space={"x": IntParam(type="int", low=1, high=9)},
-        repeats=Repeats(key="seed", values=list(range(1, repeat_count + 1))),
-    )
-    assert drawn_cells(phase, retried=retried) == cells
-    assert (
-        retry_target_ceiling(phase, finished=finished, settled=settled, retried=retried) == ceiling
-    )
-
-
 @pytest.mark.integration
 def test_status_under_a_lowered_target_counts_the_trials_it_holds(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
@@ -1666,7 +1632,6 @@ def test_raised_failure_limit_runs_only_the_cells_an_infeasible_streak_left_unru
     assert sorted(trial.params["x"] for trial in trials[2:]) == [1, 2]
     study = phase_study(experiment)
     assert _load_phase_policy_state(study, experiment).abort is None
-    assert study.user_attrs[PHASE_RECOVERY_ATTR]["trial_target"] == 4
 
     # The recovery spent no further work, and a later lower limit never reinterprets its outcomes.
     for limit in (3, 2):

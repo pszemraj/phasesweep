@@ -219,13 +219,11 @@ ATTEMPT_ID_ATTR = "phasesweep_attempt_id"
 # beside a payload it does not describe.
 PHASE_IDENTITY_ATTR = "phasesweep_phase_identity"
 STUDY_SCHEMA_ATTR = "phasesweep_study_schema_version"
-# On a study, the ``n_trials`` of its latest run; on a trial, the one it launched under.
+# On a study, the ``n_trials`` of its latest run; on a trial, the one it launched under. A study that
+# an edit opens gives a trial that of a later run that left it alone, which used up the raise.
 TRIAL_TARGET_ATTR = "phasesweep_trial_target"
-# On a trial taken from another study, the ``n_trials`` its configuration was last tried under, or
-# that of a study of the phase that ran to its end since, which used up the raise.
-TRIED_UNDER_ATTR = "phasesweep_tried_under"
-# On such a trial, the IDs of the other attempts at its input that got no row of their own. Its
-# study does not read them again, so no raise is spent on one.
+# On a trial taken from another study, the IDs of the other attempts at its input that got no row of
+# their own. Its study does not read them again, so no raise is spent on one.
 PASSED_OVER_ATTR = "phasesweep_passed_over"
 # Ordered terminal outcome used to reconstruct the failure circuit breaker
 # after a restart. Every terminal trial in a current-schema study has one. The
@@ -249,10 +247,8 @@ RERUN_OF_ATTR = "phasesweep_rerun_of"
 # ``trial``. The row belongs to the study that took it alone: no other study adopts it, and
 # nothing reads it again.
 TAKEN_FROM_ATTR = "phasesweep_taken_from"
-# Durable boundary established when the operator explicitly raises n_trials
-# after an abort or after crashes.
-# Outcomes through this sequence came before the raise; later failures form
-# the new streak.
+# The last completion sequence that no longer counts toward the failure limit.
+# A raised n_trials or limit records it, and later failures form a new streak.
 PHASE_RECOVERY_ATTR = "phasesweep_phase_recovery"
 # Accepted partial-timeout decision; replay selects without allocating the remaining trials.
 PHASE_DECISION_ATTR = "phasesweep_phase_decision"

@@ -352,8 +352,9 @@ class PhaseStatusPayload(_ToolPayload):
         ge=0,
         description=(
             "Finished trials at which the phase is complete: the configured n_trials, less the "
-            "retries that no failed trial needs. Higher when retries used n_trials up before "
-            "every value of a finite search was tried."
+            "retries that no failed trial needs. Higher when the retries already spent leave "
+            "n_trials too few trials for every value of a search it covers, or for every "
+            "repeat of a started group."
         ),
     )
     finished_trials_total: int | None = Field(
