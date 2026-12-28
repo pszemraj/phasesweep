@@ -934,7 +934,7 @@ def _keep_pending_takes(
             owners = [
                 attempt.owner
                 for attempt, _ in possible_takes(
-                    experiment, phase, payloads[phase.name], pool.attempts, pool.studies, marks
+                    experiment, phase, layer, pool.attempts, pool.studies, marks
                 )
                 if all(
                     may_draw(payloads[name], experiment.phase(name), attempt.trained, marks) is None

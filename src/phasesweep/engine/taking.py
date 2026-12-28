@@ -10,7 +10,7 @@ from __future__ import annotations
 import copy
 import json
 from collections import Counter, defaultdict
-from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence, Set
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from functools import cache
 from pathlib import Path
 from typing import NamedTuple
@@ -66,9 +66,11 @@ from phasesweep.engine.state import (
 )
 from phasesweep.engine.trainings import (
     ExperimentAttempt,
+    ParentLayer,
     TrainingPool,
     drawn_params,
     may_draw,
+    redrawn_params,
     trained_input,
 )
 from phasesweep.engine.trial import EnvironmentIdentity
@@ -139,7 +141,7 @@ def lend(
 ) -> Lending:
     """Find what the experiment's other phases trained that this phase draws.
 
-    A draw is certain when ``n_trials`` covers the whole search space, when an earlier study of the phase took its result, or when a name the config dropped, or gave another search, trained it in this very search (:class:`_Claim`). A phase that launched none of its own draws also continues such a name's search of the same values under another sampler or, without one, takes what a dropped name trained. Any other result waits until the sampler draws its configuration, which happens only in a finite search space: counted before that, it would be a trial the sampler never asked for.
+    A draw is certain when ``n_trials`` covers the whole search space, when an earlier study of the phase took its result, or when the phase goes on from the study that holds it (:func:`former_studies`). Any other result waits until the sampler draws its configuration, which happens only in a finite search space: counted before that, it would be a trial the sampler never asked for.
 
     :param Experiment experiment: The config.
     :param Phase phase: The phase.
@@ -150,8 +152,7 @@ def lend(
     :return Lending: The attempts, and what a changed variable or the phase's name in the input leaves out.
     """
     payload = _identity_payload(experiment, phase, inherited)
-    names = {each.name for each in experiment.phases}
-    claim = _claim(experiment, phase, pool.studies)
+    search = _own_search(experiment, phase, ParentLayer(dict(inherited)), pool.studies)
     drawn = [
         (attempt, params)
         for attempt in pool.attempts
@@ -163,9 +164,6 @@ def lend(
         )
         is not None
     ]
-    # Trials under another parent's value say nothing about which search the phase continues.
-    fits = {_attempt_id(attempt.owner.trial) for attempt, _ in drawn}
-    moved = claim.exact & fits or claim.alike & fits
     own = {
         attempt.trained.unnamed or attempt.trained.key: attempt.finished
         for attempt in sorted(pool.attempts, key=lambda attempt: attempt.finished)
@@ -174,12 +172,8 @@ def lend(
     whole = draws_whole_space(phase)
     finite = distinct_trials(phase) is not None
     start = inherited_start(phase, inherited_baselines(experiment, phase, inherited))
-    # Of several names the config dropped, a phase continues the one that ran its search.
-    gone = moved or {_attempt_id(each.owner.trial) for each, _ in drawn if each.phase not in names}
-    search = claim.took.keys() | claim.exact | (set() if own else gone)
     unfinished = _unfinished_inputs(payload, phase, pool.attempts, search)
     matches: list[tuple[ExperimentAttempt, JsonObject, bool]] = []
-    goes_on: set[str] = set()
     elsewhere: dict[str, optuna.trial.FrozenTrial] = {}
     lenders: set[str] = set()
     # What this phase would take if the input did not name the phase that trained it.
@@ -187,12 +181,10 @@ def lend(
     for attempt, params in drawn:
         unnamed = attempt.trained.unnamed
         attempt_id = _attempt_id(attempt.owner.trial)
-        left = attempt_id in search
-        unasked = whole or left
-        if not claim.admits(attempt, left=left):
+        unasked = whole or attempt_id in search
+        # What another phase left unfinished is its own to go on with.
+        if not (attempt.finished or search.get(attempt_id)):
             continue
-        if left and (claim.own(attempt) or not attempt.finished):
-            goes_on.add(attempt_id)
         first_drawn = start is not None and start == inheritance_cell(
             phase.search_space, {key: params[key] for key in start}
         )
@@ -238,7 +230,7 @@ def lend(
             params,
             readings[_attempt_id(attempt.owner.trial)],
             unasked=unasked,
-            continued=_attempt_id(attempt.owner.trial) in goes_on,
+            continued=search.get(_attempt_id(attempt.owner.trial), False),
             finishes=unfinished.get(attempt.trained.key, False),
         )
         for attempt, params, unasked in matches
@@ -256,50 +248,51 @@ def lend(
 def possible_takes(
     experiment: Experiment,
     phase: Phase,
-    payload: JsonObject,
+    inherited: Mapping[str, JsonValue],
     attempts: Sequence[ExperimentAttempt],
     studies: Sequence[optuna.Study],
     marks: Mapping[str, SearchParam],
 ) -> Iterator[tuple[ExperimentAttempt, JsonObject]]:
     """Find what the phase could take from others if the values its parents have yet to select turn out right.
 
-    An endless search takes only the trials of a dropped name, those of another name's earlier search that it continues, those it took before and results at the input of a trial it left unfinished.
+    An endless search takes only the trials it goes on from (:func:`former_studies`), those it took before and results at the input of a trial it left unfinished.
 
     :param Experiment experiment: The config.
     :param Phase phase: The phase.
-    :param JsonObject payload: Its identity payload, a mark in place of each inherited value that no phase has selected yet.
+    :param Mapping[str, JsonValue] inherited: Its parent layer, a mark in place of each value that no phase has selected yet.
     :param Sequence[ExperimentAttempt] attempts: The trials to choose from.
     :param Sequence[optuna.Study] studies: Every study of the experiment.
     :param Mapping[str, SearchParam] marks: The searched parameter each mark stands for a value of.
     :return Iterator[tuple[ExperimentAttempt, JsonObject]]: Each such attempt and the params the phase would draw it under.
     """
     endless = distinct_trials(phase) is None
-    names = {each.name for each in experiment.phases}
-    claim = _claim(experiment, phase, studies)
-    gone = {_attempt_id(each.owner.trial) for each in attempts if each.phase not in names}
-    search = claim.exact | claim.alike | claim.took.keys() | gone
+    payload = _identity_payload(experiment, phase, inherited)
+    search = _own_search(experiment, phase, ParentLayer(dict(inherited), marks), studies)
     unfinished = _unfinished_inputs(payload, phase, attempts, search)
     for attempt in attempts:
         if attempt.phase == phase.name:
             continue
-        left = _attempt_id(attempt.owner.trial) in search
-        if endless and not (left or attempt.trained.key in unfinished):
+        attempt_id = _attempt_id(attempt.owner.trial)
+        if endless and not (attempt_id in search or attempt.trained.key in unfinished):
             continue
-        if not claim.admits(attempt, left=left):
+        if not (attempt.finished or search.get(attempt_id)):
             continue
         if (params := may_draw(payload, phase, attempt.trained, marks)) is not None:
             yield attempt, params
 
 
 def _unfinished_inputs(
-    payload: JsonObject, phase: Phase, attempts: Sequence[ExperimentAttempt], search: Set[object]
+    payload: JsonObject,
+    phase: Phase,
+    attempts: Sequence[ExperimentAttempt],
+    search: Collection[object],
 ) -> dict[str, bool]:
     """Find the inputs a phase still owes a result to go on with its trials: those of its unfinished ones and, under ``repeats``, the missing members of the groups it started. It takes the score of whichever phase finishes one.
 
     :param JsonObject payload: The phase's current identity payload.
     :param Phase phase: The phase.
     :param Sequence[ExperimentAttempt] attempts: What the experiment trained.
-    :param Set[object] search: The attempts of other names that belong to the phase's search.
+    :param Collection[object] search: The attempts of other names that belong to the phase's search.
     :return dict[str, bool]: By the key of the input, whether a trial of the phase was interrupted there.
     """
     held = [
@@ -324,156 +317,145 @@ def _unfinished_inputs(
     return {key: stopped for key, stopped in owed.items() if key not in done}
 
 
-class _Claim(NamedTuple):
-    """The attempts of other phase names that belong to the search a phase runs, by attempt ID."""
-
-    #: Those of this very search in studies of a name that runs another now, as after a rename.
-    exact: Set[object]
-    #: Those of a search of the same values under another sampler, which the phase continues only without the first.
-    alike: Set[object]
-    #: Those of a study the phase goes on from (:func:`continuing_phases`).
-    heir: Set[object]
-    #: Those that a study of the phase took, and whether as trials of its own (:attr:`phasesweep.engine.optuna.TakenFrom.former`).
-    took: Mapping[object, bool]
-
-    def own(self, attempt: ExperimentAttempt) -> bool:
-        """Say whether the phase counts an attempt as a trial it ran itself.
-
-        :param ExperimentAttempt attempt: The attempt, of another phase name.
-        :return bool: Whether it does.
-        """
-        attempt_id = _attempt_id(attempt.owner.trial)
-        return self.took.get(attempt_id, attempt_id in self.heir)
-
-    def admits(self, attempt: ExperimentAttempt, *, left: bool) -> bool:
-        """Say whether the phase can take an attempt.
-
-        A crash has spent a trial of the phase that goes on from its study. An interrupted trial still owes its result to every phase that continues its search: the first to run goes on from its checkpoint, and the others take the score.
-
-        :param ExperimentAttempt attempt: The attempt, of another phase name.
-        :param bool left: Whether the phase continues the search it belongs to.
-        :return bool: Whether it can.
-        """
-        owed = self.own(attempt) or _trial_interrupted(attempt.owner.trial)
-        return attempt.finished or (left and owed)
-
-
-def _claim(experiment: Experiment, phase: Phase, studies: Sequence[optuna.Study]) -> _Claim:
-    """Collect what the ledger holds of the search a phase runs. A study includes what it kept from an earlier edit.
+def _own_search(
+    experiment: Experiment, phase: Phase, layer: ParentLayer, studies: Sequence[optuna.Study]
+) -> dict[object, bool]:
+    """Collect the attempts of other phase names that belong to a phase's search: those of the studies it goes on from, and those that its own studies took.
 
     :param Experiment experiment: The config.
     :param Phase phase: The phase.
+    :param ParentLayer layer: What it inherits.
     :param Sequence[optuna.Study] studies: Every study of the experiment.
-    :return _Claim: The attempts.
+    :return dict[object, bool]: By attempt ID, whether the phase ran it itself, so that it goes on from an interrupted one and a crash has spent a trial.
     """
 
-    def values(settings: JsonObject | None) -> JsonObject:
-        return {**(settings or {}), "sampler": None}
+    def rows(study: optuna.Study) -> Iterator[tuple[object, TakenFrom | None]]:
+        for row in study.get_trials(deepcopy=False):
+            yield row.user_attrs.get(ATTEMPT_ID_ATTR), taken_from(row)
 
-    searches = {each.name: current_draws(each) for each in experiment.phases}
-    here = searches[phase.name]
-    exact: set[object] = set()
-    alike: set[object] = set()
-    heir: set[object] = set()
-    took: dict[object, bool] = {}
+    own: dict[object, bool] = {
+        attempt: True
+        for study in former_studies(experiment, phase, layer, studies)
+        for attempt, source in rows(study)
+        if source is None or source.former
+    }
     for study in studies:
-        named, record = _study_phase(study.study_name), _recorded_identity(study)
-        rows = {
-            row.user_attrs.get(ATTEMPT_ID_ATTR): taken_from(row)
-            for row in study.get_trials(deepcopy=False)
-        }
-        if named is None or record is None:
-            continue
-        if named[1] == phase.name:
-            took |= {row: source.former for row, source in rows.items() if source is not None}
-            continue
-        if phase in continuing_phases(experiment, study):
-            heir |= {row for row, source in rows.items() if source is None or source.former}
-        ran = draw_settings(json_object(record["payload"]["phase"]))
-        now = searches.get(named[1])
-        if now != ran == here:
-            exact |= rows.keys()
-        elif values(now) != values(ran) == values(here):
-            alike |= rows.keys()
-    return _Claim(exact, alike, heir, took)
+        named = _study_phase(study.study_name)
+        if named is not None and named[1] == phase.name:
+            for attempt, source in rows(study):
+                if source is not None:
+                    own[attempt] = source.former or own.get(attempt, False)
+    return own
 
 
-def continuing_phases(experiment: Experiment, study: optuna.Study) -> list[Phase]:
-    """Find the phases that go on from a study, at most one of those with the same parents: it waits for a trainer that a killed run left there and counts its crashes, at the inputs it draws.
+def former_studies(
+    experiment: Experiment, phase: Phase, layer: ParentLayer, studies: Sequence[optuna.Study]
+) -> list[optuna.Study]:
+    """Find the studies that a phase ran under another name, whose trials are its own as those of its earlier studies are: the one answer for the trials it counts, the checkpoints it goes on from and the trainers a run waits for.
 
-    That is the phase that runs the study's search now: the one of its name, else the first in the config, as when ``lr`` becomes ``lr_coarse`` and a narrower ``lr`` is added. When none does, it is the phase of its name, however that was edited. For a name the config dropped, an edit came with the rename, so it is the first phase that searches the same values with another sampler, else the first that searches the same keys. Phases with other parents draw other inputs, though they may search the same values, as one learning rate phase per optimizer does. A phase that ran its present search beside the study is no new name of it (:func:`_neighbors`).
+    Of several, it goes on from those whose search is the closest to its own (:func:`_succession`), if it draws an input of theirs.
 
     :param Experiment experiment: The config.
-    :param optuna.Study study: A study of any phase.
-    :return list[Phase]: The phases, the one of the study's name first, or none for a dropped name whose search no phase runs.
+    :param Phase phase: The phase.
+    :param ParentLayer layer: What it inherits.
+    :param Sequence[optuna.Study] studies: Every study of the experiment.
+    :return list[optuna.Study]: The studies.
+    """
+    payload = _identity_payload(experiment, phase, layer.values)
+    found: dict[int, list[optuna.Study]] = defaultdict(list)
+    for study in studies:
+        degree = _succession(experiment, phase, study, studies)
+        if degree is not None and redrawn_params(experiment, study, payload, phase, layer):
+            found[degree].append(study)
+    return found[min(found)] if found else []
+
+
+def _succession(
+    experiment: Experiment, phase: Phase, study: optuna.Study, studies: Sequence[optuna.Study]
+) -> int | None:
+    """Say how a phase comes to go on from a study of another name.
+
+    The first phase that runs the study's search does, else the first that searches the same values with another sampler, the one of the study's name before the others. So ``lr`` can become ``lr_coarse`` beside a narrower ``lr``. Without either, an edit came with the rename: every phase that is new since goes on from a name that is gone, at the inputs it draws. Phases are compared with those that have the same parents. The others draw other inputs, though they may run the same search under the study's name, as one learning rate phase per optimizer does. A phase that a run held beside the study is no new name of it.
+
+    :param Experiment experiment: The config.
+    :param Phase phase: The phase.
+    :param optuna.Study study: The study.
+    :param Sequence[optuna.Study] studies: Every study of the experiment.
+    :return int | None: 0 for the same search, 1 for the same values, 2 for a name that is gone, or ``None``.
     """
     named, record = _study_phase(study.study_name), _recorded_identity(study)
-    phases = sorted(experiment.phases, key=lambda each: named is None or each.name != named[1])
-    own = phases[0] if named is not None and phases[0].name == named[1] else None
-    if record is None:
-        return [] if own is None else [own]
+    if named is None or named[1] == phase.name or record is None:
+        return None
+    ran = draw_settings(json_object(record["payload"]["phase"]))
+    runs = _runs(experiment, [study])
+    launched = [run[named[1]] for run in runs if named[1] in run]
+    parents = [inherits for _, inherits in launched]
+    peers = sorted(
+        (
+            each
+            for each in experiment.phases
+            if each.inherits == phase.inherits
+            or (each.name == named[1] and each.inherits in parents)
+        ),
+        key=lambda each: each.name != named[1],
+    )
+    others = [
+        other for other in studies if _study_phase(other.study_name) == (named[0], phase.name)
+    ]
+    runs += [
+        run
+        for run in _runs(experiment, others)
+        if named[1] in run and run[named[1]][0] == ran and run[named[1]][1] in parents
+    ]
 
-    def likeness(settings: JsonObject) -> tuple[JsonObject, JsonObject, JsonObject]:
-        """Give the settings from the whole search to what it is about."""
-        keys: list[JsonValue] = [*sorted(json_object(settings["search_space"]))]
-        about: JsonObject = {"keys": keys, "fixed_overrides": settings["fixed_overrides"]}
-        return settings, {**settings, "sampler": None}, about
+    def values(settings: JsonObject) -> JsonObject:
+        return {**settings, "sampler": None}
 
-    ran = likeness(draw_settings(json_object(record["payload"]["phase"])))
-    now = [(each, likeness(current_draws(each))) for each in phases]
-    if any(each is not own and has[-1] == ran[-1] for each, has in now):
-        beside = _neighbors(experiment, study)
-        now = [(each, has) for each, has in now if each is own or (each.name, has[0]) not in beside]
-    found = []
-    for parents in dict.fromkeys(tuple(each.inherits) for each in phases):
-        peers = [(each, has) for each, has in now if tuple(each.inherits) == parents]
-        exact, alike, about = (
-            next((each for each, has in peers if has[degree] == wanted), None)
-            for degree, wanted in enumerate(ran)
-        )
-        if own is None:
-            heir = exact or alike or about
-        else:
-            heir = exact or (own if tuple(own.inherits) == parents else None)
-        if heir is not None:
-            found.append(heir)
-    return found
+    for degree, wanted in enumerate((ran, values(ran))):
+        for each in peers:
+            draws = current_draws(each)
+            if (values(draws) if degree else draws) != wanted:
+                continue
+            if each.name == named[1]:
+                return None
+            if not any(each.name in run and run[each.name][0] == draws for run in runs):
+                return degree if each is phase else None
+    kept = any(each.name == named[1] for each in experiment.phases)
+    return None if kept or any(phase.name in run for run in runs) else 2
 
 
-def _neighbors(experiment: Experiment, study: optuna.Study) -> list[tuple[str, JsonObject]]:
-    """List the phases of the configs under which a study's trials were launched.
+def _runs(
+    experiment: Experiment, studies: Iterable[optuna.Study]
+) -> list[Mapping[str, tuple[JsonObject, list[str]]]]:
+    """List the phases of each run that launched a trial of some studies.
 
     :param Experiment experiment: The config, which says where the runs recorded theirs.
-    :param optuna.Study study: A study of any phase.
-    :return list[tuple[str, JsonObject]]: Each one's name and what it drew then.
+    :param Iterable[optuna.Study] studies: The studies.
+    :return list[Mapping[str, tuple[JsonObject, list[str]]]]: By phase name, what each phase drew and its parents.
     """
     root = _experiment_dir(experiment)
     generations = {
         row.user_attrs.get(GENERATION_ID_ATTR)
+        for study in studies
         for row in study.get_trials(deepcopy=False)
         if taken_from(row) is None
     }
-    return [
-        ran
-        for generation in generations
-        if isinstance(generation, str)
-        for ran in _phases_of_run(root, generation)
-    ]
+    return [_phases_of_run(root, each) for each in generations if isinstance(each, str)]
 
 
 @cache
-def _phases_of_run(root: Path, generation: str) -> list[tuple[str, JsonObject]]:
+def _phases_of_run(root: Path, generation: str) -> Mapping[str, tuple[JsonObject, list[str]]]:
     """Read the phases of the config a run recorded, which never changes.
 
     :param Path root: The experiment's artifact root.
     :param str generation: The run's generation ID.
-    :return list[tuple[str, JsonObject]]: Each phase's name and what it drew, or none when the record is gone.
+    :return Mapping[str, tuple[JsonObject, list[str]]]: By name, what each phase drew and its parents; empty when the record is gone.
     """
     try:
         ran = _load_generation_experiment(root, generation)
     except PhaseSweepError:
-        return []
-    return [(phase.name, current_draws(phase)) for phase in ran.phases]
+        return {}
+    return {phase.name: (current_draws(phase), phase.inherits) for phase in ran.phases}
 
 
 def winning_attempts(winners: Iterable[Winner]) -> set[str]:

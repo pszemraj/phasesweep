@@ -22,7 +22,7 @@ from phasesweep.engine.adoption_plan import PendingRereadNotice
 from phasesweep.engine.artifact_roots import study_started
 from phasesweep.engine.artifacts import read_yaml_or_none
 from phasesweep.engine.bounds import trial_reason
-from phasesweep.engine.cleanup import LeftTrials, left_trials
+from phasesweep.engine.cleanup import LeftTrials, continuing_phases, left_trials
 from phasesweep.engine.code_state import (
     CodeState,
     CodeStateGroup,
@@ -136,7 +136,7 @@ from phasesweep.engine.status_refusals import (
     _pending_study_notices,
     _phase_refusals,
 )
-from phasesweep.engine.taking import continuing_phases, counted_takes
+from phasesweep.engine.taking import counted_takes
 from phasesweep.engine.trial_dirs import producing_attempts, removed_directory_notes
 from phasesweep.errors import (
     OperatorAction,
@@ -1108,9 +1108,9 @@ def _addressed_phase_studies(
         experiment, studies, replayed.addresses, replayed.unresolved, pool
     )
     left = [
-        left_trials(experiment, found, replayed.layers)
-        for found in studies.values()
-        if any(continuing_phases(experiment, study) for study in found)
+        left_trials(experiment, name, studies, replayed.layers)
+        for name, found in studies.items()
+        if any(continuing_phases(experiment, each, studies, replayed.layers) for each in found)
     ]
     unsettled = LeftTrials(sum(each.running for each in left), sum(each.wanted for each in left))
     return _AddressedPhases(addressed, pending, unsettled, replayed)

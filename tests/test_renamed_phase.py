@@ -22,6 +22,7 @@ from phasesweep.engine.ledger import validate_ledger
 from phasesweep.engine.optuna import _trial_run_state
 from phasesweep.engine.read import inspect_status
 from tests.conftest import (
+    invoke_cli,
     json_key_metric,
     make_experiment,
     phase_trials,
@@ -141,6 +142,14 @@ def _range(name: str, low: float, high: float, *seeds: int) -> Phase:
             "search_space": {"x": x},
             "repeats": {"key": "seed", "values": [*seeds], "reduce": "mean"} if seeds else None,
         }
+    )
+
+
+def _optimizer(name: str) -> Phase:
+    """Fix the optimizer that a branch of learning rate searches inherits."""
+    fixed: dict[str, object] = {"optimizer": name}
+    return Phase.model_validate(
+        {"name": name, "n_trials": 1, "gpu_policy": "none", "fixed_overrides": fixed}
     )
 
 
@@ -283,19 +292,9 @@ def test_a_branch_goes_on_from_its_own_trials_beside_one_with_the_same_search(
     """Two optimizers have a phase of their own each, over the same values. The second one's run crashed at a value and was stopped at another. After a rename, or a value added under the same name, that branch counts the crash and goes on with the stopped trial or its trainer, though the first branch runs the very search it ran."""
 
     def branches(adam: str, muon: str, *more: int) -> list[Phase]:
-        optimizers = [
-            Phase.model_validate(
-                {
-                    "name": name,
-                    "n_trials": 1,
-                    "gpu_policy": "none",
-                    "fixed_overrides": {"optimizer": name},
-                }
-            )
-            for name in ("adam", "muon")
-        ]
         return [
-            *optimizers,
+            _optimizer("adam"),
+            _optimizer("muon"),
             _grid(adam, 1, 2, 3, inherits=["adam"]),
             _grid(muon, 1, 2, 3, *more, inherits=["muon"]),
         ]
@@ -320,6 +319,95 @@ def test_a_branch_goes_on_from_its_own_trials_beside_one_with_the_same_search(
     assert sorted(sweep.launches()[len(before) :]) == sorted(
         [*resumed, (last, False), *((value, False) for value in added)]
     )
+
+
+def _tuned(name: str, optimizer: str, *, continuous: bool) -> list[Phase]:
+    """Search four learning rates under an optimizer."""
+    search = _range(name, 1, 9) if continuous else _grid(name, 1, 2, 3, 4)
+    return [_optimizer(optimizer), search.model_copy(update={"inherits": [optimizer]})]
+
+
+@pytest.mark.parametrize("continuous", [False, True], ids=["grid", "range"])
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGKILL])
+def test_a_branch_goes_on_under_a_new_name_beside_a_new_branch_under_its_old_one(
+    sweep: _Sweep, sig: signal.Signals, continuous: bool
+) -> None:
+    """``lr`` searched under Adam when its run was stopped at a value. It is ``lr_adam`` now, and ``lr`` runs the same search under Muon. ``lr_adam`` goes on with the stopped trial or its trainer, and ``lr`` trains four values of its own."""
+    old = _tuned("lr", "adam", continuous=continuous)
+    held = _order(sweep, *old)[3]
+    sweep.stop_at(sweep.experiment(*old), sig, held)
+    before = sweep.launches()
+    new = _tuned("lr_adam", "adam", continuous=continuous)
+    experiment = sweep.experiment(*new, *_tuned("lr", "muon", continuous=continuous))
+
+    if sig == signal.SIGKILL:
+        sweep.finish_waiting(experiment)
+    else:
+        sweep.release()
+        run_experiment(experiment)
+
+    launched = sweep.launches()[len(before) :]
+    resumed = [(held, True)] if sig == signal.SIGINT else []
+    assert [each for each in launched if each[1]] == resumed
+    # The rest: one more for ``lr_adam``, then the fixed optimizer and four values for ``lr``.
+    assert len(launched) == len(resumed) + 1 + 1 + 4
+
+
+def test_a_finished_branch_keeps_its_winner_when_its_name_goes_to_another(sweep: _Sweep) -> None:
+    """``lr_adam`` is the finished ``lr``, a continuous search, so only the new ``lr`` trains."""
+    before = run_experiment(sweep.experiment(*_tuned("lr", "adam", continuous=True)))
+    launched = len(sweep.launches())
+    phases = _tuned("lr_adam", "adam", continuous=True) + _tuned("lr", "muon", continuous=True)
+
+    after = run_experiment(sweep.experiment(*phases))
+
+    assert after["lr_adam"].params == before["lr"].params
+    assert len(sweep.launches()) == launched + 1 + 4
+
+
+def test_a_rename_leaves_an_equal_search_beside_it_alone(sweep: _Sweep) -> None:
+    """``a`` and ``b`` search one range, and the run is stopped in ``a``. Once ``a`` has a new name, ``b`` still trains the values it draws itself, as it does beside ``a``."""
+    pair = _range("a", 1, 9), _range("b", 1, 9)
+    first, held, _, _, *own = _order(sweep, *pair)
+    sweep.stop_at(sweep.experiment(*pair), signal.SIGINT, held)
+    sweep.release()
+
+    run_experiment(sweep.experiment(_range("renamed", 1, 9), _range("b", 1, 9)))
+
+    launched = [value for value, _ in sweep.launches()]
+    assert launched[:3] == [first, held, held]
+    assert launched[-4:] == own and len(launched) == 3 + 2 + 4
+
+
+@pytest.mark.parametrize("n_trials", [2, 3])
+def test_a_phase_renamed_and_narrowed_waits_for_the_trainer_it_still_searches(
+    sweep: _Sweep, n_trials: int
+) -> None:
+    """Two of three values finished and the controller was killed at the third. The new name searches that one and one of the others, so it needs the trainer's result and nothing else."""
+    *finished, held = _order(sweep, _grid("lr", 1, 2, 3))
+    sweep.stop_at(sweep.experiment(_grid("lr", 1, 2, 3)), signal.SIGKILL, held)
+
+    sweep.finish_waiting(sweep.experiment(_grid("rate", finished[0], held, n_trials=n_trials)))
+
+    assert [value for value, _ in sweep.launches()] == [*finished, held]
+
+
+def test_prune_deletes_what_a_former_name_trained_in_a_phases_directory(sweep: _Sweep) -> None:
+    """``first`` was stopped at a value, and ``second`` went on from it. Then ``first`` came back beside it. ``prune`` deletes the losers in the directories of ``first``, one of which ``second`` finished, and the next run still trains nothing."""
+    _, held, _ = _order(sweep, _grid("first", 1, 2, 3))
+    sweep.stop_at(sweep.experiment(_grid("first", 1, 2, 3)), signal.SIGINT, held)
+    sweep.release()
+    run_experiment(sweep.experiment(_grid("second", 1, 2, 3, 4)))
+    both = sweep.experiment(_grid("first", 1, 2, 3), _grid("second", 1, 2, 3, 4))
+    run_experiment(both)
+    launched = sweep.launches()
+    config = str(write_experiment_config(sweep.root / "exp.yaml", both))
+
+    pruned = invoke_cli(["prune", config, "--confirm"]).output
+
+    assert "Deleted 3 trial directories" in pruned
+    run_experiment(both)
+    assert sweep.launches() == launched
 
 
 def test_a_crash_spends_a_trial_of_one_new_phase(sweep: _Sweep) -> None:
@@ -353,7 +441,7 @@ def test_a_crash_is_not_counted_by_a_phase_that_stood_beside_it(sweep: _Sweep) -
 def test_a_widened_phase_waits_for_its_trainer_beside_one_with_its_old_search(
     sweep: _Sweep,
 ) -> None:
-    """The controller was killed while ``lr`` trained. ``other`` still runs the search that ``lr`` had, but one finished result is all it takes, so ``lr`` waits for the trainer."""
+    """The controller was killed while ``lr`` trained. ``other`` still runs the search that ``lr`` had, but stood beside it, so ``lr`` waits for the trainer and trains one more value, and ``other`` trains the one value it draws itself."""
     other = _range("other", 1, 9).model_copy(update={"n_trials": 1})
     held = _order(sweep, _range("lr", 1, 9))[2]
     sweep.stop_at(sweep.experiment(_range("lr", 1, 9), other), signal.SIGKILL, held)
@@ -361,7 +449,7 @@ def test_a_widened_phase_waits_for_its_trainer_beside_one_with_its_old_search(
     sweep.finish_waiting(sweep.experiment(_range("lr", 1, 12), other))
 
     launched = [value for value, _ in sweep.launches()]
-    assert launched.count(held) == 1 and len(launched) == 4
+    assert launched.count(held) == 1 and len({*launched}) == len(launched) == 4 + 1
 
 
 def test_a_failure_limit_stands_under_a_new_name(sweep: _Sweep) -> None:

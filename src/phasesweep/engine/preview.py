@@ -113,7 +113,7 @@ from phasesweep.engine.study_policy import (
     _validate_study_direction,
     validate_adopted_environment,
 )
-from phasesweep.engine.taking import NOTHING_LENT, Lending, continuing_phases, counted_takes
+from phasesweep.engine.taking import NOTHING_LENT, Lending, counted_takes
 from phasesweep.engine.trainings import NO_PARENT, ParentLayer, training_pool
 from phasesweep.engine.trial import EnvironmentIdentity, _environment_identity
 from phasesweep.errors import PhaseSweepError
@@ -379,7 +379,7 @@ def _preview_ledger(
             raise unread_result_refusal(name, "the dry run cannot count its trials", active=active)
     # An active run may still own them.
     left = {
-        name: left_trials(experiment, captured[name], replayed.layers)
+        name: left_trials(experiment, name, captured, replayed.layers)
         for name, each in recovered.items()
         if each.running and not active
     }
@@ -764,8 +764,7 @@ def replay_addresses(
         if (named := _study_phase(study.study_name)) is not None:
             captured.setdefault(named[1], []).append(study)
     studies: Mapping[str, Sequence[optuna.Study]] = {
-        name: project_left_trials(experiment, name, found, roots)
-        for name, found in captured.items()
+        name: project_left_trials(experiment, name, captured, roots) for name in captured
     }
     counted: set[object] = _assumed_attempts(studies)
     while True:
@@ -822,10 +821,6 @@ def _replay_phases(
     """
     needed = {parent for phase in experiment.phases for parent in phase.inherits}
     roots = {phase.name: NO_PARENT for phase in experiment.phases if not phase.inherits}
-    left_to = {
-        name: [each for study in found for each in continuing_phases(experiment, study)]
-        for name, found in captured.items()
-    }
     studies = dict(projected)
     trainings = PlannedTrainings(
         training_pool(experiment, [*itertools.chain(*studies.values())]), hopeful=True
@@ -841,11 +836,10 @@ def _replay_phases(
         inherited_winners = {parent: winners[parent] for parent in phase.inherits}
         layers[phase.name] = trainings.layer(phase, inherited_winners)
         for name, found in captured.items() if phase.inherits else ():
-            if phase in left_to[name]:
-                studies[name] = project_left_trials(experiment, name, found, {**roots, **layers})
-                if studies[name] is not found:
-                    everything = [*itertools.chain(*studies.values())]
-                    trainings.pool = training_pool(experiment, everything)
+            studies[name] = project_left_trials(experiment, name, captured, {**roots, **layers})
+            if studies[name] is not found:
+                everything = [*itertools.chain(*studies.values())]
+                trainings.pool = training_pool(experiment, everything)
         if phase.name in skipped:
             winners[phase.name] = skipped[phase.name]
             continue

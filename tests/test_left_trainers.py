@@ -339,9 +339,11 @@ def test_a_crash_is_no_final_refusal_while_an_earlier_phase_trains_that_value(
         run_experiment(harness.experiment("killed", _rates(3e-4)))
     crash.unlink()
     phase = _rates(3e-4, 1e-4, n_trials=1)
-    earlier = _rates(*((3e-4, 1e-3) if left == "still-to-launch" else (3e-4,)), name="a")
-    # The phase's very search under a new name would count its crash.
-    earlier = earlier.model_copy(update={"sampler": Sampler(type="grid", seed=2)})
+    # A phase that searched the same values would count the crash as the renamed phase.
+    earlier = _rates(3e-4, 1e-3, name="a", n_trials=2 if left == "still-to-launch" else 1)
+    # The seed says which of the two values comes first.
+    seed = 2 if left == "still-to-launch" else 1
+    earlier = earlier.model_copy(update={"sampler": Sampler(type="grid", seed=seed)})
     experiment = harness.experiment("killed", phase)
     both = experiment.model_copy(update={"phases": [earlier, phase]})
     harness.interrupt(harness.config(both), 0, signal.SIGKILL)
@@ -373,7 +375,7 @@ def test_a_crash_is_no_final_refusal_while_an_earlier_phase_trains_that_value(
 def test_a_crash_is_no_final_refusal_while_a_later_child_trains_that_value(
     harness: RerunHarness, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """The one rate a phase trained crashed, and the phase left the config. The child of a phase that settled on the same dropout trains that rate when the run is killed, and the first phase comes back ahead of both. ``status``, the dry run and the run wait for the child's trainer, whose result the phase then takes under its old target."""
+    """The one rate a phase trained crashed, and the phase left the config. The child of a phase that settled on the same dropout goes on from it and trains that rate again when the run is killed, and the first phase comes back ahead of both. ``status``, the dry run and the run wait for the child's trainer, whose result the phase then takes under its old target."""
     dropout = {"model.dropout": 0.1}
 
     def rates(*choices: float) -> Phase:
@@ -387,13 +389,13 @@ def test_a_crash_is_no_final_refusal_while_a_later_child_trains_that_value(
     phase = rates(3e-4, 1e-4)
     space = {"model.dropout": CategoricalParam(type="categorical", choices=[0.1])}
     parent = _rates(1e-5, name="a").model_copy(update={"search_space": space})
-    child = _rates(3e-4, name="q").model_copy(update={"inherits": ["a"]})
+    child = _rates(3e-4, name="q", n_trials=2).model_copy(update={"inherits": ["a"]})
     experiment = harness.experiment("killed", phase)
     pair = experiment.model_copy(update={"phases": [parent, child]})
     config = harness.config(pair)
     run_experiment(pair.model_copy(update={"phases": [parent]}))
-    harness.interrupt(config, 0, signal.SIGKILL)
-    assert _trial_run_state(phase_trials(pair, "q")[0]) == "RUNNING"
+    harness.interrupt(config, 1, signal.SIGKILL)
+    assert _trial_run_state(phase_trials(pair, "q")[1]) == "RUNNING"
     started = _launches(harness)
     restored = experiment.model_copy(update={"phases": [phase, parent, child]})
 
