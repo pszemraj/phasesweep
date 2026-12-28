@@ -56,7 +56,6 @@ from phasesweep.engine.fingerprints import (
     _recorded_inheritance,
     _verify_recorded_identity,
     addressed_by,
-    phase_study_name,
     reading_settings,
     study_address,
 )
@@ -115,7 +114,7 @@ from phasesweep.engine.study_policy import (
     _validate_study_direction,
     validate_adopted_environment,
 )
-from phasesweep.engine.taking import NOTHING_LENT, Lending, counted_takes
+from phasesweep.engine.taking import NOTHING_LENT, Lending, counted_takes, phase_study_name
 from phasesweep.engine.trainings import NO_PARENT, ParentLayer, training_pool
 from phasesweep.engine.trial import EnvironmentIdentity, _environment_identity
 from phasesweep.errors import PhaseSweepError
@@ -293,7 +292,11 @@ def _addressed_study(
 
     inherited = _inherited_override_payload(phase, inherited_winners)
     # No study is addressed while a value that names it is still to be selected.
-    name = unnamed if stand_ins else phase_study_name(experiment, phase, inherited, siblings)
+    name = (
+        unnamed
+        if stand_ins
+        else phase_study_name(experiment, phase, inherited, recorded.trainings.pool.studies)
+    )
     study = study_named(siblings, name)
     if study is not None:
         _validate_study_direction(study, experiment.metric.goal)
@@ -853,8 +856,9 @@ def _replay_phases(
             unresolved[phase.name] = tuple(stand_ins)
         if not missing_values:
             inherited = _inherited_override_payload(phase, inherited_winners)
-            found = studies.get(phase.name, ())
-            name = phase_study_name(experiment, phase, inherited, found)
+            name = phase_study_name(
+                experiment, phase, inherited, [*itertools.chain(*studies.values())]
+            )
             addresses[phase.name] = StudyAddress(name, inherited)
         observed = latest.get(phase.name, {})
         samples = _placeholder_values_for(phase.search_space)

@@ -27,7 +27,6 @@ from phasesweep.engine.evidence import _validate_selection_evidence
 from phasesweep.engine.fingerprints import (
     _inherited_override_payload,
     _verify_recorded_identity,
-    phase_study_name,
     refuse_changed_training,
 )
 from phasesweep.engine.launch_environment import (
@@ -64,6 +63,7 @@ from phasesweep.engine.state import (
     _unique_trial_outcomes,
     _unreplaced_attempts,
 )
+from phasesweep.engine.taking import lend, phase_study_name
 from phasesweep.engine.trainings import _launched_at
 from phasesweep.engine.trial import (
     _environment_identity,
@@ -628,7 +628,6 @@ def validate_recorded_adoption(
     :return AdoptionPlan | None: The projection, if the study has compatible kept attempts.
     """
     from phasesweep.engine.reread import reusable_studies
-    from phasesweep.engine.taking import lend
 
     environment = reusable_studies(experiment, phase, inherited, study, siblings).environment
     lending = lend(experiment, phase, inherited, pool, environment)
@@ -1184,6 +1183,7 @@ def _verify_reached_identities(
     experiment: Experiment,
     studies: Mapping[str, Sequence[optuna.Study]],
     *,
+    everything: Sequence[optuna.Study],
     from_phase: str | None,
     winners: Mapping[str, Winner],
     unresolved: Collection[str] = (),
@@ -1192,6 +1192,7 @@ def _verify_reached_identities(
 
     :param Experiment experiment: The requested run.
     :param Mapping[str, Sequence[optuna.Study]] studies: Recorded studies by phase.
+    :param Sequence[optuna.Study] everything: Every study of the ledger, those of phases the config no longer names among them.
     :param str | None from_phase: First phase the run executes, if specified.
     :param Mapping[str, Winner] winners: The parents' winners known so far, or stand-ins for them.
     :param Collection[str] unresolved: Phases whose study depends on a value one of those stand-ins holds, defaults to none.
@@ -1204,7 +1205,7 @@ def _verify_reached_identities(
             continue
         inherited = _inherited_override_payload(phase, winners)
         found = studies.get(phase.name, ())
-        study = study_named(found, phase_study_name(experiment, phase, inherited, found))
+        study = study_named(found, phase_study_name(experiment, phase, inherited, everything))
         if study is None or not study.get_trials(deepcopy=False):
             # A search edit can give the phase an empty address beside incompatible training.
             refuse_changed_training(experiment, phase, inherited, found)
@@ -1244,6 +1245,7 @@ def _reached_study_refusals(
         reached = _verify_reached_identities(
             experiment,
             checked,
+            everything=pool.studies,
             from_phase=from_phase,
             winners=winners or {},
             unresolved=unresolved,
@@ -1260,7 +1262,7 @@ def _reached_study_refusals(
                     continue
                 # An edit can open a new address for an existing phase. Before recovery
                 # can stop a trainer, project that phase's launches from its kept work.
-                name = phase_study_name(experiment, phase, inherited, found)
+                name = phase_study_name(experiment, phase, inherited, pool.studies)
                 study = open_preview_study(experiment, phase, study_name=name)
             plan = validate_recorded_adoption(experiment, phase, inherited, study, found, pool)
             judged = study if plan is None else plan.failed

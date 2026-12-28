@@ -58,6 +58,7 @@ from phasesweep.engine.paths import _artifact_root_identity, _experiment_dir
 from phasesweep.engine.state import (
     ARTIFACT_ROOT_ATTR,
     ATTEMPT_ID_ATTR,
+    COPY_OF_ATTR,
     GENERATION_ID_ATTR,
     STUDY_SCHEMA_ATTR,
     _finished_trials,
@@ -591,6 +592,18 @@ def experiment_studies_for(study: optuna.Study) -> tuple[optuna.Study, ...]:
     return _phase_studies(
         study._storage, (name for found in names for name in found), addressed=study
     )
+
+
+def every_study(studies: Mapping[str, Sequence[optuna.Study]]) -> tuple[optuna.Study, ...]:
+    """Load every study of the ledger, which any existing one leads to.
+
+    :param Mapping[str, Sequence[optuna.Study]] studies: Studies of the configured phases.
+    :raises StudyStorageUnavailableError: The storage could not be read.
+    :raises StudySchemaMismatchError: A study has another format.
+    :return tuple[optuna.Study, ...]: The studies as :func:`experiment_studies_for` returns them, empty when no phase has one.
+    """
+    first = next((study for found in studies.values() for study in found), None)
+    return () if first is None else experiment_studies_for(first)
 
 
 def phase_studies_for(study: optuna.Study) -> tuple[optuna.Study, ...]:
@@ -1303,7 +1316,8 @@ def copy_studies_for_recovery(studies: Iterable[optuna.Study]) -> list[optuna.St
         for study in studies:
             study_id = storage.create_new_study(study.directions, study.study_name)
             mirror = optuna.Study(study.study_name, storage)
-            for key, value in study.user_attrs.items():
+            attrs = {COPY_OF_ATTR: study._study_id, **study.user_attrs}
+            for key, value in attrs.items():
                 storage.set_study_user_attr(study_id, key, value)
             mirror.add_trials(study.get_trials(deepcopy=False))
             copies.append(mirror)

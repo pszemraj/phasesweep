@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import platform
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Literal, NamedTuple, TypedDict
 
@@ -741,33 +741,6 @@ def current_draws(phase: Phase) -> JsonObject:
     :return JsonObject: Its :func:`draw_settings`.
     """
     return draw_settings(_semantic_phase_dump(phase, ranking=False))
-
-
-def phase_study_name(
-    experiment: Experiment,
-    phase: Phase,
-    inherited: Mapping[str, object],
-    studies: Iterable[optuna.Study],
-) -> str:
-    """Return the name of the study a phase goes on in: its newest one if that ran under the current draws and reading settings, else a new one.
-
-    An edit never leads back into an earlier study, also when it undoes the one before. Every new study starts from all that the phase tried, whereas an earlier one lacks what the phase spent since.
-
-    :param Experiment experiment: Experiment supplying the namespace and the reading settings.
-    :param Phase phase: The phase.
-    :param Mapping[str, object] inherited: The parent layer of the phase's overrides.
-    :param Iterable[optuna.Study] studies: Every study of the phase, oldest first.
-    :return str: The study name.
-    """
-    address = study_address(experiment, phase, inherited)
-    names = [study.study_name for study in studies]
-    used = [study.study_name for study in studies if study.get_trials(deepcopy=False)]
-    # A run that was refused before its first trial leaves an empty study, which only the next one may fill, so that the ledger lists the studies in the order they ran.
-    for newest in (*used[-1:], *names[-1:]):
-        if addressed_by(newest, address):
-            return newest
-    earlier = sum(addressed_by(name, address) for name in names)
-    return f"{address}::{earlier + 1}" if earlier else address
 
 
 def addressed_by(study_name: str, address: str) -> bool:

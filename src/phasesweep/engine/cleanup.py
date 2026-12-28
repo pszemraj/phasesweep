@@ -37,7 +37,6 @@ from phasesweep.engine.errors import StudyStorageUnavailableError
 from phasesweep.engine.fingerprints import (
     _identity_payload,
     _recorded_inheritance,
-    phase_study_name,
 )
 from phasesweep.engine.ledger import copy_studies_for_recovery
 from phasesweep.engine.optuna import _study_phase, study_named
@@ -52,7 +51,7 @@ from phasesweep.engine.state import (
     _recorded_identity,
     _unique_trial_outcomes,
 )
-from phasesweep.engine.taking import former_studies, lend
+from phasesweep.engine.taking import former_studies, lend, phase_study_name
 from phasesweep.engine.trainings import ParentLayer, redrawn_params, training_pool
 from phasesweep.errors import (
     OperatorAction,
@@ -626,7 +625,7 @@ def _drawn_running(
         return trials, len(trials)
     inherited = layer.supposing(_recorded_inheritance(record))
     siblings = studies.get(phase.name, ())
-    name = phase_study_name(experiment, phase, inherited, siblings)
+    name = phase_study_name(experiment, phase, inherited, [*chain(*studies.values())])
     addressed = study_named(siblings, name)
     remaining = phase.n_trials if addressed is None else trials_left(addressed, experiment, phase)
     if remaining and study.study_name != name:

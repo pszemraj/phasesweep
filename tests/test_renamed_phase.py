@@ -9,6 +9,7 @@ import time
 from collections.abc import Iterator
 from pathlib import Path
 
+import optuna
 import pytest
 
 from phasesweep import run_experiment
@@ -18,14 +19,14 @@ from phasesweep.engine.errors import (
     PhaseTrialsFailedError,
     ReplayWithoutFeasibleTrialError,
 )
-from phasesweep.engine.ledger import validate_ledger
+from phasesweep.engine.ledger import _resolve_storage, validate_ledger
 from phasesweep.engine.optuna import _trial_run_state
 from phasesweep.engine.read import inspect_status
 from tests.conftest import (
+    addressed_phase_study,
     invoke_cli,
     json_key_metric,
     make_experiment,
-    phase_trials,
     write_experiment_config,
     write_trainer,
 )
@@ -215,20 +216,13 @@ def test_a_rerun_under_the_new_name_can_itself_be_stopped_and_renamed_back(sweep
         (last, False),
     ]
     assert winner.params == {"x": 1}
-    (finished,) = [
-        trial
-        for trial in phase_trials(restored, "lr")
-        if trial.params == {"x": held} and _trial_run_state(trial) == "COMPLETE"
-    ]
-    opened = {
-        Path(str(trial.user_attrs["phasesweep_trial_dir"]))
-        for trial in phase_trials(restored, "lr")
-        if trial.params == {"x": held}
-    }
+    study = addressed_phase_study(restored, "lr")
+    rows = [trial for trial in study.get_trials(deepcopy=False) if trial.params == {"x": held}]
+    assert [
+        _trial_run_state(trial) for trial in rows if trial.number == max(row.number for row in rows)
+    ] == ["COMPLETE"]
+    opened = {Path(str(trial.user_attrs["phasesweep_trial_dir"])) for trial in rows}
     assert len(opened) == 1 and next(iter(opened)).parent.name == "lr"
-    assert finished.number == max(
-        trial.number for trial in phase_trials(restored, "lr") if trial.params == {"x": held}
-    )
 
 
 @pytest.mark.parametrize("narrow_draws_the_crash", [True, False])
@@ -365,19 +359,25 @@ def test_a_finished_branch_keeps_its_winner_when_its_name_goes_to_another(sweep:
     assert len(sweep.launches()) == launched + 1 + 4
 
 
+@pytest.mark.parametrize("by", ["parent", "fixed-override"])
 def test_a_branch_that_was_widened_as_its_name_went_to_another_counts_its_crash(
-    sweep: _Sweep,
+    sweep: _Sweep, by: str
 ) -> None:
-    """``lr`` crashed at one of four values under Adam. It is ``lr_adam`` now, with a fifth value, and ``lr`` searches under Muon. ``lr_adam`` trains the fifth value alone."""
+    """``lr`` crashed at one of four values under Adam. It is ``lr_adam`` now, with a fifth value, and ``lr`` searches under Muon. ``lr_adam`` trains the fifth value alone, whether the branches inherit their optimizer or fix it themselves."""
+
+    def branch(name: str, optimizer: str, *values: int) -> list[Phase]:
+        if by == "parent":
+            return [_optimizer(optimizer), _grid(name, *values, inherits=[optimizer])]
+        return [_grid(name, *values, fixed_overrides={"optimizer": optimizer})]
+
     (sweep.root / "crash-2").touch()
-    run_experiment(sweep.experiment(*_tuned("lr", "adam", continuous=False)))
+    run_experiment(sweep.experiment(*branch("lr", "adam", 1, 2, 3, 4)))
     launched = len(sweep.launches())
-    widened = _grid("lr_adam", 1, 2, 3, 4, 5, inherits=["adam"])
-    muon = _tuned("lr", "muon", continuous=False)
+    muon = branch("lr", "muon", 1, 2, 3, 4)
 
-    run_experiment(sweep.experiment(_optimizer("adam"), widened, *muon))
+    run_experiment(sweep.experiment(*branch("lr_adam", "adam", 1, 2, 3, 4, 5), *muon))
 
-    assert len(sweep.launches()) == launched + 1 + 1 + 4
+    assert len(sweep.launches()) == launched + 1 + len(muon) - 1 + 4
 
 
 def test_a_rename_back_at_an_earlier_search_counts_the_trials_since(sweep: _Sweep) -> None:
@@ -394,6 +394,79 @@ def test_a_rename_back_at_an_earlier_search_counts_the_trials_since(sweep: _Swee
 
     assert [value for value, _ in sweep.launches()] == launched
     assert winner.params == {"x": min(fitting)}
+
+
+def test_a_third_name_goes_on_from_the_trials_of_the_second(sweep: _Sweep) -> None:
+    """A search is renamed while a value is added, stopped, and renamed again without that value. The third name runs the search of the first exactly, and still goes on from the checkpoint that the second left."""
+    first, second, held = _order(sweep, _grid("lr", 1, 2, 3))
+    run_experiment(sweep.experiment(_grid("lr", 1, 2, 3, n_trials=2, allow_partial_grid=True)))
+    sweep.stop_at(sweep.experiment(_grid("wide", 1, 2, 3, 4)), signal.SIGINT, held)
+    sweep.release()
+    before = sweep.launches()
+    assert before[:2] == [(first, False), (second, False)] and (held, False) in before
+
+    run_experiment(sweep.experiment(_grid("final", 1, 2, 3)))
+
+    assert sweep.launches() == [*before, (held, True)]
+
+
+def test_a_rename_undone_gives_no_spent_trial_back(sweep: _Sweep) -> None:
+    """A gate refuses x=1. The second name raises ``n_trials`` by one for an added value. Back under the first name and without that value, the raise is spent, also when the same config runs again, and only the next one retries x=1."""
+    gate = {"type": "json_scalar_bound", "path": "r.json", "key": "loss", "min": 2}
+    run_experiment(sweep.experiment(_grid("lr", 1, 2, gates=[gate])))
+    run_experiment(sweep.experiment(_grid("wide", 1, 2, 3, gates=[gate])))
+    before = sweep.launches()
+    assert len(before) == 3 and before[-1] == (3, False)
+
+    for _ in range(2):
+        run_experiment(sweep.experiment(_grid("lr", 1, 2, n_trials=3, gates=[gate])))
+        assert sweep.launches() == before
+
+    run_experiment(sweep.experiment(_grid("lr", 1, 2, n_trials=4, gates=[gate])))
+    assert [value for value, _ in sweep.launches()] == [*(value for value, _ in before), 1]
+
+
+@pytest.mark.parametrize("moved", [False, True], ids=["added-child", "moved-under-a-parent"])
+def test_a_config_that_ran_opens_no_study_when_it_runs_again(sweep: _Sweep, moved: bool) -> None:
+    """Two phases run the same search, one of them under a parent that changes nothing, so the second takes every result of the first and launches none. Neither is the other's former name, whether the child is new or has the name that the other phase had before."""
+    base = Phase.model_validate({"name": "base", "n_trials": 1, "gpu_policy": "none"})
+    if moved:
+        run_experiment(sweep.experiment(_grid("lr", 1, 2, 3)))
+        phases = [base, _grid("lr", 1, 2, 3, inherits=["base"]), _grid("lr_plain", 1, 2, 3)]
+    else:
+        phases = [_grid("lr", 1, 2, 3), base, _grid("lr_base", 1, 2, 3, inherits=["base"])]
+    experiment = sweep.experiment(*phases)
+
+    def studies() -> list[str]:
+        return optuna.get_all_study_names(storage=_resolve_storage(experiment.resolved_storage))
+
+    run_experiment(experiment)
+    opened = studies()
+    assert len(sweep.launches()) == 4
+
+    for _ in range(2):
+        assert inspect_status(experiment, validate_ledger(experiment)).refusals == {}
+        run_experiment(experiment)
+        assert studies() == opened
+    assert len(sweep.launches()) == 4
+
+
+@pytest.mark.parametrize(("name", "high"), [("fine", 0.8), ("coarse_2", 1)])
+def test_a_renamed_half_of_a_split_search_leaves_the_other_halfs_trials_out(
+    sweep: _Sweep, name: str, high: float
+) -> None:
+    """``lr`` was split into ``coarse`` and a narrower ``lr``. Then one half is dropped and the other renamed with two more trials. It draws both, because what ran beside it was another phase's."""
+
+    def search(called: str, top: float, n_trials: int) -> Phase:
+        return _range(called, 0, top).model_copy(update={"n_trials": n_trials})
+
+    run_experiment(sweep.experiment(search("lr", 1, 4)))
+    run_experiment(sweep.experiment(search("coarse", 1, 8), search("lr", 0.8, 8)))
+    launched = len(sweep.launches())
+
+    run_experiment(sweep.experiment(search(name, high, 10)))
+
+    assert len(sweep.launches()) == launched + 2
 
 
 def test_a_child_added_beside_a_rename_searches_its_own_key_in_full(sweep: _Sweep) -> None:

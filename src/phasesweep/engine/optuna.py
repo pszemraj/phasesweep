@@ -45,6 +45,7 @@ from phasesweep.config.search import (
 from phasesweep.engine.bounds import bound_violations, recorded_constraints, trial_bound_violations
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
+    COPY_OF_ATTR,
     GENERATION_ID_ATTR,
     LEFT_UNDER_ATTR,
     RERUN_OF_ATTR,
@@ -1072,6 +1073,16 @@ def _suggest_all(trial: optuna.Trial, phase: Phase) -> JsonObject:
         name: _suggest(trial, name, param)
         for name, param in sampler_search_space(phase.search_space, phase.repeats).items()
     }
+
+
+def opened_order(study: optuna.Study) -> int:
+    """Order the studies of an experiment by when they were opened, whatever phase names they ran under.
+
+    :param optuna.Study study: A study of the ledger, or a copy (:data:`phasesweep.engine.state.COPY_OF_ATTR`).
+    :return int: The ID the ledger gave it, higher for a later one.
+    """
+    copied = study.user_attrs.get(COPY_OF_ATTR)
+    return copied if isinstance(copied, int) else study._study_id
 
 
 def study_named(studies: Sequence[optuna.Study], study_name: str | None) -> optuna.Study | None:

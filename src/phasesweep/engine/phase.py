@@ -43,7 +43,6 @@ from phasesweep.engine.evidence import (
 from phasesweep.engine.fingerprints import (
     _inherited_override_payload,
     _verify_fingerprint,
-    phase_study_name,
     refuse_changed_training,
 )
 from phasesweep.engine.generation import InvocationGeneration
@@ -54,6 +53,7 @@ from phasesweep.engine.launch_environment import (
 )
 from phasesweep.engine.ledger import (
     ClaimedLedger,
+    every_study,
     experiment_studies_for,
     open_phase_study,
     producer_studies_for,
@@ -142,6 +142,8 @@ from phasesweep.engine.taking import (
     counted_takes,
     lend,
     log_takes,
+    phase_study_name,
+    record_config,
     winning_attempts,
 )
 from phasesweep.engine.trainings import training_pool
@@ -1191,13 +1193,14 @@ def _run_phase(
     deadline = _phase_deadline(phase, run_deadline, trained=generation.claimed)
     inherited = _inherited_override_payload(phase, inherited_winners)
     recorded = ledger.studies.get(phase.name, ())
-    study_name = phase_study_name(experiment, phase, inherited, recorded)
+    study_name = phase_study_name(experiment, phase, inherited, every_study({phase.name: recorded}))
     siblings = [other for other in recorded if other.study_name != study_name]
     study = open_phase_study(ledger, phase, study_name)
     _validate_study_direction(study, experiment.metric.goal)
     _validate_study_schema(study)
     if study.user_attrs.get(STUDY_SCHEMA_ATTR) is None:
         study.set_user_attr(STUDY_SCHEMA_ATTR, STUDY_SCHEMA_VERSION)
+    record_config(study, experiment)
     others, environment = reusable_studies(experiment, phase, inherited, study, siblings)
     if not study.get_trials(deepcopy=False):
         refuse_changed_training(experiment, phase, inherited, others)

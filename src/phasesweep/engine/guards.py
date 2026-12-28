@@ -20,7 +20,7 @@ from phasesweep.engine.fingerprints import _recorded_goal, addressed_by, study_a
 from phasesweep.engine.ledger import (
     ClaimedLedger,
     claim_ledger,
-    experiment_studies_for,
+    every_study,
     read_every_phase_study,
     validate_ledger,
 )
@@ -151,13 +151,11 @@ def _preflight_existing_studies(
     # An unreadable tracker leaves finished training pending. Until it answers, neither the
     # effective target nor the need for a trainer is known, and the run reports pending evidence.
     if not report.unreadable_evidence:
-        # Every study of the ledger, which any existing one leads to, can fill a draw.
-        recorded = next((study for found in studies.values() for study in found), None)
-        if recorded is not None:
-            pool = training_pool(experiment, experiment_studies_for(recorded))
-            errors.extend(
-                _reached_study_refusals(experiment, studies, pool=pool, from_phase=from_phase)
-            )
+        # Every study of the ledger can fill a draw.
+        pool = training_pool(experiment, every_study(studies))
+        errors.extend(
+            _reached_study_refusals(experiment, studies, pool=pool, from_phase=from_phase)
+        )
     _raise_collected_errors(errors)
     return studies
 
