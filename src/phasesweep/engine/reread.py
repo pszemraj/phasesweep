@@ -21,9 +21,8 @@ from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import (
     configuration_id,
     distinct_trials,
-    draws_adaptively,
+    draws_by_result,
     draws_whole_groups,
-    draws_whole_space,
     retries_failures,
     sampler_search_space,
 )
@@ -641,23 +640,19 @@ def mirror_study(
 
 
 def _finish_asked(
-    study: optuna.Study,
-    trial_id: int,
-    state: optuna.trial.TrialState,
-    value: float | None,
-    attrs: Mapping[str, object],
+    study: optuna.Study, asked: optuna.trial.FrozenTrial, row: optuna.trial.FrozenTrial
 ) -> None:
     """Finish the in-memory trial a slot's proposal was asked on, keeping its parameters.
 
     :param optuna.Study study: An in-memory copy.
-    :param int trial_id: The asked trial's storage ID.
-    :param optuna.trial.TrialState state: The state it finishes in.
-    :param float | None value: Its objective value, if any.
-    :param Mapping[str, object] attrs: User attributes to set on it.
+    :param optuna.trial.FrozenTrial asked: The trial.
+    :param optuna.trial.FrozenTrial row: The state, value and attributes it finishes with.
     """
-    for key, attr in attrs.items():
-        study._storage.set_trial_user_attr(trial_id, key, attr)
-    study._storage.set_trial_state_values(trial_id, state, None if value is None else [value])
+    for key, attr in row.system_attrs.items():
+        study._storage.set_trial_system_attr(asked._trial_id, key, attr)
+    for key, attr in row.user_attrs.items():
+        study._storage.set_trial_user_attr(asked._trial_id, key, attr)
+    study._storage.set_trial_state_values(asked._trial_id, row.state, row.values)
 
 
 def ask_draw(mirror: optuna.Study, phase: Phase) -> optuna.trial.FrozenTrial:
@@ -778,18 +773,51 @@ def _assumed_verdict(
     return value, attrs
 
 
+def _assumed_row(
+    experiment: Experiment,
+    phase: Phase | None,
+    study: optuna.Study,
+    trial: optuna.trial.FrozenTrial,
+    attrs: Mapping[str, object],
+) -> optuna.trial.FrozenTrial:
+    """Build the row of a trial that is assumed to measure, as the live sampler would keep it.
+
+    :param Experiment experiment: Config whose bounds the measurement satisfies.
+    :param Phase | None phase: The phase, or ``None`` for one that left the config.
+    :param optuna.Study study: The copy that gets it.
+    :param optuna.trial.FrozenTrial trial: The trial, or the one it reruns.
+    :param Mapping[str, object] attrs: Further user attributes.
+    :return optuna.trial.FrozenTrial: The row.
+    """
+    value, assumed = _assumed_verdict(experiment, study, _COMPLETE)
+    row = optuna.trial.create_trial(
+        state=_COMPLETE,
+        value=value,
+        params=dict(trial.params),
+        distributions=trial.distributions,
+        system_attrs=dict(trial.system_attrs),
+        user_attrs={**attrs, **assumed},
+    )
+    if phase is not None:
+        row.system_attrs.update(tpe_feasibility(phase, experiment, row))
+    return row
+
+
 def finish_assumed(
-    experiment: Experiment, study: optuna.Study, trial: optuna.trial.FrozenTrial
+    experiment: Experiment,
+    phase: Phase | None,
+    study: optuna.Study,
+    trial: optuna.trial.FrozenTrial,
 ) -> None:
     """Finish a RUNNING trial of an in-memory copy as if its trainer had measured.
 
     :param Experiment experiment: Config whose bounds the measurement satisfies.
+    :param Phase | None phase: The phase, or ``None`` for one that left the config.
     :param optuna.Study study: The copy.
     :param optuna.trial.FrozenTrial trial: The trial.
     """
-    value, attrs = _assumed_verdict(experiment, study, _COMPLETE)
-    attrs |= {RETURN_CODE_ATTR: 0, DURATION_ATTR: 0.0}
-    _finish_asked(study, trial._trial_id, _COMPLETE, value, attrs)
+    attrs = {RETURN_CODE_ATTR: 0, DURATION_ATTR: 0.0}
+    _finish_asked(study, trial, _assumed_row(experiment, phase, study, trial, attrs))
 
 
 def failure_origin(
@@ -935,11 +963,7 @@ def _add_adopted(
     if row.state == _COMPLETE:
         row.system_attrs.update(tpe_feasibility(phase, experiment, row))
     if asked is not None:
-        # Completing the proposal directly skips TPE's after_trial hook. Keep the
-        # feasibility information the live study receives with the adopted row.
-        for key, attr in row.system_attrs.items():
-            mirror._storage.set_trial_system_attr(asked._trial_id, key, attr)
-        _finish_asked(mirror, asked._trial_id, row.state, row.value, row.user_attrs)
+        _finish_asked(mirror, asked, row)
     else:
         mirror.add_trial(row)
     return row
@@ -1007,7 +1031,7 @@ def walk(
             if cells is not None and at >= cells:
                 return
             fits = _next_kept(phase, candidates, draws, held)
-            if not fits and (cells is not None or not draws_adaptively(phase)):
+            if not fits:
                 asked = ask_draw(mirror, phase)
                 draw = configuration_id(phase.search_space, asked.params)
                 fits = [kept for kept in candidates if kept.draw == draw]
@@ -1018,8 +1042,7 @@ def walk(
                 continue
             if (
                 not through_launches
-                # The next draw depends on the result this launch will have, unless every value is drawn.
-                or (slot.rerun is None and draws_adaptively(phase) and not draws_whole_space(phase))
+                or (slot.rerun is None and draws_by_result(phase))
                 or (
                     not through_target
                     and cells is None
@@ -1029,22 +1052,13 @@ def walk(
                 return
             if slot.waiting is not None:
                 _settle_waiting(mirror, slot.waiting.number, _FILLED)
-            value, attrs = _assumed_verdict(experiment, mirror, _COMPLETE)
             rerun = slot.waiting or slot.rerun
             if asked is not None:
-                _finish_asked(mirror, asked._trial_id, _COMPLETE, value, attrs)
+                _finish_asked(mirror, asked, _assumed_row(experiment, phase, mirror, asked, {}))
             else:
-                assert rerun is not None  # An endless adaptive draw ended the walk above.
-                mirror.add_trial(
-                    optuna.trial.create_trial(
-                        state=_COMPLETE,
-                        value=value,
-                        params=dict(rerun.params),
-                        distributions=rerun.distributions,
-                        system_attrs=dict(rerun.system_attrs),
-                        user_attrs={RERUN_OF_ATTR: rerun.number, **attrs},
-                    )
-                )
+                assert rerun is not None  # A new draw was asked for.
+                origin_attr = {RERUN_OF_ATTR: rerun.number}
+                mirror.add_trial(_assumed_row(experiment, phase, mirror, rerun, origin_attr))
             continue
         match, content = _read_one(_by_fit(fits, by_result=by_result), read)
         # One result speaks for the draw. The others stay with the phases that trained them.
@@ -1626,7 +1640,7 @@ def launch_batch(
             launches += 1
         else:
             return min(max(1, launches), remaining)
-    if not draws_adaptively(phase) or all(kept.unasked for kept in pool):
+    if not draws_by_result(phase) or all(kept.unasked for kept in pool):
         return remaining
     sampler = study.sampler
     assert isinstance(sampler, _DistinctSampler)  # The sampler of every phase that draws.

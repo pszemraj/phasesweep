@@ -207,6 +207,7 @@ def project_stale_trials(
     if not running:
         return RecoveryProjection(studies, running, 0)
 
+    phase = next((each for each in experiment.phases if each.name == phase_name), None)
     projected = copy_studies_for_recovery(studies)
     stale = []
     for mirror in projected:
@@ -220,7 +221,7 @@ def project_stale_trials(
         unread = settlement.state == "EVIDENCE_PENDING"
         pending += unread
         if unread or (mirror.study_name, trial.number) in awaited:
-            finish_assumed(experiment, mirror, trial)
+            finish_assumed(experiment, phase, mirror, trial)
             continue
         if outcome is None:
             _record_unfinished_trial_outcome(

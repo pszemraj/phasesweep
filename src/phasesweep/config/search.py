@@ -408,6 +408,27 @@ def draws_adaptively(phase: Phase) -> bool:
     return phase_draws(phase) and phase.sampler.type in ("tpe", "cmaes")
 
 
+def draws_by_result(phase: Phase) -> bool:
+    """Say whether results to come decide which known points a phase's draws land on: under tpe and cmaes in part of a finite space.
+
+    In an endless space, only a draw that no result steers can be exactly a known point, such as tpe's random startup, and that one can be told before its trials run.
+
+    :param Phase phase: The phase.
+    :return bool: Whether they do.
+    """
+    finite = distinct_trials(phase) is not None
+    return finite and draws_adaptively(phase) and not draws_whole_space(phase)
+
+
+def draws_known_points(phase: Phase) -> bool:
+    """Say whether a phase's own draws can land exactly on what another phase trained: in a finite space, and in an endless one under a seeded sampler, whose random draws are the same again after an edit.
+
+    :param Phase phase: The phase.
+    :return bool: Whether they can.
+    """
+    return distinct_trials(phase) is not None or phase.sampler.seed is not None
+
+
 def sampler_warnings(phase: Phase) -> list[str]:
     """List advisory sampler and trial-budget warnings; none blocks a run.
 

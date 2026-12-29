@@ -15,8 +15,7 @@ import optuna
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import (
     conditional_retries,
-    draws_adaptively,
-    draws_whole_space,
+    draws_by_result,
     retries_failures,
 )
 from phasesweep.engine.candidates import _Candidate
@@ -322,7 +321,7 @@ def _project(
     # target's remainder pays for.
     launches = 0
     kept = {trial.number for trial in mirror.get_trials(deepcopy=False)}
-    adaptive = draws_adaptively(phase) and not draws_whole_space(phase)
+    adaptive = draws_by_result(phase)
     unknown_result = open_draws = False
     for step in walk(experiment, phase, mirror, pool, read, through_launches=True, origin=origin):
         if isinstance(step, Adopt):

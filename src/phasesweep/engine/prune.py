@@ -38,7 +38,7 @@ from pydantic import ValidationError
 from phasesweep.config.composition import effective_inherited, parent_layer, winner_overrides
 from phasesweep.config.io import describe_validation_error, load_experiment_bytes
 from phasesweep.config.models import Experiment, Phase
-from phasesweep.config.search import SearchParam
+from phasesweep.config.search import SearchParam, distinct_trials
 from phasesweep.engine.adoption_plan import addressed_adoption
 from phasesweep.engine.artifact_roots import refuse_copy_sharing_original
 from phasesweep.engine.artifacts import read_yaml_or_none
@@ -126,7 +126,7 @@ from phasesweep.engine.study_policy import (
     _standing_abort,
     _tripped_streak,
 )
-from phasesweep.engine.taking import lend, possible_takes
+from phasesweep.engine.taking import _attempt_id, lend, possible_takes
 from phasesweep.engine.trainings import (
     ExperimentAttempt,
     TrainingPool,
@@ -953,6 +953,22 @@ def _keep_pending_takes(
                 experiment, phase, inherited, study, siblings, any_shell=True
             )
             lending = lend(experiment, phase, inherited, pool, environment)
+            if distinct_trials(phase) is None:
+                # A draw that lands on another phase's input takes the recorded score, which no directory has to hold.
+                payload = _identity_payload(experiment, phase, inherited)
+                planned = {
+                    _attempt_id(attempt.owner.trial)
+                    for attempt, _ in possible_takes(
+                        experiment, phase, payload, pool.attempts, pool.studies, marks
+                    )
+                }
+                lending = lending._replace(
+                    attempts=[
+                        each
+                        for each in lending.attempts
+                        if _attempt_id(each.owner.trial) in planned
+                    ]
+                )
             if study is None:
                 owners = [attempt.owner for attempt in lending.attempts]
             else:

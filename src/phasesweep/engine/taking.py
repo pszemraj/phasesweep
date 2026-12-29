@@ -20,6 +20,7 @@ from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import (
     SearchParam,
     distinct_trials,
+    draws_known_points,
     draws_whole_space,
     inheritance_cell,
     inherited_start,
@@ -138,7 +139,7 @@ def lend(
 ) -> Lending:
     """Find what the experiment's other phases trained that this phase draws.
 
-    A draw is certain when ``n_trials`` covers the whole search space, when an earlier study of the phase took its result, or when the phase goes on from the study that holds it (:func:`former_studies`). Any other result waits until the sampler draws its configuration, which happens only in a finite search space: counted before that, it would be a trial the sampler never asked for.
+    A draw is certain when ``n_trials`` covers the whole search space, when an earlier study of the phase took its result, or when the phase goes on from the study that holds it (:func:`former_studies`). Any other result waits until the sampler draws its configuration (:func:`phasesweep.config.search.draws_known_points`): counted before that, it would be a trial the sampler never asked for.
 
     :param Experiment experiment: The config.
     :param Phase phase: The phase.
@@ -170,7 +171,7 @@ def lend(
         if attempt.ran_as(phase) and drawn_params(payload, phase, attempt.trained) is not None
     }
     whole = draws_whole_space(phase)
-    finite = distinct_trials(phase) is not None
+    may_come = draws_known_points(phase)
     start = inherited_start(phase, inherited_baselines(experiment, phase, inherited))
     unfinished = _unfinished_inputs(payload, phase, pool.attempts, search)
     matches: list[tuple[ExperimentAttempt, JsonObject, bool]] = []
@@ -190,7 +191,7 @@ def lend(
         )
         certain = (unasked or first_drawn) and not own.get(unnamed or attempt.trained.key)
         if environment is None or same_cohort(environment, attempt.owner.trial):
-            if unnamed is None and (unasked or finite or attempt.trained.key in unfinished):
+            if unnamed is None and (unasked or may_come or attempt.trained.key in unfinished):
                 matches.append((attempt, params, unasked))
             elif unnamed is not None and certain and attempt.finished:
                 named[unnamed] = attempt.phase
@@ -263,7 +264,7 @@ def possible_takes(
 ) -> Iterator[tuple[ExperimentAttempt, JsonObject]]:
     """Find what the phase could take from others if the values its parents have yet to select turn out right.
 
-    Of an endless search these are the trials it goes on from (:func:`former_studies`), those it took before and results at the input of a trial it left unfinished.
+    Of an endless search these are the trials it goes on from (:func:`former_studies`), those it took before and results at the input of a trial it left unfinished. That one of its draws lands on another phase's input is too rare to plan for.
 
     :param Experiment experiment: The config.
     :param Phase phase: The phase.

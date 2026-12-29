@@ -6,14 +6,14 @@ import json
 import logging
 import signal
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 
 import optuna
 import pytest
 
 from phasesweep import run_experiment
-from phasesweep.config.models import Experiment, Phase
+from phasesweep.config.models import Experiment, Phase, Sampler
 from phasesweep.engine.errors import (
     PhaseAbortRefusedError,
     PhaseTrialsFailedError,
@@ -22,6 +22,8 @@ from phasesweep.engine.errors import (
 from phasesweep.engine.ledger import _resolve_storage, validate_ledger
 from phasesweep.engine.optuna import _trial_run_state
 from phasesweep.engine.read import inspect_status
+from phasesweep.engine.reread import launch_batch
+from phasesweep.engine.taking import Lending
 from tests.conftest import (
     addressed_phase_study,
     invoke_cli,
@@ -994,6 +996,57 @@ def test_crash_of_split_search_stays_spent(sweep: _Sweep, edit: str) -> None:
     assert len(sweep.launches()) == 4 + 4 - len(high)
 
 
+@pytest.mark.parametrize("sampler", ["random", "tpe", "cmaes"])
+def test_swapped_phases_share_winner(sweep: _Sweep, sampler: str) -> None:
+    """``width`` searched under the winner of ``x``, and now ``x`` searches under the winner of ``width``. Its seeded draws come to its old winner, which ran at that width before."""
+    width = {"width": {"type": "float", "low": 0, "high": 1}}
+    x = _range("x", 0, 1)
+    second = Phase.model_validate(_range("width", 0, 1).model_dump() | {"search_space": width})
+    x, second = (
+        phase.model_copy(update={"sampler": Sampler(type=sampler, seed=0)}) for phase in (x, second)
+    )
+
+    run_experiment(sweep.experiment(x, second.model_copy(update={"inherits": ["x"]})))
+    run_experiment(sweep.experiment(second, x.model_copy(update={"inherits": ["width"]})))
+
+    assert len(sweep.launches()) == (4 + 4) + (4 + 3)
+
+
+@pytest.mark.parametrize("sampler", ["tpe", "cmaes"])
+@pytest.mark.filterwarnings("error")
+def test_chained_search_launches_at_once(
+    sweep: _Sweep, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, sampler: str
+) -> None:
+    """``width`` searches under the winner of ``x``, which ran at a width in its range. Its draws can be told until results steer them, and those that follow never come to exactly that width. So the dry run gives the count, and two trainers run at a time without a pause to look for results."""
+    caplog.set_level(logging.INFO)
+    width = {"width": {"type": "float", "low": 0, "high": 1}}
+    fields = {"n_trials": 12, "n_jobs": 2, "allow_no_gpu_isolation": True, "inherits": ["x"]}
+    second = Phase.model_validate(
+        _range("width", 0, 1).model_dump()
+        | {"search_space": width, "sampler": {"type": sampler, "seed": 0}, **fields}
+    )
+    both = sweep.experiment(_range("x", 0, 1), second)
+    run_experiment(sweep.experiment(_range("x", 0, 1)))
+    batches: list[int] = []
+
+    def batch(
+        experiment: Experiment,
+        phase: Phase,
+        study: optuna.Study,
+        others: Sequence[optuna.Study],
+        lending: Lending,
+    ) -> int:
+        batches.append(launch_batch(experiment, phase, study, others, lending))
+        return batches[-1]
+
+    monkeypatch.setattr("phasesweep.engine.phase.launch_batch", batch)
+    run_experiment(both, dry_run=True)
+    run_experiment(both)
+
+    assert "would launch 12 trials" in plan_total(caplog)
+    assert batches == [12]
+
+
 def test_child_of_split_search_goes_on(sweep: _Sweep) -> None:
     """The search over two optimizers had a child. Each optimizer gets a phase and a child now, and the child under the old winner goes on from the old child's trials, wherever it stands in the config."""
     choices = {"optimizer": {"type": "categorical", "choices": ["a", "b"]}}
@@ -1025,3 +1078,12 @@ def test_status_counts_own_trials(sweep: _Sweep) -> None:
     notices = inspect_status(traded, validate_ledger(traded)).refusals
 
     assert ["up to 4 " in str(notice) for notice in notices.values()] == [True, True]
+
+
+def test_prune_beside_seeded_search(sweep: _Sweep) -> None:
+    """A seeded draw of one range could land on a trial of the other. It takes the score, which no directory has to hold, so only the winners keep theirs."""
+    both = sweep.experiment(_over(1, "wide"), _over(0.6, "part", low=0.1))
+    run_experiment(both)
+    config = str(write_experiment_config(sweep.root / "exp.yaml", both))
+
+    assert "Deleted 6 trial directories" in invoke_cli(["prune", config, "--confirm"]).output

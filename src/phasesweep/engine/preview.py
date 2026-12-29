@@ -24,7 +24,7 @@ from phasesweep.config.search import (
     _placeholder_values_for,
     conditional_retries,
     distinct_trials,
-    draws_adaptively,
+    draws_by_result,
     draws_whole_space,
 )
 from phasesweep.engine.adoption_plan import AdoptionPlan, plan_adoption
@@ -328,7 +328,7 @@ def _addressed_study(
     plan = plan_adoption(
         experiment, phase, inherited, study, siblings, study_name=name, lending=lending
     )
-    if draws_adaptively(phase) and not draws_whole_space(phase):
+    if draws_by_result(phase):
         # The search asks for the rest of these only if its results lead it there. What it takes
         # without asking fills none of them.
         unasked = sum(each.unasked for each in lending.attempts)
@@ -1097,13 +1097,14 @@ def _preview_launches(
     """
     if least < launches or open_takes:
         most = plural(launches + conditional_reruns, "trial")
-        # Its own draws meet another phase's result only in a finite search.
-        searches = open_draws or (
-            distinct_trials(phase) is not None
-            and not draws_whole_space(phase)
-            and (
-                draws_adaptively(phase)
-                or (phase.sampler.type == "random" and phase.sampler.seed is None)
+        searches = (
+            open_draws
+            or draws_by_result(phase)
+            or (
+                distinct_trials(phase) is not None
+                and not draws_whole_space(phase)
+                and phase.sampler.type == "random"
+                and phase.sampler.seed is None
             )
         )
         chosen = (
