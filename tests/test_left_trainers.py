@@ -1055,7 +1055,7 @@ def test_a_killed_run_leaves_its_second_retry_to_the_next_one(
 def test_a_dry_run_does_not_count_on_the_trainer_that_a_run_waits_for(
     harness: RerunHarness, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A phase that fixes the value of a trainer still running is added before that trainer's phase. The trainer can fail, so the plan counts the value once, and not as taken by each phase from the other."""
+    """An inserted phase plans one checkpoint rerun if the survivor leaves no result. When the trainer finishes, both phases use its result."""
     phase = _rates(3e-4, 1e-4)
     experiment = harness.experiment("killed", phase)
     harness.interrupt(harness.config(experiment), 1, signal.SIGKILL)
@@ -1063,9 +1063,12 @@ def test_a_dry_run_does_not_count_on_the_trainer_that_a_run_waits_for(
     added = _rates(rate, name="a")
     caplog.set_level(logging.INFO)
 
-    run_experiment(experiment.model_copy(update={"phases": [added, phase]}), dry_run=True)
+    edited = experiment.model_copy(update={"phases": [added, phase]})
+    run_experiment(edited, dry_run=True)
 
-    assert plan_total(caplog) == "would launch 1 trial across 1 phase and take 1 from a"
+    assert plan_total(caplog) == "would launch 1 trial (1 rerun) across 1 phase and take 1 from a"
+    _finish_during_the_wait(harness, harness.config(edited), waiting=1)
+    assert _launches(harness) == 2
 
 
 @pytest.mark.parametrize("ended", [False, True], ids=["live", "ended"])

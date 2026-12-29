@@ -579,7 +579,7 @@ def test_an_edit_beside_a_raise_gives_no_repeat_retry_back(
     launched = launches.read_text().splitlines()
     assert len(launched) - len(before) == (crashed if cut else 0)
     resumed = f"{before[-1].rsplit(' ', 1)[0]} True" in launched[len(before) :]
-    assert resumed == (cut and not (crashed == 1 and edit == "key-changed-and-phase-added"))
+    assert resumed == cut
     assert winner.params["x"] == min(int(line.split()[0]) for line in before)
 
 
