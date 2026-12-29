@@ -121,6 +121,8 @@ class _Lineage(NamedTuple):
     configs: Sequence[Mapping[str, _Past]]
     ran: dict[str, _Place]
     others: set[str]
+    by_phase: dict[str, list[optuna.Study]]
+    empty: set[str]
 
 
 def study_lineage(experiment: Experiment, studies: Sequence[optuna.Study]) -> _Lineage:
@@ -132,13 +134,20 @@ def study_lineage(experiment: Experiment, studies: Sequence[optuna.Study]) -> _L
     """
     recorded = {}
     ran = {}
+    by_phase: dict[str, list[optuna.Study]] = {}
+    empty: set[str] = set()
     for study in studies:
         attrs = study.user_attrs
         for key, value in attrs.items():
             if key.startswith(CONFIG_ATTR):
                 recorded[int(key.removeprefix(CONFIG_ATTR))] = json_object(value)
-        named, opened = _study_phase(study.study_name), attrs.get(OPENED_ATTR)
-        if named is not None and isinstance(opened, int) and study.get_trials(deepcopy=False):
+        named = _study_phase(study.study_name)
+        if named is None or named[0] != experiment.experiment:
+            continue
+        by_phase.setdefault(named[1], []).append(study)
+        if not study.get_trials(deepcopy=False):
+            empty.add(study.study_name)
+        elif isinstance(opened := attrs.get(OPENED_ATTR), int):
             ran[study.study_name] = (opened, named[1])
     drawing = {phase.name: _drawing(phase) for phase in experiment.phases}
     configs = _history(
@@ -150,7 +159,7 @@ def study_lineage(experiment: Experiment, studies: Sequence[optuna.Study]) -> _L
     others = {
         name for name, place in ran.items() if place[1] in now and place not in now[place[1]].line
     }
-    return _Lineage(configs, ran, others)
+    return _Lineage(configs, ran, others, by_phase, empty)
 
 
 @lru_cache(maxsize=8)
@@ -185,7 +194,8 @@ def record_config(study: optuna.Study, experiment: Experiment) -> None:
     :param Experiment experiment: The config.
     """
     studies = experiment_studies_for(study)
-    configs = study_lineage(experiment, studies).configs
+    history = study_lineage(experiment, studies)
+    configs = history.configs
     number = len(configs) - 1
     record: JsonObject = {
         name: {"drew": past.drew, "was": [[*place] for place in past.was]}
@@ -194,7 +204,7 @@ def record_config(study: optuna.Study, experiment: Experiment) -> None:
     key = f"{CONFIG_ATTR}{number}"
     if not any(key in each.user_attrs for each in studies):
         study.set_user_attr(key, record)
-    if not study.get_trials(deepcopy=False) and study.user_attrs.get(OPENED_ATTR) != number:
+    if study.study_name in history.empty and study.user_attrs.get(OPENED_ATTR) != number:
         study.set_user_attr(OPENED_ATTR, number)
 
 
@@ -208,9 +218,11 @@ def former_studies(
     :param Sequence[optuna.Study] studies: Every study of the experiment, those of one name oldest first.
     :return list[optuna.Study]: The studies.
     """
-    configs, ran, _ = study_lineage(experiment, studies)
-    line = configs[-1][phase.name].line
-    former = {name for name, place in ran.items() if place in line and place[1] != phase.name}
+    history = study_lineage(experiment, studies)
+    line = history.configs[-1][phase.name].line
+    former = {
+        name for name, place in history.ran.items() if place in line and place[1] != phase.name
+    }
     return [study for study in studies if study.study_name in former]
 
 
@@ -228,11 +240,10 @@ def own_studies(
     :param Sequence[optuna.Study] | None found: The studies of its name as the caller holds them, defaults to those among ``studies``.
     :return list[optuna.Study]: Its own ones, in the same order.
     """
-    others = study_lineage(experiment, studies).others
+    history = study_lineage(experiment, studies)
     if found is None:
-        name = (experiment.experiment, phase.name)
-        found = [study for study in studies if _study_phase(study.study_name) == name]
-    return [study for study in found if study.study_name not in others]
+        found = history.by_phase.get(phase.name, ())
+    return [study for study in found if study.study_name not in history.others]
 
 
 def unclaimed_studies(
@@ -249,9 +260,9 @@ def unclaimed_studies(
     """
     if distinct_trials(phase) is None:
         return set()
-    configs, ran, _ = study_lineage(experiment, studies)
-    held = {place for past in configs[-1].values() for place in past.line}
-    return {name for name, place in ran.items() if place not in held}
+    history = study_lineage(experiment, studies)
+    held = {place for past in history.configs[-1].values() for place in past.line}
+    return {name for name, place in history.ran.items() if place not in held}
 
 
 def phase_study_name(
@@ -268,23 +279,22 @@ def phase_study_name(
     :return str: The study name.
     """
     address = study_address(experiment, phase, inherited)
-    configs, places, others = study_lineage(experiment, studies)
-    name = (experiment.experiment, phase.name)
-    own = [study for study in studies if _study_phase(study.study_name) == name]
+    history = study_lineage(experiment, studies)
+    own = history.by_phase.get(phase.name, [])
     # A run that was refused before its first trial leaves an empty study, which only the next one may fill, so that the ledger lists the studies in the order they ran.
     ran = [
         study
         for study in own
-        if study.study_name not in others and study.get_trials(deepcopy=False)
+        if study.study_name not in history.others and study.study_name not in history.empty
     ]
-    empty = [study for study in own[-1:] if not study.get_trials(deepcopy=False)]
+    empty = [study for study in own[-1:] if study.study_name in history.empty]
     for newest in (*ran[-1:], *empty):
         if addressed_by(newest.study_name, address):
-            opened = places.get(newest.study_name)
+            opened = history.ran.get(newest.study_name)
             # What the phase ran under other names since the study was opened.
             if opened is None or not any(
-                place in configs[-1][phase.name].line and place[1] != phase.name
-                for place in {*places.values()} - configs[opened[0]][phase.name].line
+                place in history.configs[-1][phase.name].line and place[1] != phase.name
+                for place in set(history.ran.values()) - history.configs[opened[0]][phase.name].line
             ):
                 return newest.study_name
     earlier = sum(addressed_by(study.study_name, address) for study in own)
