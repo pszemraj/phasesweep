@@ -169,7 +169,7 @@ Status counts `interrupted_reruns`, the finished reruns of interrupted trials wh
 
 When `recovery_required` is true, follow any step in `failure` and see [run state and recovery](#run-state-and-recovery). Frozen scientific reads need no tracking SDK, credentials or remote access.
 
-For MLflow, `get_run_status` and `await_run` report live [`tracking_delivery` counts for the run ID](mlflow.md#result-delivery-and-recovery), even after the results snapshot is frozen. `get_run_results` omits delivery counts.
+For MLflow, `get_run_status` and `await_run` report live [`tracking_delivery` counts for the run ID](mlflow.md#pending-uploads), even after the results snapshot is frozen. `get_run_results` omits delivery counts.
 
 For a terminal run with pending delivery, `tracking_delivery.remedy` gives the count and names `phasesweep sync-tracking CONFIG --generation RUN_ID`. Run it with the original config. `tracking_delivery` is null when the launch config has no `mlflow` block or can no longer be read.
 
@@ -207,7 +207,7 @@ Wait for any listed runner or trial to exit, or stop it after verifying its iden
 
 Run recovery in an operator shell on the machine that holds the catalog. Confirmation prints the trial line of each result or failure it recorded, then `Recovered run <run-id>.` It counts the finished trials whose results could not be read because their tracker did not answer. Once recovery has settled a run, repeating it, with or without `--confirm`, says nothing is left to recover and exits 0; for a run that never stored a terminal snapshot it says instead that the run ended before it recorded its results, which are never rebuilt from the shared study. If Ctrl-C, SIGTERM or SIGHUP interrupts a confirmed recovery, the command stops its workers, prints the command to resume, and exits with 128 plus the signal number. The run keeps blocking launches until recovery finishes. If you redirected a workdir or experiment symlink, restore the link to the launch root named in the diagnostic before recovery. See [interrupted trials](runtime.md#interrupted-trials-rerun).
 
-MLflow recovery checks registered tracking workers before it settles the run. Unconfirmed worker cleanup leaves the run awaiting another pass, even if the runner wrote a status. After a reboot, the next launch checks workers during preflight. Confirmation reports any remaining MLflow results. See [result delivery and recovery](mlflow.md#result-delivery-and-recovery).
+MLflow recovery checks registered tracking workers before it settles the run. Unconfirmed worker cleanup leaves the run awaiting another pass, even if the runner wrote a status. After a reboot, the next launch checks workers during preflight. Confirmation reports any remaining MLflow results. See [pending MLflow uploads](mlflow.md#pending-uploads).
 
 Use the `run_id` from the recovery message. Pass the catalog whose entry points to the project as it stands now. If you [moved the project or its runs](runtime.md#moving-a-project-or-its-runs), update the entry's `config` path, the config's `workdir` and any explicit `storage` path that changed. Preview, confirmation and live reads by run ID check that the journal belongs to this tree.
 

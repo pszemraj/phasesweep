@@ -28,7 +28,7 @@ phasesweep status mlflow.yaml
 
 To adapt the template, replace the command, `trainer_config`, and objective key. Replace or remove the demo `cost` constraint and `mlflow_required` gates. Remove both `gpu_policy: none` entries for [GPU leasing](runtime.md#gpu-isolation).
 
-The packaged [trainer](../src/phasesweep/examples/mlflow_train.py) logs through the native MLflow API. Its three CPU trials select `model.depth=2` with loss 9, then `optimizer.rate=3` with loss 0 at that depth; the `rate` phase [takes `depth`'s winner](runtime.md#reuse-the-parents-result) for the cell that would train it again.
+The packaged [trainer](../src/phasesweep/examples/mlflow_train.py) logs through the native MLflow API. Its three CPU trials select `model.depth=2` with loss 9, then `optimizer.rate=3` with loss 0 at that depth. The two phases [share one of those runs](#shared-runs-and-winner-tags).
 
 For real training on a GPU, see the [Tiny Decoder MLflow smoke](../examples/tiny_decoder_enwik8/README.md#native-mlflow-gpu-smoke).
 
@@ -67,7 +67,7 @@ To opt out of telemetry in the trainer with `inherit_env: none`, set `MLFLOW_DIS
 
 Controller workers run outside GPU leases. `mlflow.timeout_seconds` covers one SDK operation, including retries. An unconfirmed creation and its immediate lookup share that budget. [Phase and run deadlines](runtime.md#timeouts-cleanup-and-continuation) also cap target resolution, creation, evidence capture and delivery before the first trial. Closeout uploads can follow the deadline.
 
-A [local worker preparation failure](runtime.md#trial-execution-and-evidence) leaves no creation intent. For a timeout, check the server, `tracking_uri` and `mlflow.timeout_seconds`. If a worker started a run creation but returned no readable response, [reconcile the unconfirmed creation](#result-delivery-and-recovery).
+A [local worker preparation failure](runtime.md#trial-execution-and-evidence) leaves no new creation intent. For a timeout, check the server, `tracking_uri` and `mlflow.timeout_seconds`. If a worker started a run creation but returned no readable response, [reconcile the unconfirmed creation](#pending-uploads).
 
 ### Replace a lost tracking store
 
@@ -154,19 +154,27 @@ Trainers must leave `phasesweep.*` to PhaseSweep. Config load rejects that prefi
 
 The attempt run receives objective, constraint, observation, feasibility, duration, and override records under that prefix, plus phase and inheritance references. Metrics use step 0. MLflow truncates parameter values past 6000 characters, so `phasesweep/attempt-<attempt-id>.json` retains full overrides. The generation-summary run holds `phasesweep/generation.json` and groups managed attempts. Winning runs receive `phasesweep/winner-<phase>.json`. For [repeat groups](runtime.md#repeat-groups), the run for the winner's `trial_number` receives the reduction, ordered `member_run_ids` and reduced metric. Every member keeps its individual objective.
 
-A [trial taken from another phase](runtime.md#reuse-the-parents-result) creates no run and adds no `phasesweep.inherits.<parent>` tag to the original run. The run shows the values read by the phase that trained it. If only another phase still holds the result, as after you rename the phase that trained it or give that phase a gate that rejects the result, the run shows the values the other phase read, and its `phasesweep.winner` tag says whether that phase selects it. If the same run represents both winners, it keeps both artifacts and its `phasesweep.winner_generation.<generation>` tag lists both phases in config order, separated by a comma. A child that lists the repeat values in a different order can select a different member's run even when it reuses the whole group. Filtering by the child's phase shows only trials it trained.
+### Shared runs and winner tags
 
-Each publication sends its own reading, including a launch-free re-read. The newest reading owns shared tags and artifacts. When a phase gets another study, because its search or its parent's winner changed or `storage: null` starts it over, `phasesweep.winner` moves to the run that study selects. The old run loses the tag once no published phase selects it, even if the phase that selected it was renamed or removed. An older distinct reading delivered later still appears in metric history and keeps its `phasesweep.winner_generation.<generation>` tag. A failed reading leaves the last delivered `phasesweep.objective` in place. Read `phasesweep.outcome` with it. A `phasesweep.winner` tag next to `phasesweep.outcome=KILLED` can mean a later retry selected an earlier interrupted attempt's score.
+A [trial taken from another phase](runtime.md#reuse-the-parents-result) creates no run and adds no `phasesweep.inherits.<parent>` tag to the original run. Filtering by the child's `phasesweep.phase` tag shows only trials it trained. In the [CPU example](#run-the-cpu-example-locally), the only run tagged with phase `rate` has the MLflow parameter `rate=3`. The winning `depth` run supplies the score for `rate=0`.
+
+The run shows the values read by the phase that trained it. If only another phase still holds the result, for example after a rename or a gate change, the run shows that phase's values and `phasesweep.winner` reflects its selection. If the same run represents both winners, it keeps both artifacts and its `phasesweep.winner_generation.<generation>` tag lists both phases in config order, separated by a comma. A child that lists repeat values in a different order can select a different member's run even when it reuses the whole group.
+
+Each publication sends its own reading, including a launch-free re-read. The newest reading owns shared tags and artifacts. If a search edit, a different parent winner or `storage: null` starts a new study, `phasesweep.winner` moves to the run it selects. The old run loses the tag once no published phase selects it, even if the phase that selected it was renamed or removed. An older distinct reading delivered later still appears in metric history and keeps its `phasesweep.winner_generation.<generation>` tag.
+
+A failed reading leaves the last delivered `phasesweep.objective` in place. Read `phasesweep.outcome` with it. A `phasesweep.winner` tag next to `phasesweep.outcome=KILLED` can mean a later retry selected an earlier interrupted attempt's score.
 
 After confirmed cleanup, a failed invocation queues a `FAILED` summary, or `KILLED` for shutdown. Accepted trials keep their measured projections. Interrupted managed attempts become `KILLED`, an attempt that failed on its own keeps the `FAILED` it got when it ended, and other terminal unaccepted managed attempts take the invocation's status, even if a trainer had already marked its run `FINISHED`.
 
 Persistent `RUNNING` trials stay open until recovery settles them. With `storage: null`, confirmed cleanup lets closeout finish unresolved managed runs. If MLflow creates a run after its in-memory generation published, later reconciliation binds and ends it `FAILED` because its trainer never launched. After an abrupt controller exit, `sync-tracking` can close the summary run while trainer cleanup still needs [recovery](mcp.md#run-state-and-recovery).
 
+### Pending uploads
+
 A bound attempt gets an immediate upload after its terminal outcome and confirmed cleanup. Separately, a run reconciles pending work in two batch passes with one tally, before its first trial and at closeout. A replay only runs the closeout pass. Batch delivery stages records locally and sends pending generations oldest first, with each generation's summary last. Confirmed [`mcp recover-run`](mcp.md#run-state-and-recovery) retries delivery when it settles trial evidence. For recovery that only finalizes a published snapshot, use `sync-tracking`.
 
 An unanswered search or upload stops the batch pass. Individual attempt uploads have their own operation timeout and can still run. Uncertain worker cleanup blocks new launches. Interruptions and failed uploads keep records pending without changing accepted scores or winners, so MLflow can show a run as `RUNNING` until delivery succeeds.
 
-When a run ends with results pending, the console counts them and names `phasesweep sync-tracking`. CLI `status` counts `tracking_delivery` across generations and [MCP status](mcp.md#reading-status-responses) scopes it to one run. The count includes saved uploads, unconfirmed creations, and missing summary bindings or records. If publication preceded a crash, the next pass can rebuild missing records even after later publications. A rebuilt generation with no terminal record ends its runs `KILLED`.
+When a run ends with results pending, the console counts them and names `phasesweep sync-tracking`. CLI `status` counts `tracking_delivery` across generations. [MCP status](mcp.md#reading-status-responses) counts pending work for one detached run. The pending count includes saved uploads, unconfirmed creations and missing summary bindings or records. For a detached run, it can include an equivalent upload still owed by an earlier generation. If publication preceded a crash, the next pass can rebuild missing records even after later publications. A rebuilt generation with no terminal record ends its runs `KILLED`.
 
 ```bash
 phasesweep sync-tracking mlflow.yaml
@@ -188,7 +196,7 @@ Retry after the server answers or the [worker cache is writable](runtime.md#tria
 
 Creation searches generation and attempt identity tags before sending a request. With an unconfirmed creation, wait for worker cleanup and keep the original `mlflow.timeout_seconds` when syncing. A matching run is bound. A miss retires the intent only when the lookup began after the creation window. Until then, retry at the time in the diagnostic. If a published generation still needs a summary run after an expired miss, the same sync creates it and sends the records. An unreadable intent stays pending with its path reported. Databricks' SDK retries can leave an extra unbound run after a lost reply.
 
-A [rebuilt delivery retains the generation's original timestamp](invariants.md#30-managed-run-status-follows-the-retained-attempt-outcome).
+A [rebuilt delivery](invariants.md#30-managed-run-status-follows-the-retained-attempt-outcome) retains the generation's original timestamp.
 
 Restore a malformed delivery record before retrying its outcome. It stops a run's batch before the first request. Training and individual attempt uploads can continue. `sync-tracking --generation` reads the attempt records in scope, and a malformed one there stops it before the first request. See the [tracking output layout](runtime.md#output-layout) for records and cleanup receipts.
 
