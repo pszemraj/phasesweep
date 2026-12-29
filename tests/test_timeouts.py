@@ -292,45 +292,85 @@ def test_a_deadline_before_any_result_accepts_nothing_and_the_rerun_finishes_the
     assert count_launches(launches) == 1 + 3
 
 
+def _trainer_that_holds_launch(
+    tmp_path: Path, started: Path, *, hold_launch: int, score: str
+) -> tuple[Path, Path]:
+    """Write a trainer that hangs on one launch and reports an objective on the others.
+
+    :param Path tmp_path: Directory holding the trainer and launch counter.
+    :param Path started: Marker written just before the held launch hangs.
+    :param int hold_launch: One-based launch number to hold.
+    :param str score: Python expression for the objective value.
+    :return tuple[Path, Path]: Trainer script and its launch counter.
+    """
+    return write_launching_trainer(
+        tmp_path,
+        f"""
+        if launch == {hold_launch}:
+            {announce_start(started)}
+            time.sleep(60)
+        out.write_text(json.dumps({{"loss": {score}}}))
+        """,
+    )
+
+
+def _partial_grid(
+    tmp_path: Path,
+    trainer: Path,
+    choices: tuple[int, ...],
+    *,
+    timeout: float,
+    ceiling: int | None = None,
+    parent_fields: JsonObject | None = None,
+) -> Experiment:
+    """Build the parent grid whose deadline may leave an accepted partial result.
+
+    :param Path tmp_path: Directory holding the trainer's ledger and trial artifacts.
+    :param Path trainer: Trainer script.
+    :param tuple[int, ...] choices: Values of the grid's search parameter.
+    :param float timeout: Phase deadline in seconds.
+    :param int | None ceiling: Objective upper bound, defaults to no bound.
+    :param JsonObject | None parent_fields: Phase fields that override the grid defaults.
+    :return Experiment: An experiment containing only the parent phase.
+    """
+    parent: JsonObject = {
+        "n_trials": len(choices),
+        "search_space": {"x": {"type": "categorical", "choices": list(choices)}},
+        "timeout_seconds_per_phase": timeout,
+        "allow_incomplete_on_timeout": True,
+        **(parent_fields or {}),
+    }
+    built = parent_child_experiment(tmp_path, trainer, parent=parent, parent_only=True)
+    if ceiling is not None:
+        return built.model_copy(update={"metric": built.metric.model_copy(update={"max": ceiling})})
+    return built
+
+
 @pytest.mark.integration
 def test_a_partial_result_no_trial_can_win_any_more_lets_the_phase_finish(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Once a new bound rejects the one measured cell of an accepted partial result, the same target trains the other cell instead of failing on the accepted result every time, and undoing the bound keeps both."""
     started = tmp_path / "started"
-    trainer, launches = write_launching_trainer(
-        tmp_path,
-        f"""
-        if launch == 2:
-            {announce_start(started)}
-            time.sleep(60)
-        out.write_text(json.dumps({{"loss": 5 if launch == 1 else 1}}))
-        """,
+    trainer, launches = _trainer_that_holds_launch(
+        tmp_path, started, hold_launch=2, score="5 if launch == 1 else 1"
     )
 
-    def experiment(*, changed: bool) -> Experiment:
-        parent: JsonObject = {
-            "n_trials": 2,
-            "search_space": {"x": {"type": "categorical", "choices": [1, 2]}},
-            "timeout_seconds_per_phase": 90.0 if changed else 60.0,
-            "allow_incomplete_on_timeout": True,
-        }
-        built = parent_child_experiment(tmp_path, trainer, parent=parent, parent_only=True)
-        ceiling = 3 if changed else None
-        return built.model_copy(update={"metric": built.metric.model_copy(update={"max": ceiling})})
+    initial = _partial_grid(tmp_path, trainer, (1, 2), timeout=60)
+    bounded = _partial_grid(tmp_path, trainer, (1, 2), timeout=90, ceiling=3)
 
     cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=1, started=started)
-    assert run_experiment(experiment(changed=False))["p"].completion["incomplete"] is True
+    assert run_experiment(initial)["p"].completion["incomplete"] is True
     assert killed_while_training(cut)
-    config = write_experiment_config(tmp_path / "exp.yaml", experiment(changed=True))
+    config = write_experiment_config(tmp_path / "exp.yaml", bounded)
     preview = invoke_cli(["run", str(config), "--dry-run"])
     assert preview.exit_code == 0, preview.output
     assert "launch 1 trial" in preview.output
 
-    winner = run_experiment(experiment(changed=True))["p"]
+    winner = run_experiment(bounded)["p"]
 
     assert (winner.metric, winner.completion["incomplete"]) == (1.0, False)
-    undone = run_experiment(experiment(changed=False))["p"]
+    undone = run_experiment(initial)["p"]
     assert (undone.metric, undone.completion["incomplete"]) == (1.0, False)
     assert count_launches(launches) == 3
 
@@ -341,37 +381,26 @@ def test_kept_results_replace_an_accepted_partial_one_that_a_new_bound_rejects(
 ) -> None:
     """A narrower search trains the values that an accepted partial result lacks. Back under the first search, with a bound that rejects the partial result, the run takes all of them and launches nothing, as the dry run says."""
     started = tmp_path / "started"
-    trainer, launches = write_launching_trainer(
-        tmp_path,
-        f"""
-        if launch == 2:
-            {announce_start(started)}
-            time.sleep(60)
-        out.write_text(json.dumps({{"loss": 9 if launch == 1 else launch}}))
-        """,
+    trainer, launches = _trainer_that_holds_launch(
+        tmp_path, started, hold_launch=2, score="9 if launch == 1 else launch"
     )
 
-    def experiment(choices: list[int], ceiling: int | None = None) -> Experiment:
-        parent: JsonObject = {
-            "n_trials": len(choices),
-            "search_space": {"x": {"type": "categorical", "choices": list(choices)}},
-            "timeout_seconds_per_phase": 60.0,
-            "allow_incomplete_on_timeout": True,
-        }
-        built = parent_child_experiment(tmp_path, trainer, parent=parent, parent_only=True)
-        return built.model_copy(update={"metric": built.metric.model_copy(update={"max": ceiling})})
+    choices = (1, 2, 3, 4)
+    initial = _partial_grid(tmp_path, trainer, choices, timeout=60)
+    bounded = _partial_grid(tmp_path, trainer, choices, timeout=60, ceiling=8)
 
     cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=1, started=started)
-    partial = run_experiment(experiment([1, 2, 3, 4]))["p"]
+    partial = run_experiment(initial)["p"]
     assert (partial.metric, partial.completion["incomplete"]) == (9.0, True)
     assert killed_while_training(cut)
-    best = run_experiment(experiment([x for x in (1, 2, 3, 4) if x != partial.params["x"]]))["p"]
+    kept = tuple(x for x in choices if x != partial.params["x"])
+    best = run_experiment(_partial_grid(tmp_path, trainer, kept, timeout=60))["p"]
     assert count_launches(launches) == 2 + 3
-    config = write_experiment_config(tmp_path / "exp.yaml", experiment([1, 2, 3, 4], ceiling=8))
+    config = write_experiment_config(tmp_path / "exp.yaml", bounded)
 
     assert "nothing to run" in invoke_cli(["run", str(config), "--dry-run"]).output
 
-    winner = run_experiment(experiment([1, 2, 3, 4], ceiling=8))["p"]
+    winner = run_experiment(bounded)["p"]
     assert (winner.attempt_id, winner.completion["incomplete"]) == (best.attempt_id, False)
     assert count_launches(launches) == 2 + 3
 
@@ -381,42 +410,36 @@ def test_the_dry_run_leaves_open_what_a_partial_result_launches_once_nothing_ran
 ) -> None:
     """After a new gate fails one member of each measured repeat group of an accepted partial result, nothing is left to win, so the run trains the other two trials and the dry run says it may."""
     started = tmp_path / "started"
-    trainer, launches = write_launching_trainer(
-        tmp_path,
-        f"""
-        if launch == 7:
-            {announce_start(started)}
-            time.sleep(60)
-        loss = 5 if launch < 7 and "--seed=1" in _ else 1
-        out.write_text(json.dumps({{"loss": loss}}))
-        """,
+    trainer, launches = _trainer_that_holds_launch(
+        tmp_path, started, hold_launch=7, score='5 if launch < 7 and "--seed=1" in _ else 1'
     )
 
-    def experiment(*, changed: bool) -> Experiment:
-        parent: JsonObject = {
-            "n_trials": 8,
-            "search_space": {"x": {"type": "categorical", "choices": [1, 2, 3, 4]}},
-            "repeats": {"key": "seed", "values": [1, 2]},
-            "timeout_seconds_per_phase": 90.0 if changed else 60.0,
-            "allow_incomplete_on_timeout": True,
-        }
-        if changed:
-            parent["gates"] = [
-                {"type": "json_scalar_bound", "path": "r.json", "key": "loss", "max": 3}
-            ]
-        return parent_child_experiment(tmp_path, trainer, parent=parent, parent_only=True)
+    repeat_fields: JsonObject = {"n_trials": 8, "repeats": {"key": "seed", "values": [1, 2]}}
+    initial = _partial_grid(
+        tmp_path, trainer, (1, 2, 3, 4), timeout=60, parent_fields=repeat_fields
+    )
+    gated = _partial_grid(
+        tmp_path,
+        trainer,
+        (1, 2, 3, 4),
+        timeout=90,
+        parent_fields={
+            **repeat_fields,
+            "gates": [{"type": "json_scalar_bound", "path": "r.json", "key": "loss", "max": 3}],
+        },
+    )
 
     cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=6, started=started)
-    assert run_experiment(experiment(changed=False))["p"].completion["incomplete"] is True
+    assert run_experiment(initial)["p"].completion["incomplete"] is True
     assert killed_while_training(cut)
-    config = write_experiment_config(tmp_path / "exp.yaml", experiment(changed=True))
+    config = write_experiment_config(tmp_path / "exp.yaml", gated)
 
     preview = invoke_cli(["run", str(config), "--dry-run"])
 
     assert preview.exit_code == 0, preview.output
     shown = " ".join(preview.output.split())
     assert "would launch 0 to 2 trials, depending on the re-read results" in shown
-    winner = run_experiment(experiment(changed=True))["p"]
+    winner = run_experiment(gated)["p"]
     assert (winner.metric, winner.completion["incomplete"]) == (1, False)
     assert count_launches(launches) == 7 + 2
 
@@ -426,39 +449,39 @@ def test_a_gate_that_fails_a_cut_phase_records_its_abort_on_the_failed_trial(
 ) -> None:
     """A new gate fails the one measured trial, which reaches the failure limit, and the trial the deadline cut comes after it. The run stops at the limit, launches nothing and leaves a study that a raised limit continues."""
     started = tmp_path / "started"
-    trainer, launches = write_launching_trainer(
-        tmp_path,
-        f"""
-        if launch == 2:
-            {announce_start(started)}
-            time.sleep(60)
-        out.write_text(json.dumps({{"loss": 5 if launch == 1 else 1}}))
-        """,
+    trainer, launches = _trainer_that_holds_launch(
+        tmp_path, started, hold_launch=2, score="5 if launch == 1 else 1"
     )
     gate: JsonObject = {"type": "json_scalar_bound", "path": "r.json", "key": "loss", "max": 3}
-
-    def experiment(limit: int, *gates: JsonObject) -> Experiment:
-        parent: JsonObject = {
-            "n_trials": 2,
-            "search_space": {"x": {"type": "categorical", "choices": [1, 2]}},
-            "timeout_seconds_per_phase": 60.0,
-            "allow_incomplete_on_timeout": True,
-            "max_consecutive_failures": limit,
-            "gates": list(gates),
-        }
-        return parent_child_experiment(tmp_path, trainer, parent=parent, parent_only=True)
+    initial = _partial_grid(
+        tmp_path, trainer, (1, 2), timeout=60, parent_fields={"max_consecutive_failures": 1}
+    )
+    gated = _partial_grid(
+        tmp_path,
+        trainer,
+        (1, 2),
+        timeout=60,
+        parent_fields={"max_consecutive_failures": 1, "gates": [gate]},
+    )
+    raised = _partial_grid(
+        tmp_path,
+        trainer,
+        (1, 2),
+        timeout=60,
+        parent_fields={"max_consecutive_failures": 2, "gates": [gate]},
+    )
 
     cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=1, started=started)
-    run_experiment(experiment(1))
+    run_experiment(initial)
     assert killed_while_training(cut)
-    config = write_experiment_config(tmp_path / "exp.yaml", experiment(1, gate))
+    config = write_experiment_config(tmp_path / "exp.yaml", gated)
     assert "would launch 0 trials" in invoke_cli(["run", str(config), "--dry-run"]).output
     for dry_run in (False, True, False):
         with pytest.raises(PhaseAbortRefusedError, match="max_consecutive_failures=1"):
-            run_experiment(experiment(1, gate), dry_run=dry_run)
+            run_experiment(gated, dry_run=dry_run)
     assert count_launches(launches) == 2
 
-    assert run_experiment(experiment(2, gate))["p"].metric == 1.0
+    assert run_experiment(raised)["p"].metric == 1.0
     assert count_launches(launches) == 3
 
 
