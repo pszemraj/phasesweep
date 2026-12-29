@@ -70,6 +70,7 @@ from phasesweep.engine.ledger import (
     resolved_ledger_path,
     validate_ledger,
 )
+from phasesweep.engine.lineage import own_studies
 from phasesweep.engine.locking import _experiment_lock
 from phasesweep.engine.optuna import (
     DrawHistory,
@@ -835,9 +836,10 @@ def _refuse_unplaced_trials(
         before or after a launch, or its study depends on a parent winner the next run selects
         first while another study of the phase holds finished trials.
     """
+    everything = [study for found in studies.values() for study in found]
     for phase in experiment.phases:
         address = replayed.addresses.get(phase.name)
-        phase_studies = studies.get(phase.name, ())
+        phase_studies = own_studies(experiment, phase, everything)
         projected = None
         if address is not None:
             # The run refuses a mismatched training identity, so it reuses nothing.
@@ -921,7 +923,7 @@ def _keep_pending_takes(
                     phase, layer, phase.fixed_overrides, selected
                 )
         address = replayed.addresses.get(phase.name)
-        siblings = studies[phase.name]
+        siblings = own_studies(experiment, phase, pool.studies)
         if address is None or phase.name in replayed.unresolved:
             # Where every value a phase above leaves open reaches this phase, a trial that phase
             # draws too fits only at the input of its next winner, where every attempt is kept
@@ -937,7 +939,7 @@ def _keep_pending_takes(
             owners = [
                 attempt.owner
                 for attempt, _ in possible_takes(
-                    experiment, phase, layer, pool.attempts, pool.studies, marks
+                    experiment, phase, payloads[phase.name], pool.attempts, pool.studies, marks
                 )
                 if all(
                     may_draw(payloads[name], experiment.phase(name), attempt.trained, marks) is None

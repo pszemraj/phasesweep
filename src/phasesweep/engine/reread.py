@@ -62,11 +62,11 @@ from phasesweep.engine.fingerprints import (
     _recorded_inheritance,
     _same_value,
     _stamp_identity,
+    addressed_by,
     format_changed_keys,
     reading_settings,
     recorded_gates,
     recorded_reading,
-    same_address,
     same_extraction,
 )
 from phasesweep.engine.launch_environment import (
@@ -469,7 +469,7 @@ def kept_attempts(
             kept is not None
             and kept[1].state != _COMPLETE
             and kept[0].study_name != name
-            and not same_address(kept[0].study_name, study.study_name)
+            and not addressed_by(kept[0].study_name, study.study_name)
         ):
             # A failure that a study under other settings re-read is no measurement: the evidence
             # is read again, so a directory restored since then is scored.
@@ -1626,7 +1626,6 @@ def launch_batch(
             launches += 1
         else:
             return min(max(1, launches), remaining)
-    # Only a finite search has attempts that wait for its sampler (:func:`phasesweep.engine.taking.lend`).
     if not draws_adaptively(phase) or all(kept.unasked for kept in pool):
         return remaining
     sampler = study.sampler

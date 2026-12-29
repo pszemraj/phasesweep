@@ -148,7 +148,7 @@ class PlannedTrainings:
         filled = {_digest(each.owner.trial.params) for each in lending.attempts} | {
             _digest(params)
             for attempt in self.pool.attempts
-            if attempt.phase == phase.name
+            if attempt.ran_as(phase)
             and attempt.finished
             and (params := drawn_params(payload, phase, attempt.trained)) is not None
         }
@@ -156,7 +156,7 @@ class PlannedTrainings:
         unsettled = 0
         others = [*trained, *self.chosen]
         for attempt, params in possible_takes(
-            experiment, phase, inherited, others, self.pool.studies, self.marks
+            experiment, phase, payload, others, self.pool.studies, self.marks
         ):
             if (
                 _trial_interrupted(attempt.owner.trial)
@@ -324,7 +324,7 @@ class PlannedTrainings:
         lost = {
             each.trained.key: each.trained
             for each in attempts
-            if each.phase == phase.name and each.trained.key not in measured
+            if each.ran_as(phase) and each.trained.key not in measured
         }
         hoped = []
         for attempt in (*self.certain, *self.chosen):

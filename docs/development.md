@@ -211,6 +211,7 @@ Within `phasesweep.engine`, responsibilities map to modules as follows:
 | Root ownership and retained evidence checks | `artifact_roots`, `evidence` |
 | Paths, state records, and fingerprints | `paths`, `state`, `fingerprints` |
 | Trial directory reuse and physical attempt lineage | `trial_dirs` |
+| Which phase of an earlier config each phase is, which phase owns the studies under a name, and the study a phase goes on in | `lineage` |
 | Re-reading the kept attempts of the phase's other studies into the addressed study, and projecting that for the checks and previews that write nothing | `reread`, `adoption_plan` |
 | The key of a trainer input, what the experiment trained under it, and taking another phase's result for a draw that would train it again | `trainings`, `taking` |
 | What the phases of a dry run add to that before they run | `planned` |

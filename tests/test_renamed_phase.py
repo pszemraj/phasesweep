@@ -6,7 +6,7 @@ import json
 import logging
 import signal
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import optuna
@@ -37,7 +37,7 @@ pytestmark = pytest.mark.integration
 
 
 class _Sweep(PhasesweepRuns):
-    """Runs of a trainer that crashes at chosen values, waits at others and keeps a checkpoint."""
+    """Runs of a trainer that crashes at chosen values, waits at others and keeps a checkpoint. A greater width scores better."""
 
     def __init__(self, root: Path) -> None:
         super().__init__(root)
@@ -51,6 +51,7 @@ class _Sweep(PhasesweepRuns):
             ap.add_argument("--x", type=json.loads, default=0)
             ap.add_argument("--seed")
             ap.add_argument("--optimizer")
+            ap.add_argument("--width", type=float, default=0)
             args = ap.parse_args()
             root, checkpoint = Path({str(root)!r}), Path(args.out).with_name("checkpoint")
             with open(root / "launches", "a") as handle:
@@ -61,7 +62,7 @@ class _Sweep(PhasesweepRuns):
             while (root / f"hold-{{args.x}}").exists():
                 (root / f"reached-{{args.x}}").touch()
                 time.sleep(0.05)
-            Path(args.out).write_text(json.dumps({{"loss": args.x}}))
+            Path(args.out).write_text(json.dumps({{"loss": args.x - args.width}}))
             """,
         )
 
@@ -70,7 +71,7 @@ class _Sweep(PhasesweepRuns):
         return make_experiment(
             persistent=self.root / "sweep",
             trainer=self.trainer,
-            trainer_config={"x": 0},
+            trainer_config={"x": 0, "width": 0},
             metric=json_key_metric("loss"),
             phases=[*phases],
         )
@@ -152,6 +153,11 @@ def _optimizer(name: str) -> Phase:
     return Phase.model_validate(
         {"name": name, "n_trials": 1, "gpu_policy": "none", "fixed_overrides": fixed}
     )
+
+
+def _numbered(number: int) -> Phase:
+    """Give a phase that trains the same input under any number."""
+    return _optimizer("adam").model_copy(update={"name": f"phase{number}"})
 
 
 def _order(sweep: _Sweep, *phases: Phase) -> list[float]:
@@ -250,7 +256,7 @@ def test_a_coarse_search_goes_on_under_a_new_name_beside_a_new_search_under_the_
 def test_an_interrupted_trial_that_two_phases_draw_trains_once(
     sweep: _Sweep, coarse_first: bool, seeds: tuple[int, ...], narrow: str
 ) -> None:
-    """``lr`` is renamed to ``coarse`` while a narrower phase is added, as ``lr`` or under a new name too, and both continuous ranges hold the interrupted value. The phase that runs first goes on from its checkpoint and trains the seeds that value lacks, and the other takes the scores."""
+    """``lr`` is renamed to ``coarse`` while a narrower phase is added, as ``lr`` or under a new name too, and both continuous ranges hold the interrupted value. The first phase that goes on from it continues from the checkpoint and trains the seeds that value lacks, and the other takes the scores."""
     held = _order(sweep, _range("lr", 1, 9, *seeds))[max(1, len(seeds))]
     sweep.stop_at(sweep.experiment(_range("lr", 1, 9, *seeds)), signal.SIGINT, held)
     sweep.release()
@@ -323,7 +329,7 @@ def _tuned(name: str, optimizer: str, *, continuous: bool) -> list[Phase]:
 
 @pytest.mark.parametrize("continuous", [False, True], ids=["grid", "range"])
 @pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGKILL])
-def test_a_branch_goes_on_under_a_new_name_beside_a_new_branch_under_its_old_one(
+def test_renamed_branch_beside_new_one_of_its_name(
     sweep: _Sweep, sig: signal.Signals, continuous: bool
 ) -> None:
     """``lr`` searched under Adam when its run was stopped at a value. It is ``lr_adam`` now, and ``lr`` runs the same search under Muon. ``lr_adam`` goes on with the stopped trial or its trainer, and ``lr`` trains four values of its own."""
@@ -347,7 +353,23 @@ def test_a_branch_goes_on_under_a_new_name_beside_a_new_branch_under_its_old_one
     assert len(launched) == len(resumed) + 1 + 1 + 4
 
 
-def test_a_finished_branch_keeps_its_winner_when_its_name_goes_to_another(sweep: _Sweep) -> None:
+def test_branch_left_out_for_one_run(sweep: _Sweep) -> None:
+    """The run was stopped in the Adam branch. The next config holds only the Muon branch and the last one only the Adam branch, which goes on from its checkpoint and its finished trials."""
+    adam, muon = (_tuned(f"lr_{name}", name, continuous=True) for name in ("adam", "muon"))
+    held = _order(sweep, *adam)[3]
+    sweep.stop_at(sweep.experiment(*adam, *muon), signal.SIGINT, held)
+    sweep.release()
+    run_experiment(sweep.experiment(*muon))
+    launched = len(sweep.launches())
+
+    run_experiment(sweep.experiment(*adam))
+
+    resumed, *others = sweep.launches()[launched:]
+    assert resumed == (held, True)
+    assert len(others) == 1
+
+
+def test_renamed_finished_branch_keeps_winner(sweep: _Sweep) -> None:
     """``lr_adam`` is the finished ``lr``, a continuous search, so only the new ``lr`` trains."""
     before = run_experiment(sweep.experiment(*_tuned("lr", "adam", continuous=True)))
     launched = len(sweep.launches())
@@ -360,9 +382,7 @@ def test_a_finished_branch_keeps_its_winner_when_its_name_goes_to_another(sweep:
 
 
 @pytest.mark.parametrize("by", ["parent", "fixed-override"])
-def test_a_branch_that_was_widened_as_its_name_went_to_another_counts_its_crash(
-    sweep: _Sweep, by: str
-) -> None:
+def test_renamed_widened_branch_counts_crash(sweep: _Sweep, by: str) -> None:
     """``lr`` crashed at one of four values under Adam. It is ``lr_adam`` now, with a fifth value, and ``lr`` searches under Muon. ``lr_adam`` trains the fifth value alone, whether the branches inherit their optimizer or fix it themselves."""
 
     def branch(name: str, optimizer: str, *values: int) -> list[Phase]:
@@ -380,7 +400,7 @@ def test_a_branch_that_was_widened_as_its_name_went_to_another_counts_its_crash(
     assert len(sweep.launches()) == launched + 1 + len(muon) - 1 + 4
 
 
-def test_a_rename_back_at_an_earlier_search_counts_the_trials_since(sweep: _Sweep) -> None:
+def test_rename_back_counts_trials_since(sweep: _Sweep) -> None:
     """``lr`` searched up to 6, then up to 9. As ``rate`` it searches up to 6 again, for as many trials as either search ran there, and trains nothing."""
     for high in (6, 9):
         search = _range("lr", 3, high).model_copy(update={"n_trials": high - 2})
@@ -396,7 +416,7 @@ def test_a_rename_back_at_an_earlier_search_counts_the_trials_since(sweep: _Swee
     assert winner.params == {"x": min(fitting)}
 
 
-def test_a_third_name_goes_on_from_the_trials_of_the_second(sweep: _Sweep) -> None:
+def test_third_name_continues_second(sweep: _Sweep) -> None:
     """A search is renamed while a value is added, stopped, and renamed again without that value. The third name runs the search of the first exactly, and still goes on from the checkpoint that the second left."""
     first, second, held = _order(sweep, _grid("lr", 1, 2, 3))
     run_experiment(sweep.experiment(_grid("lr", 1, 2, 3, n_trials=2, allow_partial_grid=True)))
@@ -410,7 +430,7 @@ def test_a_third_name_goes_on_from_the_trials_of_the_second(sweep: _Sweep) -> No
     assert sweep.launches() == [*before, (held, True)]
 
 
-def test_a_rename_undone_gives_no_spent_trial_back(sweep: _Sweep) -> None:
+def test_undone_rename_keeps_trials_spent(sweep: _Sweep) -> None:
     """A gate refuses x=1. The second name raises ``n_trials`` by one for an added value. Back under the first name and without that value, the raise is spent, also when the same config runs again, and only the next one retries x=1."""
     gate = {"type": "json_scalar_bound", "path": "r.json", "key": "loss", "min": 2}
     run_experiment(sweep.experiment(_grid("lr", 1, 2, gates=[gate])))
@@ -427,7 +447,7 @@ def test_a_rename_undone_gives_no_spent_trial_back(sweep: _Sweep) -> None:
 
 
 @pytest.mark.parametrize("moved", [False, True], ids=["added-child", "moved-under-a-parent"])
-def test_a_config_that_ran_opens_no_study_when_it_runs_again(sweep: _Sweep, moved: bool) -> None:
+def test_rerun_config_opens_no_study(sweep: _Sweep, moved: bool) -> None:
     """Two phases run the same search, one of them under a parent that changes nothing, so the second takes every result of the first and launches none. Neither is the other's former name, whether the child is new or has the name that the other phase had before."""
     base = Phase.model_validate({"name": "base", "n_trials": 1, "gpu_policy": "none"})
     if moved:
@@ -452,9 +472,7 @@ def test_a_config_that_ran_opens_no_study_when_it_runs_again(sweep: _Sweep, move
 
 
 @pytest.mark.parametrize(("name", "high"), [("fine", 0.8), ("coarse_2", 1)])
-def test_a_renamed_half_of_a_split_search_leaves_the_other_halfs_trials_out(
-    sweep: _Sweep, name: str, high: float
-) -> None:
+def test_renamed_split_half_skips_other_half(sweep: _Sweep, name: str, high: float) -> None:
     """``lr`` was split into ``coarse`` and a narrower ``lr``. Then one half is dropped and the other renamed with two more trials. It draws both, because what ran beside it was another phase's."""
 
     def search(called: str, top: float, n_trials: int) -> Phase:
@@ -469,7 +487,241 @@ def test_a_renamed_half_of_a_split_search_leaves_the_other_halfs_trials_out(
     assert len(sweep.launches()) == launched + 2
 
 
-def test_a_child_added_beside_a_rename_searches_its_own_key_in_full(sweep: _Sweep) -> None:
+def _over(top: float, name: str, n_trials: int = 4, *, low: float = 0, **fields: object) -> Phase:
+    """Search ``x`` from ``low`` to ``top``, with other fields of the phase set."""
+    return _range(name, low, top).model_copy(update={"n_trials": n_trials, **fields})
+
+
+def _widths(*widths: int) -> Phase:
+    """Select the greatest width, which the phases under it inherit."""
+    choices = {"width": {"type": "categorical", "choices": [*widths]}}
+    return _grid("base", *widths, search_space=choices)
+
+
+def _tpe(high: float, name: str) -> Phase:
+    """Search the range with TPE."""
+    sampler = {"type": "tpe", "seed": 0}
+    return Phase.model_validate(_over(high, name).model_dump() | {"sampler": sampler})
+
+
+def _optimizers(name: str, parent: str) -> Phase:
+    """Train the parent's winner with two optimizers."""
+    choices = {"optimizer": {"type": "categorical", "choices": ["a", "b"]}}
+    return _grid(name, 1, 2, search_space=choices, inherits=[parent])
+
+
+#: By what happens around the rename, the configs of a history, each under the names it has without the rename and with it.
+_HISTORIES: dict[str, Callable[[bool], list[list[Phase]]]] = {
+    "parent-winner-changes-meanwhile": lambda new: [
+        [_widths(0, 1), _over(1, "lr", inherits=["base"])],
+        [_widths(0, 1, 2), _over(1, "rate" if new else "lr", inherits=["base"])],
+        [_widths(0, 1), _over(1, "rate" if new else "lr", inherits=["base"])],
+    ],
+    "range-without-old-values-meanwhile": lambda new: [
+        [_over(1, "lr")],
+        [_over(0.01, "rate" if new else "lr")],
+        [_over(1.1, "rate" if new else "lr", 9)],
+    ],
+    "widened-before-new-part": lambda new: [
+        [_over(1, "lr")],
+        [_over(1.3, "rate" if new else "lr", 5), _over(0.5, "part")],
+    ],
+    "widened-after-new-part": lambda new: [
+        [_over(1, "lr")],
+        [_over(0.5, "part"), _over(1.3, "rate" if new else "lr", 5)],
+    ],
+    "beside-new-part-of-older-range": lambda new: [
+        [_over(0.8, "lr")],
+        [_over(1, "lr", 6)],
+        [_over(1, "rate" if new else "lr", 6), _over(0.5, "part")],
+    ],
+    "beside-new-search-without-parent": lambda new: [
+        [_widths(0), _over(1, "lr", inherits=["base"])],
+        [_widths(0), _over(1, "rate" if new else "lr", inherits=["base"]), _over(0.5, "part")],
+    ],
+    "parent-renamed-beside-plain-copy": lambda new: [
+        [_optimizer("sgd"), _over(1, "lr", inherits=["sgd"])],
+        [
+            _optimizer("sgd").model_copy(update={"name": "root" if new else "sgd"}),
+            _over(1, "lr", inherits=["root" if new else "sgd"]),
+            _over(1, "plain", 5),
+        ],
+    ],
+    "arm-put-first": lambda new: [
+        [
+            *map(_optimizer, ("a", "b")),
+            _over(1, "lr1", inherits=["a"]),
+            _over(1, "lr2", inherits=["b"]),
+        ],
+        [
+            *map(_optimizer, ("c", "a", "b")),
+            _over(1, "lr1" if new else "lr0", inherits=["c"]),
+            _over(1, "lr2" if new else "lr1", inherits=["a"]),
+            _over(1, "lr3" if new else "lr2", inherits=["b"]),
+        ],
+    ],
+    "new-parent-takes-its-name": lambda new: [
+        [_over(1, "first")],
+        [
+            _widths(0).model_copy(update={"name": "first" if new else "base"}),
+            _over(1, "second" if new else "first", 5, inherits=["first" if new else "base"]),
+        ],
+    ],
+    "new-search-under-former-name": lambda new: [
+        [_over(1, "lr")],
+        [_over(1, "rate")],
+        [_over(1, "rate"), _over(2, "lr" if new else "wide", 5)],
+    ],
+    "row-first-dropped": lambda new: [
+        [
+            _widths(0),
+            _over(1, "phase1", inherits=["base"]),
+            _optimizers("phase2", "phase1"),
+        ],
+        [
+            _over(1, "base" if new else "phase1", 5),
+            _optimizers("phase1" if new else "phase2", "base" if new else "phase1"),
+        ],
+    ],
+    "same-key-row-first-dropped-second-widened": lambda new: [
+        [_over(1, "phase1"), _over(0.5, "phase2"), _numbered(3)],
+        [_over(0.6, "phase1" if new else "phase2"), _numbered(2 if new else 3)],
+    ],
+    "row-first-dropped-and-put-back": lambda new: [
+        [_over(1, "phase1"), _numbered(2)],
+        [_numbered(1 if new else 2)],
+        [_over(1, "phase1"), _numbered(2)],
+    ],
+    "searches-trade-names": lambda new: [
+        [_over(1, "a"), _over(0.5, "b")],
+        [_over(1, "b" if new else "a", 5), _over(0.5, "a" if new else "b", 5)],
+    ],
+    "arms-trade-names": lambda new: [
+        [
+            *map(_optimizer, ("a", "b")),
+            _over(1, "one", inherits=["a"]),
+            _over(1, "two", inherits=["b"]),
+        ],
+        [
+            *map(_optimizer, ("a", "b")),
+            _over(1, "two" if new else "one", 5, inherits=["a"]),
+            _over(1, "one" if new else "two", 5, inherits=["b"]),
+        ],
+    ],
+}
+
+
+@pytest.mark.parametrize("history", _HISTORIES)
+def test_rename_changes_no_launch(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, history: str
+) -> None:
+    """Whatever else an edit does, each run launches as many trainers under new names as it does if every phase keeps its name, as the dry run said, and the last config launches nothing when it runs again."""
+    caplog.set_level(logging.INFO)
+    launched = []
+    for renamed in (False, True):
+        root = tmp_path / str(renamed)
+        root.mkdir()
+        sweep, counts = _Sweep(root), []
+        configs = _HISTORIES[history](renamed)
+        for phases in (*configs, configs[-1]):
+            caplog.clear()
+            run_experiment(sweep.experiment(*phases), dry_run=True)
+            planned = plan_total(caplog)
+            run_experiment(sweep.experiment(*phases))
+            counts.append(len(sweep.launches()))
+            ran = counts[-1] - sum(counts[-2:-1])
+            assert "unresolved" in planned or f"would launch {ran} trial" in planned
+        launched.append(counts)
+
+    kept, new = launched
+    assert new == kept
+    assert new[-1] == new[-2]
+
+
+@pytest.mark.parametrize("joined", [False, True], ids=["added-together", "joined-later"])
+def test_dropped_neighbour_lends_no_trials(sweep: _Sweep, joined: bool) -> None:
+    """The run stopped in the last trial of ``coarse``, two of which had crashed, before it reached ``fine``. No edit touched ``fine``, so without ``coarse`` it draws its four trials, whether both came in one config or ``fine`` joined later."""
+    fine = _over(0.9, "fine")
+    *_, held = values = _order(sweep, _over(1, "coarse", 5))
+    for value in values[:2]:
+        (sweep.root / f"crash-{value}").touch()
+    if joined:
+        run_experiment(sweep.experiment(_over(1, "coarse", 4)))
+    sweep.stop_at(sweep.experiment(_over(1, "coarse", 5), fine), signal.SIGINT, held)
+    sweep.release()
+    before = sweep.launches()
+    assert [value for value, _ in before] == values
+
+    run_experiment(sweep.experiment(fine))
+
+    added = sweep.launches()[len(before) :]
+    assert len(added) == 4 and not any(found for _, found in added)
+
+
+@pytest.mark.parametrize("skipped", [False, True], ids=["edited-together", "from-phase"])
+def test_search_added_beside_edited_one_is_new(sweep: _Sweep, skipped: bool) -> None:
+    """``lr`` is narrowed and ``wide`` added, in one edit or, at the first range of ``lr``, by a run with ``--from-phase`` that skips it. Once ``lr`` is dropped and ``wide`` raised or renamed, it draws every trial it is short of, though the narrowed range lies inside its own."""
+
+    def search(called: str, top: float, n_trials: int) -> Phase:
+        return _range(called, 0, top).model_copy(update={"n_trials": n_trials})
+
+    run_experiment(sweep.experiment(search("lr", 1 if skipped else 0.8, 4)))
+    narrowed = search("lr", 0.6, 6)
+    if skipped:
+        run_experiment(sweep.experiment(narrowed))
+    both = sweep.experiment(narrowed, search("wide", 1, 4))
+    run_experiment(both, from_phase="wide" if skipped else None)
+    launched = len(sweep.launches())
+
+    run_experiment(sweep.experiment(search("wider" if skipped else "wide", 1, 9)))
+
+    assert len(sweep.launches()) == launched + 5
+
+
+@pytest.mark.parametrize("fixed", [0, 7], ids=["the-trainers-default", "another-value"])
+def test_part_added_beside_new_fixed_value_is_new(sweep: _Sweep, fixed: int) -> None:
+    """``lr`` keeps its name and gets a fixed value, whether that moves it to other inputs or writes down what the trainer used anyway. ``probe`` searches a part of the old range beside it and draws its four trials."""
+    part = _range("probe", 0, 0.5)
+    lr = _range("lr", 0, 1).model_copy(update={"n_trials": 8})
+    run_experiment(sweep.experiment(lr))
+    launched = len(sweep.launches())
+
+    run_experiment(
+        sweep.experiment(lr.model_copy(update={"fixed_overrides": {"width": fixed}}), part)
+    )
+
+    assert len(sweep.launches()) == launched + 4 + (8 if fixed else 0)
+
+
+@pytest.mark.parametrize("beside", [True, False])
+def test_unrun_phase_continues_dropped_checkpoint(sweep: _Sweep, beside: bool) -> None:
+    """The run stopped in the value added to ``lr``, before it reached ``fine``. Without ``lr``, ``fine`` goes on from that value's checkpoint, as it does if the stopped config had no ``fine`` yet."""
+    fine = _grid("fine", 4, 5)
+    run_experiment(sweep.experiment(_grid("lr", 1, 2)))
+    stopped = [_grid("lr", 1, 2, 4), *([fine] if beside else [])]
+    sweep.stop_at(sweep.experiment(*stopped), signal.SIGINT, 4)
+    sweep.release()
+    before = sweep.launches()
+
+    run_experiment(sweep.experiment(fine))
+
+    assert sweep.launches() == [*before, (4, True), (5, False)]
+
+
+def test_traded_names_keep_trials(sweep: _Sweep) -> None:
+    """The run stopped in the second phase. After the trade, the first draws that phase's search and goes on from its checkpoint, and neither trains a finished value again."""
+    first, held = _order(sweep, _grid("lr", 4, 5))
+    sweep.stop_at(sweep.experiment(_grid("lr", 1, 2), _grid("other", 4, 5)), signal.SIGINT, held)
+    sweep.release()
+    before = sweep.launches()
+
+    run_experiment(sweep.experiment(_grid("lr", 4, 5), _grid("other", 1, 2)))
+
+    assert [value for value, _ in before[2:]] == [first, held]
+    assert sweep.launches() == [*before, (held, True)]
+
+
+def test_child_added_beside_rename_searches_in_full(sweep: _Sweep) -> None:
     """The parent of a new child is renamed in the same edit. The child searches another key, so it is no new name of the parent, and its range draws as many values as without the rename, though the parent's trials ran inside it."""
     space = {"optimizer": {"type": "categorical", "choices": ["adam", "muon"]}}
     run_experiment(sweep.experiment(_grid("optimizer", 1, 2, search_space=space)))
@@ -481,7 +733,7 @@ def test_a_child_added_beside_a_rename_searches_its_own_key_in_full(sweep: _Swee
     assert len(sweep.launches()) == launched + 4
 
 
-def test_a_rename_leaves_an_equal_search_beside_it_alone(sweep: _Sweep) -> None:
+def test_rename_leaves_equal_search_alone(sweep: _Sweep) -> None:
     """``a`` and ``b`` search one range, and the run is stopped in ``a``. Once ``a`` has a new name, ``b`` still trains the values it draws itself, as it does beside ``a``."""
     pair = _range("a", 1, 9), _range("b", 1, 9)
     first, held, _, _, *own = _order(sweep, *pair)
@@ -496,9 +748,7 @@ def test_a_rename_leaves_an_equal_search_beside_it_alone(sweep: _Sweep) -> None:
 
 
 @pytest.mark.parametrize("n_trials", [2, 3])
-def test_a_phase_renamed_and_narrowed_waits_for_the_trainer_it_still_searches(
-    sweep: _Sweep, n_trials: int
-) -> None:
+def test_renamed_narrowed_phase_waits_for_trainer(sweep: _Sweep, n_trials: int) -> None:
     """Two of three values finished and the controller was killed at the third. The new name searches that one and one of the others, so it needs the trainer's result and nothing else."""
     *finished, held = _order(sweep, _grid("lr", 1, 2, 3))
     sweep.stop_at(sweep.experiment(_grid("lr", 1, 2, 3)), signal.SIGKILL, held)
@@ -508,9 +758,9 @@ def test_a_phase_renamed_and_narrowed_waits_for_the_trainer_it_still_searches(
     assert [value for value, _ in sweep.launches()] == [*finished, held]
 
 
-def test_prune_deletes_what_a_former_name_trained_in_a_phases_directory(sweep: _Sweep) -> None:
-    """``first`` was stopped at a value, and ``second`` went on from it. Then ``first`` came back beside it. ``prune`` deletes the losers in the directories of ``first``, one of which ``second`` finished, and the next run still trains nothing."""
-    _, held, _ = _order(sweep, _grid("first", 1, 2, 3))
+def test_prune_deletes_losers_of_former_name(sweep: _Sweep) -> None:
+    """``first`` was stopped in its last value, and ``second`` went on from it. Then ``first`` came back beside it, with the trials it had. ``prune`` deletes the losers of both and keeps the winner, as it does if ``first`` never left, and the next run still trains nothing."""
+    loser, _, held = _order(sweep, _grid("first", 1, 2, 3))
     sweep.stop_at(sweep.experiment(_grid("first", 1, 2, 3)), signal.SIGINT, held)
     sweep.release()
     run_experiment(sweep.experiment(_grid("second", 1, 2, 3, 4)))
@@ -522,8 +772,28 @@ def test_prune_deletes_what_a_former_name_trained_in_a_phases_directory(sweep: _
     pruned = invoke_cli(["prune", config, "--confirm"]).output
 
     assert "Deleted 3 trial directories" in pruned
+    assert f"COMPLETE x={loser}" in pruned
     run_experiment(both)
     assert sweep.launches() == launched
+
+
+@pytest.mark.parametrize("number", [2, 1], ids=["same-name", "renumbered"])
+def test_prune_keeps_checkpoint_after_renumbering(sweep: _Sweep, number: int) -> None:
+    """The run stopped in ``phase2``. Then ``phase1`` was dropped, and ``phase2`` got a fixed value, which was taken back after a ``prune``. The stopped trial continues, also when ``phase2`` and ``phase3`` moved up."""
+    first = _widths(0).model_copy(update={"name": "phase1"})
+    whole = [first, _grid("phase2", 1, 2, 3), _numbered(3)]
+    *_, held, _ = _order(sweep, *whole)
+    sweep.stop_at(sweep.experiment(*whole), signal.SIGINT, held)
+    sweep.release()
+    before = sweep.launches()
+    last, name = _numbered(number + 1), f"phase{number}"
+    fixed = sweep.experiment(_grid(name, 1, 2, 3, fixed_overrides={"width": 1}), last)
+    config = str(write_experiment_config(sweep.root / "exp.yaml", fixed))
+
+    assert "Deleted 1 trial directory" in invoke_cli(["prune", config, "--confirm"]).output
+
+    run_experiment(sweep.experiment(_grid(name, 1, 2, 3), last))
+    assert sweep.launches() == [*before, (held, True), (0, False)]
 
 
 def test_a_crash_spends_a_trial_of_one_new_phase(sweep: _Sweep) -> None:
@@ -689,3 +959,69 @@ def test_a_result_borrowed_before_the_rename_does_not_win_alone_after_it(
         run_experiment(sweep.experiment(parent, child.model_copy(update={"name": name})))
 
     assert sweep.launches() == launched
+
+
+def test_split_and_merged_search_keeps_trials(sweep: _Sweep) -> None:
+    """One search over two optimizers becomes one phase per optimizer, and later one search again. Every trial counts wherever its input is searched, so each edit trains only the missing ones."""
+    choices = {"optimizer": {"type": "categorical", "choices": ["a", "b"]}}
+
+    def joint(n_trials: int) -> Phase:
+        space = _range("joint", 0, 1).model_dump()["search_space"] | choices
+        update = {"search_space": space, "n_trials": n_trials}
+        return Phase.model_validate(_range("joint", 0, 1).model_dump() | update)
+
+    run_experiment(sweep.experiment(joint(6)))
+    arms = [_over(1, f"lr_{name}", 5, fixed_overrides={"optimizer": name}) for name in ("a", "b")]
+    run_experiment(sweep.experiment(*arms))
+    split = len(sweep.launches())
+    run_experiment(sweep.experiment(joint(12)))
+
+    assert (split, len(sweep.launches())) == (10, 12)
+
+
+@pytest.mark.parametrize("edit", ["split", "beside"])
+def test_crash_of_split_search_stays_spent(sweep: _Sweep, edit: str) -> None:
+    """A new phase takes over the part of the range that ``lr`` no longer draws. The crash there has spent one of its trials, as it did before the split, whichever part comes first."""
+    values = _order(sweep, _range("lr", 0, 1))
+    low, high = ([value for value in values if (value > 0.5) == above] for above in (False, True))
+    assert low and high
+    (sweep.root / f"crash-{high[0]}").touch()
+    run_experiment(sweep.experiment(_range("lr", 0, 1)))
+    phases = [_over(0.5, "lr", len(low)), _over(1, "high", 4, low=0.5)]
+
+    run_experiment(sweep.experiment(*(phases if edit == "split" else reversed(phases))))
+
+    assert len(sweep.launches()) == 4 + 4 - len(high)
+
+
+def test_child_of_split_search_goes_on(sweep: _Sweep) -> None:
+    """The search over two optimizers had a child. Each optimizer gets a phase and a child now, and the child under the old winner goes on from the old child's trials, wherever it stands in the config."""
+    choices = {"optimizer": {"type": "categorical", "choices": ["a", "b"]}}
+    width = {"width": {"type": "float", "low": 0, "high": 1}}
+
+    def child(name: str, parent: str) -> Phase:
+        fields = {"search_space": width, "inherits": [parent]}
+        return Phase.model_validate(_range(name, 0, 1).model_dump() | fields)
+
+    space = _range("joint", 0, 1).model_dump()["search_space"] | choices
+    joint = _range("joint", 0, 1).model_dump() | {"search_space": space, "n_trials": 6}
+    winners = run_experiment(sweep.experiment(Phase.model_validate(joint), child("wd", "joint")))
+    best = winners["joint"].params["optimizer"]
+    names = sorted(("a", "b"), key=lambda name: name == best)
+    arms = [_over(1, f"lr_{name}", 3, fixed_overrides={"optimizer": name}) for name in names]
+    children = [child(f"wd_{name}", f"lr_{name}") for name in names]
+
+    after = run_experiment(sweep.experiment(*arms, *children))
+
+    assert after[f"wd_{best}"].params == winners["wd"].params
+    assert after[f"wd_{best}"].metric == winners["wd"].metric
+
+
+def test_status_counts_own_trials(sweep: _Sweep) -> None:
+    """Two searches trade names. ``status`` counts the trials that each goes on from, not those that its name had before."""
+    run_experiment(sweep.experiment(_over(1, "a"), _over(0.5, "b")))
+    traded = sweep.experiment(_over(0.5, "a"), _over(1, "b"))
+
+    notices = inspect_status(traded, validate_ledger(traded)).refusals
+
+    assert ["up to 4 " in str(notice) for notice in notices.values()] == [True, True]

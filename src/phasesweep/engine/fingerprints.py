@@ -747,20 +747,10 @@ def addressed_by(study_name: str, address: str) -> bool:
     """Say whether a study ran under the settings that an address stands for.
 
     :param str study_name: The study's name.
-    :param str address: The address (:func:`study_address`).
+    :param str address: The address (:func:`study_address`), or the name of any study there.
     :return bool: Whether it is the first or a later study of that address.
     """
-    return study_name == address or study_name.startswith(f"{address}::")
-
-
-def same_address(study_name: str, other: str) -> bool:
-    """Say whether two studies ran under the same settings.
-
-    :param str study_name: The one's name.
-    :param str other: The other's.
-    :return bool: Whether their names differ at most in the number of a later study.
-    """
-    return study_name.split("::")[:3] == other.split("::")[:3]
+    return study_name.split("::")[:3] == address.split("::")[:3]
 
 
 def study_address(experiment: Experiment, phase: Phase, inherited: Mapping[str, object]) -> str:

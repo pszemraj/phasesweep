@@ -245,11 +245,12 @@ _TRIAL_OUTCOMES = frozenset({"success", "failure", "interrupted", "fatal"})
 # adopted from another study of the phase it names the row of this study the adopted attempt
 # reruns, never a row of the study that launched it.
 RERUN_OF_ATTR = "phasesweep_rerun_of"
-# On a study, the phases of each config that ran in it: by name, what the phase drew and the names of
-# its parents. Says which phases stood beside the study's own, also where it launched nothing.
-CONFIGS_ATTR = "phasesweep_configs"
-# Only on a copy in memory: the ID that the ledger gave the study it copies.
-COPY_OF_ATTR = "phasesweep_copy_of"
+# On the study that the first phase of a run under an edited config goes on in, followed by the
+# config's number: by phase name, what each phase ``drew`` and which phases it ``was`` before, each
+# as the number of its config and its name there.
+CONFIG_ATTR = "phasesweep_config:"
+# On a study, the number of the config that opened it.
+OPENED_ATTR = "phasesweep_opened"
 # On a row another phase name's trial filled: the phase and trial that trained it, as ``phase`` and
 # ``trial``, and whether that was this phase under a ``former`` name. The row belongs to the study that took it alone: no other study adopts it, and
 # nothing reads it again.

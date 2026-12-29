@@ -1111,7 +1111,12 @@ def _addressed_phase_studies(
         each
         for name, found in studies.items()
         if (each := left_trials(experiment, name, studies, replayed.layers)).running
-        and any(continuing_phases(experiment, study, studies, replayed.layers) for study in found)
+        and (
+            each.surviving
+            or any(
+                continuing_phases(experiment, study, studies, replayed.layers) for study in found
+            )
+        )
     ]
     unsettled = LeftTrials(sum(each.running for each in left), sum(each.wanted for each in left))
     return _AddressedPhases(addressed, pending, unsettled, replayed)

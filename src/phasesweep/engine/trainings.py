@@ -38,6 +38,7 @@ from phasesweep.engine.fingerprints import (
     study_recorded_root,
 )
 from phasesweep.engine.launch_environment import _trainer_finished
+from phasesweep.engine.lineage import studies_of_others
 from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.state import ASSUMED_ATTR, Winner, _recorded_identity
 from phasesweep.engine.trial_dirs import ProducingAttempt, producing_attempts
@@ -302,6 +303,16 @@ class ExperimentAttempt(NamedTuple):
     #: The phase name that launched it, in the config or not.
     phase: str
     trained: TrainedInput
+    #: Whether another phase of the config has that name now.
+    renamed: bool = False
+
+    def ran_as(self, phase: Phase) -> bool:
+        """Say whether a phase of the config launched it, under the name it has now.
+
+        :param Phase phase: The phase.
+        :return bool: Whether it did.
+        """
+        return self.phase == phase.name and not self.renamed
 
     @property
     def planned(self) -> bool:
@@ -331,6 +342,7 @@ def training_pool(experiment: Experiment, studies: Sequence[optuna.Study]) -> Tr
     :return TrainingPool: The attempts and the studies.
     """
     payloads = {study.study_name: _payload_today(experiment, study) for study in studies}
+    others = studies_of_others(experiment, studies)
     attempts = []
     for owner in producing_attempts(studies, root=_experiment_dir(experiment)).values():
         payload = payloads[owner.study.study_name]
@@ -338,7 +350,8 @@ def training_pool(experiment: Experiment, studies: Sequence[optuna.Study]) -> Tr
             continue
         trained = trained_input(payload, json_object(owner.trial.params))
         if trained is not None:
-            attempts.append(ExperimentAttempt(owner, owner.phase, trained))
+            renamed = owner.study.study_name in others
+            attempts.append(ExperimentAttempt(owner, owner.phase, trained, renamed))
     return TrainingPool(
         sorted(attempts, key=lambda attempt: _launched_at(attempt.owner.trial)), studies
     )

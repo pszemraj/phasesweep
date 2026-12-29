@@ -58,7 +58,6 @@ from phasesweep.engine.paths import _artifact_root_identity, _experiment_dir
 from phasesweep.engine.state import (
     ARTIFACT_ROOT_ATTR,
     ATTEMPT_ID_ATTR,
-    COPY_OF_ATTR,
     GENERATION_ID_ATTR,
     STUDY_SCHEMA_ATTR,
     _finished_trials,
@@ -1316,8 +1315,7 @@ def copy_studies_for_recovery(studies: Iterable[optuna.Study]) -> list[optuna.St
         for study in studies:
             study_id = storage.create_new_study(study.directions, study.study_name)
             mirror = optuna.Study(study.study_name, storage)
-            attrs = {COPY_OF_ATTR: study._study_id, **study.user_attrs}
-            for key, value in attrs.items():
+            for key, value in study.user_attrs.items():
                 storage.set_study_user_attr(study_id, key, value)
             mirror.add_trials(study.get_trials(deepcopy=False))
             copies.append(mirror)

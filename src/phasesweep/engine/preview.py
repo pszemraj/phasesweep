@@ -72,6 +72,7 @@ from phasesweep.engine.ledger import (
     read_every_phase_study,
     validate_ledger,
 )
+from phasesweep.engine.lineage import own_studies, phase_study_name
 from phasesweep.engine.optuna import (
     DrawHistory,
     _phase_namespace,
@@ -114,7 +115,7 @@ from phasesweep.engine.study_policy import (
     _validate_study_direction,
     validate_adopted_environment,
 )
-from phasesweep.engine.taking import NOTHING_LENT, Lending, counted_takes, phase_study_name
+from phasesweep.engine.taking import NOTHING_LENT, Lending, counted_takes
 from phasesweep.engine.trainings import NO_PARENT, ParentLayer, training_pool
 from phasesweep.engine.trial import EnvironmentIdentity, _environment_identity
 from phasesweep.errors import PhaseSweepError
@@ -133,7 +134,7 @@ log = logging.getLogger(__name__)
 class RecordedStudies:
     """One read-only study snapshot and what the whole ledger trained."""
 
-    #: Each configured phase's studies.
+    #: The studies under each configured phase's name.
     studies: Mapping[str, Sequence[optuna.Study]]
     #: What the whole ledger trained, which each previewed phase adds its trials to.
     trainings: PlannedTrainings = field(default_factory=PlannedTrainings)
@@ -143,6 +144,16 @@ class RecordedStudies:
     surviving: Mapping[str, int] = field(default_factory=dict)
     #: The phases judged on a result that no run has, in a replay (:func:`replay_addresses`).
     waiting: set[str] = field(default_factory=set)
+
+    def own(self, experiment: Experiment, phase: Phase) -> list[optuna.Study]:
+        """Return the studies a phase itself ran under its name.
+
+        :param Experiment experiment: The config.
+        :param Phase phase: The phase.
+        :return list[optuna.Study]: The studies, oldest first.
+        """
+        found = self.studies.get(phase.name, ())
+        return own_studies(experiment, phase, self.trainings.pool.studies, found)
 
 
 @dataclass(frozen=True, slots=True)
@@ -283,7 +294,7 @@ def _addressed_study(
     :param RecordedStudies recorded: Single read-only snapshot of the recorded studies.
     :return _AddressedStudy: The study and what it takes, or the selection its launch count waits for.
     """
-    siblings = recorded.studies.get(phase.name, ())
+    siblings = recorded.own(experiment, phase)
     stand_ins = _inherited_placeholder_keys(phase, inherited_winners)
     unnamed = _phase_namespace(experiment.experiment, phase.name)
     if stand_ins and siblings:
@@ -911,7 +922,7 @@ def _replay_phases(
                 if _trial_count_state(row, experiment) == "INFEASIBLE"
             ]
             if stand_ins:
-                found = studies.get(phase.name, ())
+                found = recorded.own(experiment, phase)
                 outside += _ruled_out(experiment, phase, found, layers[phase.name], selected)
             trainings.ruled_out.update({str(mark): outside for mark in selected.values()})
     return StudyAddresses(addresses, unresolved, winners, layers, recorded, refusals)
@@ -1042,7 +1053,7 @@ def _settled_winner(
     if winner is None or plan.unread:
         return None
     if any_shell:
-        siblings = recorded.studies.get(phase.name, ())
+        siblings = recorded.own(experiment, phase)
         others = reusable_studies(experiment, phase, inherited, study, siblings, any_shell=True)
         if others.environment is None:
             return None

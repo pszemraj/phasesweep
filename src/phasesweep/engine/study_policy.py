@@ -35,6 +35,7 @@ from phasesweep.engine.launch_environment import (
     _validate_environment_cohort,
 )
 from phasesweep.engine.ledger import refuse_unsupported_schemas
+from phasesweep.engine.lineage import own_studies, phase_study_name
 from phasesweep.engine.optuna import (
     DrawHistory,
     _counted_outcome,
@@ -63,7 +64,7 @@ from phasesweep.engine.state import (
     _unique_trial_outcomes,
     _unreplaced_attempts,
 )
-from phasesweep.engine.taking import lend, phase_study_name
+from phasesweep.engine.taking import lend
 from phasesweep.engine.trainings import _launched_at
 from phasesweep.engine.trial import (
     _environment_identity,
@@ -1204,7 +1205,7 @@ def _verify_reached_identities(
         if phase.name in unresolved or any(parent not in winners for parent in phase.inherits):
             continue
         inherited = _inherited_override_payload(phase, winners)
-        found = studies.get(phase.name, ())
+        found = own_studies(experiment, phase, everything, studies.get(phase.name, ()))
         study = study_named(found, phase_study_name(experiment, phase, inherited, everything))
         if study is None or not study.get_trials(deepcopy=False):
             # A search edit can give the phase an empty address beside incompatible training.
@@ -1255,7 +1256,7 @@ def _reached_study_refusals(
     errors: list[Exception] = []
     for phase, study in reached:
         try:
-            found = checked[phase.name]
+            found = own_studies(experiment, phase, pool.studies, checked[phase.name])
             inherited = _inherited_override_payload(phase, winners or {})
             if study is None:
                 if winners is None:

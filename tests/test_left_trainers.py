@@ -375,7 +375,7 @@ def test_a_crash_is_no_final_refusal_while_an_earlier_phase_trains_that_value(
 def test_a_crash_is_no_final_refusal_while_a_later_child_trains_that_value(
     harness: RerunHarness, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """The one rate a phase trained crashed, and the phase left the config. The child of a phase that settled on the same dropout goes on from it and trains that rate again when the run is killed, and the first phase comes back ahead of both. ``status``, the dry run and the run wait for the child's trainer, whose result the phase then takes under its old target."""
+    """The one rate a phase trained crashed, and the phase left the config. The child of a phase that settled on the same dropout tries that rate again when the run is killed, and the first phase comes back ahead of both. ``status``, the dry run and the run wait for the child's trainer, whose result the phase then takes under its old target."""
     dropout = {"model.dropout": 0.1}
 
     def rates(*choices: float) -> Phase:
@@ -389,7 +389,7 @@ def test_a_crash_is_no_final_refusal_while_a_later_child_trains_that_value(
     phase = rates(3e-4, 1e-4)
     space = {"model.dropout": CategoricalParam(type="categorical", choices=[0.1])}
     parent = _rates(1e-5, name="a").model_copy(update={"search_space": space})
-    child = _rates(3e-4, name="q", n_trials=2).model_copy(update={"inherits": ["a"]})
+    child = _rates(3e-4, name="q").model_copy(update={"inherits": ["a"], "n_trials": 2})
     experiment = harness.experiment("killed", phase)
     pair = experiment.model_copy(update={"phases": [parent, child]})
     config = harness.config(pair)
@@ -696,24 +696,30 @@ def test_an_edited_search_waits_only_for_a_trainer_whose_input_it_still_draws(
     assert _launches(harness) == (2 if kept else 3)
 
 
-def test_a_search_over_another_key_waits_for_the_trainer_at_the_value_it_fixes(
-    harness: RerunHarness,
+@pytest.mark.parametrize("name", ["p", "q"])
+@pytest.mark.parametrize("settled", ["fixed-override", "trainer-config"])
+def test_search_of_another_key_waits_for_trainer(
+    harness: RerunHarness, name: str, settled: str
 ) -> None:
-    """A phase that fixes a value it searched and sweeps another key keeps the trainer running at that value. A finished trial at another value takes none of its slots."""
+    """The value that a trainer runs at is settled, in the phase or in the trainer config, and the phase sweeps another key, under a new name too. It keeps the trainer. A finished trial at another value takes none of its slots."""
     rates = CategoricalParam(type="categorical", choices=[1e-4, 1e-3, 1e-2])
     searched = _PAIR.model_copy(update={"search_space": {"optimizer.lr": rates}})
-    config = {"trainer_config": {"model": {"dropout": 0.0}}}
+    config: dict[str, dict[str, dict[str, float]]] = {"trainer_config": {"model": {"dropout": 0.0}}}
     experiment = harness.experiment("killed", searched).model_copy(update=config)
     _kill_beside_two_trainers(harness, experiment, ended=True)
     left, _ = (trial for trial in phase_trials(experiment) if _trial_run_state(trial) == "RUNNING")
 
+    fixes = settled == "fixed-override"
     fixed = _PHASE.model_copy(
         update={
+            "name": name,
             "n_trials": 1,
             "search_space": {"model.dropout": CategoricalParam(type="categorical", choices=[0.0])},
-            "fixed_overrides": dict(left.params),
+            "fixed_overrides": dict(left.params) if fixes else {},
         }
     )
+    if not fixes:
+        config["trainer_config"]["optimizer"] = {"lr": left.params["optimizer.lr"]}
     edited = harness.experiment("killed", fixed).model_copy(update=config)
     _finish_during_the_wait(harness, harness.config(edited), waiting=1)
 
@@ -806,7 +812,7 @@ def test_a_childs_trainer_is_judged_by_what_its_parent_selects_now(
     assert _launches(harness) == before + launches
 
 
-def test_a_grandchilds_trainer_is_stopped_once_its_parents_choice_is_ruled_out(
+def test_ruled_out_parent_stops_grandchild_trainer(
     harness: RerunHarness,
 ) -> None:
     """The run was killed in the last phase of a chain. The first phase gets another value, so it has yet to select, and a bound leaves out the trial that the second had selected. Whatever the first selects, the second cannot select that trial again, so the run stops the trainer and trains the last phase under the other."""
