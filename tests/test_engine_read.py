@@ -22,7 +22,7 @@ from tests.conftest import (
     write_param_echo_trainer,
     write_trainer,
 )
-from tests.ledger_fixtures import materialize, tree_snapshot
+from tests.ledger_fixtures import append_journal_tail, materialize, tree_snapshot
 
 
 @pytest.mark.integration
@@ -34,12 +34,11 @@ def test_journal_partial_final_record_reads_as_optuna_does_and_is_repaired_befor
     experiment = make_experiment(persistent=tmp_path, trainer=trainer, n_trials=2)
     winner = run_experiment(experiment)["p"]
     journal = tmp_path / "studies.journal"
-    whole = journal.read_bytes()
-    journal.write_bytes(whole + b'{"op_code": 9, "tri')
+    whole, damaged = append_journal_tail(journal, b'{"op_code": 9, "tri')
 
     (phase,) = read_status(experiment)["phases"]
     assert (phase["trials"], phase["published_study_unavailable"]) == ({"COMPLETE": 2}, False)
-    assert journal.read_bytes() == whole + b'{"op_code": 9, "tri'
+    assert journal.read_bytes() == damaged
 
     assert run_experiment(experiment)["p"].attempt_id == winner.attempt_id
     assert count_launches(launches) == 2

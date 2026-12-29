@@ -8,7 +8,6 @@ import select
 import subprocess
 import sys
 import threading
-from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -52,9 +51,7 @@ from phasesweep.errors import (
     ProcessCleanupUncertainError,
 )
 from phasesweep.formats import STUDY_SCHEMA_VERSION
-from phasesweep.mcp.recovery import (
-    _load_recovery_studies,
-)
+from phasesweep.mcp.recovery import _load_recovery_studies, _RecoveryNeeds
 from tests.conftest import (
     JOURNAL_CREATE_STUDY,
     add_synthetic_trial,
@@ -70,7 +67,6 @@ from tests.ledger_fixtures import (
     append_journal_tail,
     materialize,
 )
-from tests.recovery_helpers import load_only_recovery_needs
 
 
 def _experiment(tmp_path: Path, *, storage: str | None) -> Experiment:
@@ -355,16 +351,14 @@ def test_claim_ledger_writes_tree_binding_before_claiming_studies(
         assert study.user_attrs[ARTIFACT_ROOT_ATTR] == reclaimed.artifact_root
 
 
-def _bound_tree_with_foreign_study(tmp_path: Path, *, foreign: bool = True) -> Experiment:
-    """Build a bound current-format tree whose ledger may also hold unsupported state.
+def _bound_tree_with_foreign_study(tmp_path: Path) -> Experiment:
+    """Build a bound current-format tree with a populated, unmarked ``legacy::p`` study.
 
     The phase study is current-format and root-claimed, so every refusal these
     tests observe comes from the ledger-wide format scan and its handling, not
     from the phase study itself.
 
     :param Path tmp_path: Test-owned directory for the tree and the ledger.
-    :param bool foreign: Add a populated, unmarked ``legacy::p`` study, which
-        only a completed format scan can see.
     :return Experiment: Experiment whose tree is bound to that ledger.
     """
     storage = f"journal:///{tmp_path / 'current.journal'}"
@@ -375,9 +369,8 @@ def _bound_tree_with_foreign_study(tmp_path: Path, *, foreign: bool = True) -> E
     add_synthetic_trial(study, value=0.5, state=optuna.trial.TrialState.COMPLETE)
     study.set_user_attr(ARTIFACT_ROOT_ATTR, str(_experiment_dir(experiment).resolve()))
     mark_current_format(experiment, study)
-    if foreign:
-        other = optuna.create_study(study_name="legacy::p", storage=_resolve_storage(storage))
-        add_synthetic_trial(other, value=0.5, state=optuna.trial.TrialState.COMPLETE)
+    other = optuna.create_study(study_name="legacy::p", storage=_resolve_storage(storage))
+    add_synthetic_trial(other, value=0.5, state=optuna.trial.TrialState.COMPLETE)
     return experiment
 
 
@@ -517,13 +510,26 @@ def test_writers_repair_a_partial_final_journal_record(tmp_path: Path, damage: s
     assert open_registry_study(experiment.resolved_storage, study_name(experiment)) is not None
     assert_repaired(journal, complete)
 
+    needs = _RecoveryNeeds(
+        terminal_status=None,
+        complete_snapshot=False,
+        stored_snapshot=None,
+        prepared_publication_generation=None,
+        cleanup_needed=False,
+        terminal_cleanup_uncertain=False,
+        ownership_storage_unavailable=False,
+        snapshot_recovery_required=False,
+        snapshot_unavailable=False,
+        snapshot_finalize_needed=False,
+    )
+
     experiment, journal, complete, _ = freshly_damaged("confirmed")
     with _experiment_lock(experiment):
-        _load_recovery_studies(experiment, load_only_recovery_needs(), confirm=True)
+        _load_recovery_studies(experiment, needs, confirm=True)
     assert_repaired(journal, complete)
 
     experiment, journal, complete, damaged = freshly_damaged("inspect")
-    _load_recovery_studies(experiment, load_only_recovery_needs(), confirm=False)
+    _load_recovery_studies(experiment, needs, confirm=False)
     assert journal.read_bytes() == damaged
 
 
@@ -585,17 +591,13 @@ def test_repair_leaves_an_append_that_finished_while_it_awaited_the_lock(
     assert journal.read_bytes() == complete
 
 
-def _manual_lock_clock(
-    monkeypatch: pytest.MonkeyPatch, on_pause: Callable[[], None] | None = None
-) -> dict[str, float]:
+def _manual_lock_clock(monkeypatch: pytest.MonkeyPatch) -> dict[str, float]:
     """Replace the repair's lock-wait clock with a manual one each pause advances."""
     clock = {"now": 0.0, "pauses": 0.0}
 
     def pause(seconds: float) -> None:
         clock["now"] += seconds
         clock["pauses"] += 1
-        if on_pause is not None:
-            on_pause()
 
     monkeypatch.setattr(
         engine_ledger, "time", SimpleNamespace(monotonic=lambda: clock["now"], sleep=pause)
