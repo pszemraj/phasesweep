@@ -40,7 +40,7 @@ class _Candidate(NamedTuple):
     """A kept attempt another study holds, under the params with which this study draws its input."""
 
     owner: ProducingAttempt
-    #: The digest of its params (:func:`phasesweep.config.search.configuration_id`), which its reruns share.
+    #: The input digest, qualified by position for repeated continuous draws (:meth:`DrawHistory.draw_keys`).
     draw: str
     #: The study and row recording its result under the current extraction, or ``None``.
     recorded: tuple[optuna.Study, optuna.trial.FrozenTrial] | None
@@ -119,7 +119,8 @@ class Place(NamedTuple):
 def phase_history(
     experiment: Experiment,
     phase: Phase,
-    mirror: optuna.Study,
+    history: DrawHistory,
+    keys: Mapping[int, str],
     pool: Sequence[_Candidate],
     read: Reader,
 ) -> Iterator[Place]:
@@ -131,13 +132,13 @@ def phase_history(
 
     :param Experiment experiment: Current config.
     :param Phase phase: The phase.
-    :param optuna.Study mirror: In-memory copy of the study, to which the caller adds each row before it asks for the next.
+    :param DrawHistory history: The study's draws before this adoption.
+    :param Mapping[int, str] keys: Their draw keys by trial number.
     :param Sequence[_Candidate] pool: The kept attempts, in allocation order.
     :param Reader read: Gives an attempt's content under the current settings.
     :return Iterator[Place]: The rows.
     """
-    rows = mirror.get_trials(deepcopy=False)
-    measured = {configuration_id(row.params) for row in rows if row.state == _COMPLETE}
+    measured = {keys[row.number] for row in history.trials if row.state == _COMPLETE}
     at_draw: dict[str, list[_Candidate]] = {}
     for kept in pool:
         at_draw.setdefault(kept.draw, []).append(kept)
@@ -149,8 +150,7 @@ def phase_history(
     }
     # A later measurement can settle a draw that used its slot without scoring.
     # Resolve those draws before deciding which groups still need training.
-    history = DrawHistory(rows)
-    attempted = {configuration_id(row.params) for row in history.finished}
+    attempted = {keys[row.number] for row in history.finished}
     axis = repeat_axis(phase.repeats) if draws_whole_groups(phase) else None
     opened = history.begun(phase) if axis is not None else set()
     groups = opened.copy()

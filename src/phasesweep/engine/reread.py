@@ -516,6 +516,8 @@ def kept_attempts(
     pool = [*lent, *_allocation_order(pool)]
     left_under: Counter[object] = Counter()
     allocations: dict[object, int] = {}
+    independent: dict[object, str] = {}
+    continuous = distinct_trials(phase) is None
     spent: set[object] = set()
     queued: set[object] = set()
     # A search can defer a group until its target grows. Keep the order it established
@@ -526,6 +528,9 @@ def kept_attempts(
         rows = study_rows[other]
         trials = list(rows.values())
         draws = DrawHistory(trials)
+        if continuous:
+            for number, key in draws.draw_keys(repeated_only=True).items():
+                independent.setdefault(rows[number].user_attrs.get(ATTEMPT_ID_ATTR), key)
         if target := _reached_target(other, draws):
             for row in draws.finished:
                 attrs = row.user_attrs
@@ -546,6 +551,7 @@ def kept_attempts(
     whole_groups = draws_whole_groups(phase)
     return [
         each._replace(
+            draw=independent.get(each.owner.trial.user_attrs[ATTEMPT_ID_ATTR], each.draw),
             left_under=left_under[each.owner.trial.user_attrs[ATTEMPT_ID_ATTR]],
             allocation=allocations.get(each.owner.trial.user_attrs[ATTEMPT_ID_ATTR]),
             counted=each.owner.trial.user_attrs[ATTEMPT_ID_ATTR] in spent,
@@ -929,7 +935,16 @@ def _place_history(
     current = reading_settings(experiment, phase)
     first_read: set[object] = set()
     placed = False
-    for place in phase_history(experiment, phase, mirror, pool, read):
+    history = DrawHistory(mirror.get_trials(deepcopy=False))
+    keys = history.draw_keys()
+    slots: dict[str, Slot] = {}
+    for each in history.trials:
+        key = keys[each.number]
+        if each.state == optuna.trial.TrialState.WAITING:
+            slots[key] = Slot(slots.get(key, Slot(None)).rerun, each)
+        else:
+            slots[key] = Slot(each)
+    for place in phase_history(experiment, phase, history, keys, pool, read):
         kept = place.kept
         content = _spent_only(kept) if place.spent else read(kept)
         ended = told.get(kept.owner.trial.user_attrs[ATTEMPT_ID_ATTR])
@@ -940,14 +955,7 @@ def _place_history(
             if ended.abort is not None and ended.sequence > boundary:
                 abort = {**ended.abort, "completion_sequence": sequence}
         # It retries or continues the last row of its draw, whose queued rerun it stands for.
-        last = waiting = None
-        for each in mirror.get_trials(deepcopy=False):
-            if configuration_id(each.params) == kept.draw:
-                if each.state == optuna.trial.TrialState.WAITING:
-                    waiting = each
-                else:
-                    last, waiting = each, None
-        slot = Slot(last, waiting)
+        slot = slots.get(kept.draw, Slot(None))
         row = _add_adopted(
             experiment, phase, mirror, slot, kept, content, None, sequence, abort, place.passed
         )
@@ -962,7 +970,8 @@ def _place_history(
         queued = kept.queued and row.state != _COMPLETE
         if queued:
             queue_rerun(mirror, row)
-        yield Adopt(kept, row, waiting, place.spent, queued)
+        slots[kept.draw] = Slot(row, mirror.get_trials(deepcopy=False)[-1] if queued else None)
+        yield Adopt(kept, row, slot.waiting, place.spent, queued)
         if queued:
             yield Launch(Slot(row), None, waits=True)
     if placed and (founding if origin is None else boundary):

@@ -5,11 +5,13 @@ from __future__ import annotations
 import contextlib
 import itertools
 from collections.abc import Callable
+from pathlib import Path
 from typing import Literal
 
 import optuna
 import pytest
 
+from phasesweep import run_experiment
 from phasesweep.config.search import (
     CategoricalParam,
     FloatParam,
@@ -29,7 +31,14 @@ from phasesweep.engine.optuna import (
 )
 from phasesweep.engine.state import RERUN_OF_ATTR, TRIAL_OUTCOME_ATTR
 from phasesweep.engine.study_policy import _record_reruns
-from tests.conftest import trial_outcome
+from tests.conftest import (
+    addressed_phase_study,
+    json_key_metric,
+    make_experiment,
+    phase_trials,
+    trial_outcome,
+    write_launching_trainer,
+)
 
 _GRID_SPACE: dict[str, SearchParam] = {
     "x": CategoricalParam(type="categorical", choices=[1, 2, 3]),
@@ -374,6 +383,35 @@ def test_an_endless_search_goes_on_after_its_sampler_converged() -> None:
     study = _study(_DistinctSampler(_Converged(), space, None))
     _run(study, space, 3)
     assert [trial.params["a"] for trial in study.trials] == [0.5] * 3
+
+
+@pytest.mark.integration
+def test_rereading_converged_draws_keeps_each_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Equal proposals at independent positions keep their scores and checkpoints."""
+    monkeypatch.setattr(
+        "phasesweep.engine.optuna._proposing_sampler", lambda *a, **kw: _Converged()
+    )
+    trainer, launches = write_launching_trainer(
+        tmp_path, 'out.write_text(json.dumps({"loss": launch, "val": launch}))'
+    )
+    original = make_experiment(
+        persistent=tmp_path,
+        trainer=trainer,
+        n_trials=3,
+        metric=json_key_metric("loss"),
+        search_space={"x": FloatParam(type="float", low=0.0, high=1.0)},
+    )
+    winner = run_experiment(original)["p"]
+    assert [row.params for row in phase_trials(original)] == [{"x": 0.5}] * 3
+    edited = original.model_copy(update={"metric": json_key_metric("val")})
+    for config in (edited, original):
+        assert run_experiment(config)["p"].attempt_id == winner.attempt_id
+        rows = addressed_phase_study(config).trials
+        assert [row.value for row in rows] == [1, 2, 3]
+        assert list(_draw_positions(rows).values()) == [0, 1, 2]
+    assert len(launches.read_text().splitlines()) == 3
 
 
 def test_a_huge_int_range_is_searched_without_listing_it() -> None:

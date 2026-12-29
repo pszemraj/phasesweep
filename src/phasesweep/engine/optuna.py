@@ -308,6 +308,29 @@ class DrawHistory:
             len(self.finished) + len(self.pending) - len(self.tries.keys() | set(self.pending))
         )
 
+    def draw_keys(self, *, repeated_only: bool = False) -> dict[int, str]:
+        """Distinguish independent draws of equal parameters while keeping retries together.
+
+        A continuous sampler can converge to a single float. The first draw still
+        matches other studies by input. Subsequent draws keep their own positions.
+
+        :param bool repeated_only: Return only the extra draws that cannot be identified by input alone.
+        :return dict[int, str]: Draw key by trial number in allocation order.
+        """
+        counts: Counter[str] = Counter()
+        positions: dict[int, tuple[str, int]] = {}
+        keys: dict[int, str] = {}
+        for row in self.trials:
+            position = self.positions[row.number]
+            if position not in positions:
+                key = configuration_id(row.params)
+                positions[position] = (key, counts[key])
+                counts[key] += 1
+            key, occurrence = positions[position]
+            if occurrence or not repeated_only:
+                keys[row.number] = f"{key}:{occurrence}" if occurrence else key
+        return keys
+
     def begun(self, phase: Phase) -> set[str]:
         """Find the repeat groups that hold a trial, each configuration one.
 
