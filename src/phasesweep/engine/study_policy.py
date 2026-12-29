@@ -849,7 +849,7 @@ def _rerun_slots(
     slots = [*owed[:first], *queued, *owed[first:]]
     if phase is None:
         return slots
-    return slots[: max(0, draws.target(phase) - len(draws.finished))]
+    return slots[: draws.remaining(phase)]
 
 
 def _pending_reruns(

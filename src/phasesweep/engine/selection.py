@@ -342,7 +342,13 @@ def retries_ended(
     )
 
 
-def effective_target(study: optuna.Study | None, experiment: Experiment, phase: Phase) -> int:
+def effective_target(
+    study: optuna.Study | None,
+    experiment: Experiment,
+    phase: Phase,
+    *,
+    draws: DrawHistory | None = None,
+) -> int:
     """Return the finished trials that complete a phase, once the failure limit ended its retries too.
 
     A report reads it for a damaged study as well, whose failure streak then ends nothing.
@@ -351,15 +357,16 @@ def effective_target(study: optuna.Study | None, experiment: Experiment, phase: 
         before it has one.
     :param Experiment experiment: Parsed experiment supplying goal, bounds and constraints.
     :param Phase phase: The phase.
+    :param DrawHistory | None draws: Draw history of the rows being reported, read if omitted.
     :return int: The finished count once the retries ended, else :meth:`DrawHistory.target`.
     """
-    if study is None:
-        return DrawHistory(()).target(phase)
-    trials = study.get_trials(deepcopy=False)
-    with contextlib.suppress(StudySchemaMismatchError):
-        if retries_ended(study, experiment, phase):
-            return len(_finished_trials(trials))
-    return DrawHistory(trials).target(phase)
+    if draws is None:
+        draws = DrawHistory(() if study is None else study.get_trials(deepcopy=False))
+    if study is not None:
+        with contextlib.suppress(StudySchemaMismatchError):
+            if retries_ended(study, experiment, phase):
+                return len(draws.finished)
+    return draws.target(phase)
 
 
 def trials_left(study: optuna.Study, experiment: Experiment, phase: Phase) -> int:
@@ -372,8 +379,9 @@ def trials_left(study: optuna.Study, experiment: Experiment, phase: Phase) -> in
     """
     if accepted_partial(study, experiment, phase) is not None:
         return 0
-    finished = len(_finished_trials(study.get_trials(deepcopy=False)))
-    return max(0, effective_target(study, experiment, phase) - finished)
+    draws = DrawHistory(study.get_trials(deepcopy=False))
+    target = effective_target(study, experiment, phase, draws=draws)
+    return max(0, target - len(draws.finished))
 
 
 def no_winner_error(

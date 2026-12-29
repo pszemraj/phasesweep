@@ -316,7 +316,7 @@ def _addressed_study(
         # preflight checks only a phase that inherits nothing.
         _verify_recorded_identity(study, experiment, phase)
     draws = DrawHistory(trials)
-    remaining = max(0, draws.target(phase) - len(draws.finished))
+    remaining = draws.remaining(phase)
     _, environment = reusable_studies(experiment, phase, inherited, study, siblings)
     assert environment is not None  # This shell's launch decides where no trial does.
     lending, open_takes = NOTHING_LENT, 0
@@ -490,9 +490,10 @@ def _preview_recorded(
     """
     study = addressed.study
     trials = () if study is None else study.get_trials(deepcopy=False)
-    finished = len(_finished_trials(trials))
+    draws = DrawHistory(trials)
+    finished = len(draws.finished)
     reruns: list[optuna.trial.FrozenTrial] = []
-    target = effective_target(study, experiment, phase)
+    target = effective_target(study, experiment, phase, draws=draws)
     remaining = max(0, target - finished)
     resume: _PhaseResume | None = None
     if study is not None:

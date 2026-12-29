@@ -424,6 +424,14 @@ class DrawHistory:
             wanted = max(wanted, finished + untried)
         return min(wanted, ceiling)
 
+    def remaining(self, phase: Phase) -> int:
+        """Count the finished trials still needed to meet the phase's draw target.
+
+        :param Phase phase: Phase whose target is judged.
+        :return int: Unspent slots, or zero when its target is met.
+        """
+        return max(0, self.target(phase) - len(self.finished))
+
     def requested(self, phase: Phase) -> int:
         """Return the finished trials that a text about a phase stopped short counts toward.
 
