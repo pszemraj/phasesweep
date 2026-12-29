@@ -410,17 +410,6 @@ def draws_adaptively(phase: Phase) -> bool:
     return phase_draws(phase) and phase.sampler.type in ("tpe", "cmaes")
 
 
-def draws_by_result(phase: Phase) -> bool:
-    """Say whether results to come decide which known points the sampler draws.
-
-    After an edit, a seeded adaptive search can return to a trial it drew after startup, even in a continuous space. A search that covers its whole space can use every result before asking.
-
-    :param Phase phase: The phase.
-    :return bool: Whether they do.
-    """
-    return draws_known_points(phase) and draws_adaptively(phase) and not draws_whole_space(phase)
-
-
 def draws_known_points(phase: Phase) -> bool:
     """Say whether a phase's own draws can land exactly on what another phase trained: in a finite space, and in an endless one under a seeded sampler, whose random draws are the same again after an edit.
 

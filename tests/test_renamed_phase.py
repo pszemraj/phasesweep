@@ -33,7 +33,7 @@ from tests.conftest import (
     write_experiment_config,
     write_trainer,
 )
-from tests.plan_helpers import plan_lines, plan_total
+from tests.plan_helpers import plan_total
 from tests.recovery_helpers import PhasesweepRuns
 
 pytestmark = pytest.mark.integration
@@ -1172,7 +1172,7 @@ def test_swapped_phases_share_winner(sweep: _Sweep, sampler: str) -> None:
 def test_chained_search_launches_at_once(
     sweep: _Sweep, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, sampler: str
 ) -> None:
-    """An adaptive search considers the winner's input between batches of two workers."""
+    """A continuous search over a parent's baseline keeps both workers busy across the whole target."""
     caplog.set_level(logging.INFO)
     width = {"width": {"type": "float", "low": 0, "high": 1}}
     fields = {"n_trials": 12, "n_jobs": 2, "allow_no_gpu_isolation": True, "inherits": ["x"]}
@@ -1200,11 +1200,8 @@ def test_chained_search_launches_at_once(
     run_experiment(both, dry_run=True)
     run_experiment(both)
 
-    assert (
-        "width  would launch 11 to 12 trials, depending on the values its sampler draws"
-        in plan_lines(caplog)
-    )
-    assert batches == [2] * 6
+    assert "would launch 12 trials" in plan_total(caplog)
+    assert batches == [12]
 
 
 def test_child_of_split_search_goes_on(sweep: _Sweep) -> None:

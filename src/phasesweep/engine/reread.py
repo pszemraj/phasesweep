@@ -21,7 +21,6 @@ from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import (
     configuration_id,
     distinct_trials,
-    draws_by_result,
     draws_whole_groups,
     sampler_search_space,
 )
@@ -128,7 +127,7 @@ from phasesweep.engine.study_policy import (
     _standing_abort,
     queue_rerun,
 )
-from phasesweep.engine.taking import Lending, attempt_readings, gate_measurements
+from phasesweep.engine.taking import Lending, attempt_readings, draws_by_result, gate_measurements
 from phasesweep.engine.trainings import _launched_at, redrawn_params
 from phasesweep.engine.trial import (
     EnvironmentIdentity,
@@ -1065,6 +1064,7 @@ def walk(
         if isinstance(step, Launch) and step.slot.rerun is not None:
             launching.add(step.slot.rerun.number)
     offers = [kept for kept in pool if kept.lent and not kept.counted]
+    adaptive = draws_by_result(phase, (each.owner for each in offers))
     abort, retired = _standing_abort(phase, mirror, _load_phase_policy_state(mirror, experiment))
     if not retired:
         return
@@ -1100,7 +1100,7 @@ def walk(
                 continue
             if (
                 not through_launches
-                or (slot.rerun is None and draws_by_result(phase))
+                or (slot.rerun is None and adaptive)
                 or (
                     not through_target
                     and cells is None
@@ -1698,7 +1698,8 @@ def launch_batch(
             launches += 1
         else:
             return min(max(1, launches), remaining)
-    if not draws_by_result(phase) or all(kept.unasked for kept in pool):
+    asked = [each.owner for each in pool if not each.unasked]
+    if not asked or not draws_by_result(phase, asked):
         return remaining
     sampler = study.sampler
     assert isinstance(sampler, _DistinctSampler)  # The sampler of every phase that draws.

@@ -15,7 +15,6 @@ import optuna
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import (
     conditional_retries,
-    draws_by_result,
     retries_failures,
 )
 from phasesweep.engine.candidates import _Candidate
@@ -57,7 +56,7 @@ from phasesweep.engine.study_policy import (
     _standing_abort,
     validate_adopted_environment,
 )
-from phasesweep.engine.taking import Lending, lend
+from phasesweep.engine.taking import Lending, draws_by_result, lend
 from phasesweep.engine.trainings import TrainingPool
 from phasesweep.runtime.json import JsonValue
 from phasesweep.runtime.terminal import and_list, plural
@@ -317,7 +316,7 @@ def _project(
     # target's remainder pays for.
     launches = 0
     kept = {trial.number for trial in mirror.get_trials(deepcopy=False)}
-    adaptive = draws_by_result(phase)
+    adaptive = draws_by_result(phase, (each.owner for each in pool))
     unknown_result = open_draws = False
     for step in walk(experiment, phase, mirror, pool, read, through_launches=True, origin=origin):
         if isinstance(step, Adopt):

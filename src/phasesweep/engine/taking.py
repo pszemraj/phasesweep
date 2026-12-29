@@ -21,6 +21,7 @@ from phasesweep.config.search import (
     SearchParam,
     configuration_id,
     distinct_trials,
+    draws_adaptively,
     draws_known_points,
     draws_whole_space,
     inherited_start,
@@ -111,6 +112,29 @@ class Lending(NamedTuple):
 
 
 NOTHING_LENT = Lending()
+
+
+def draws_by_result(phase: Phase, lenders: Iterable[ProducingAttempt] | None = None) -> bool:
+    """Say whether results to come decide which known points the sampler draws.
+
+    A seeded search can revisit a winner retested elsewhere after startup. A continuous search with only the parent's baseline to borrow can project its startup and then keep all workers busy.
+
+    :param Phase phase: The phase.
+    :param Iterable[ProducingAttempt] | None lenders: Candidates offering results, or None for the sampler alone.
+    :return bool: Whether they do.
+    """
+    if not draws_adaptively(phase) or draws_whole_space(phase):
+        return False
+    if distinct_trials(phase) is not None:
+        return True
+    return phase.sampler.seed is not None and (
+        lenders is None
+        or any(
+            source.phase not in phase.inherits
+            for each in lenders
+            if (source := taken_from(each.trial)) is not None
+        )
+    )
 
 
 def counted_takes(study: optuna.Study) -> Counter[str]:

@@ -25,7 +25,6 @@ from phasesweep.config.search import (
     _placeholder_values_for,
     conditional_retries,
     distinct_trials,
-    draws_by_result,
     draws_whole_space,
 )
 from phasesweep.engine.adoption_plan import AdoptionPlan, plan_adoption
@@ -113,7 +112,7 @@ from phasesweep.engine.study_policy import (
     _validate_study_direction,
     validate_adopted_environment,
 )
-from phasesweep.engine.taking import NOTHING_LENT, Lending, counted_takes, lend
+from phasesweep.engine.taking import NOTHING_LENT, Lending, counted_takes, draws_by_result, lend
 from phasesweep.engine.trainings import NO_PARENT, ParentLayer, TrainingPool, training_pool
 from phasesweep.engine.trial import EnvironmentIdentity, _environment_identity
 from phasesweep.errors import PhaseSweepError
@@ -323,7 +322,7 @@ def _addressed_study(
     plan = plan_adoption(
         experiment, phase, inherited, study, others, study_name=name, lending=lending
     )
-    if draws_by_result(phase):
+    if draws_by_result(phase, (each.owner for each in lending.attempts)):
         # The search asks for the rest of these only if its results lead it there. What it takes
         # without asking fills none of them.
         unasked = sum(each.unasked for each in lending.attempts)
