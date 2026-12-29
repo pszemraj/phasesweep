@@ -357,8 +357,6 @@ DEAD_RUNNER_STARTTIME = 111
 class StagedRunOptions(TypedDict, total=False):
     """Arguments of :func:`make_run_handle` that identify a run, other than its configuration digest and directory."""
 
-    run_id: Required[str]
-    experiment_id: str
     launch_state: RunLaunchState
     allow_cancel: bool
     visible_params_at_launch: VisibleParamsPolicy
@@ -370,6 +368,8 @@ class StagedRunOptions(TypedDict, total=False):
 class DeadRunOptions(StagedRunOptions, total=False):
     """Arguments of :func:`make_run_handle` other than ``pid`` and ``starttime``."""
 
+    run_id: Required[str]
+    experiment_id: str
     config_sha256: str
     config_path: str
 
@@ -406,32 +406,6 @@ def live_runs(store: RunStore) -> list[RunHandle]:
     return [
         handle for handle in store.launch_inventory()[0] if store.observe(handle).state == "running"
     ]
-
-
-def claim_runner_handle(
-    store: RunStore,
-    *,
-    run_id: str,
-    config_sha256: str,
-    config_path: Path,
-    started_at: str,
-    experiment_id: str = "srv",
-) -> None:
-    """Create the launch reservation a real MCP server owns before spawning.
-
-    ``config_path`` is the cataloged config file, whose directory the runner
-    resolves the snapshot's relative paths against.
-    """
-    store.create(
-        make_run_handle(
-            run_id=run_id,
-            experiment_id=experiment_id,
-            config_sha256=config_sha256,
-            config_path=str(config_path),
-            started_at=started_at,
-            launch_state="launching",
-        )
-    )
 
 
 def runner_main(argv: list[str], *, cwd: Path | None = None) -> int:
@@ -492,7 +466,6 @@ def run_claimed_runner(
     config: Path,
     *,
     experiment_id: str = "srv",
-    config_sha256: str | None = None,
     cwd: Path | None = None,
 ) -> int:
     """Claim a launch reservation for ``config`` and run the detached runner on it in-process.
@@ -503,21 +476,10 @@ def run_claimed_runner(
     :param Path config: Configuration copied to the run's snapshot; its directory is the
         recorded config directory.
     :param str experiment_id: Catalog experiment identifier.
-    :param str | None config_sha256: Digest the runner must see, or the digest of ``config`` when ``None``.
     :param Path | None cwd: Runner working directory, or the current directory.
     :return int: Runner process exit code.
     """
-    if config_sha256 is None:
-        config_sha256 = hashlib.sha256(config.read_bytes()).hexdigest()
-    claim_runner_handle(
-        store,
-        run_id=run_id,
-        config_sha256=config_sha256,
-        config_path=config.resolve(),
-        started_at=utc_now_iso(),
-        experiment_id=experiment_id,
-    )
-    store.config_snapshot_path(run_id).write_bytes(config.read_bytes())
+    stage_run(store, run_id, config, experiment_id, launch_state="launching")
     return runner_main(runner_argv(store, run_id), cwd=cwd)
 
 
@@ -538,23 +500,30 @@ def hold_runner_lease(store: RunStore, run_id: str) -> IO[str]:
     return lease
 
 
-def _stage_run(
+def stage_run(
     store: RunStore,
+    run_id: str,
     config: Path,
-    new_handle: Callable[..., RunHandle],
+    experiment_id: str,
+    *,
+    new_handle: Callable[..., RunHandle] = make_run_handle,
     **handle_kwargs: Unpack[StagedRunOptions],
 ) -> RunHandle:
     """Persist a run handle pinned to ``config`` together with ``config`` as its launch snapshot.
 
     :param RunStore store: Store receiving the handle and the snapshot.
+    :param str run_id: Identifier for the staged run.
+    :param str experiment_id: Experiment in the launch catalog.
     :param Path config: Configuration whose bytes become the snapshot and the pinned
         digest, and whose directory the handle records as its config directory.
-    :param Callable new_handle: Builder such as :func:`make_run_handle` for the handle.
+    :param Callable new_handle: Handle builder, defaults to :func:`make_run_handle`.
     :param handle_kwargs: Remaining arguments for ``new_handle``.
     :return RunHandle: The persisted handle.
     """
     snapshot = config.read_bytes()
     handle = new_handle(
+        run_id=run_id,
+        experiment_id=experiment_id,
         config_sha256=hashlib.sha256(snapshot).hexdigest(),
         config_path=str(config.resolve()),
         **handle_kwargs,
@@ -581,12 +550,12 @@ def stage_dead_run(
     died after its claim leaves them, for recovery that opens the tree where the run launched.
     ``pid_namespace`` records another PID namespace, or this process's own when ``None``.
     """
-    handle = _stage_run(
+    handle = stage_run(
         store,
+        run_id,
         config,
-        make_dead_run_handle,
-        run_id=run_id,
-        experiment_id=experiment_id,
+        experiment_id,
+        new_handle=make_dead_run_handle,
         allow_cancel=allow_cancel,
         pid_namespace=pid_namespace,
     )
@@ -606,25 +575,6 @@ def claim_run_generation(handle: RunHandle) -> None:
     assert isinstance(experiment, Experiment)
     mark_current_format(experiment)
     _generation_dir(Path(handle.artifact_root), handle.run_id).mkdir(parents=True, exist_ok=True)
-
-
-def stage_live_run(
-    store: RunStore,
-    run_id: str,
-    config: Path,
-    experiment_id: str,
-    *,
-    visible_params_at_launch: VisibleParamsPolicy = "none",
-) -> RunHandle:
-    """Persist a spawned run of ``config`` whose runner is this live process, as a server finds it mid-run."""
-    return _stage_run(
-        store,
-        config,
-        make_run_handle,
-        run_id=run_id,
-        experiment_id=experiment_id,
-        visible_params_at_launch=visible_params_at_launch,
-    )
 
 
 def write_unsafe_cleanup_status(store: RunStore, run_id: str, **extra: object) -> None:

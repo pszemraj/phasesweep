@@ -38,7 +38,7 @@ from tests.mcp_helpers import (
     make_mcp_app,
     run_claimed_runner,
     stage_dead_run,
-    stage_live_run,
+    stage_run,
     write_run_status,
     write_srv_catalog,
     write_srv_config,
@@ -230,7 +230,7 @@ def test_frozen_repeats_and_tie_groups_follow_a_narrowed_catalog_policy(tmp_path
     experiment = registry.get("srv").experiment
     store = RunStore(registry.state_dir)
     run_id = "srv-repeats"
-    stage_live_run(store, run_id, config, "srv", visible_params_at_launch="all")
+    stage_run(store, run_id, config, "srv", visible_params_at_launch="all")
     run_experiment(experiment, generation_id=run_id)
     write_run_status(
         store,

@@ -26,7 +26,7 @@ from tests.mcp_helpers import (
     patch_popen_capture,
     side_effect_app,
     stage_dead_run,
-    stage_live_run,
+    stage_run,
     write_mcp_catalog,
     write_run_status,
     write_srv_catalog,
@@ -78,7 +78,7 @@ def test_invalid_edit_keeps_reads_and_refuses_launch_until_fixed(
     config, app, _registry, store = side_effect_app(tmp_path)
     catalog = tmp_path / "srv.catalog.yaml"
     original_catalog = catalog.read_bytes()
-    stage_live_run(store, "srv-live", config, "srv")
+    stage_run(store, "srv-live", config, "srv")
 
     if damage == "catalog_yaml":
         catalog.write_text(catalog.read_text() + "  - id: [unterminated\n")
@@ -184,7 +184,7 @@ def test_an_entry_that_failed_at_startup_keeps_its_runs_readable_and_clears_with
 def test_changed_state_dir_refuses_launch_and_keeps_the_original_store(tmp_path: Path) -> None:
     """A catalog naming another state_dir is not adopted, created or partly applied."""
     config, app, _registry, store = side_effect_app(tmp_path)
-    stage_live_run(store, "srv-live", config, "srv")
+    stage_run(store, "srv-live", config, "srv")
     catalog = tmp_path / "srv.catalog.yaml"
     moved = tmp_path / "moved-state"
     catalog.write_text(

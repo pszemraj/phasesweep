@@ -26,7 +26,7 @@ from tests.ledger_fixtures import golden_publication
 from tests.mcp_helpers import (
     make_dead_run_handle,
     make_mcp_app,
-    stage_live_run,
+    stage_run,
     write_run_status,
     write_srv_catalog,
     write_srv_config,
@@ -60,7 +60,7 @@ def test_await_run_returns_when_phase_gains_winner(
     else:
         config = write_srv_config(tmp_path)
     app, registry, store = make_mcp_app(write_srv_catalog(tmp_path, config))
-    stage_live_run(store, run_id, config, "srv")
+    stage_run(store, run_id, config, "srv")
     experiment = registry.get("srv").experiment
     clock = {"now": 0.0}
 

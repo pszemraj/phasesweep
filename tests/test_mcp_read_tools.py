@@ -56,7 +56,7 @@ from tests.mcp_helpers import (
     runner_main,
     side_effect_app,
     stage_dead_run,
-    stage_live_run,
+    stage_run,
     write_mcp_catalog,
     write_run_status,
     write_srv_catalog,
@@ -189,7 +189,7 @@ def test_run_status_distinguishes_unknown_trial_counts_from_known_zero(
             result_snapshot_state="failed",
         )
     else:
-        stage_live_run(store, run_id, config, "srv")
+        stage_run(store, run_id, config, "srv")
 
     phase = GetRunStatusResult.model_validate(app.status(run_id=run_id)).phases[0]
 
@@ -237,7 +237,7 @@ def test_run_status_says_a_phase_with_no_trials_waits_to_re_read_its_kept_eviden
     config = tmp_path / "srv.yaml"
     write_experiment_config(config, drift_experiment(tmp_path, trainer, goal="maximize"))
     app, _registry, store = make_mcp_app(write_srv_catalog(tmp_path, config))
-    stage_live_run(store, "srv-after-goal-flip", config, "srv")
+    stage_run(store, "srv-after-goal-flip", config, "srv")
 
     phase = GetRunStatusResult.model_validate(app.status(run_id="srv-after-goal-flip")).phases[0]
 
@@ -416,7 +416,7 @@ def test_run_winner_visibility_intersects_launch_and_restarted_catalog_policy(
     store = RunStore(launch_registry.state_dir)
     reg = launch_registry.get("srv")
     run_id = store.new_run_id(reg.id)
-    stage_live_run(store, run_id, config, reg.id, visible_params_at_launch=reg.visible_params)
+    stage_run(store, run_id, config, reg.id, visible_params_at_launch=reg.visible_params)
     assert runner_main(runner_argv(store, run_id), cwd=tmp_path) == 0
     (published,) = read_result(experiment)[1]
     assert set(published.params) == {"lr", "depth"}
@@ -440,7 +440,7 @@ def test_visibility_can_change_during_a_result_read(
     root = registry.catalog_path.parent
     write_srv_catalog(root, config, visible_params="all")
     run_id = "srv-visibility-replay"
-    stage_live_run(store, run_id, config, handle.experiment_id, visible_params_at_launch="all")
+    stage_run(store, run_id, config, handle.experiment_id, visible_params_at_launch="all")
     write_run_status(
         store,
         run_id,

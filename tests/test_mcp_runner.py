@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import hashlib
 import json
 import os
 import signal
@@ -32,7 +31,6 @@ from phasesweep.mcp.runs import RunStore
 from phasesweep.mcp.tools import PhaseSweepMCP
 from phasesweep.runtime.files import open_private_text
 from phasesweep.runtime.shutdown import PhaseSweepShutdown
-from phasesweep.runtime.time import utc_now_iso
 from tests.conftest import (
     REPO,
     bounded_metric,
@@ -46,12 +44,12 @@ from tests.mcp_helpers import (
     ALLOW_SIDE_EFFECTS,
     SEEDED_RANDOM,
     acknowledged_launch,
-    claim_runner_handle,
     fail_prepared_snapshot_reads,
     make_mcp_app,
     run_claimed_runner,
     runner_argv,
     slow_mcp_config_text,
+    stage_run,
     wait_for_mcp_run,
     write_mcp_catalog,
     write_srv_catalog,
@@ -77,19 +75,6 @@ def _constant_trial_config(tmp_path: Path, name: str) -> Path:
         metric=bounded_metric().model_dump(mode="json"),
         phases=[{"name": "p", "n_trials": 1}],
     )
-
-
-def _claim(store: RunStore, run_id: str, config: Path, experiment_id: str) -> None:
-    """Reserve ``run_id`` for ``config`` and save its launch snapshot, as the server does before a spawn."""
-    claim_runner_handle(
-        store,
-        run_id=run_id,
-        config_sha256=hashlib.sha256(config.read_bytes()).hexdigest(),
-        config_path=config.resolve(),
-        started_at=utc_now_iso(),
-        experiment_id=experiment_id,
-    )
-    store.config_snapshot_path(run_id).write_bytes(config.read_bytes())
 
 
 def _runner_command(
@@ -136,7 +121,7 @@ def test_damaged_storage_recovery_unblocks_launches(tmp_path: Path) -> None:
     ledger.write_bytes(damaged)
 
     run_id = "damaged-storage"
-    _claim(store, run_id, config_path, "t")
+    stage_run(store, run_id, config_path, "t", launch_state="launching")
     command, launch_fds = _runner_command(store, run_id, cwd=tmp_path)
     result = subprocess.run(
         command,
@@ -289,7 +274,7 @@ def test_recover_run_reconciles_hard_exit_around_publication_pointer(
     config_path.write_text(yaml.safe_dump(raw_config))
     store = RunStore(tmp_path / "state")
     run_id = f"hard-exit-{crash_boundary.replace('_', '-')}"
-    _claim(store, run_id, config_path, crash_boundary)
+    stage_run(store, run_id, config_path, crash_boundary, launch_state="launching")
     experiment = load_experiment(config_path)
     fail_prepared_snapshot_reads(monkeypatch, run_id)
     killed = 72
@@ -379,7 +364,7 @@ def test_runner_cancelled_before_first_trial_still_records_cancelled(tmp_path: P
     store = RunStore(tmp_path / "state")
     run_id = "r2"
     log_path = store.log_path(run_id)
-    _claim(store, run_id, config, "cancel_me")
+    stage_run(store, run_id, config, "cancel_me", launch_state="launching")
     command, launch_fds = _runner_command(store, run_id, cwd=tmp_path)
     with open_private_text(log_path, "w") as log_file:
         proc = subprocess.Popen(
