@@ -604,7 +604,7 @@ def test_log_regex_matches_around_an_invalid_byte_and_digests_the_original_bytes
     assert provenance["extractor"] == {
         "kind": "log_regex",
         "config_sha256": canonical_json_sha256(
-            {**cfg.model_dump(mode="json"), "evaluation_revision": 4}
+            {**cfg.model_dump(mode="json"), "evaluation_revision": 5}
         ),
     }
     assert provenance["source"] == {
