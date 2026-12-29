@@ -137,15 +137,16 @@ def test_a_space_that_leaves_out_the_inherited_value_warns(
 def test_a_grid_that_draws_the_inherited_number_as_another_type_names_both_spellings(
     tmp_path: Path,
 ) -> None:
-    """The phase trains again when the same number reaches the trainer as a different type."""
+    """A different number type means retraining except for zero, even on a continuous axis."""
     phases = _chained({"lr": {"type": "float", "low": 0.0, "high": 1.0, "step": 0.5}})
     phases[1] |= {"sampler": {"type": "grid"}, "n_trials": 2, "allow_partial_grid": True}
 
     (warning,) = _warnings(tmp_path, trainer_config={"lr": 1}, phases=phases)
 
     assert "lr draws 1.0 where its inherited phases run at 1" in warning
-    (zero,) = _warnings(tmp_path, trainer_config={"lr": 0}, phases=phases)
-    assert "lr draws 0.0 where its inherited phases run at 0" in zero
+    assert _warnings(tmp_path, trainer_config={"lr": 0}, phases=phases) == []
+    continuous = _chained({"lr": {"type": "float", "low": 0.0, "high": 1.0}})
+    assert _warnings(tmp_path, trainer_config={"lr": 0}, phases=continuous) == []
 
 
 _CELL_WARNING = "trains again what its parent measured"

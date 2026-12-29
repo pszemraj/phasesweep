@@ -579,7 +579,7 @@ A child with a finite search space draws the configuration it inherits first und
 
 Two trials have the same input when all of these match:
 
-- **Values:** the trainer config with every override applied, whether a value was set, fixed, inherited, searched or a repeat value. Values match at full precision and retain their types, including integer `0` and float `0.0`. The plan warns when the child draws the other number type of an inherited value. A key that no config layer sets runs at the trainer's own default, which [never matches](config.md#phase-composition) a value the config names.
+- **Values:** the trainer config with every override applied, whether a value was set, fixed, inherited, searched or a repeat value. Numeric zeros match across types and signs. All other values match at full precision and retain their types. The plan warns when a finite search draws the other number type of a nonzero inherited value. A key that no config layer sets runs at the trainer's own default, which [never matches](config.md#phase-composition) a value the config names.
 - **Launch:** `trial_command`, `override_format`, `execution`, `provenance`, the GPU policy and the device count under `whole_node`. The GPU indices can differ.
 - **Environment:** the [tracked environment](#resolve-a-changed-study-or-trainer-environment). When only that differs, the configuration trains again, and the plan and the run name the variable with its old and new value.
 

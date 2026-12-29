@@ -7,6 +7,7 @@ from copy import deepcopy
 from pathlib import Path
 from typing import TYPE_CHECKING, TypeVar
 
+from phasesweep.config.search import draw_spelling
 from phasesweep.runtime.commands import flatten_trainer_config, trial_substitutions
 from phasesweep.runtime.json import JsonObject, JsonValue, json_path
 
@@ -134,7 +135,7 @@ def inherited_baselines(
 
     CLI formats flatten literal dotted trainer keys. File formats keep them separate from
     nested overrides. A trainer-config value expanded from a runtime placeholder has no
-    shared fallback across phases. Only scalars can be searched.
+    shared fallback across phases. Only scalars can be searched. A zero takes the spelling of the child axis.
 
     :param Experiment experiment: Trainer base and wire format.
     :param Phase phase: The phase.
@@ -153,7 +154,7 @@ def inherited_baselines(
         if key not in layer and isinstance(value, str) and any(p in value for p in placeholders):
             continue
         if value is None or isinstance(value, str | bool | int | float):
-            values[key] = value
+            values[key] = draw_spelling(phase.search_space[key], value)
     return values
 
 

@@ -21,6 +21,7 @@ from phasesweep.config.composition import inherited_baselines, trainer_default_k
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import (
     SearchParam,
+    draw_spelling,
     sampler_search_space,
     space_draws,
 )
@@ -126,7 +127,8 @@ def trained_input(payload: JsonObject, params: JsonObject) -> TrainedInput | Non
     }
     shared = canonical_json_sha256(started)
     setup = canonical_json_sha256({**started, "phase": name}) if owned else shared
-    key, unnamed = (canonical_json_sha256([each, values]) for each in (setup, shared))
+    comparable = _comparable(values)
+    key, unnamed = (canonical_json_sha256([each, comparable]) for each in (setup, shared))
     return TrainedInput(key, setup, values, unnamed if owned else None)
 
 
@@ -196,7 +198,10 @@ def may_be_one(one: TrainedInput, other: TrainedInput, marks: Mapping[str, Searc
         """Say whether a value is a mark whose parameter can turn out as the other value."""
         if not isinstance(value, str) or value not in marks:
             return False
-        return (isinstance(other, str) and other in marks) or (space_draws(marks[value], other))
+        axis = marks[value]
+        return (isinstance(other, str) and other in marks) or space_draws(
+            axis, draw_spelling(axis, other)
+        )
 
     return all(
         selectable(mine[key], theirs[key])
@@ -206,14 +211,27 @@ def may_be_one(one: TrainedInput, other: TrainedInput, marks: Mapping[str, Searc
     )
 
 
+def _comparable(value: JsonValue) -> JsonValue:
+    """Compare numeric zeros alike at every depth without rounding other floats or merging flags.
+
+    :param JsonValue value: Trainer input or part of one.
+    :return JsonValue: The value for input matching only.
+    """
+    if isinstance(value, dict):
+        return {key: _comparable(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_comparable(item) for item in value]
+    return 0 if isinstance(value, float) and value == 0 else value
+
+
 def _same_value(one: JsonValue, other: JsonValue) -> bool:
-    """Compare exact JSON values, including the types of numbers and booleans.
+    """Compare values as the training key does.
 
     :param JsonValue one: A value.
     :param JsonValue other: The other.
     :return bool: Whether they are one.
     """
-    return canonical_json_sha256(one) == canonical_json_sha256(other)
+    return canonical_json_sha256(_comparable(one)) == canonical_json_sha256(_comparable(other))
 
 
 def _read_draw(
@@ -236,6 +254,7 @@ def _read_draw(
             )
         except (KeyError, TypeError):
             return None
+        value = draw_spelling(param, value)
         if not ((isinstance(value, str) and value in marks) or space_draws(param, value)):
             return None
         params[key] = value

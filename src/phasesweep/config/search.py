@@ -23,7 +23,7 @@ from phasesweep.runtime.terminal import plural
 
 if TYPE_CHECKING:
     from phasesweep.config.models import Phase
-    from phasesweep.runtime.json import JsonObject
+    from phasesweep.runtime.json import JsonObject, JsonValue
 
 
 _OPTUNA_EXACT_INT_LIMIT = 1 << 53
@@ -311,6 +311,22 @@ def respelled_number(param: SearchParam, value: object) -> int | float | None:
         listed = space_contains(param, value)
         drawn = [number(value)] if listed else []
     return next((other for other in drawn if type(other) is not type(value)), None)
+
+
+def draw_spelling(param: SearchParam, value: JsonValue) -> JsonValue:
+    """Spell a numeric zero as the sampler does, leaving every other input exact.
+
+    :param SearchParam param: Axis that may draw the value.
+    :param JsonValue value: Configured or previously trained value.
+    :return JsonValue: The spelling to check for membership and record on a match.
+    """
+    if value != 0 or isinstance(value, bool):
+        return value
+    if isinstance(param, CategoricalParam):
+        return next((v for v in param.choices if v == 0 and not isinstance(v, bool)), value)
+    if isinstance(param, IntParam):
+        return 0
+    return param.low if param.low == 0 else 0.0
 
 
 def space_draws(param: SearchParam, value: object) -> bool:

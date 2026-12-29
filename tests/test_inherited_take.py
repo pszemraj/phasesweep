@@ -228,15 +228,16 @@ def test_a_dry_run_before_the_parent_runs_counts_the_takes_to_come(
 
 @pytest.mark.parametrize(
     ("baseline", "draw"),
-    [(0.3, 0.3), (0.1 + 0.2, None), (math.nextafter(0.4, 1), None), (0.3001, None)],
-    ids=["exact", "arithmetic", "above-endpoint", "off-grid"],
+    [(0, 0.0), (0.3, 0.3), (0.1 + 0.2, None), (math.nextafter(0.4, 1), None), (0.3001, None)],
+    ids=["integer-zero", "exact", "arithmetic", "above-endpoint", "off-grid"],
 )
 def test_an_inherited_float_matches_its_stepped_draw(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, baseline: float, draw: float | None
 ) -> None:
     """A stepped search can take a parent's exact draw. An explicit nearby value was a different training input."""
     trainer, launches = _trainer(tmp_path)
-    space: JsonObject = {"y": {"type": "float", "low": 0.2, "high": 0.4, "step": 0.1}}
+    low, high = (0.0, 0.2) if baseline == 0 else (0.2, 0.4)
+    space: JsonObject = {"y": {"type": "float", "low": low, "high": high, "step": 0.1}}
     experiment = _experiment(
         tmp_path,
         trainer,
@@ -251,6 +252,7 @@ def test_an_inherited_float_matches_its_stepped_draw(
     assert count_launches(launches) - 3 == most_launches(caplog, "c") == (3 if draw is None else 2)
     taken = [row.params["y"] for row in _taken(_studies(experiment)[0])]
     assert taken == ([] if draw is None else [draw])
+    assert all(isinstance(value, float) for value in taken)
 
 
 @pytest.mark.parametrize(

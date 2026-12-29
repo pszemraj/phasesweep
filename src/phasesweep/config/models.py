@@ -294,7 +294,7 @@ def _inherited_layers(experiment: Experiment) -> Iterator[tuple[Phase, JsonObjec
 def _baseline_warnings(experiment: Experiment) -> Iterator[str]:
     """Warn about each searched key whose space excludes a stable value its inherited phases run at, or draws it as the other number type.
 
-    A parent's repeat key took several values even if its winner exports none of them. An integer and an equal float reach the trainer as different text, so the phase trains that value again.
+    A parent's repeat key took several values even if its winner exports none of them. A zero already has the axis's spelling. Only a finite search can promise to draw a respelled number.
 
     :param Experiment experiment: Loaded experiment.
     :return Iterator[str]: One sentence per such key.
@@ -312,7 +312,7 @@ def _baseline_warnings(experiment: Experiment) -> Iterator[str]:
             where = f"phases[{phase.name}].search_space.{key}"
             contained = space_draws(phase.search_space[key], value)
             drawn = respelled_number(phase.search_space[key], value)
-            if drawn is not None and (distinct_trials(phase) is not None or not contained):
+            if drawn is not None and distinct_trials(phase) is not None:
                 yield (
                     f"{where} draws {drawn} where its inherited phases run at {value}, so that "
                     "value trains again."
