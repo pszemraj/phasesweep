@@ -239,6 +239,10 @@ def test_a_winner_no_better_than_its_inherited_configuration_is_reported(
     config = write_experiment_config(tmp_path / "experiment.yaml", experiment)
     shown = yaml.safe_load(invoke_cli(["show-winners", str(config)]).output.split("=== lr ===")[1])
     assert shown["inherited_advisory"] == expected
+    relabeled = invoke_cli(["show-winners", str(config), "--set", "metric.name=renamed"])
+    recorded = yaml.safe_load(relabeled.output.split("=== lr ===")[1])
+    assert recorded["metric"] == shown["metric"]
+    assert recorded["inherited_advisory"] == expected
     engine = capture_result_snapshot(
         experiment, generation_id=published_generation_id(experiment), engine_winners=winners
     )

@@ -521,10 +521,12 @@ def _represented_winners(
         if is_published and validated is not None:
             fingerprint = validated.summary.get("config_fingerprint")
             phase_count = len(validated.phase_plan)
+            metric_name = str(validated.metric["name"])
         else:
             producing = producing_config(view_generation)
             fingerprint = _experiment_semantic_fingerprint(producing)
             phase_count = len(producing.phases)
+            metric_name = producing.metric.name
         config_matches = generation_config_matches(
             comparison,
             view_generation,
@@ -538,8 +540,14 @@ def _represented_winners(
             if comparison_experiment is not None and view_generation == represented_generation_id
             else config_matches
         )
+        # A label-only edit leaves the comparison valid. Describe it under the
+        # same metric name as the recorded score, including a fallback winner.
+        display = experiment
+        if metric_name != experiment.metric.name:
+            metric = experiment.metric.model_copy(update={"name": metric_name})
+            display = experiment.model_copy(update={"metric": metric})
         view = phase_winner_view(
-            experiment,
+            display,
             winner,
             name,
             config_matches=advice_matches is True,
