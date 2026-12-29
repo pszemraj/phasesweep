@@ -42,7 +42,6 @@ from tests.conftest import (
     write_experiment_config,
 )
 from tests.mcp_helpers import (
-    ALLOW_SIDE_EFFECTS,
     call_mcp_tool,
     drift_experiment,
     live_runs,
@@ -172,9 +171,7 @@ def test_resume_gate_refuses_a_skipped_winner_whose_directory_lost_a_record(tmp_
     config = tmp_path / "srv.yaml"
     write_experiment_config(config, drift_experiment(tmp_path, trainer, phases=[p, q, r]))
     (_experiment_dir(published) / str(winner.trial_dir) / "overrides_resolved.json").unlink()
-    app, _registry, store = make_mcp_app(
-        write_srv_catalog(tmp_path, config, allow=ALLOW_SIDE_EFFECTS)
-    )
+    _, app, _registry, store = side_effect_app(tmp_path, config=config)
 
     with pytest.raises(ResumeNotReadyError, match="phase 'q'"):
         app.launch("srv", from_phase="r")
@@ -211,9 +208,7 @@ def test_resume_refusal_names_the_phase_to_start_at_unless_the_training_changed(
         run_experiment(experiment("mean", 0.1))
     changed = experiment("median", 0.1) if problem == "reducer" else experiment("mean", 0.2)
     config = write_experiment_config(tmp_path / "srv.yaml", changed)
-    app, _registry, store = make_mcp_app(
-        write_srv_catalog(tmp_path, config, allow=ALLOW_SIDE_EFFECTS)
-    )
+    _, app, _registry, store = side_effect_app(tmp_path, config=config)
 
     with pytest.raises(ResumeNotReadyError) as gate:
         app.launch("srv", from_phase="q")

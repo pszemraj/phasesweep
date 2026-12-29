@@ -773,13 +773,17 @@ def write_srv_catalog(
     )
 
 
-def side_effect_app(tmp_path: Path) -> tuple[Path, PhaseSweepMCP, Registry, RunStore]:
-    """Write the standard ``srv`` experiment and serve it with launch, cancel, and from-phase allowed.
+def side_effect_app(
+    tmp_path: Path, *, config: Path | None = None
+) -> tuple[Path, PhaseSweepMCP, Registry, RunStore]:
+    """Serve an ``srv`` experiment with launch, cancel, and from-phase allowed.
 
     :param Path tmp_path: Directory receiving the config, catalog, and state.
+    :param Path | None config: Experiment config. If absent, write the standard ``srv`` config.
     :return tuple[Path, PhaseSweepMCP, Registry, RunStore]: Config path, server, registry, and run store.
     """
-    config = write_srv_config(tmp_path)
+    if config is None:
+        config = write_srv_config(tmp_path)
     app, registry, store = make_mcp_app(
         write_srv_catalog(tmp_path, config, allow=ALLOW_SIDE_EFFECTS)
     )
