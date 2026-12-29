@@ -25,6 +25,7 @@ from phasesweep.engine.attempts import (
     _cleanup_uncertain_trials,
     _preflight_active_attempts,
     _PreflightCleanupReport,
+    _producing_phase,
     _record_cleanup_recovery,
     _record_unfinished_trial_outcome,
     _resolve_attempt,
@@ -510,17 +511,19 @@ def await_left_trainers(
     waiting: list[tuple[float, StaleProcessIdentity]] = []
     try:
         for ran_as, siblings in studies.items():
-            for phase, training, _, slots in [
+            for each in [
                 each
                 for study in siblings
                 for each in _awaited(experiment, study, studies, layers, reached=reached)
             ]:
-                timeout = phase.timeout_seconds_per_trial
-                left = _live(experiment, ran_as, training)
+                phase = each.phase
+                left = _live(experiment, ran_as, each.training)
                 # Stopped before the wait, during which it could finish and exceed the target.
-                for _, attempt, _, _ in left[slots:]:
+                for _, attempt, _, _ in left[each.slots :]:
                     _resolve_attempt(attempt, confirm=True)
-                for trial, _, identity, age in left[:slots]:
+                for trial, attempt, identity, age in left[: each.slots]:
+                    producer = each.producer or _producing_phase(attempt, experiment)[0]
+                    timeout = producer.timeout_seconds_per_trial
                     limit = math.inf if timeout is None else time.monotonic() + timeout - age
                     waiting.append((limit, identity))
                     facts = _configuration_tail(phase, trial.params)
@@ -551,6 +554,8 @@ class _Awaited(NamedTuple):
     ended: list[optuna.trial.FrozenTrial]
     #: For how many of ``training`` the phase has a trial left.
     slots: int
+    #: Phase whose timeout governs the trainer, or None to use the removed phase's saved config.
+    producer: Phase | None = None
 
 
 def continuing_phases(
@@ -652,7 +657,8 @@ def _awaited(
         claimed = {trial.number for trial in (*training, *ended)}
         trials = [trial for trial in trials if trial.number not in claimed]
         excess.difference_update(claimed)
-        yield _Awaited(phase, training, ended, slots)
+        producer = next(iter(continuing), None) if borrowed else phase
+        yield _Awaited(phase, training, ended, slots, producer)
     if excess:
         yield _Awaited(phase, [trial for trial in trials if trial.number in excess], [], 0)
 

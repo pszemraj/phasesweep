@@ -1183,7 +1183,7 @@ def test_survivor_past_lowered_target_finishes_for_another_phase(
     """A smaller coarse search leaves a trainer that the fine search still needs."""
     rates = (1e-4, 3e-4, 1e-3)
     coarse = _rates(*rates)
-    fine = _rates(*rates, name="fine")
+    fine = _rates(*rates, name="fine").model_copy(update={"timeout_seconds_per_trial": 0.01})
     original = harness.experiment("killed", coarse).model_copy(update={"phases": [coarse, fine]})
     harness.interrupt(harness.config(original), 2, signal.SIGKILL)
     last = phase_trials(original)[2]
