@@ -134,10 +134,9 @@ def _read_config(path: Path | None) -> JsonValue:
     return loaded
 
 
-def main(argv: list[str] | None = None) -> int:
+def main() -> int:
     """Run the toy trainer end-to-end: parse args, compute metrics, write result.json.
 
-    :param list[str] | None argv: Arguments, defaults to ``sys.argv``.
     :return int: 0 once the objective is published, 2 for a config or override token it cannot
         use, 1 outside a PhaseSweep trial.
     """
@@ -164,7 +163,7 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="seconds to sleep before writing result (simulates a long trial; used by tests)",
     )
-    args, remaining = p.parse_known_args(argv)
+    args, remaining = p.parse_known_args()
 
     try:
         config = _read_config(args.config_path)

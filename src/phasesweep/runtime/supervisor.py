@@ -553,13 +553,12 @@ def _become_subreaper() -> bool:
     return isinstance(result, int) and result == 0
 
 
-def main(argv: list[str] | None = None) -> int:
+def main() -> int:
     """Fork a blocked trainer and guard its whole process group.
 
-    :param list[str] | None argv: Launch descriptors and attempt details from the controller.
     :return int: ``64`` bad argv, ``75`` bad payload, ``76`` bad cwd, else the root's status.
     """
-    args = sys.argv[1:] if argv is None else argv
+    args = sys.argv[1:]
     if len(args) != 6:
         return 64
     ready, ack, attempt_dir, attempt_id, started, schema = args

@@ -45,7 +45,7 @@ PROSE_RULES = (
 )
 
 
-def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+def parse_args() -> argparse.Namespace:
     """Parse the source directory, sampling options, and audit mode."""
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter
@@ -64,7 +64,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Scan all docstrings and comments; --count applies only to sampling",
     )
-    args = parser.parse_args(argv)
+    args = parser.parse_args()
     if args.count < 1:
         parser.error("--count must be positive")
     return args
@@ -135,10 +135,10 @@ def audit_prose(blocks: list[tuple[Path, int, str]]) -> list[tuple[Path, int, st
     ]
 
 
-def main(argv: list[str] | None = None) -> int:
+def main() -> int:
     """Print a random sample or all audit candidates and return its exit status."""
     try:
-        args = parse_args(argv)
+        args = parse_args()
         if not args.src.is_dir():
             print(f"error: not a directory: {args.src}", file=sys.stderr)
             return 2

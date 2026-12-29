@@ -469,18 +469,17 @@ def main(argv: list[str] | None = None) -> int:
     return 0 if status_persisted else 1
 
 
-def _exit_status(argv: list[str] | None = None) -> int:
+def _exit_status() -> int:
     """Run :func:`main`, ending the run log as the CLI ends its output for a refusal.
 
     The operator reads the log for a failure's detail, so a PhaseSweep refusal ends it with its
     message and ``fix:`` line from the CLI's own formatter; an unexpected exception keeps its
     traceback.
 
-    :param list[str] | None argv: Argument vector; defaults to ``sys.argv``.
     :return int: :func:`main`'s status, or one after a refusal.
     """
     try:
-        return main(argv)
+        return main()
     except PhaseSweepError as exc:
         print("\n".join(refusal_lines(exc, None, label="phasesweep:")), file=sys.stderr)
         return 1
