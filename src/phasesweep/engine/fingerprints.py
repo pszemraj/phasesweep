@@ -1316,8 +1316,10 @@ def _mismatch_refusal(
             )
         # A value the phase fixes is one of its draws, so the phases before it keep their trials.
         own = all(
-            path.startswith("trainer_config.") and _phases_reading(path, experiment) == 1
-            for path, _old, _new in changes
+            new is not _ABSENT
+            and path.startswith("trainer_config.")
+            and _phases_reading(path, experiment) == 1
+            for path, _old, new in changes
         )
         other = "set the new one(s) in the phase's `fixed_overrides`" if own else FRESH_STUDY
         step = PathFreeStep(f"{restore}, or {other}.")

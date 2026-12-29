@@ -101,6 +101,10 @@ def test_a_changed_trainer_value_names_what_trains_again(
 
     assert str(refused.value.remediation).endswith(f"or {step}.")
 
+    with pytest.raises(StudyFingerprintMismatchError, match="1 -> <absent>") as removed:
+        run_experiment(experiment.model_copy(update={"trainer_config": {}}))
+    assert str(removed.value.remediation).endswith(f"or {FRESH_STUDY}.")
+
 
 @pytest.mark.integration
 def test_a_target_below_the_finished_trials_keeps_them_and_launches_nothing(tmp_path: Path) -> None:
