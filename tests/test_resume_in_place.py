@@ -213,7 +213,9 @@ def test_json_and_size_readers_take_the_stream_an_earlier_attempt_printed(tmp_pa
     assert run_extractor(ctx, extractor, provenance=provenance) == 0.2
     assert provenance["source"]["attempt_id"] == "a1"
     gate = ArtifactSizeGate(type="artifact_size", source="file", path="stdout.log", min_bytes=28)
-    assert [result.passed for result in evaluate_gates(ctx, [gate])] == [True]
+    (result,) = evaluate_gates(ctx, [gate])
+    assert result.passed
+    assert "28 bytes across attempts" in result.detail
 
 
 @pytest.mark.parametrize(
@@ -230,7 +232,11 @@ def test_a_size_limit_judges_the_last_attempts_stream_alone(
     """The traceback of an attempt that crashed counts toward ``min_bytes`` and not against ``max_bytes``, also in one gate."""
     ctx = _attempts_context(tmp_path, ["Traceback: out of memory", own])
     gate = ArtifactSizeGate(type="artifact_size", source="file", path="stdout.log", **bounds)
-    assert [result.passed for result in evaluate_gates(ctx, [gate])] == [passed]
+    (result,) = evaluate_gates(ctx, [gate])
+    assert result.passed is passed
+    if "min_bytes" in bounds:
+        assert "31 bytes across attempts" in result.detail
+        assert "7 bytes in this attempt" in result.detail
 
 
 def _attempts_context(tmp_path: Path, logs: list[str]) -> TrialContext:

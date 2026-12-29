@@ -1495,7 +1495,14 @@ def _file_gate(
     label = f"{gate.path} {kind} size"
     enough = _bounds_result(gate.type, label, total, gate.min_bytes, None)
     small = _bounds_result(gate.type, label, size, None, gate.max_bytes)
-    return small if enough.passed else enough
+    if not enough.passed:
+        return enough
+    if not small.passed or total == size or gate.min_bytes is None:
+        return small
+    detail = f"{gate.path} {total} bytes across attempts >= min {gate.min_bytes}"
+    if gate.max_bytes is not None:
+        detail += f", {size} bytes in this attempt <= max {gate.max_bytes}"
+    return GateResult(gate.type, True, detail)
 
 
 def _json_gate(
