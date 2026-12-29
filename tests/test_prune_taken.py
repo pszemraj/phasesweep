@@ -31,7 +31,6 @@ from tests.conftest import (
     phase_trials,
     write_experiment_config,
     write_launching_trainer,
-    write_trainer,
     write_xy_trainer,
 )
 from tests.ledger_fixtures import published_generation_id
@@ -77,9 +76,8 @@ def _saving_experiment(
     :param JsonObject | None trainer_config: Base trainer configuration, defaults to mode zero.
     :return tuple[Experiment, Path]: The experiment and its launch log.
     """
-    launches = tmp_path / "launches.txt"
-    trainer = write_trainer(
-        tmp_path / "trainer.py",
+    trainer, launches = write_launching_trainer(
+        tmp_path,
         f"""
         import json
 
@@ -90,7 +88,8 @@ def _saving_experiment(
         args.out.write_text(json.dumps({{"loss": loss}}), encoding="utf-8")
         (args.out.parent / "best.ckpt").write_bytes(bytes([args.x]))
         """,
-        launch_log=(launches, "{args.x}"),
+        log=("launches.txt", "{args.x}"),
+        parse_known=False,
         arguments=(
             '"--out", type=Path, required=True',
             '"--x", type=int, required=True',

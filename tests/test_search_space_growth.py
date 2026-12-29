@@ -25,6 +25,7 @@ from tests.conftest import (
     make_experiment,
     parent_child_experiment,
     write_flaky_trainer,
+    write_launching_trainer,
     write_trainer,
 )
 from tests.recovery_helpers import RerunHarness
@@ -33,26 +34,15 @@ _ORIGINAL = [1e-4, 3e-4, 1e-3, 3e-3]
 _GROWN = [1e-5, *_ORIGINAL, 1e-2, 3e-2]
 
 
-def _trainer(tmp_path: Path, *failing: float) -> tuple[Path, Path]:
-    """Write a trainer that logs its ``--lr``, exits nonzero at the ``failing`` ones and scores the others by it."""
-    calls = tmp_path / "calls.log"
-    trainer = write_trainer(
-        tmp_path / "trainer.py",
-        f"""
-        import sys
-
-        if args.lr in {failing!r}:
-            sys.exit(1)
-        print(f"x={{args.lr}}")
-        """,
-        launch_log=(calls, "{args.lr!r}"),
-        arguments=(
-            '"--out"',
-            '"--lr", type=float',
-        ),
-        parse_known=True,
-    )
-    return trainer, calls
+_RATE_INPUT = {
+    "arguments": ('"--out"', '"--lr", type=float'),
+    "log": ("calls.log", "{args.lr!r}"),
+}
+_RATE_SCORE = """
+    if args.lr in {failing!r}:
+        raise SystemExit(1)
+    print(f"x={{args.lr}}")
+"""
 
 
 def _calls(calls: Path) -> list[float]:
@@ -227,7 +217,9 @@ def _latest(experiment: Experiment) -> list[optuna.trial.FrozenTrial]:
 @pytest.mark.integration
 def test_a_spent_retry_leaves_the_added_values_their_trials(tmp_path: Path) -> None:
     """A grid of four values, one of which failed twice, gains three. ``n_trials`` for the seven values tries the three, and one more counts the second failure instead of training that value again."""
-    trainer, calls = _trainer(tmp_path, _ORIGINAL[0])
+    trainer, calls = write_launching_trainer(
+        tmp_path, _RATE_SCORE.format(failing=_ORIGINAL[:1]), **_RATE_INPUT
+    )
 
     def run(values: list[float], n_trials: int) -> list[float]:
         before = len(_calls(calls)) if calls.exists() else 0
@@ -341,7 +333,9 @@ def test_an_edit_after_a_widening_gives_no_repeat_retry_back(harness: RerunHarne
 @pytest.mark.integration
 def test_values_added_to_a_stopped_phase_continue_it_once(tmp_path: Path) -> None:
     """A phase that its failure limit stopped goes on when it gains values, and stops again after as many failures. The same config is then refused."""
-    trainer, calls = _trainer(tmp_path, *_GROWN)
+    trainer, calls = write_launching_trainer(
+        tmp_path, _RATE_SCORE.format(failing=_GROWN), **_RATE_INPUT
+    )
 
     def experiment(values: list[float]) -> Experiment:
         phase = _phase(values, max_consecutive_failures=2)
@@ -361,7 +355,9 @@ def test_values_added_to_a_stopped_phase_continue_it_once(tmp_path: Path) -> Non
 @pytest.mark.integration
 def test_a_stop_past_the_retries_that_used_n_trials_up_counts_every_value(tmp_path: Path) -> None:
     """Four crashes of two values use ``n_trials`` up, and two of three added values crash. The stop counts its six trials against the seven that try every value."""
-    trainer, calls = _trainer(tmp_path, *_GROWN)
+    trainer, calls = write_launching_trainer(
+        tmp_path, _RATE_SCORE.format(failing=_GROWN), **_RATE_INPUT
+    )
 
     def experiment(values: list[float], limit: int) -> Experiment:
         phase = _phase(values, n_trials=5, max_consecutive_failures=limit)

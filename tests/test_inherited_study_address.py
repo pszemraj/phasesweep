@@ -33,33 +33,17 @@ from phasesweep.runtime.process import write_attempt_lifecycle
 from tests.conftest import (
     announce_start,
     make_experiment,
+    write_launching_trainer,
     write_trainer,
 )
 from tests.plan_helpers import most_launches
 from tests.recovery_helpers import fabricate_stale_trial
 
-
-def _trainer(tmp_path: Path) -> tuple[Path, Path]:
-    """Write a trainer that reports ``x`` and logs each call's ``x`` and ``y``.
-
-    :param Path tmp_path: Directory holding the trainer and its call log.
-    :return tuple[Path, Path]: The trainer and its call log.
-    """
-    calls = tmp_path / "calls.log"
-    trainer = write_trainer(
-        tmp_path / "trainer.py",
-        """
-        print(f"x={args.x + args.y}")
-        """,
-        launch_log=(calls, "{args.x},{args.y}"),
-        arguments=(
-            '"--out"',
-            '"--x", type=int, default=0',
-            '"--y", type=int, default=0',
-        ),
-        parse_known=True,
-    )
-    return trainer, calls
+_LOGGED_SUM = {
+    "body": 'print(f"x={args.x + args.y}")',
+    "log": ("calls.log", "{args.x},{args.y}"),
+    "arguments": ('"--out"', '"--x", type=int, default=0', '"--y", type=int, default=0'),
+}
 
 
 def _plan(tmp_path: Path, trainer: Path, choices: list[int], parent: str = "parent") -> Experiment:
@@ -152,7 +136,7 @@ def test_reverted_parent_winner_trains_nothing(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A grown parent with a new winner runs the child again in a second study and says so, keeps the first study's trials, and a renamed parent whose winner is the first one again gives it a third study from the trials of the first, which launches nothing."""
-    trainer, calls = _trainer(tmp_path)
+    trainer, calls = write_launching_trainer(tmp_path, **_LOGGED_SUM)
     run_experiment(_plan(tmp_path, trainer, [3, 5]))
     ((first_name, first),) = _child_studies(_plan(tmp_path, trainer, [3, 5])).items()
     assert len(first) == 2
@@ -519,7 +503,7 @@ def test_a_running_trial_in_a_study_the_config_no_longer_addresses_is_settled(
     tmp_path: Path,
 ) -> None:
     """A trial a crashed run left RUNNING in the child's earlier study is marked FAIL by the next run's recovery, even though that run's parent winner addresses a different child study."""
-    trainer, _calls_log = _trainer(tmp_path)
+    trainer, _calls_log = write_launching_trainer(tmp_path, **_LOGGED_SUM)
     original = _plan(tmp_path, trainer, [3, 5])
     run_experiment(original)
     (study_name,) = _child_studies(original)

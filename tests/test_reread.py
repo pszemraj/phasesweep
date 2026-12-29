@@ -55,28 +55,20 @@ from tests.conftest import three_cell_grid as _phases
 from tests.ledger_fixtures import tree_changes, tree_snapshot
 from tests.plan_helpers import most_launches, plan_lines, plan_total
 
-
-def _counting_trainer(tmp_path: Path) -> tuple[Path, Path]:
-    """Drop a trainer that appends one line per launch and writes loss, acc and mem for ``--x``."""
-    launches = tmp_path / "launches.txt"
-    trainer = write_trainer(
-        tmp_path / "trainer.py",
-        """
+_THREE_METRICS = {
+    "body": """
         import json
-
         loss = (args.x - 3) ** 2 + args.y
         Path(args.out).write_text(json.dumps({"loss": loss, "acc": args.x, "mem": 10 * args.x}))
         print(f"loss={loss}")
-        """,
-        launch_log=(launches, "launch"),
-        arguments=(
-            '"--out", required=True',
-            '"--x", type=float, default=1.0',
-            '"--y", type=float, default=0.0',
-        ),
-        parse_known=True,
-    )
-    return trainer, launches
+    """,
+    "arguments": (
+        '"--out", required=True',
+        '"--x", type=float, default=1.0',
+        '"--y", type=float, default=0.0',
+    ),
+    "log": ("launches.txt", "launch"),
+}
 
 
 def _random_phase(name: str, n_trials: int, *, limit: int = 5) -> Phase:
@@ -95,7 +87,7 @@ def test_a_misspelled_key_is_corrected_by_re_reading_every_finished_trial(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Every trial failed at extraction under a typo; the corrected key completes them all unlaunched, and the dry run says so and writes nothing."""
-    trainer, launches = _counting_trainer(tmp_path)
+    trainer, launches = write_launching_trainer(tmp_path, **_THREE_METRICS)
     typo = _experiment(tmp_path, trainer, _metric("los"))
     with pytest.raises(NoFeasibleTrialError, match="all 3 trials failed"):
         run_experiment(typo)
@@ -122,7 +114,7 @@ def test_a_misspelled_key_is_corrected_by_re_reading_every_finished_trial(
 
 def test_reread_uses_recorded_trainer_exit_after_evidence_worker_timeout(tmp_path: Path) -> None:
     """The process slot's last worker cannot override the committed trainer exit."""
-    trainer, launches = _counting_trainer(tmp_path)
+    trainer, launches = write_launching_trainer(tmp_path, **_THREE_METRICS)
     phase = Phase(name="p", n_trials=1, gpu_policy="none")
     original = _experiment(tmp_path, trainer, _metric("loss"), phases=[phase])
     assert run_experiment(original)["p"].metric == 4
@@ -185,7 +177,7 @@ def test_a_retry_that_scored_keeps_its_cell_from_the_nan_it_replaced(tmp_path: P
 
 def test_cmaes_topup_relearns_from_the_reread_values(tmp_path: Path) -> None:
     """A direction change replays all retained CMA-ES batches before the next draw."""
-    trainer, launches = _counting_trainer(tmp_path)
+    trainer, launches = write_launching_trainer(tmp_path, **_THREE_METRICS)
     phase = Phase(
         name="p",
         n_trials=19,
@@ -340,7 +332,7 @@ def test_wandb_project_change_keeps_prior_trials_and_routes_new_draws(
 @pytest.mark.integration
 def test_reread_scores_a_retried_value_once_and_keeps_the_retry_budget(tmp_path: Path) -> None:
     """A value whose trainer finished twice under a mistyped key scores from its newest attempt once the key is corrected. The other attempt keeps the trial it spent, and nothing trains again."""
-    trainer, launches = _counting_trainer(tmp_path)
+    trainer, launches = write_launching_trainer(tmp_path, **_THREE_METRICS)
     phase = _phases()[0]
     target = phase.n_trials + 1
     retried = phase.model_copy(update={"n_trials": target})
@@ -407,7 +399,7 @@ def test_a_child_follows_its_re_read_parent_from_its_own_study(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     """With the parent's winner unchanged, the child re-reads its own trials: nothing launches."""
-    trainer, launches = _counting_trainer(tmp_path)
+    trainer, launches = write_launching_trainer(tmp_path, **_THREE_METRICS)
     run_experiment(_experiment(tmp_path, trainer, _metric("loss"), phases=_phases(child=True)))
     assert _launches(launches) == 5
     regex = Metric(
@@ -435,7 +427,7 @@ def test_a_changed_trainer_beside_a_changed_reader_is_refused_not_retrained(
     tmp_path: Path,
 ) -> None:
     """A study with the same inherited values but another trainer config is refused by name."""
-    trainer, launches = _counting_trainer(tmp_path)
+    trainer, launches = write_launching_trainer(tmp_path, **_THREE_METRICS)
     run_experiment(_experiment(tmp_path, trainer, _metric("loss")))
 
     both = _experiment(tmp_path, trainer, _metric("acc"), trainer_config={"y": 5})
@@ -449,7 +441,7 @@ def test_a_changed_reader_beside_a_passthrough_change_re_reads_without_retrainin
     tmp_path: Path, listed: list[str]
 ) -> None:
     """Pass-through values say nothing about what a trial trained, so a changed reading re-reads every kept trial when ``env`` changes ``TMPDIR`` or a pass-through value, also one listed only after the trials ran."""
-    trainer, launches = _counting_trainer(tmp_path)
+    trainer, launches = write_launching_trainer(tmp_path, **_THREE_METRICS)
 
     def run(key: str, tmpdir: Path, proxy: str, passthrough: list[str]) -> None:
         run_experiment(
@@ -473,7 +465,7 @@ def test_a_dry_run_leaves_open_every_launch_a_failing_re_read_can_stop(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Re-reads that fail up to the failure limit end the run before this phase or a later one launches, so neither count is certain."""
-    trainer, launches = _counting_trainer(tmp_path)
+    trainer, launches = write_launching_trainer(tmp_path, **_THREE_METRICS)
     phase = _random_phase("p", 3, limit=2)
     run_experiment(_experiment(tmp_path, trainer, _metric("loss"), phases=[phase]))
     raised = [phase.model_copy(update={"n_trials": 5}), _random_phase("q", 2)]
@@ -496,7 +488,7 @@ def test_a_typo_beside_a_changed_search_stops_before_the_first_launch(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, n_trials: int
 ) -> None:
     """A changed search starts the failure count anew for what earlier runs judged. Results that a mistyped metric key leaves without a score are judged for the first time, in the study that the search edit opened and in the one after it, so the phase stops before it trains more under a key that nothing can read."""
-    trainer, launches = _counting_trainer(tmp_path)
+    trainer, launches = write_launching_trainer(tmp_path, **_THREE_METRICS)
     phase = _random_phase("p", 6)
     run_experiment(_experiment(tmp_path, trainer, _metric("loss"), phases=[phase]))
     wider = {"x": IntParam(type="int", low=1, high=120)}
@@ -563,7 +555,7 @@ def test_a_dry_run_leaves_no_room_for_what_crashed_trials_spent(
 @pytest.mark.integration
 def test_a_fill_killed_part_way_is_finished_by_the_next_run(tmp_path: Path) -> None:
     """A runner killed after one copied trial leaves a fill the next run completes in place."""
-    trainer, launches = _counting_trainer(tmp_path)
+    trainer, launches = write_launching_trainer(tmp_path, **_THREE_METRICS)
     typo = _experiment(tmp_path, trainer, _metric("los"))
     with pytest.raises(NoFeasibleTrialError, match="all 3 trials failed"):
         run_experiment(typo)
@@ -611,7 +603,7 @@ def test_a_fill_killed_part_way_is_finished_by_the_next_run(tmp_path: Path) -> N
 @pytest.mark.integration
 def test_goal_flip_carries_the_scores_from_the_changed_reader(tmp_path: Path) -> None:
     """A goal flip ranks the scores the changed reader recorded, whatever the files hold now."""
-    trainer, launches = _counting_trainer(tmp_path)
+    trainer, launches = write_launching_trainer(tmp_path, **_THREE_METRICS)
     run_experiment(_experiment(tmp_path, trainer, _metric("loss")))
     reread = _experiment(tmp_path, trainer, _metric("mem"))
     run_experiment(reread)

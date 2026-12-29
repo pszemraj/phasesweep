@@ -56,28 +56,22 @@ from tests.conftest import count_launches as _launches
 from tests.conftest import json_key_metric as _metric
 from tests.ledger_fixtures import tree_changes, tree_snapshot
 
-
-def _trainer(tmp_path: Path) -> tuple[Path, Path]:
-    """Write two equivalent readings, and optionally fail x=2 after counting its launch."""
-    launches = tmp_path / "launches"
-    trainer = write_trainer(
-        tmp_path / "trainer.py",
-        f"""
+_LOSS_AND_ACCURACY = {
+    "body": """
         import json, sys
-
-        if args.x == 2 and Path({str(tmp_path / "fail")!r}).exists():
+        if args.x == 2 and Path(__file__).with_name("fail").exists():
             sys.exit(7)
         loss = (args.x - 3) ** 2 + args.y
-        Path(args.out).write_text(json.dumps({{"loss": loss, "acc": 100 + loss}}))
-        """,
-        launch_log=(launches, "{args.x}"),
-        arguments=(
-            '"--out", required=True',
-            '"--x", type=float, default=1',
-            '"--y", type=float, default=0',
-        ),
-    )
-    return trainer, launches
+        Path(args.out).write_text(json.dumps({"loss": loss, "acc": 100 + loss}))
+    """,
+    "arguments": (
+        '"--out", required=True',
+        '"--x", type=float, default=1',
+        '"--y", type=float, default=0',
+    ),
+    "parse_known": False,
+    "log": ("launches", "{args.x}"),
+}
 
 
 def _phase(sampler: Literal["grid", "random", "tpe"], n_trials: int) -> Phase:
@@ -124,7 +118,7 @@ def test_returning_grid_reuses_finished_draws_without_launch_resources(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Preview and replay preserve sibling physical attempts even when the trainer is gone."""
-    trainer, launches = _trainer(tmp_path)
+    trainer, launches = write_launching_trainer(tmp_path, **_LOSS_AND_ACCURACY)
     phase = _phase("grid", 1)
     run_experiment(_config(tmp_path, trainer, phase))
     raised = phase.model_copy(update={"n_trials": 3})
@@ -166,7 +160,7 @@ def test_a_finite_search_trains_each_value_once_across_readings(
     tmp_path: Path, sampler: Literal["random", "tpe"]
 ) -> None:
     """A search over three values holds one trial of each under every reading, whichever reading trained it, and a target past them launches nothing."""
-    trainer, launches = _trainer(tmp_path)
+    trainer, launches = write_launching_trainer(tmp_path, **_LOSS_AND_ACCURACY)
     phase = _phase(sampler, 1).model_copy(
         update={"search_space": {"x": IntParam(type="int", low=1, high=3)}}
     )
@@ -184,7 +178,7 @@ def test_grown_grid_reuses_a_later_donor_between_parallel_launches(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """An unmatched next cell neither hides a later donor nor inflates the preview's count."""
-    trainer, launches = _trainer(tmp_path)
+    trainer, launches = write_launching_trainer(tmp_path, **_LOSS_AND_ACCURACY)
     phase = _phase("grid", 1)
     run_experiment(_config(tmp_path, trainer, phase))
     sibling = _config(tmp_path, trainer, phase.model_copy(update={"n_trials": 2}), "acc")
@@ -219,7 +213,7 @@ def test_a_top_up_after_passing_through_a_tracked_variable_keeps_one_environment
 ) -> None:
     """A TZ recorded by only some of two readings' trials refuses the grid, and listing TZ as passed through continues it."""
     monkeypatch.setenv("TZ", "UTC")
-    trainer, launches = _trainer(tmp_path)
+    trainer, launches = write_launching_trainer(tmp_path, **_LOSS_AND_ACCURACY)
     pinned = ExecutionContext(inherit_env=["TZ"])
     passed = ExecutionContext(passthrough_env=["TZ"])
     run_experiment(
@@ -246,7 +240,7 @@ def test_a_top_up_after_passing_through_a_tracked_variable_keeps_one_environment
 @pytest.mark.integration
 def test_a_read_stopped_at_the_deadline_leaves_every_trial_to_the_rerun(tmp_path: Path) -> None:
     """A timed-out evidence read cannot freeze the target at a partial winner, and the rerun keeps every trial."""
-    trainer, launches = _trainer(tmp_path)
+    trainer, launches = write_launching_trainer(tmp_path, **_LOSS_AND_ACCURACY)
     phase = _phase("grid", 1)
     run_experiment(_config(tmp_path, trainer, phase, goal="maximize"))
     sibling = _config(tmp_path, trainer, phase.model_copy(update={"n_trials": 2}), "acc")
@@ -314,7 +308,7 @@ def test_a_budget_too_short_to_rank_the_kept_trials_is_raised_rather_than_retrie
     tmp_path: Path,
 ) -> None:
     """An added repeat value leaves room to finish one of two groups, so all four results are read to find the better one before any is saved. A deadline within those reads leaves a rerun at the same point, so the refusal names the budget. With enough of it the better group trains its missing repeat."""
-    trainer, launches = _trainer(tmp_path)
+    trainer, launches = write_launching_trainer(tmp_path, **_LOSS_AND_ACCURACY)
 
     def repeated(n_trials: int, *values: int) -> Phase:
         update = {"repeats": Repeats(key="y", values=list(values))}
@@ -340,7 +334,7 @@ def test_a_budget_too_short_to_rank_the_kept_trials_is_raised_rather_than_retrie
 @pytest.mark.integration
 def test_a_deadline_within_the_re_reads_keeps_what_it_read(tmp_path: Path) -> None:
     """Four finished trials stay beside a target lowered to two. A deadline within their re-reads keeps the one that was read, and the rerun reads the other three and trains nothing."""
-    trainer, launches = _trainer(tmp_path)
+    trainer, launches = write_launching_trainer(tmp_path, **_LOSS_AND_ACCURACY)
     first_run = run_experiment(_config(tmp_path, trainer, _phase("tpe", 4)))
     fewer = _phase("tpe", 2).model_copy(update={"timeout_seconds_per_phase": 60})
     target = _config(tmp_path, trainer, fewer, "acc")
@@ -795,7 +789,7 @@ def _child_launches(launches: Path) -> list[tuple[float, float]]:
 
 def test_an_adopted_attempt_belongs_to_the_study_that_launched_it(tmp_path: Path) -> None:
     """Adoption copies no allocation context, so each attempt resolves to its launching study, also beside a third one that launched nothing."""
-    trainer, _ = _trainer(tmp_path)
+    trainer, _ = write_launching_trainer(tmp_path, **_LOSS_AND_ACCURACY)
     phase = _phase("grid", 1)
     first = _config(tmp_path, trainer, phase)
     run_experiment(first)
