@@ -166,7 +166,16 @@ def phase_history(
                 if kept.measured and read(kept).state == _COMPLETE:
                     tries.setdefault(draw, []).append(kept)
                     break
-    for draw in _without_room(experiment, phase, opened, tries, read):
+
+    def result(draw: str) -> tuple[_Candidate, optuna.trial.FrozenTrial]:
+        """Rank a group by the same result its member will get, including a loan after a crash."""
+        ended = [kept for kept in at_draw[draw] if kept.terminal]
+        if ended:
+            return _read_one(ended, read)
+        newest = tries[draw][-1]
+        return newest, newest.content
+
+    for draw in _without_room(experiment, phase, opened, tries, result):
         del tries[draw]
     # An interrupted first attempt reserves the draw's place even when only
     # its retry gets a row. A score from another phase can take one extra row.
@@ -179,11 +188,8 @@ def phase_history(
     for _, draw in sorted(order, key=itemgetter(0)):
         if draw not in filling:
             own, newest = tries[draw], tries[draw][-1]
-            scorer = None
-            # A result that another phase trained counts where the phase's own do not score.
-            if ended := [kept for kept in at_draw[draw] if kept.terminal]:
-                match, content = _read_one(ended, read)
-                scorer = match if content.state == _COMPLETE else None
+            match, content = result(draw)
+            scorer = match if content.state == _COMPLETE else None
             fill = [kept for kept in own if kept.counted and kept is not scorer]
             if scorer is not None:
                 fill.append(scorer)
@@ -210,7 +216,7 @@ def _without_room(
     phase: Phase,
     opened: set[str],
     tries: Mapping[str, Sequence[_Candidate]],
-    read: Reader,
+    result: Callable[[str], tuple[_Candidate, optuna.trial.FrozenTrial]],
 ) -> list[str]:
     """Find the draws of unfinished repeat groups that seeded random with ``repeats`` has no trials for, so that it finishes the best ones: ``n_trials`` pays for its number of whole groups, whatever their retries cost (:meth:`phasesweep.engine.optuna.DrawHistory.cells`).
 
@@ -220,7 +226,7 @@ def _without_room(
     :param Phase phase: The phase.
     :param set[str] opened: The groups the study already holds.
     :param Mapping[str, Sequence[_Candidate]] tries: The attempts that the study is missing, by draw.
-    :param Reader read: Gives an attempt's content under the current settings.
+    :param Callable result: Select the attempt and its reading for a draw.
     :return list[str]: The draws.
     """
     axis = repeat_axis(phase.repeats)
@@ -245,8 +251,7 @@ def _without_room(
     def rank(group: str) -> tuple[list[int], float]:
         needs, values = [4] * (size - len(groups[group])), []
         for draw in groups[group]:
-            ended = [kept for kept in tries[draw] if kept.terminal] or tries[draw]
-            match, content = _read_one(ended, read)
+            match, content = result(draw)
             if content.value is not None:
                 values.append(content.value)
                 needs.append(0 if _ranked_value(content, experiment) is not None else 1)

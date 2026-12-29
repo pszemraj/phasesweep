@@ -256,6 +256,42 @@ def test_expanded_groups_take_measured_members_before_ranking(
     assert len(log.read_text().splitlines()) == 6 + interrupted
 
 
+def test_borrowed_score_replaces_a_crash_before_choosing_a_group_to_extend(tmp_path: Path) -> None:
+    """The better pair needs another phase's score for its crashed member to qualify for the third repeat."""
+    trainer, log = write_launching_trainer(
+        tmp_path,
+        """
+        if launch == 3:
+            raise SystemExit(1)
+        out.write_text(json.dumps({"loss": 10 - args.x}))
+        """,
+        arguments=('"--out", required=True', '"--x", type=int'),
+    )
+    search: JsonObject = {
+        "sampler": {"type": "random", "seed": 0},
+        "search_space": {"x": {"type": "int", "low": 1, "high": 10}},
+        "repeats": {"key": "seed", "values": [0, 1]},
+        "n_trials": 4,
+    }
+    pairs = parent_child_experiment(tmp_path, trainer, parent=search, parent_only=True)
+    assert run_experiment(pairs)["p"].params == {"x": 5}
+    search["repeats"] = {"key": "seed", "values": [0, 1, 2]}
+    repair: JsonObject = {
+        "inherits": [],
+        "search_space": {},
+        "fixed_overrides": {"x": 10, "seed": 0},
+        "n_trials": 1,
+    }
+    triples = parent_child_experiment(tmp_path, trainer, parent=search, child=repair)
+    p, sibling = triples.phases
+    edited = triples.model_copy(update={"phases": [sibling, p]})
+
+    winner = run_experiment(edited)["p"]
+
+    assert (winner.params, winner.metric) == ({"x": 10}, 0)
+    assert len(log.read_text().splitlines()) == 6
+
+
 def test_one_borrowed_member_is_not_a_second_group(tmp_path: Path) -> None:
     """The phase takes three results, then crashes at the only member it trains."""
     trainer, log = write_launching_trainer(
