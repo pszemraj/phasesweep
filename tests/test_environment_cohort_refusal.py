@@ -25,10 +25,7 @@ from phasesweep.engine.state import (
     TRAINER_ENV_DIGEST_ATTR,
     TRIAL_DIR_ATTR,
 )
-from phasesweep.engine.trial import (
-    EnvironmentIdentity,
-    _environment_identity,
-)
+from phasesweep.engine.trial import _environment_identity
 from phasesweep.errors import OperatorAction, PhaseSweepError
 from tests.conftest import (
     addressed_phase_study,
@@ -71,11 +68,6 @@ def _base_environment(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv(name, value)
 
 
-def _identity(experiment: Experiment) -> EnvironmentIdentity:
-    """Compose the identity phase ``p`` would stamp from the current process environment."""
-    return _environment_identity(experiment, "p")
-
-
 @pytest.mark.parametrize(
     "initial,changes,inherit_env,expected",
     [
@@ -108,7 +100,7 @@ def test_environment_mutation_names_each_difference(
     experiment = make_experiment(execution=ExecutionContext(inherit_env=inherit_env))
     for name, value in initial.items():
         monkeypatch.setenv(name, value)
-    study = study_with_stamped_environment(_identity(experiment))
+    study = study_with_stamped_environment(_environment_identity(experiment, "p"))
     for name, value in changes.items():
         if value is None:
             monkeypatch.delenv(name)
@@ -117,7 +109,7 @@ def test_environment_mutation_names_each_difference(
 
     with pytest.raises(StudyFingerprintMismatchError) as caught:
         _validate_environment_cohort(
-            study, make_experiment().phases[0], _identity(experiment), root=Path()
+            study, make_experiment().phases[0], _environment_identity(experiment, "p"), root=Path()
         )
     assert expected in str(caught.value)
     assert caught.value.action is OperatorAction.FIX_CONFIG
@@ -146,7 +138,7 @@ def test_configured_passthrough_values_can_change_on_replay_and_topup(
     assert "different trainer environment" not in run_log_text(changed)
     run_experiment(_with_targets(changed, 2))
 
-    assert _identity(changed).values.items() >= env.items()
+    assert _environment_identity(changed, "p").values.items() >= env.items()
     first, second = addressed_phase_study(changed).trials
     assert (
         first.user_attrs[TRAINER_ENV_ATTR]
@@ -496,22 +488,22 @@ def test_a_trainer_stopped_while_training_continues_only_in_its_exact_environmen
         """,
     )
 
-    def experiment(n_trials: int) -> Experiment:
-        return _one_cell(tmp_path, trainer, n_trials, timeout_seconds_per_trial=3.0)
+    experiment = _one_cell(tmp_path, trainer, 1, timeout_seconds_per_trial=3.0)
 
     monkeypatch.setenv("PATH", _REAL_PATH)
     monkeypatch.delenv("DATASET", raising=False)
     with pytest.raises(PhaseSweepError):
-        run_experiment(experiment(1))
+        run_experiment(experiment)
     monkeypatch.setenv("DATASET", "b")
+    raised = _with_targets(experiment, 2)
 
     with pytest.raises(StudyFingerprintMismatchError, match='DATASET not recorded -> "b"'):
-        run_experiment(experiment(2))
+        run_experiment(raised)
 
     assert count_launches(launches) == 1
     monkeypatch.delenv("DATASET")
-    run_experiment(experiment(2))
-    first, retry = phase_trials(experiment(2), "p")
+    run_experiment(raised)
+    first, retry = phase_trials(raised, "p")
     assert (retry.value, retry.user_attrs[TRIAL_DIR_ATTR]) == (2, first.user_attrs[TRIAL_DIR_ATTR])
 
 
