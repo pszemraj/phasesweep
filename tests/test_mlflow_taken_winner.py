@@ -154,6 +154,27 @@ def test_a_taken_cell_that_wins_the_child_leaves_one_run_that_wins_both_phases(
     assert _shown(uploads)[shared].tags["phasesweep.winner"] == "true"
 
 
+def test_renumbering_phases_does_not_make_a_shared_run_its_own_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The child's new name can belong to the phase that trained the shared run."""
+    chain, uploads = _chain(tmp_path, monkeypatch, names=("stage2", "stage3"))
+    earlier, _ = _published(chain, shared_winner=("stage2", "stage3"))
+    config = chain.model_dump(mode="json", exclude_unset=True)
+    parent, child = config["phases"]
+    parent["name"] = "stage1"
+    child.update(name="stage2", inherits=["stage1"])
+
+    winners, generation = _published(
+        Experiment.model_validate(config), shared_winner=("stage1", "stage2")
+    )
+
+    assert winners["stage1"].attempt_id == earlier["stage2"].attempt_id
+    run = _shown(uploads)[f"run-{winners['stage1'].attempt_id}"]
+    assert run.tags[f"{WINNER_GENERATION_TAG_PREFIX}{generation}"] == "stage1,stage2"
+    assert "phasesweep.inherits.stage1" not in run.tags
+
+
 def test_a_taken_run_never_inherits_from_the_childs_other_parent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
