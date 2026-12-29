@@ -382,12 +382,10 @@ def test_a_lowered_target_gives_no_trial_back(
         assert len(calls.read_text().splitlines()) == launched
 
 
-def _categorical_space(choices: list[int], *, singleton: bool = False) -> dict[str, SearchParam]:
-    """Search the given x values, with the fixed w choice when present in the search space."""
-    space: dict[str, SearchParam] = {"x": CategoricalParam(type="categorical", choices=choices)}
-    if singleton:
-        space["w"] = CategoricalParam(type="categorical", choices=[1])
-    return space
+_THREE_CELLS: dict[str, SearchParam] = {
+    "x": CategoricalParam(type="categorical", choices=[1, 2, 3])
+}
+_FIXED_W: dict[str, SearchParam] = {"w": CategoricalParam(type="categorical", choices=[1])}
 
 
 @pytest.mark.integration
@@ -411,28 +409,24 @@ def test_the_target_a_stopped_phase_names_after_a_search_edit_launches_what_it_s
     """Every trial crashes, some values twice. An edit of the search comes with a lower ``n_trials``, and the phase then names the target that runs its missing results. That target launches as many trials, whatever the phase had retried before the edit."""
     trainer, calls = _scripted_trainer(tmp_path, "F" * 30)
 
-    def run(target: int, values: list[int], *, single: bool = False) -> int:
-        experiment = _shaped(
-            tmp_path,
-            trainer,
-            target,
-            limit=99,
-            allow_partial_grid=True,
-            space=_categorical_space(values, singleton=single),
-            trainer_config={"w": 1},
-        )
-        before = count_launches(calls)
-        with pytest.raises(NoFeasibleTrialError) as stopped:
-            run_experiment(experiment)
-        texts.append(str(stopped.value))
-        return count_launches(calls) - before
-
-    texts: list[str] = []
+    shaped = partial(
+        _shaped, tmp_path, trainer, limit=99, allow_partial_grid=True, trainer_config={"w": 1}
+    )
     for target in targets:
-        run(target, [1, 2, 3])
-    run(edited, choices, single=singleton)
-    assert f"n_trials={named[0]} runs the {named[1]} missing results." in texts[-1]
-    assert run(named[0], choices, single=singleton) == named[1]
+        with pytest.raises(NoFeasibleTrialError):
+            run_experiment(shaped(target, space=_THREE_CELLS))
+
+    space: dict[str, SearchParam] = {"x": CategoricalParam(type="categorical", choices=choices)}
+    if singleton:
+        space.update(_FIXED_W)
+    with pytest.raises(NoFeasibleTrialError) as stopped:
+        run_experiment(shaped(edited, space=space))
+    assert f"n_trials={named[0]} runs the {named[1]} missing results." in str(stopped.value)
+
+    before = count_launches(calls)
+    with pytest.raises(NoFeasibleTrialError):
+        run_experiment(shaped(named[0], space=space))
+    assert count_launches(calls) - before == named[1]
 
 
 @pytest.mark.integration
@@ -525,11 +519,11 @@ def test_a_replaced_value_leaves_the_trials_spent_before_it(tmp_path: Path) -> N
     trainer, calls = _scripted_trainer(tmp_path, "FF.FF..FF")
 
     shaped = partial(_shaped, tmp_path, trainer, limit=9)
-    run_experiment(shaped(5, space=_categorical_space([1, 2, 3])))
-    run_experiment(shaped(5, space=_categorical_space([1, 2, 3, 4])))
-    assert len(calls.read_text().splitlines()) == 5 + 1
-    run_experiment(shaped(7, space=_categorical_space([1, 2, 3, 5])))
-    assert len(calls.read_text().splitlines()) == 5 + 1 + 2
+    run_experiment(shaped(5, space=_THREE_CELLS))
+    for target, added, launches in ((5, 4, 5 + 1), (7, 5, 5 + 1 + 2)):
+        space = {"x": CategoricalParam(type="categorical", choices=[1, 2, 3, added])}
+        run_experiment(shaped(target, space=space))
+        assert count_launches(calls) == launches
 
 
 @pytest.mark.integration
@@ -542,19 +536,22 @@ def test_an_edit_undone_leaves_the_trials_spent_under_it(
     trainer, calls = _scripted_trainer(tmp_path, "FF.F")
 
     shaped = partial(_shaped, tmp_path, trainer, limit=9, trainer_config={"w": 1})
-    space = _categorical_space([1, 2, 3])
-    choices = [3, 2, 1] if edit == "choices-reversed" else [1, 2, 3]
+    space = _THREE_CELLS
+    if edit == "choices-reversed":
+        space = {"x": CategoricalParam(type="categorical", choices=[3, 2, 1])}
+    elif edit == "singleton-added":
+        space = space | _FIXED_W
     edited = shaped(
         4,
-        space=_categorical_space(choices, singleton=edit == "singleton-added"),
+        space=space,
         sampler="random" if edit == "sampler" else "grid",
         metric=_BOUNDED_X if edit == "metric" else _DEFAULT_X,
     )
-    run_experiment(shaped(3, space=space))
+    run_experiment(shaped(3, space=_THREE_CELLS))
     run_experiment(edited)
     for target in targets:
-        run_experiment(shaped(target, space=space))
-        assert len(calls.read_text().splitlines()) == target
+        run_experiment(shaped(target, space=_THREE_CELLS))
+        assert count_launches(calls) == target
 
 
 @pytest.mark.integration
