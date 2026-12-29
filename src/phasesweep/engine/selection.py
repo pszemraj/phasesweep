@@ -18,7 +18,6 @@ from phasesweep.config.search import (
     CategoricalParam,
     SearchParam,
     configuration_id,
-    inheritance_cell,
     space_size,
 )
 from phasesweep.engine.artifacts import _warn_environment_drift
@@ -265,7 +264,7 @@ def _took_a_search(
     """
     space = {} if phase is None else phase.search_space
     configurations = {
-        configuration_id(space, {key: trial.params[key] for key in space if key in trial.params})
+        configuration_id({key: trial.params[key] for key in space if key in trial.params})
         for trial in trials
         if trial.number in taken
     }
@@ -680,15 +679,13 @@ def _inherited_advisory(
     measured = inherited[parent]
     if measured.trainer_env_digest != winner.trainer_env_digest:
         return None
-    metric, params = winner.metric, inheritance_cell(phase.search_space, winner.params)
+    metric, params = winner.metric, winner.params
     sign = 1.0 if experiment.metric.goal == "minimize" else -1.0
     if sign * metric < sign * measured.metric:
         return None
     # A winner at the inherited values is the parent's configuration measured again. Values match
-    # by the canonical JSON that decides whether a search space contains a baseline
-    # (`space_contains`), under which a boolean and the integer 1 differ as they do on the
-    # trainer's wire. A trainer's own default is not known here, so a winner is never called the
-    # same configuration over one.
+    # by exact JSON, under which a boolean and the integer 1 differ as they do on the
+    # trainer's wire. A trainer's own default is unknown and cannot establish a match.
     same = not defaults and all(
         key in params and canonical_json_sha256(params[key]) == canonical_json_sha256(value)
         for key, value in baselines.items()

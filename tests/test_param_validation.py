@@ -152,7 +152,7 @@ def test_every_step_point_matches_the_float_drawn_there(
     points = [round(low + index * step, 12) for index in range(round((high - low) / step) + 1)]
     drawn = [min(low + index * step, high) for index in range(len(points))]
     assert drawn != points
-    assert [param.inherited_point(value) for value in drawn] == points
+    assert [param.sampled_point(value) for value in drawn] == points
 
 
 @pytest.mark.parametrize("sampler", ["random", "tpe", "cmaes", "grid"])

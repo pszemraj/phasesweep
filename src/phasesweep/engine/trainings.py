@@ -20,12 +20,9 @@ import optuna
 from phasesweep.config.composition import inherited_baselines, trainer_default_keys
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import (
-    CategoricalParam,
-    FloatParam,
     SearchParam,
-    inheritance_cell,
     sampler_search_space,
-    space_contains,
+    space_draws,
 )
 from phasesweep.engine.fingerprints import (
     _identity_payload,
@@ -52,7 +49,6 @@ from phasesweep.runtime.json import (
     json_value,
     strict_json_loads,
 )
-from phasesweep.runtime.terminal import INPUT_DIGITS
 
 #: The shell variables that carry what ``{phase}`` and ``{trial_id}`` do.
 _IDENTITY_VARIABLE = re.compile(r"\bPHASESWEEP_(?:PHASE|TRIAL_ID)\b")
@@ -130,7 +126,7 @@ def trained_input(payload: JsonObject, params: JsonObject) -> TrainedInput | Non
     }
     shared = canonical_json_sha256(started)
     setup = canonical_json_sha256({**started, "phase": name}) if owned else shared
-    key, unnamed = (canonical_json_sha256([each, _comparable(values)]) for each in (setup, shared))
+    key, unnamed = (canonical_json_sha256([each, values]) for each in (setup, shared))
     return TrainedInput(key, setup, values, unnamed if owned else None)
 
 
@@ -145,25 +141,6 @@ def _command_names_its_trial(command: str) -> bool:
         not placeholders.isdisjoint({"phase", "trial_id"})
         or _IDENTITY_VARIABLE.search(command) is not None
     )
-
-
-def _comparable(value: JsonValue) -> JsonValue:
-    """Spell a trainer value so that values no trainer tells apart are equal.
-
-    A float reached by arithmetic misses its decimal spelling by a rounding error. Every zero is one value, as in ``weight_decay: 0`` beside a searched ``0.0``. Other equal numbers of two types stay apart, because libraries read ``1`` as a count and ``1.0`` as a fraction.
-
-    :param JsonValue value: A value, or a mapping or list of them.
-    :return JsonValue: Its comparable spelling.
-    """
-    if isinstance(value, dict):
-        return {key: _comparable(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_comparable(item) for item in value]
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        return value
-    if value == 0:
-        return 0
-    return float(f"{value:.{INPUT_DIGITS}g}") if isinstance(value, float) else value
 
 
 def drawn_params(
@@ -219,9 +196,7 @@ def may_be_one(one: TrainedInput, other: TrainedInput, marks: Mapping[str, Searc
         """Say whether a value is a mark whose parameter can turn out as the other value."""
         if not isinstance(value, str) or value not in marks:
             return False
-        return (isinstance(other, str) and other in marks) or (
-            _as_drawn(marks[value], other) is not None
-        )
+        return (isinstance(other, str) and other in marks) or (space_draws(marks[value], other))
 
     return all(
         selectable(mine[key], theirs[key])
@@ -232,13 +207,13 @@ def may_be_one(one: TrainedInput, other: TrainedInput, marks: Mapping[str, Searc
 
 
 def _same_value(one: JsonValue, other: JsonValue) -> bool:
-    """Say whether no trainer tells two values apart (:func:`_comparable`).
+    """Compare exact JSON values, including the types of numbers and booleans.
 
     :param JsonValue one: A value.
     :param JsonValue other: The other.
     :return bool: Whether they are one.
     """
-    return canonical_json_sha256(_comparable(one)) == canonical_json_sha256(_comparable(other))
+    return canonical_json_sha256(one) == canonical_json_sha256(other)
 
 
 def _read_draw(
@@ -261,40 +236,10 @@ def _read_draw(
             )
         except (KeyError, TypeError):
             return None
-        if isinstance(value, str) and value in marks:
-            params[key] = value
-        elif (drawn := _as_drawn(param, value)) is not None:
-            params[key] = drawn[0]
-        else:
+        if not ((isinstance(value, str) and value in marks) or space_draws(param, value)):
             return None
+        params[key] = value
     return params
-
-
-def _as_drawn(param: SearchParam, value: JsonValue) -> tuple[JsonValue] | None:
-    """Return a trained value as a search parameter spells it.
-
-    :param SearchParam param: The searched parameter, or the repeat axis.
-    :param JsonValue value: The value a trainer received at its key.
-    :return tuple[JsonValue] | None: The drawn value alone, since a choice can be null, or ``None`` when the parameter does not hold it.
-    """
-    if isinstance(param, CategoricalParam):
-        wanted = canonical_json_sha256(_comparable(value))
-        return next(
-            (
-                (choice,)
-                for choice in param.choices
-                if canonical_json_sha256(_comparable(choice)) == wanted
-            ),
-            None,
-        )
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        return None
-    if not space_contains(param, value):
-        return None
-    if isinstance(param, FloatParam):
-        point = param.inherited_point(float(value))
-        return None if point is None else (point,)
-    return (int(value),)
 
 
 class ExperimentAttempt(NamedTuple):
@@ -493,7 +438,7 @@ def measured_start(
             and None not in wanted
             and trained(source, {}, dict(inherited[name].effective_overrides)) == wanted
         ):
-            return MeasuredStart(name, inheritance_cell(phase.search_space, baselines), defaults)
+            return MeasuredStart(name, baselines, defaults)
     return None
 
 

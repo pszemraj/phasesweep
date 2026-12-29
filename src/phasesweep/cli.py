@@ -121,7 +121,6 @@ from phasesweep.runtime.shutdown import (
 )
 from phasesweep.runtime.terminal import (
     INDENT,
-    INPUT_DIGITS,
     MIN_TEXT_WIDTH,
     command_line,
     display_path,
@@ -964,9 +963,7 @@ def show_winners(config_path: Path, settings: tuple[str, ...]) -> None:
     for source_id, trainer_base in read.trainer_bases.items():
         source_label = f" for generation {source_id}" if multiple_sources else ""
         click.echo(f"# Producing argparse trainer base{source_label}, before phase overrides.")
-        click.echo(
-            yaml.dump({"trainer_config": trainer_base}, Dumper=_WinnerDumper, sort_keys=False)
-        )
+        click.echo(yaml.safe_dump({"trainer_config": trainer_base}, sort_keys=False))
 
     for phase in read.phases:
         name, winner = phase.name, phase.winner
@@ -1032,14 +1029,14 @@ def show_winners(config_path: Path, settings: tuple[str, ...]) -> None:
                         }
                         for member in detail["members"]
                     ]
-            click.echo(yaml.dump(payload, Dumper=_WinnerDumper, sort_keys=False).rstrip())
+            click.echo(yaml.safe_dump(payload, sort_keys=False).rstrip())
         else:
             click.echo(f"=== {name} === (no winner yet)")
             _render_phase_comment(phase.comment)
 
 
-class _WinnerDumper(yaml.SafeDumper):
-    """Render winner floats to twelve significant digits, leaving the stored values alone."""
+class _StatusDumper(yaml.SafeDumper):
+    """Render status floats to twelve significant digits, leaving the stored values alone."""
 
     def represent_float(self, value: float) -> yaml.ScalarNode:
         """Round to the display precision while preserving YAML's float type.
@@ -1047,10 +1044,10 @@ class _WinnerDumper(yaml.SafeDumper):
         :param float value: Stored value, left unchanged outside the display.
         :return yaml.ScalarNode: Safe YAML float scalar.
         """
-        return super().represent_float(float(f"{value:.{INPUT_DIGITS}g}"))
+        return super().represent_float(float(f"{value:.12g}"))
 
 
-_WinnerDumper.add_representer(float, _WinnerDumper.represent_float)
+_StatusDumper.add_representer(float, _StatusDumper.represent_float)
 
 
 def _status_run_is_active(config: Experiment) -> bool | None:
@@ -1165,7 +1162,7 @@ def status(config_path: Path, show_trials: bool, settings: tuple[str, ...]) -> N
         if len(states := study_code_states(study.get_trials(deepcopy=False))) > 1:
             click.echo(f"# {phase_name}: {code_states_note(states, config)}")
     # The counts and generation print before a publication error, to show what to inspect.
-    click.echo(yaml.dump(payload, Dumper=_WinnerDumper, sort_keys=False).rstrip())
+    click.echo(yaml.dump(payload, Dumper=_StatusDumper, sort_keys=False).rstrip())
     raise_for_unusable_publication(
         str(payload["publication_integrity"]),
         None if payload.get("publication_error") is None else str(payload["publication_error"]),

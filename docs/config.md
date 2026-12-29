@@ -154,7 +154,7 @@ Paths inside `--set` retain the YAML file's directory as their base, including `
 > [!IMPORTANT]
 > YAML determines the types of `trainer_config`, `fixed_overrides`, categorical `choices` and `repeats.values`. Bare `1e-3` and `1.0e3` are strings. Write `0.001` or `1.0e-3` for a float. Quote strings such as `"yes"`, `"off"` and `"~"` to keep their types. Numeric schema fields such as `low`, `high` and `step` accept `1e-5`. The [plan warnings](runtime.md#validate-and-preview) flag a string such as `1e-3` and give the spelling YAML reads as a number, `1.0e-3`, even for a deliberately quoted string. Quote text containing a colon followed by a space. Parse errors name the file and line.
 
-A search space is finite if each key is categorical, an integer range or a float range with a `step` or equal bounds. A float range with distinct bounds and no `step` is continuous. In a finite space, the sampler draws each configuration at most once. After exhausting the space, a phase can only [retry failures](runtime.md#retry-fixed-configurations-and-grids).
+A search space is finite if each key is categorical, an integer range or a float range with a `step` or equal bounds. A float range with distinct bounds and no `step` is continuous. For a stepped float range, the sampler records and launches the decimal lattice point, so a step from `0.05` by `0.1` trains at `0.15` under every sampler. In a finite space, the sampler draws each configuration at most once. After exhausting the space, a phase can only [retry failures](runtime.md#retry-fixed-configurations-and-grids).
 
 `grid` requires a `step` on every float, even with equal bounds. It shuffles the cells using the sampler seed. Set `allow_partial_grid` to run fewer trials than the grid has cells.
 

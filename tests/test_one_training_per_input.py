@@ -345,7 +345,7 @@ _FAMILY = Step([_p(), _c()], 3 + 1)
             [Step([_p(), _c(gates=[{"type": "required_file", "path": "r.json"}])], 3 + 1)],
             id="gate-on-the-child-alone",
         ),
-        pytest.param([Step([_p(), _c(0.0, -1.0)], 3 + 1)], id="zero-spelled-as-a-float"),
+        pytest.param([Step([_p(), _c(0.0, -1.0)], 3 + 2)], id="zero-spelled-as-a-float"),
         pytest.param(
             [
                 Step([_p()], 3),
@@ -1924,12 +1924,13 @@ def test_a_phase_name_in_the_input_that_makes_finished_trials_train_again_is_nam
 @pytest.mark.parametrize(
     ("base", "choice", "same"),
     [
-        (0, 0.0, True),
-        (0, -0.0, True),
+        (0, 0.0, False),
+        (0.0, -0.0, False),
         (0, False, False),
         (1, 1.0, False),
         (1, True, False),
-        (0.3, 0.1 + 0.2, True),
+        (0.3, 0.3, True),
+        (0.3, 0.1 + 0.2, False),
         (0.3, 0.3001, False),
         ("1", 1, False),
     ],
@@ -1938,7 +1939,7 @@ def test_a_phase_name_in_the_input_that_makes_finished_trials_train_again_is_nam
 def test_a_searched_value_is_the_base_value_it_equals_for_a_trainer(
     override_format: str, base: JsonValue, choice: JsonValue, same: bool
 ) -> None:
-    """Zeros and float roundoff compare by value; a count, a fraction, a flag and a text stay apart."""
+    """Explicit numeric inputs match only with their exact values and types."""
     placeholder = "{overrides}" if override_format == "argparse" else "{overrides_path}"
     experiment = make_experiment(
         trial_command=f"echo {placeholder}",

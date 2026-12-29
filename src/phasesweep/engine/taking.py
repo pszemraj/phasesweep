@@ -19,10 +19,10 @@ from phasesweep.config.composition import inherited_baselines
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import (
     SearchParam,
+    configuration_id,
     distinct_trials,
     draws_known_points,
     draws_whole_space,
-    inheritance_cell,
     inherited_start,
 )
 from phasesweep.engine.attempts import (
@@ -186,8 +186,8 @@ def lend(
         # What another phase left unfinished is its own to go on with.
         if not (attempt.finished or search.get(attempt_id) or attempt_id in abandoned):
             continue
-        first_drawn = start is not None and start == inheritance_cell(
-            phase.search_space, {key: params[key] for key in start}
+        first_drawn = start is not None and configuration_id(start) == configuration_id(
+            {key: params[key] for key in start}
         )
         certain = (unasked or first_drawn) and not own.get(unnamed or attempt.trained.key)
         if environment is None or same_cohort(environment, attempt.owner.trial):

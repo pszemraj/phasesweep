@@ -144,12 +144,11 @@ class RepeatsSummary(TypedDict):
 
 @dataclass(frozen=True)
 class RepeatAxis:
-    """The repeat axis and configuration space of one study."""
+    """The repeat axis of one study."""
 
     key: str
     values: tuple[RepeatValue, ...]
     reduce: ReduceName
-    search_space: Mapping[str, SearchParam]
 
 
 @dataclass(frozen=True)
@@ -237,28 +236,25 @@ def study_repeat_axis(study: Study | None, phase: Phase | None) -> RepeatAxis | 
     """
     record = None if study is None else _recorded_identity(study)
     if record is None:
-        return None if phase is None else repeat_axis(phase.repeats, phase.search_space)
+        return None if phase is None else repeat_axis(phase.repeats)
     recorded = record["payload"].get("phase")
     if not isinstance(recorded, dict) or recorded.get("repeats") is None:
         return None
     repeats = Repeats.model_validate(recorded["repeats"])
     if phase is not None and phase.repeats is not None:
         repeats = repeats.model_copy(update={"reduce": phase.repeats.reduce})
-    return repeat_axis(repeats, _SEARCH_SPACE.validate_python(recorded["search_space"]))
+    return repeat_axis(repeats)
 
 
-def repeat_axis(
-    repeats: Repeats | None, search_space: Mapping[str, SearchParam]
-) -> RepeatAxis | None:
+def repeat_axis(repeats: Repeats | None) -> RepeatAxis | None:
     """Build a phase's repeat axis from its repeats block.
 
     :param Repeats | None repeats: The repeats block, or ``None`` without repeats.
-    :param Mapping[str, SearchParam] search_space: The phase's search space without the repeat key.
     :return RepeatAxis | None: The axis.
     """
     if repeats is None:
         return None
-    return RepeatAxis(repeats.key, tuple(repeats.values), repeats.reduce, search_space)
+    return RepeatAxis(repeats.key, tuple(repeats.values), repeats.reduce)
 
 
 def group_key(params: Mapping[str, object], axis: RepeatAxis) -> str:
@@ -269,7 +265,7 @@ def group_key(params: Mapping[str, object], axis: RepeatAxis) -> str:
     :return str: Configuration identity of the params without the repeat value.
     """
     rest = {name: value for name, value in params.items() if name != axis.key}
-    return configuration_id(axis.search_space, json_object(rest))
+    return configuration_id(json_object(rest))
 
 
 def group_labels_for(trials: Sequence[FrozenTrial], axis: RepeatAxis | None) -> dict[int, int]:

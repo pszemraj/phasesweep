@@ -65,7 +65,7 @@ from phasesweep.engine.state import (
     _trainer_seconds,
     _trial_interrupted,
 )
-from phasesweep.runtime.json import JsonObject
+from phasesweep.runtime.json import JsonObject, JsonValue, json_value
 
 if TYPE_CHECKING:
     from optuna.samplers._cmaes import CmaClass
@@ -309,7 +309,7 @@ class DrawHistory:
         """
         space = phase.search_space
         return {
-            configuration_id(space, {name: row.params[name] for name in space})
+            configuration_id({name: row.params[name] for name in space})
             for row in self.trials
             if space.keys() <= row.params.keys()  # A trial that starts right now may lack some.
         }
@@ -816,17 +816,17 @@ class _DistinctSampler(optuna.samplers.BaseSampler):
         tried: dict[str, JsonObject] = {}
         for _, params in sorted(drawn.items(), key=lambda draw: draw[0]):
             configuration = {name: params[name] for name in space}
-            tried.setdefault(configuration_id(space, configuration), configuration)
+            tried.setdefault(configuration_id(configuration), configuration)
         if repeats is not None:
-            held = {configuration_id(space, params) for params in drawn.values()}
+            held = {configuration_id(params) for params in drawn.values()}
             for configuration in tried.values():
                 for value in repeats.values:
                     member: JsonObject = {**configuration, repeats.key: value}
-                    if configuration_id(space, member) not in held:
+                    if configuration_id(member) not in held:
                         return member
         record = _recorded_identity(study)
         start = None if record is None else record["start"]
-        if start is None or configuration_id(space, start) in tried:
+        if start is None or configuration_id(start) in tried:
             start = self._untried(study, trial, tried)
         return start if repeats is None else {**start, repeats.key: repeats.values[0]}
 
@@ -847,7 +847,7 @@ class _DistinctSampler(optuna.samplers.BaseSampler):
                 params = self._propose(study, trial)
             finally:
                 _PROPOSAL.reset(token)
-            if configuration_id(self._search_space, params) not in tried:
+            if configuration_id(params) not in tried:
                 return params
         if space_size(self._search_space) is None:
             # After hundreds of trials CMA-ES can converge until every proposal is the same float.
@@ -864,17 +864,30 @@ class _DistinctSampler(optuna.samplers.BaseSampler):
         together = self.sampler.sample_relative(
             study, trial, self.sampler.infer_relative_search_space(study, trial)
         )
+
+        def sampled_value(param: SearchParam, value: object) -> JsonValue:
+            """Normalize generated float steps before Optuna stores the draw."""
+            scalar = json_value(value)
+            if isinstance(param, FloatParam) and isinstance(scalar, float):
+                point = param.sampled_point(scalar)
+                if point is not None:
+                    return point
+            return scalar
+
         params: JsonObject = {}
         for name, param in self._search_space.items():
             if param.size() == 1:
                 params[name] = param.value_at(0)
+                continue
+            proposal = sampled_value(param, together.get(name))
             # CMA-ES can miss a log range's bound by a rounding error. Optuna then draws the key alone.
-            elif name in together and space_contains(param, together[name]):
-                params[name] = together[name]
-            else:
-                params[name] = self.sampler.sample_independent(
-                    study, trial, name, _distribution(param)
+            params[name] = (
+                proposal
+                if name in together and space_contains(param, proposal)
+                else sampled_value(
+                    param, self.sampler.sample_independent(study, trial, name, _distribution(param))
                 )
+            )
         return params
 
     def sample_independent(
@@ -936,8 +949,7 @@ class _GridSampler(_DistinctSampler):
         ]
         shuffled = LazyRandomState(seed or 0).rng.permutation(len(cells))
         self._order: dict[str, JsonObject] = {
-            configuration_id(search_space, cell): cell
-            for cell in (cells[int(index)] for index in shuffled)
+            configuration_id(cell): cell for cell in (cells[int(index)] for index in shuffled)
         }
 
     def _untried(

@@ -401,7 +401,7 @@ def kept_attempts(
     taken = [
         _Candidate(
             owner=owner,
-            draw=configuration_id(phase.search_space, owner.trial.params),
+            draw=configuration_id(owner.trial.params),
             recorded=recorded,
             measurements=measurements,
             lent=not continued,
@@ -478,7 +478,7 @@ def kept_attempts(
         pool.append(
             _Candidate(
                 owner=owner._replace(trial=_as_drawn(owner.trial, params, same_search=same)),
-                draw=configuration_id(phase.search_space, params),
+                draw=configuration_id(params),
                 recorded=kept and (kept[0], _as_drawn(kept[1], params, same_search=same)),
                 measurements=measurements.get(attempt_id, ()),
                 readings=[each for each in read if same_extraction(each, current)] or read,
@@ -886,7 +886,7 @@ def _place_history(
         # It retries or continues the last row of its draw, whose queued rerun it stands for.
         last = waiting = None
         for each in mirror.get_trials(deepcopy=False):
-            if configuration_id(phase.search_space, each.params) == kept.draw:
+            if configuration_id(each.params) == kept.draw:
                 if each.state == optuna.trial.TrialState.WAITING:
                     waiting = each
                 else:
@@ -1009,10 +1009,7 @@ def walk(
         # What another phase trained is new work here, as a launch is.
         _record_recovery_boundary(mirror, phase)
     cells = distinct_trials(phase)
-    held = {
-        configuration_id(phase.search_space, row.params)
-        for row in mirror.get_trials(deepcopy=False)
-    }
+    held = {configuration_id(row.params) for row in mirror.get_trials(deepcopy=False)}
     by_result = retries_failures(phase)
     while offers or through_target:
         trials = mirror.get_trials(deepcopy=False)
@@ -1025,7 +1022,7 @@ def walk(
         owed = slot.rerun is not None and slot.rerun.number in _released_trials(trials)
         asked: optuna.trial.FrozenTrial | None = None
         if slot.rerun is not None:
-            draw = configuration_id(phase.search_space, slot.rerun.params)
+            draw = configuration_id(slot.rerun.params)
             fits = [kept for kept in candidates if kept.draw == draw]
         else:
             if cells is not None and at >= cells:
@@ -1033,7 +1030,7 @@ def walk(
             fits = _next_kept(phase, candidates, draws, held)
             if not fits:
                 asked = ask_draw(mirror, phase)
-                draw = configuration_id(phase.search_space, asked.params)
+                draw = configuration_id(asked.params)
                 fits = [kept for kept in candidates if kept.draw == draw]
         if not fits:
             yield Launch(slot, None if asked is None else asked.number, waits=owed)
@@ -1651,7 +1648,7 @@ def launch_batch(
     for launches in range(min(phase.n_jobs, remaining)):
         trial = mirror.ask()
         _suggest_all(trial, phase)
-        if configuration_id(phase.search_space, trial.params) in held:
+        if configuration_id(trial.params) in held:
             return max(1, launches)
         if phase.sampler.type == "tpe":
             position = _draw_positions(mirror.get_trials(deepcopy=False))[trial.number]

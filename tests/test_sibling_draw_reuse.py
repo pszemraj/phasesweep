@@ -681,7 +681,7 @@ def test_a_corrected_metric_opens_no_repeat_group_the_target_has_no_room_for(
 def test_rereading_an_interrupted_stepped_float_completes_its_repeat_group(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Select the repeat group whose members trained the same step spelled differently."""
+    """Replay completes the repeat group with exactly the same stepped value."""
     launches, started = tmp_path / "launches", tmp_path / "started"
     trainer = write_trainer(
         tmp_path / "trainer.py",
@@ -723,14 +723,14 @@ def test_rereading_an_interrupted_stepped_float_completes_its_repeat_group(
     winner = run_experiment(original)["p"]
 
     assert _launches(launches) == before == 5
-    assert winner.params["x"] == pytest.approx(0.3)
-    assert winner.metric == pytest.approx(0.0)
+    assert winner.params["x"] == 0.3
+    assert winner.metric == 0.0
     assert winner.repeats is not None
     rows = addressed_phase_study(original).trials
     members = winner.repeats["members"]
     assert [member["repeat"] for member in members] == [0, 1]
     trained = [rows[member["trial_number"]].params["x"] for member in members]
-    assert trained == pytest.approx([0.3, 0.3])
+    assert trained == [0.3, 0.3]
     (table,) = read_trial_tables(original).phases
     assert [(group.n, group.eligible) for group in table.groups] == [(2, True), (2, True)]
 

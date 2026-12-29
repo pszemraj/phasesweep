@@ -270,10 +270,6 @@ def numbered(noun: str, numbers: Sequence[int], *, ranges: bool = False) -> str:
     return f"{noun}{'' if len(numbers) == 1 else 's'} {', '.join(named)}"
 
 
-#: The significant digits to which two floats are the same trainer input, so that a value printed with them and copied into a config is the one that was trained.
-INPUT_DIGITS = 12
-
-
 def significant(value: float, digits: int) -> str:
     """Format a number to ``digits`` significant digits, never in positive-exponent form.
 
@@ -296,21 +292,29 @@ def objective_text(value: float) -> str:
     return significant(value, 6)
 
 
-def param_text(value: object, digits: int = 4) -> str:
+def param_text(value: object, digits: int | None = 4) -> str:
     """Format one sampled param for display.
 
     :param object value: The recorded param value.
-    :param int digits: Significant digits of a float, defaults to 4.
+    :param int | None digits: Significant digits, defaults to 4. Use ``None`` for a YAML float that round-trips.
     :return str: Terminal text for the value.
     """
-    return significant(value, digits) if isinstance(value, float) else str(value)
+    if not isinstance(value, float):
+        return str(value)
+    if digits is not None:
+        return significant(value, digits)
+    text = repr(value)
+    mantissa, separator, exponent = text.partition("e")
+    if separator and "." not in mantissa:
+        return f"{mantissa}.0{separator}{exponent}"
+    return text
 
 
-def param_facts(params: Mapping[str, object], digits: int = 4) -> list[str]:
+def param_facts(params: Mapping[str, object], digits: int | None = 4) -> list[str]:
     """Spell each sampled param as ``key=value``, in the mapping's order.
 
     :param Mapping[str, object] params: Param values by name.
-    :param int digits: Significant digits of a float, defaults to 4.
+    :param int | None digits: Significant digits of a float, or ``None`` for exact YAML floats.
     :return list[str]: One fact per param, each value as :func:`param_text` formats it.
     """
     return [f"{key}={param_text(value, digits)}" for key, value in params.items()]

@@ -45,11 +45,10 @@ from phasesweep.config.search import (
     _validate_sampler_search_space,
     distinct_trials,
     exponent_spelling,
-    inheritance_cell,
     phase_draws,
     respelled_number,
     sampler_search_space,
-    space_contains,
+    space_draws,
 )
 from phasesweep.evidence.models import (
     REMOTE_EXTRACTOR_KINDS,
@@ -295,7 +294,7 @@ def _inherited_layers(experiment: Experiment) -> Iterator[tuple[Phase, JsonObjec
 def _baseline_warnings(experiment: Experiment) -> Iterator[str]:
     """Warn about each searched key whose space excludes a stable value its inherited phases run at, or draws it as the other number type.
 
-    A parent's repeat key took several values even if its winner exports none of them. An integer and an equal float reach the trainer as different text, so the phase trains that value again, except zero; a stepped range is judged only where the phase could otherwise take its parent's measurement.
+    A parent's repeat key took several values even if its winner exports none of them. An integer and an equal float reach the trainer as different text, so the phase trains that value again.
 
     :param Experiment experiment: Loaded experiment.
     :return Iterator[str]: One sentence per such key.
@@ -307,11 +306,11 @@ def _baseline_warnings(experiment: Experiment) -> Iterator[str]:
             if (repeats := experiment.phase(parent).repeats) is not None
         }
         baselines = inherited_baselines(experiment, phase, layer)
-        for key, value in inheritance_cell(phase.search_space, baselines).items():
+        for key, value in baselines.items():
             if key in repeated:
                 continue
             where = f"phases[{phase.name}].search_space.{key}"
-            contained = space_contains(phase.search_space[key], value)
+            contained = space_draws(phase.search_space[key], value)
             drawn = respelled_number(phase.search_space[key], value)
             if drawn is not None and (distinct_trials(phase) is not None or not contained):
                 yield (

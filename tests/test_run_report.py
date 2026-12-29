@@ -14,13 +14,13 @@ from pathlib import Path
 
 import optuna
 import pytest
+import yaml
 from optuna.distributions import CategoricalDistribution
 
 from phasesweep.config.models import ExecutionContext, Phase
 from phasesweep.config.search import CategoricalParam, IntParam, Sampler
 from phasesweep.engine.progress import log_trial_line
 from phasesweep.engine.state import FAILURE_REASON_ATTR, PhaseCounts, Winner
-from phasesweep.engine.trainings import _comparable
 from phasesweep.run_report import banner, phase_start, summary, winner_facts
 from phasesweep.runtime.console import ConsoleHandler
 from phasesweep.runtime.shutdown import PhaseSweepShutdown, ShutdownCleanupReport
@@ -109,14 +109,15 @@ def test_records_from_parallel_trials_stay_contiguous(monkeypatch: pytest.Monkey
         assert words[start : start + 3] == [[tag, "first"], [tag, "second"], [tag, "third"]]
 
 
-def test_printed_winner_is_same_input() -> None:
-    """A winner copied from the line into the config is the input that was trained, as in ``show-winners``."""
-    lr = 0.00062412345678912345
+@pytest.mark.parametrize("lr", [0.00062412345678912345, 1.0, 1e-5, 1e20, -0.0])
+def test_printed_winner_is_same_input(lr: float) -> None:
+    """A float copied from the winner line keeps its value and type when YAML reads it."""
     winner = Winner(trial_number=2, params={"lr": lr}, effective_overrides={}, metric=0.3)
 
     (printed,) = winner_facts(winner, "loss")[1]
 
-    assert _comparable(float(printed.removeprefix("lr="))) == _comparable(lr)
+    copied = yaml.safe_load(printed.removeprefix("lr="))
+    assert repr(copied) == repr(lr)
 
 
 def test_summary_of_a_resumed_run_with_failures_and_a_skipped_phase() -> None:

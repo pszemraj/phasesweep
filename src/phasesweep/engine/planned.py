@@ -130,10 +130,10 @@ class PlannedTrainings:
             and phase.sampler.seed is None
         ):
             start = inherited_start(phase, inherited_baselines(experiment, phase, inherited))
-            first_draw = None if start is None else configuration_id(phase.search_space, start)
+            first_draw = None if start is None else configuration_id(start)
             certain = []
             for each in lending.attempts:
-                draw = configuration_id(phase.search_space, json_object(each.owner.trial.params))
+                draw = configuration_id(json_object(each.owner.trial.params))
                 if each.unasked or draw == first_draw:
                     certain.append(each)
                 else:
@@ -253,14 +253,11 @@ class PlannedTrainings:
             ]
             trials = study.get_trials(deepcopy=False)
             kept = trials if plan is None else [*trials, *plan.later]
-            finished = {
-                configuration_id(phase.search_space, row.params): row
-                for row in _finished_trials(kept)
-            }
+            finished = {configuration_id(row.params): row for row in _finished_trials(kept)}
             fresh: list[JsonObject] = []
             for cell in itertools.product(*axes):
                 params: JsonObject = dict(zip(space, cell, strict=True))
-                if configuration_id(phase.search_space, params) not in finished:
+                if configuration_id(params) not in finished:
                     fresh.append(params)
             # A retained crash still spends a slot. New cells take priority over failed draws,
             # so a crashed cell can supply a result only if the target has room for its retry.

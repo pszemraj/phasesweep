@@ -228,13 +228,13 @@ def test_a_dry_run_before_the_parent_runs_counts_the_takes_to_come(
 
 @pytest.mark.parametrize(
     ("baseline", "draw"),
-    [(0.1 + 0.2, 0.3), (math.nextafter(0.4, 1), 0.4), (0.3001, None)],
-    ids=["arithmetic", "endpoint", "off-grid"],
+    [(0.3, 0.3), (0.1 + 0.2, None), (math.nextafter(0.4, 1), None), (0.3001, None)],
+    ids=["exact", "arithmetic", "above-endpoint", "off-grid"],
 )
 def test_an_inherited_float_matches_its_stepped_draw(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, baseline: float, draw: float | None
 ) -> None:
-    """A base value that differs from a stepped draw by roundoff alone is that draw and is taken, one off the steps is not, and the dry run agrees with the run."""
+    """A stepped search can take a parent's exact draw. An explicit nearby value was a different training input."""
     trainer, launches = _trainer(tmp_path)
     space: JsonObject = {"y": {"type": "float", "low": 0.2, "high": 0.4, "step": 0.1}}
     experiment = _experiment(

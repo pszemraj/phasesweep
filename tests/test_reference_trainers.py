@@ -293,6 +293,52 @@ def test_clean_sweep_publishes_a_winner_and_traces_every_update(
             assert [step for step, _ in history] == [*evaluations, sweep.max_steps], history
 
 
+def test_stepped_warmup_matches_the_fixed_training_schedule(tmp_path: Path) -> None:
+    """A sampled decimal warmup and a fixed reuse of that value select the same optimizer schedule."""
+    require("torch_loop")
+    trainer = TRAINERS_ROOT / "torch_loop"
+    config = tmp_path / "experiment.yaml"
+    raw = yaml.safe_load((trainer / config.name).read_text(encoding="utf-8"))
+    raw["workdir"] = str(tmp_path / "runs")
+    raw["execution"]["cwd"] = str(tmp_path)
+    (tmp_path / "train.py").write_bytes((trainer / "train.py").read_bytes())
+    raw["trainer_config"].update(
+        learning_rate=0.01, max_steps=30, save_steps=5, seconds_per_update=0
+    )
+    raw["phases"] = [
+        {
+            "name": "baseline",
+            "n_trials": 3,
+            "gpu_policy": "none",
+            "sampler": {"type": "random", "seed": 11},
+            "search_space": {
+                "warmup_ratio": {"type": "float", "low": 0.05, "high": 0.25, "step": 0.1}
+            },
+        },
+        {
+            "name": "comparison",
+            "n_trials": 1,
+            "gpu_policy": "none",
+            "fixed_overrides": {"warmup_ratio": 0.15},
+        },
+    ]
+    config.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    runs = PhasesweepRuns(tmp_path)
+    try:
+        runs.complete(config)
+    finally:
+        runs.kill_survivors()
+
+    root = tmp_path / "runs" / raw["experiment"]
+    winner = next(root.glob("generations/*/phases/comparison/winner.yaml"))
+    data = yaml.safe_load(winner.read_text(encoding="utf-8"))
+    trial_dir = root / data["trial_dir"]
+    assert trial_dir.parent.name == "baseline"
+    overrides = json.loads((trial_dir / "overrides_resolved.json").read_text(encoding="utf-8"))
+    assert data["effective_overrides"]["warmup_ratio"] == overrides["warmup_ratio"] == 0.15
+    assert trace(trial_dir)[0]["lr"] == 0.0025
+
+
 def test_accelerate_loop_reports_a_single_update(
     tmp_path: Path, mlflow_server: MlflowServer
 ) -> None:

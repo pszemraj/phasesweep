@@ -105,22 +105,24 @@ class FloatParam(_RangeParam):
         :param int index: Steps from ``low``.
         :return float: The value in its shortest decimal spelling.
         """
+        if index == 0:
+            return self.low
         return float(Fraction(str(self.low)) + index * Fraction(str(self.step or 0)))
 
-    def inherited_point(self, value: float) -> float | None:
-        """Find the point matching a baseline or draw, allowing roundoff on stepped axes.
+    def sampled_point(self, value: float) -> float | None:
+        """Normalize a sampler's floating-point proposal to the configured lattice.
 
-        A trainer setting or a random draw reached by float arithmetic misses its step by a
-        rounding error. The tolerance is the fraction of a step within which Optuna itself
-        accepts a stepped value, so it scales with the axis and holds where a range crosses zero.
+        Optuna's float arithmetic can miss the decimal step. Use its step tolerance before a
+        proposal is stored or launched. Explicit inputs keep their exact values.
 
-        :param float value: A baseline or a sampled float.
+        :param float value: A sampler's proposed float.
         :return float | None: The matching point, or None outside the space.
         """
         if self.step is None:
             return value if self.low <= value <= self.high else None
-        point = self.value_at(round((value - self.low) / self.step))
-        close = abs(value - point) < 1e-8 * self.step
+        offset = Fraction(str(value)) - Fraction(str(self.low))
+        point = self.value_at(round(offset / Fraction(str(self.step))))
+        close = value == point or abs(value - point) < 1e-8 * self.step
         return point if close and self.low <= point <= self.high else None
 
 
@@ -199,37 +201,13 @@ SearchParam = Annotated[
 ]
 
 
-def inheritance_cell(space: Mapping[str, SearchParam], params: JsonObject) -> JsonObject:
-    """Spell inherited values and draws as a search space draws them where the trainer sees no difference: a stepped float's rounding error and the number type of a zero.
+def configuration_id(params: JsonObject) -> str:
+    """Identify the exact parameters of a draw, preserving numeric types and values.
 
-    :param Mapping[str, SearchParam] space: The search space of the phase searching these keys.
-    :param JsonObject params: The parent's baselines or a child's sampled values.
-    :return JsonObject: Comparison values, leaving the trainer input and sampler draw untouched.
-    """
-    cell = dict(params)
-    for key, value in params.items():
-        axis = space.get(key)
-        if (
-            isinstance(value, float)
-            and isinstance(axis, FloatParam)
-            and (point := axis.inherited_point(value)) is not None
-        ):
-            cell[key] = point
-        elif axis is not None and value == 0:
-            # Every zero is one trainer input, whichever number type spells it.
-            zero = respelled_number(axis, value)
-            cell[key] = value if zero is None else zero
-    return cell
-
-
-def configuration_id(space: Mapping[str, SearchParam], params: JsonObject) -> str:
-    """Identify the configuration some parameters train, the same for a stepped float with and without roundoff.
-
-    :param Mapping[str, SearchParam] space: The search space the parameters were drawn from.
     :param JsonObject params: Drawn or inherited values.
     :return str: A digest that two sets of parameters share exactly when they are one configuration.
     """
-    return canonical_json_sha256(inheritance_cell(space, params))
+    return canonical_json_sha256(params)
 
 
 def space_size(space: Mapping[str, SearchParam]) -> int | None:
@@ -270,7 +248,7 @@ def nearest_untried(
             for name, param, size in reversed(axes):
                 index, place = divmod(index, size)
                 found[name] = param.value_at(place)
-            if configuration_id(space, found) not in tried:
+            if configuration_id(found) not in tried:
                 return found
     raise RuntimeError(f"All {total} configurations of the search space were drawn.")
 
@@ -295,7 +273,7 @@ def _value_index(param: SearchParam, value: object) -> int:
 def space_contains(param: SearchParam, value: object) -> bool:
     """Say whether a search parameter can draw ``value``.
 
-    Choices match by canonical JSON. A range holds a number within its bounds and on its step lattice, allowing float roundoff as in :meth:`FloatParam.inherited_point`.
+    Choices match by canonical JSON. A range holds a number within its bounds and on its step lattice.
 
     :param SearchParam param: A searched parameter.
     :param object value: The value to look for.
@@ -307,7 +285,7 @@ def space_contains(param: SearchParam, value: object) -> bool:
     if isinstance(value, bool) or not isinstance(value, int | float):
         return False
     if isinstance(param, FloatParam) and isinstance(value, float):
-        return param.inherited_point(value) is not None
+        return value == param.sampled_point(value)
     return param.low <= value <= param.high and (
         param.step is None or lattice_steps(value, param.low, param.step) is not None
     )
@@ -330,7 +308,7 @@ def respelled_number(param: SearchParam, value: object) -> int | float | None:
         ]
     else:
         number = int if isinstance(param, IntParam) else float
-        listed = param.size() is not None and space_contains(param, value)
+        listed = space_contains(param, value)
         drawn = [number(value)] if listed else []
     return next((other for other in drawn if type(other) is not type(value)), None)
 
@@ -342,7 +320,15 @@ def space_draws(param: SearchParam, value: object) -> bool:
     :param object value: The value to look for.
     :return bool: Whether a draw can be ``value`` itself.
     """
-    return space_contains(param, value) and respelled_number(param, value) is None
+    if isinstance(param, CategoricalParam):
+        return space_contains(param, value)
+    if isinstance(param, IntParam):
+        return isinstance(value, int) and space_contains(param, value)
+    if not isinstance(value, float):
+        return False
+    if param.low == param.high:
+        return str(value) == str(param.low)
+    return str(value) == str(param.sampled_point(value))
 
 
 class Repeats(_Frozen):
@@ -575,11 +561,11 @@ def inherited_start(phase: Phase, baselines: JsonObject) -> JsonObject | None:
     """
     if distinct_trials(phase) is None or not baselines:
         return None
-    start = inheritance_cell(phase.search_space, baselines)
     held = all(
-        key in start and space_draws(param, start[key]) for key, param in phase.search_space.items()
+        key in baselines and space_draws(param, baselines[key])
+        for key, param in phase.search_space.items()
     )
-    return start if held else None
+    return baselines if held else None
 
 
 def draws_whole_space(phase: Phase) -> bool:
@@ -696,10 +682,11 @@ def grid_search_space(
             continue
         assert param.step is not None
         count = counts[name]
-        points = [round(param.low + i * param.step, 12) for i in range(count)]
+        points = [param.value_at(i) for i in range(count)]
         origin, spacing = Fraction(str(param.low)), Fraction(str(param.step))
         if len(set(points)) != count or any(
-            not (param.low <= value <= param.high)
+            round(value, 12) != value
+            or not (param.low <= value <= param.high)
             or Fraction(str(value)) != origin + index * spacing
             for index, value in enumerate(points)
         ):

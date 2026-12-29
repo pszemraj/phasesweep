@@ -142,9 +142,7 @@ def phase_history(
     :return Iterator[Place]: The rows.
     """
     rows = mirror.get_trials(deepcopy=False)
-    measured = {
-        configuration_id(phase.search_space, row.params) for row in rows if row.state == _COMPLETE
-    }
+    measured = {configuration_id(row.params) for row in rows if row.state == _COMPLETE}
     at_draw: dict[str, list[_Candidate]] = {}
     for kept in pool:
         at_draw.setdefault(kept.draw, []).append(kept)
@@ -211,7 +209,7 @@ def _without_room(
     :param Reader read: Gives an attempt's content under the current settings.
     :return list[str]: The draws.
     """
-    axis = repeat_axis(phase.repeats, phase.search_space)
+    axis = repeat_axis(phase.repeats)
     if axis is None or not draws_whole_groups(phase):
         return []
     size = len(axis.values)
@@ -261,7 +259,7 @@ def still_fitting(
     """
     reopened = history.reopened(phase)
     rows = [row for row in history.finished if history.positions[row.number] in reopened]
-    draws = {row.number: configuration_id(phase.search_space, row.params) for row in rows}
+    draws = {row.number: configuration_id(row.params) for row in rows}
     read = {draws[row.number] for row in rows if _trainer_seconds(row) is not None}
     return [
         kept
@@ -284,7 +282,7 @@ def _next_kept(
     :return list[_Candidate]: Those of one draw, empty when the sampler has to be asked.
     """
     fresh = [kept for kept in offers if kept.unasked and kept.draw not in held]
-    axis = repeat_axis(phase.repeats, phase.search_space)
+    axis = repeat_axis(phase.repeats)
     if fresh and axis is not None and draws_whole_groups(phase):
         opened = history.begun(phase)
         if len(opened) * len(axis.values) >= (history.cells(phase) or 0):
