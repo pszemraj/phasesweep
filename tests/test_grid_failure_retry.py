@@ -1214,6 +1214,19 @@ def test_a_member_retry_holds_its_slot_from_the_moment_it_exists(retry: str) -> 
     assert DrawHistory(study.get_trials()).target(phase) == (4 if retry == "FAIL" else 3)
 
 
+def _lowered_target_status(
+    config: Path,
+    lowered: int,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> str:
+    """Capture the trial table under a lower target than the saved config."""
+    capsys.readouterr()
+    argv = ["status", str(config), "--trials", "--set", f"phases[p].n_trials={lowered}"]
+    invoke_cli_boundary(argv, monkeypatch)
+    return capsys.readouterr().out
+
+
 @pytest.mark.integration
 def test_status_under_a_lowered_target_counts_the_trials_it_holds(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
@@ -1240,10 +1253,8 @@ def test_status_under_a_lowered_target_counts_the_trials_it_holds(
     assert len(calls.read_text().splitlines()) == 5
     config = write_experiment_config(tmp_path / "experiment.yaml", experiment(5))
 
-    capsys.readouterr()
-    argv = ["status", str(config), "--trials", "--set", "phases[p].n_trials=2"]
-    invoke_cli_boundary(argv, monkeypatch)
-    heading, below = capsys.readouterr().out.split("\np: ")[1].splitlines()[:2]
+    status = _lowered_target_status(config, 2, monkeypatch, capsys)
+    heading, below = status.split("\np: ")[1].splitlines()[:2]
     assert heading == "5 trials (n_trials=2), objective (lower is better)"
     assert below.split()[0] == "trial"
 
@@ -1270,10 +1281,8 @@ def test_status_under_a_lowered_target_with_two_measured_groups(
     assert len(calls.read_text().splitlines()) == finished
     config = write_experiment_config(tmp_path / "experiment.yaml", experiment)
 
-    capsys.readouterr()
-    argv = ["status", str(config), "--trials", "--set", f"phases[p].n_trials={lowered}"]
-    invoke_cli_boundary(argv, monkeypatch)
-    assert f"\np: {finished} trials (n_trials={lowered}), objective" in capsys.readouterr().out
+    status = _lowered_target_status(config, lowered, monkeypatch, capsys)
+    assert f"\np: {finished} trials (n_trials={lowered}), objective" in status
 
 
 @pytest.mark.integration
@@ -1283,27 +1292,17 @@ def test_an_interrupted_member_retry_keeps_its_slot_when_the_target_rises(
     """A retry interrupted before it finished still spends its slot of ``n_trials``: a target one above it reruns that retry and starts no member of a group it cannot fill."""
     trainer, calls = write_flaky_trainer(tmp_path, failures=1)
 
-    def experiment(target: int) -> Experiment:
-        phase = Phase(
-            name="p",
-            n_trials=target,
-            sampler=Sampler(type="random", seed=0),
-            search_space={"x": IntParam(type="int", low=1, high=9)},
-            repeats=Repeats(key="seed", values=[1, 2]),
-        )
-        return make_experiment(persistent=tmp_path, trainer=trainer, phases=[phase])
-
     with pytest.raises(NoFeasibleTrialError):
-        run_experiment(experiment(2))
+        run_experiment(_seeded_random(tmp_path, trainer, 2, repeat_count=2))
     # A Ctrl-C lands as the retry launches, so it is recorded interrupted and owes a rerun.
     shutdowns = iter([signal.SIGINT])
     with monkeypatch.context() as patch:
         patch.setattr(phase_ops, "servicing_shutdown_signal", lambda: next(shutdowns, None))
         with pytest.raises(PhaseSweepError, match="interrupted trial left to rerun"):
-            run_experiment(experiment(3))
+            run_experiment(_seeded_random(tmp_path, trainer, 3, repeat_count=2))
     assert len(calls.read_text().splitlines()) == 2
 
-    raised = experiment(4)
+    raised = _seeded_random(tmp_path, trainer, 4, repeat_count=2)
     winner = run_experiment(raised)["p"]
 
     trials = phase_trials(raised)
