@@ -39,6 +39,7 @@ from phasesweep.engine.fingerprints import (
     _identity_payload,
     _recorded_inheritance,
 )
+from phasesweep.engine.launch_environment import same_cohort
 from phasesweep.engine.ledger import copy_studies_for_recovery
 from phasesweep.engine.lineage import StudyLineage
 from phasesweep.engine.optuna import _study_phase, study_named
@@ -698,6 +699,13 @@ def _drawn_running(
     if trials and remaining and study.study_name != name:
         from phasesweep.engine.adoption_plan import plan_adoption
 
+        others, environment = reusable_studies(experiment, phase, inherited, addressed, siblings)
+        if borrowed and environment is not None:
+            # A phase may replay its own result from a different shell, but
+            # another phase can only borrow a result it could take after exit.
+            trials = [trial for trial in trials if same_cohort(environment, trial)]
+            if not trials:
+                return [], 0
         predictable = (
             borrowed
             and not layer.marks
@@ -719,7 +727,6 @@ def _drawn_running(
             everything = [
                 projected if other.study_name == study.study_name else other for other in everything
             ]
-        others, environment = reusable_studies(experiment, phase, inherited, addressed, siblings)
         lending = lend(
             experiment,
             phase,

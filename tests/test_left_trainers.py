@@ -1151,6 +1151,32 @@ def test_a_trainer_past_a_lowered_target_is_stopped(
     assert _launches(harness) == finished + 1
 
 
+def test_surplus_trainer_must_match_the_borrowers_environment(
+    harness: RerunHarness, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An incompatible live result cannot fill a borrower's remaining slot."""
+    rates = (1e-4, 3e-4, 1e-3)
+    coarse, fine = _rates(*rates, n_trials=2), _rates(*rates, name="fine", n_trials=1)
+    base = harness.experiment("killed", coarse).model_copy(
+        update={"execution": ExecutionContext(inherit_env=["MODE"])}
+    )
+    monkeypatch.setenv("MODE", "a")
+    run_experiment(base)
+    monkeypatch.setenv("MODE", "b")
+    run_experiment(base.model_copy(update={"phases": [coarse, fine]}))
+    monkeypatch.setenv("MODE", "a")
+    raised = base.model_copy(update={"phases": [_rates(*rates), fine]})
+    harness.interrupt(harness.config(raised), 2, signal.SIGKILL)
+
+    monkeypatch.setenv("MODE", "b")
+    edited = base.model_copy(update={"phases": [coarse, _rates(*rates, name="fine")]})
+    assert read_trial_tables(edited).unsettled_trials == LeftTrials(1, 0)
+    with caplog.at_level(logging.INFO):
+        run_experiment(edited, dry_run=True)
+    assert any(_STOPS in line for line in plan_lines(caplog))
+    harness.release()
+
+
 def test_survivor_past_lowered_target_finishes_for_another_phase(
     harness: RerunHarness, caplog: pytest.LogCaptureFixture
 ) -> None:
