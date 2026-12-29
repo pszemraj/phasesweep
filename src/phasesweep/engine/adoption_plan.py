@@ -108,11 +108,10 @@ def plan_adoption(
     phase: Phase,
     inherited: Mapping[str, JsonValue],
     study: optuna.Study | None,
-    studies: Sequence[optuna.Study],
+    others: Sequence[optuna.Study],
     *,
     study_name: str,
-    lending: Lending = NOTHING_LENT,
-    any_shell: bool = False,
+    lending: Lending,
 ) -> AdoptionPlan | None:
     """Project adoption for a read that writes nothing: dry run, preflight, status.
 
@@ -125,15 +124,12 @@ def plan_adoption(
     :param Phase phase: The phase.
     :param Mapping[str, JsonValue] inherited: The parent layer the phase inherits now.
     :param optuna.Study | None study: The addressed study as captured, or ``None`` if absent.
-    :param Sequence[optuna.Study] studies: Every study of the phase, oldest first.
+    :param Sequence[optuna.Study] others: The phase's eligible siblings from :func:`reusable_studies`, oldest first.
     :param str study_name: The addressed study's name.
-    :param Lending lending: What other phases trained for the phase, defaults to nothing.
-    :param bool any_shell: Whether the run may start from another shell than this one
-        (:func:`reusable_studies`), defaults to False.
+    :param Lending lending: What other phases trained for the phase.
     :raises StudyFingerprintMismatchError: See :func:`phasesweep.engine.fingerprints.refuse_changed_training`.
     :return AdoptionPlan | None: The projection, or ``None`` when the study takes nothing.
     """
-    others, _ = reusable_studies(experiment, phase, inherited, study, studies, any_shell=any_shell)
     if not others and not lending.attempts:
         return None
     record = None
@@ -461,9 +457,7 @@ def pending_reread(
     addressed = study_named(studies, address.name)
     if addressed is not None and addressed.get_trials(deepcopy=False):
         return None
-    environment = reusable_studies(
-        experiment, phase, address.inherited, addressed, studies
-    ).environment
+    others, environment = reusable_studies(experiment, phase, address.inherited, addressed, studies)
     lending = lend(experiment, phase, address.inherited, pool, environment)
     # The result that a trainer still running will leave is no finished trial.
     former = [
@@ -472,7 +466,7 @@ def pending_reread(
         if each.continued and ASSUMED_ATTR not in each.owner.trial.user_attrs
     ]
     projected = addressed_adoption(
-        experiment, phase, address, studies, lending=lending._replace(attempts=former)
+        experiment, phase, address, addressed, others, lending=lending._replace(attempts=former)
     )
     if projected is None:
         return None
@@ -508,10 +502,10 @@ def addressed_adoption(
     experiment: Experiment,
     phase: Phase,
     address: StudyAddress,
-    studies: Sequence[optuna.Study],
+    study: optuna.Study | None,
+    others: Sequence[optuna.Study],
     *,
     lending: Lending = NOTHING_LENT,
-    any_shell: bool = False,
 ) -> AddressedAdoption | None:
     """Project what the next run adopts into the study it addresses, whether or not that study holds rows.
 
@@ -520,10 +514,9 @@ def addressed_adoption(
     :param Experiment experiment: Current config.
     :param Phase phase: The phase.
     :param StudyAddress address: The study the run addresses.
-    :param Sequence[optuna.Study] studies: Every study of the phase, oldest first.
+    :param optuna.Study | None study: The addressed study, or None if absent.
+    :param Sequence[optuna.Study] others: The phase's eligible siblings from :func:`reusable_studies`, oldest first.
     :param Lending lending: What other phases trained for the phase, defaults to nothing.
-    :param bool any_shell: Whether the run may start from another shell than this one
-        (:func:`reusable_studies`), defaults to False.
     :raises StudyFingerprintMismatchError: See :func:`phasesweep.engine.fingerprints.refuse_changed_training`.
     :return AddressedAdoption | None: The projection, or ``None`` when the study takes nothing.
     """
@@ -531,11 +524,10 @@ def addressed_adoption(
         experiment,
         phase,
         address.inherited,
-        study_named(studies, address.name),
-        studies,
+        study,
+        others,
         study_name=address.name,
         lending=lending,
-        any_shell=any_shell,
     )
     if plan is None:
         return None

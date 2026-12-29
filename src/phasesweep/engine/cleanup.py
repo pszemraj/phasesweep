@@ -684,7 +684,7 @@ def _drawn_running(
             everything = [
                 projected if other.study_name == study.study_name else other for other in everything
             ]
-        _, environment = reusable_studies(experiment, phase, inherited, addressed, siblings)
+        others, environment = reusable_studies(experiment, phase, inherited, addressed, siblings)
         lending = lend(
             experiment,
             phase,
@@ -693,7 +693,7 @@ def _drawn_running(
             environment,
         )
         plan = plan_adoption(
-            experiment, phase, inherited, addressed, siblings, study_name=name, lending=lending
+            experiment, phase, inherited, addressed, others, study_name=name, lending=lending
         )
         if predictable:
             if plan is None or not plan.unread:

@@ -664,7 +664,7 @@ def _checked_adoption(
     phase: Phase,
     inherited: Mapping[str, JsonValue],
     study: optuna.Study,
-    siblings: Sequence[optuna.Study],
+    others: Sequence[optuna.Study],
     lending: Lending,
 ) -> AdoptionPlan | None:
     """Project what a study adopts, and refuse one that would mix trainer environments.
@@ -673,7 +673,7 @@ def _checked_adoption(
     :param Phase phase: The phase.
     :param Mapping[str, JsonValue] inherited: The parent layer the phase inherits now.
     :param optuna.Study study: The addressed study, after recovery or its projection.
-    :param Sequence[optuna.Study] siblings: The phase's studies from the same ledger.
+    :param Sequence[optuna.Study] others: The phase's eligible siblings from :func:`phasesweep.engine.reread.reusable_studies`, oldest first.
     :param Lending lending: What other phases trained for the phase.
     :raises StudyFingerprintMismatchError: The projected study mixes two trainer environments.
     :return AdoptionPlan | None: The projection, if the study has compatible kept attempts.
@@ -685,7 +685,7 @@ def _checked_adoption(
         phase,
         inherited,
         study,
-        siblings,
+        others,
         study_name=study.study_name,
         lending=lending,
     )
@@ -715,9 +715,9 @@ def validate_recorded_adoption(
     """
     from phasesweep.engine.reread import reusable_studies
 
-    environment = reusable_studies(experiment, phase, inherited, study, siblings).environment
+    others, environment = reusable_studies(experiment, phase, inherited, study, siblings)
     lending = lend(experiment, phase, inherited, pool, environment)
-    return _checked_adoption(experiment, phase, inherited, study, siblings, lending)
+    return _checked_adoption(experiment, phase, inherited, study, others, lending)
 
 
 def validate_adopted_environment(

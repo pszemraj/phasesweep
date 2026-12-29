@@ -845,9 +845,11 @@ def _refuse_unplaced_trials(
             # The run refuses a mismatched training identity, so it reuses nothing.
             # The shell that starts that run may set other variables than this one.
             with contextlib.suppress(StudyFingerprintMismatchError):
-                projected = addressed_adoption(
-                    experiment, phase, address, phase_studies, any_shell=True
+                study = study_named(phase_studies, address.name)
+                others, _ = reusable_studies(
+                    experiment, phase, address.inherited, study, phase_studies, any_shell=True
                 )
+                projected = addressed_adoption(experiment, phase, address, study, others)
         # The run also adopts between launches, so a trial it reuses anywhere counts. The changed
         # settings name what needs a re-read when anything does.
         adopted = None if projected is None else projected.plan.whole_run

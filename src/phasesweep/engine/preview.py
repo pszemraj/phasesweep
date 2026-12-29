@@ -317,7 +317,7 @@ def _addressed_study(
         _verify_recorded_identity(study, experiment, phase)
     draws = DrawHistory(trials)
     remaining = draws.remaining(phase)
-    _, environment = reusable_studies(experiment, phase, inherited, study, siblings)
+    others, environment = reusable_studies(experiment, phase, inherited, study, siblings)
     assert environment is not None  # This shell's launch decides where no trial does.
     lending, open_takes = NOTHING_LENT, 0
     if study is None or needs_results(study, experiment, phase, draws):
@@ -325,7 +325,7 @@ def _addressed_study(
             experiment, phase, inherited_winners, environment
         )
     plan = plan_adoption(
-        experiment, phase, inherited, study, siblings, study_name=name, lending=lending
+        experiment, phase, inherited, study, others, study_name=name, lending=lending
     )
     if draws_by_result(phase):
         # The search asks for the rest of these only if its results lead it there. What it takes
@@ -971,7 +971,7 @@ def _ruled_out(
         # Ask the same adoption walk whether the old infeasible result survives this edit.
         # A possible selection that would actually be re-read under new settings rules out nothing.
         with contextlib.suppress(PhaseSweepError):
-            _, environment = reusable_studies(
+            others, environment = reusable_studies(
                 experiment, phase, inherited, addressed, studies, any_shell=any_shell
             )
             if environment is None:
@@ -982,10 +982,9 @@ def _ruled_out(
                 phase,
                 inherited,
                 addressed,
-                studies,
+                others,
                 study_name=name,
                 lending=lending,
-                any_shell=any_shell,
             )
             rows = () if addressed is None else addressed.get_trials(deepcopy=False)
             if plan is not None:
