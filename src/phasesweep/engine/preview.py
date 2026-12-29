@@ -1141,19 +1141,18 @@ def _preview_launches(
     """
     if least < launches or open_takes:
         most = plural(launches + conditional_reruns, "trial")
-        searches = (
-            open_draws
-            or draws_by_result(phase)
-            or (
-                distinct_trials(phase) is not None
-                and not draws_whole_space(phase)
-                and phase.sampler.type == "random"
-                and phase.sampler.seed is None
-            )
+        searches = draws_by_result(phase) or (
+            distinct_trials(phase) is not None
+            and not draws_whole_space(phase)
+            and phase.sampler.type == "random"
+            and phase.sampler.seed is None
         )
+        # A parent can still decide whether the child's entire history fits,
+        # even when the child uses a seeded adaptive sampler.
         chosen = (
             "the values its sampler draws"
-            if searches
+            if open_draws
+            or (searches and not _inherited_placeholder_keys(phase, inherited_winners))
             else "the values earlier phases draw or select"
         )
         # Once re-reading can stop the run, a possible take cannot lower the minimum further.
