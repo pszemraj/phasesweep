@@ -208,17 +208,6 @@ def test_the_relayed_recover_run_step_recovers_a_first_run_killed_before_its_cla
     assert app.status(run_id=run_id)["run"]["recovery_required"] is False
 
 
-def _write_moved_tree_config(config: Path, *, workdir: str, storage: str) -> Path:
-    """Write the one-phase ``srv`` config whose tree and ledger the move tests relocate.
-
-    :param Path config: The config file, in an existing directory.
-    :param str workdir: The ``workdir`` value.
-    :param str storage: The ``storage`` value.
-    :return Path: The config file.
-    """
-    return write_experiment(config, experiment="srv", workdir=workdir, storage=storage)
-
-
 @pytest.mark.parametrize("move", ["workdir", "project"])
 def test_recover_run_with_the_catalog_settles_the_run_in_its_moved_tree(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, move: str
@@ -231,7 +220,9 @@ def test_recover_run_with_the_catalog_settles_the_run_in_its_moved_tree(
         if move == "workdir"
         else "journal:///../outside.journal"
     )
-    config = _write_moved_tree_config(project / "srv.yaml", workdir="./runs", storage=storage)
+    config = write_experiment(
+        project / "srv.yaml", experiment="srv", workdir="./runs", storage=storage
+    )
     run_id = "srv-moved-tree"
     app, registry, store = make_mcp_app(
         write_srv_catalog(tmp_path, config, allow=ALLOW_SIDE_EFFECTS)
@@ -249,8 +240,11 @@ def test_recover_run_with_the_catalog_settles_the_run_in_its_moved_tree(
         storage = f"journal:///{tree / 'srv' / 'study.journal'}"
         other_journal = tmp_path / "other.journal"
         other_journal.write_bytes((tree / "srv" / "study.journal").read_bytes())
-        wrong = _write_moved_tree_config(
-            moved / "srv.yaml", workdir=str(tree), storage=f"journal:///{other_journal}"
+        wrong = write_experiment(
+            moved / "srv.yaml",
+            experiment="srv",
+            workdir=str(tree),
+            storage=f"journal:///{other_journal}",
         )
         refused = recover_run_cli(
             registry.state_dir,
@@ -266,7 +260,9 @@ def test_recover_run_with_the_catalog_settles_the_run_in_its_moved_tree(
         project.rename(moved)
         tree = moved / "runs"
         storage = "journal:///../../a/outside.journal"
-    config = _write_moved_tree_config(moved / "srv.yaml", workdir=str(tree), storage=storage)
+    config = write_experiment(
+        moved / "srv.yaml", experiment="srv", workdir=str(tree), storage=storage
+    )
     catalog = write_srv_catalog(tmp_path, config, allow=ALLOW_SIDE_EFFECTS)
 
     preview = recover_run_cli(registry.state_dir, run_id, catalog=catalog)
@@ -289,7 +285,9 @@ def test_recover_run_refuses_a_tree_moved_away_from_the_place_its_entry_still_na
     """A run's tree gone from the place its catalog entry still names is refused, creating nothing there: setting ``workdir`` settles a first run's RUNNING trial in the moved tree, and creating the empty directory recovers a later run whose tree was deleted."""
     project = tmp_path / "proj"
     project.mkdir()
-    config = _write_moved_tree_config(project / "srv.yaml", workdir="./runs", storage="auto")
+    config = write_experiment(
+        project / "srv.yaml", experiment="srv", workdir="./runs", storage="auto"
+    )
     run_id = "srv-run"
     store = RunStore(tmp_path / "state")
     if step == "workdir":
@@ -327,7 +325,7 @@ def test_recover_run_refuses_a_tree_moved_away_from_the_place_its_entry_still_na
     assert "is missing" in refused.output
     assert not (project / "runs").exists()
     if step == "workdir":
-        _write_moved_tree_config(config, workdir=str(tree), storage="auto")
+        write_experiment(config, experiment="srv", workdir=str(tree), storage="auto")
     else:
         Path(handle.artifact_root).mkdir(parents=True)
     recovered = recover_run_cli(tmp_path / "state", run_id, confirm=True, catalog=catalog)

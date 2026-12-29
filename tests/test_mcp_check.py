@@ -16,17 +16,13 @@ from tests.conftest import invoke_cli, patch_path_method_failure
 from tests.mcp_helpers import mcp_experiment_config_text, write_mcp_config_catalog
 
 
-def _in_memory_config(tmp_path: Path, name: str) -> str:
-    return mcp_experiment_config_text(tmp_path, name=name, with_storage=False)
-
-
 def test_mcp_check_reports_an_unusable_state_dir_beside_a_failing_entry(tmp_path: Path) -> None:
     """The state-directory probe needs no entry, so one check reports both failures."""
     catalog = write_mcp_config_catalog(
         tmp_path,
         {
             "good": mcp_experiment_config_text(tmp_path, name="good"),
-            "mem": _in_memory_config(tmp_path, "mem"),
+            "mem": mcp_experiment_config_text(tmp_path, name="mem", with_storage=False),
         },
     )
     (tmp_path / "state").write_text("not a directory\n")
@@ -131,7 +127,7 @@ def test_mcp_check_cli_exit_codes_and_table(tmp_path: Path) -> None:
         tmp_path,
         {
             "tiny2": mcp_experiment_config_text(tmp_path, name="tiny2"),
-            "mem": _in_memory_config(tmp_path, "mem"),
+            "mem": mcp_experiment_config_text(tmp_path, name="mem", with_storage=False),
         },
         filename="bad.yaml",
     )

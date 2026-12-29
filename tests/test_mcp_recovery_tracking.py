@@ -36,7 +36,7 @@ from tests.mcp_helpers import (
     write_srv_catalog,
     write_unsafe_cleanup_status,
 )
-from tests.recovery_helpers import CliOutcome, recover_run_cli
+from tests.recovery_helpers import recover_run_cli
 from tests.tracking_helpers import (
     RunnerKilled,
     hang_uploads_until_killed,
@@ -89,10 +89,6 @@ class _RecoveredRun:
                 store, _RUN_ID, **({} if frozen is None else {"result_snapshot": frozen})
             )
         monkeypatch.setattr("phasesweep.mcp.recovery.kill_stale_group", lambda *a, **k: True)
-
-    def recover(self, *, confirm: bool = True) -> CliOutcome:
-        """Run recover-run on the run, confirmed unless ``confirm`` is False."""
-        return recover_run_cli(self.state_dir, _RUN_ID, confirm=confirm)
 
     @property
     def record(self) -> Path:
@@ -220,12 +216,12 @@ def _recover_after_a_silent_preview(
     root = tracking_root(run.experiment)
     before = sorted(root.rglob("*"))
 
-    preview = run.recover(confirm=False)
+    preview = recover_run_cli(run.state_dir, _RUN_ID, confirm=False)
 
     assert preview.exit_code == 0, preview.output
     assert (requests, sorted(root.rglob("*"))) == ([], before)
 
-    confirmed = run.recover()
+    confirmed = recover_run_cli(run.state_dir, _RUN_ID, confirm=True)
 
     assert confirmed.exit_code == 0, confirmed.output
     assert f"MLflow: sending {delivered}." in confirmed.output
@@ -314,7 +310,7 @@ def test_recover_run_leaves_outcomes_pending_while_mlflow_is_down(
     requests = _logged_requests(monkeypatch, down=True)
     run.uploads.clear()
 
-    confirmed = run.recover()
+    confirmed = recover_run_cli(run.state_dir, _RUN_ID, confirm=True)
 
     assert confirmed.exit_code == 0, confirmed.output
     assert requests == ["resolve"]
@@ -354,7 +350,7 @@ def test_an_upload_worker_recover_run_cannot_confirm_leaves_the_run_for_another_
     record = run.record if in_flight else run.record.with_name("generation.json")
     leaked = leak_tracking_worker(monkeypatch, name=record.stem)
 
-    failed = run.recover()
+    failed = recover_run_cli(run.state_dir, _RUN_ID, confirm=True)
 
     [operation] = leaked
     assert failed.exit_code != 0
@@ -372,7 +368,7 @@ def test_an_upload_worker_recover_run_cannot_confirm_leaves_the_run_for_another_
     assert entry.is_file()
     run.uploads.clear()
 
-    retried = run.recover()
+    retried = recover_run_cli(run.state_dir, _RUN_ID, confirm=True)
 
     assert retried.exit_code == 0, retried.output
     assert not entry.exists()
@@ -426,7 +422,7 @@ def test_a_recover_run_killed_before_its_uploads_end_is_settled_by_one_more_pass
         else:
             patch.setattr("phasesweep.mcp.recovery.write_status_file", dies)
         with pytest.raises(RunnerKilled):
-            run.recover()
+            recover_run_cli(run.state_dir, _RUN_ID, confirm=True)
 
     assert run.store.observe(run.handle).recovery_required
     status = run.store.recorded_terminal_status(run.handle)
@@ -438,7 +434,7 @@ def test_a_recover_run_killed_before_its_uploads_end_is_settled_by_one_more_pass
     }
     assert (run.sent(), run.summaries()) == sent_before[killed_at]
 
-    retried = run.recover()
+    retried = recover_run_cli(run.state_dir, _RUN_ID, confirm=True)
 
     assert retried.exit_code == 0, retried.output
     assert not run.store.observe(run.handle).recovery_required
@@ -518,7 +514,7 @@ def test_the_printed_steps_clear_a_recovery_whose_target_check_worker_was_lost(
     leaked = leak_tracking_worker(monkeypatch, action="resolve")
     run.uploads.clear()
 
-    failed = run.recover()
+    failed = recover_run_cli(run.state_dir, _RUN_ID, confirm=True)
 
     assert failed.exit_code != 0, failed.output
     (operation,) = leaked
@@ -532,7 +528,7 @@ def test_the_printed_steps_clear_a_recovery_whose_target_check_worker_was_lost(
     )
     assert (run.sent(), run.summaries()) == ([], [])
 
-    retried = run.recover()
+    retried = recover_run_cli(run.state_dir, _RUN_ID, confirm=True)
 
     assert retried.exit_code == 0, retried.output
     assert not entry.exists()
