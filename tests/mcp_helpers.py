@@ -590,15 +590,13 @@ def stage_dead_run(
     cleanup_uncertain: bool,
     allow_cancel: bool = False,
     pid_namespace: str | None = None,
-    boot_id: str | None = None,
     claimed: bool = False,
 ) -> RunHandle:
     """Persist a spawned run of ``config`` whose runner has exited, as recover-run finds it.
 
     ``claimed`` binds the tree and creates the run's generation directory, as a runner that
     died after its claim leaves them, for recovery that opens the tree where the run launched.
-    ``pid_namespace`` records another PID namespace, or this process's own when ``None``;
-    ``boot_id`` records another host boot, or the current one when ``None``.
+    ``pid_namespace`` records another PID namespace, or this process's own when ``None``.
     """
     handle = _stage_run(
         store,
@@ -608,7 +606,6 @@ def stage_dead_run(
         experiment_id=experiment_id,
         allow_cancel=allow_cancel,
         pid_namespace=pid_namespace,
-        boot_id=boot_id,
     )
     if claimed:
         claim_run_generation(handle)

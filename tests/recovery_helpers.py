@@ -65,13 +65,12 @@ def write_trial_identity(
     attempt_id: str,
     pid: int,
     starttime: int | None,
-    pgid: int | None = None,
     boot_id: str | None = None,
-    pid_namespace: str | None = None,
 ) -> None:
     """Leave the process identity file for a trainer whose guardian is already gone.
 
-    ``pgid`` defaults to ``pid``, ``boot_id`` to this boot, and ``pid_namespace`` to this process's.
+    Record the process as its group's leader in this process's PID namespace.
+    ``boot_id`` defaults to this boot.
     """
     _write_process_identity(
         attempt_dir / PROCESS_IDENTITY_FILE,
@@ -79,10 +78,10 @@ def write_trial_identity(
             schema_version=PROCESS_IDENTITY_SCHEMA_VERSION,
             attempt_id=attempt_id,
             pid=pid,
-            pgid=pid if pgid is None else pgid,
+            pgid=pid,
             proc_starttime=starttime,
             boot_id=read_boot_id() if boot_id is None else boot_id,
-            pid_namespace=read_pid_namespace() if pid_namespace is None else pid_namespace,
+            pid_namespace=read_pid_namespace(),
             guardian_pid=reaped_pid(),
             guardian_starttime=1,
         ),

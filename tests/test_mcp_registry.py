@@ -19,7 +19,7 @@ def _write(path: Path, body: str) -> Path:
     return path
 
 
-def _experiment_yaml(tmp_path: Path, *, name: str = "reg_ok", with_storage: bool = True) -> str:
+def _experiment_yaml(tmp_path: Path) -> str:
     phases = """\
   - name: warmup
     n_trials: 2
@@ -33,23 +33,7 @@ def _experiment_yaml(tmp_path: Path, *, name: str = "reg_ok", with_storage: bool
     search_space:
       wd: { type: float, low: 0.0, high: 0.3 }
 """
-    return mcp_experiment_config_text(tmp_path, name=name, phases=phases, with_storage=with_storage)
-
-
-def _catalog(
-    tmp_path: Path,
-    config: Path,
-    *,
-    entry_id: str = "reg_ok",
-    allow: dict | None = None,
-    cwd: dict[str, Path] | None = None,
-) -> Path:
-    return write_mcp_catalog(
-        tmp_path,
-        {entry_id: config},
-        allow=allow,
-        cwd=cwd,
-    )
+    return mcp_experiment_config_text(tmp_path, name="reg_ok", phases=phases)
 
 
 @pytest.mark.parametrize(
@@ -110,7 +94,7 @@ def _registered_nested_config(tmp_path: Path, body: str) -> tuple[RegisteredExpe
     config_dir = tmp_path / "configs"
     config_dir.mkdir(exist_ok=True)
     config = _write(config_dir / "exp.yaml", body)
-    return Registry.load(_catalog(tmp_path, config)).get("reg_ok"), config_dir
+    return Registry.load(write_mcp_catalog(tmp_path, {"reg_ok": config})).get("reg_ok"), config_dir
 
 
 def test_relative_journal_resolves_against_the_config_for_mcp(tmp_path: Path) -> None:
@@ -131,7 +115,7 @@ def test_nonpersistent_storage_rejected_for_mcp(tmp_path: Path) -> None:
         _experiment_yaml(tmp_path).replace(f"journal:///{tmp_path}/reg_ok.journal", "null"),
     )
 
-    registry = Registry.load(_catalog(tmp_path, config))
+    registry = Registry.load(write_mcp_catalog(tmp_path, {"reg_ok": config}))
 
     (failure,) = registry.failures
     assert failure.experiment_id == "reg_ok"
@@ -145,11 +129,11 @@ def test_mlflow_generation_names_fit_tracking_limits(tmp_path: Path) -> None:
         (REPO / "src/phasesweep/templates/mlflow.yaml").read_text(),
     )
     entry_id = "a" * 188
-    accepted = Registry.load(_catalog(tmp_path, config, entry_id=entry_id))
+    accepted = Registry.load(write_mcp_catalog(tmp_path, {entry_id: config}))
     assert accepted.get(entry_id).id == entry_id
     assert len(WINNER_GENERATION_TAG_PREFIX + RunStore.new_run_id(entry_id)) == 250
 
-    rejected = Registry.load(_catalog(tmp_path, config, entry_id=entry_id + "a"))
+    rejected = Registry.load(write_mcp_catalog(tmp_path, {entry_id + "a": config}))
     (failure,) = rejected.failures
     assert failure.experiment_id == entry_id + "a"
     assert "the limit is 188" in (failure.error or "")
