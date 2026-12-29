@@ -16,11 +16,12 @@ from phasesweep.config.search import IntParam, Sampler
 from phasesweep.engine.errors import ExperimentLockBusyError
 from phasesweep.engine.generation import InvocationGeneration
 from phasesweep.engine.locking import _experiment_lock
-from phasesweep.engine.paths import _artifact_root_binding_path
+from phasesweep.engine.paths import _artifact_root_binding_path, _experiment_dir
 from phasesweep.engine.read import PhaseWinnerView, StatusCapture, read_result
 from phasesweep.engine.run import run_experiment
 from phasesweep.formats import ARTIFACT_ROOT_BINDING_SCHEMA_VERSION
 from phasesweep.mcp.errors import (
+    CatalogEntryInvalidError,
     CatalogError,
     NeverRunError,
     OutsideSweepCancelRefusedError,
@@ -428,6 +429,79 @@ def test_run_winner_visibility_intersects_launch_and_restarted_catalog_policy(
             name: value if name in visible else "<redacted>"
             for name, value in published.params.items()
         }
+
+
+def test_visibility_can_change_during_a_result_read(
+    published_run: PublishedRunTerminal, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reload the catalog after reading a result, before projecting the visible parameters."""
+    app, registry, store, handle, complete = published_run
+    config = Path(handle.config_path)
+    root = registry.catalog_path.parent
+    write_srv_catalog(root, config, visible_params="all")
+    run_id = "srv-visibility-replay"
+    stage_live_run(store, run_id, config, handle.experiment_id, visible_params_at_launch="all")
+    write_run_status(
+        store,
+        run_id,
+        returncode=0,
+        result_snapshot_state="complete",
+        result_snapshot=complete["result_snapshot"],
+    )
+    assert (
+        GetRunResultsResult.model_validate(app.winners(run_id)).phases[0].params["lr"]
+        != "<redacted>"
+    )
+
+    def revoke_during_comparison(*args: object, **kwargs: object) -> bool:
+        write_srv_catalog(root, config, visible_params="none")
+        app.list_experiments()
+        return True
+
+    monkeypatch.setattr("phasesweep.engine.read._recorded_config_matches", revoke_during_comparison)
+    winner = GetRunResultsResult.model_validate(app.winners(run_id)).phases[0]
+    assert winner.params == {"lr": "<redacted>"}
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("alias", ["workdir", "journal"])
+def test_repointed_workdir_cannot_borrow_another_id_visibility(tmp_path: Path, alias: str) -> None:
+    """A running server rechecks both namespaces even when neither YAML file changed."""
+    experiment = drift_experiment(tmp_path, write_constant_trainer(tmp_path)).model_copy(
+        update={"storage": "auto"}
+    )
+    run_experiment(experiment)
+    link = tmp_path / "other"
+    target = tmp_path / "fresh"
+    target.mkdir()
+    link.symlink_to(target, target_is_directory=True)
+    other = experiment.model_copy(update={"workdir": str(link)})
+    catalog = write_mcp_catalog(
+        tmp_path,
+        {
+            "private": write_experiment_config(tmp_path / "private.yaml", experiment),
+            "public": write_experiment_config(tmp_path / "public.yaml", other),
+        },
+        visible_params={"private": "none", "public": "all"},
+    )
+    app, _, _ = make_mcp_app(catalog)
+    assert app.latest_run("public")["found"] is False
+    if alias == "journal":
+        link = _experiment_dir(other) / "study.journal"
+        link.parent.mkdir(exist_ok=True)
+        link.symlink_to(_experiment_dir(experiment) / "study.journal")
+    else:
+        link.unlink()
+        link.symlink_to(_experiment_dir(experiment).parent, target_is_directory=True)
+    with pytest.raises(CatalogEntryInvalidError):
+        app.winners("public")
+    private = GetRunResultsResult.model_validate(app.winners("private"))
+    assert private.catalog_status.stale
+    assert private.phases[0].params == {"lr": "<redacted>"}
+    link.unlink()
+    if alias == "workdir":
+        link.symlink_to(target, target_is_directory=True)
+    assert not GetLatestRunResult.model_validate(app.latest_run("public")).catalog_status.stale
 
 
 def _cli_sweep(tmp_path: Path) -> tuple[PhaseSweepMCP, Experiment]:
