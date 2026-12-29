@@ -69,18 +69,25 @@ class _Run:
     def __init__(self) -> None:
         self.tags: dict[str, str] = {}
         self.artifacts: set[str] = set()
+        self.objectives: set[float] = set()
 
 
-def _shown(uploads: list[JsonObject]) -> dict[str, _Run]:
+def _shown(
+    uploads: list[JsonObject], *, winners: dict[str, Winner] | None = None
+) -> dict[str, _Run]:
     """Fold the uploads in order to what each run shows, as the worker applies them.
 
     :param list[JsonObject] uploads: Every upload request, in sending order.
-    :return dict[str, _Run]: The tags and the artifact names of each run, by run ID.
+    :param dict[str, Winner] | None winners: When supplied, check the complete set of winning runs.
+    :return dict[str, _Run]: The tags, artifact names and sent objectives of each run, by run ID.
     """
     runs: dict[str, _Run] = defaultdict(_Run)
     for upload in uploads:
         run = runs[upload["binding"]["run_id"]]
-        tags = upload["projection"]["tags"]
+        projection = upload["projection"]
+        tags = projection["tags"]
+        if "phasesweep.objective" in projection["metrics"]:
+            run.objectives.add(projection["metrics"]["phasesweep.objective"])
         if upload.get("historical"):
             tags = {k: v for k, v in tags.items() if k.startswith(WINNER_GENERATION_TAG_PREFIX)}
         run.tags.update(tags)
@@ -88,6 +95,9 @@ def _shown(uploads: list[JsonObject]) -> dict[str, _Run]:
             run.artifacts.add(upload["name"])
             if upload["name"].startswith("attempt-") and "phasesweep.winner" not in tags:
                 run.tags.pop("phasesweep.winner", None)
+    if winners is not None:
+        tagged = {run_id for run_id, run in runs.items() if "phasesweep.winner" in run.tags}
+        assert tagged == {f"run-{winner.attempt_id}" for winner in winners.values()}
     return dict(runs)
 
 
@@ -104,6 +114,18 @@ def _published(
     reports: list[TerminalReport] = []
     winners = run_experiment(experiment, from_phase=from_phase, terminal_callback=reports.append)
     return winners, reports[0].generation_id
+
+
+def _published_taken(experiment: Experiment) -> tuple[dict[str, Winner], str, str | None]:
+    """Publish the initial chain and identify the parent attempt taken by its child.
+
+    :param Experiment experiment: The depth and rate phases before the edit under test.
+    :return tuple[dict[str, Winner], str, str | None]: The winners, generation and taken attempt.
+    """
+    winners, generation = _published(experiment)
+    taken = winners["depth"].attempt_id
+    assert winners["rate"].attempt_id == taken
+    return winners, generation, taken
 
 
 @pytest.mark.parametrize(
@@ -326,9 +348,7 @@ def test_a_renamed_parents_run_names_the_phases_that_select_it(
             and run["generation_id"] != first
         ),
     )
-    earlier, first = _published(chain)
-    taken = earlier["rate"].attempt_id
-    assert taken == earlier["depth"].attempt_id
+    _, first, taken = _published_taken(chain)
     config = chain.model_dump(mode="json", exclude_unset=True)
     config["phases"][0]["name"] = "layers"
     child = config["phases"][1]
@@ -365,9 +385,7 @@ def test_the_winner_tag_moves_off_the_run_a_renamed_phase_stops_selecting(
 ) -> None:
     """Narrowing a renamed phase's search moves both current winners and keeps their history."""
     chain, uploads = _chain(tmp_path, monkeypatch)
-    earlier, first = _published(chain)
-    taken = earlier["depth"].attempt_id
-    assert earlier["rate"].attempt_id == taken
+    earlier, first, taken = _published_taken(chain)
     config = chain.model_dump(mode="json", exclude_unset=True)
     parent, child = config["phases"]
     parent["name"] = "layers"
@@ -390,8 +408,7 @@ def test_the_winner_tag_moves_off_the_run_a_renamed_phase_stops_selecting(
     assert publication.sync_tracking(experiment)["pending"] == 0
     assert winners["layers"].attempt_id == winners["learning_rate"].attempt_id != taken
     new_run = f"run-{winners['layers'].attempt_id}"
-    runs = _shown(uploads)
-    assert {run_id for run_id, run in runs.items() if "phasesweep.winner" in run.tags} == {new_run}
+    runs = _shown(uploads, winners=winners)
     assert runs[old_run].tags[f"{WINNER_GENERATION_TAG_PREFIX}{first}"] == "depth,rate"
     if not together:
         assert (
@@ -405,9 +422,7 @@ def test_a_run_its_parent_rejected_finishes_again_once_a_child_selects_it(
 ) -> None:
     """A gate rejects the parent's winner and moves the child to another study, so the run is marked failed. Without the gate, and with the parent renamed, the child returns to the study that took the run, whose reading replaces the failure."""
     chain, _ = _chain(tmp_path, monkeypatch)
-    earlier, _ = _published(chain)
-    taken = earlier["rate"].attempt_id
-    assert taken == earlier["depth"].attempt_id
+    _, _, taken = _published_taken(chain)
 
     def delivered(config: JsonObject) -> tuple[dict[str, Winner], JsonObject]:
         """Publish the config and return its winners and the record of the taken run."""
@@ -441,16 +456,6 @@ def test_a_run_its_parent_rejected_finishes_again_once_a_child_selects_it(
     assert finished["projection"]["metrics"]["phasesweep.objective"] == _PARENT_LOSS
 
 
-def _objectives(uploads: list[JsonObject], attempt_id: str | None) -> list[float]:
-    """List the objectives sent to an attempt's run, in order."""
-    return [
-        upload["projection"]["metrics"]["phasesweep.objective"]
-        for upload in uploads
-        if upload["binding"]["run_id"] == f"run-{attempt_id}"
-        and "phasesweep.objective" in upload["projection"]["metrics"]
-    ]
-
-
 def test_a_parents_later_gate_never_fails_the_run_its_child_still_selects(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -463,9 +468,7 @@ def test_a_parents_later_gate_never_fails_the_run_its_child_still_selects(
     )
     parent = config["phases"][0]
     parent["search_space"] = {"model.depth": {"type": "categorical", "choices": [2]}}
-    earlier, _ = _published(Experiment.model_validate(config))
-    taken = earlier["depth"].attempt_id
-    assert taken == earlier["rate"].attempt_id
+    _, _, taken = _published_taken(Experiment.model_validate(config))
     parent["gates"] = [*parent.get("gates", []), {"type": "required_file", "path": "report.txt"}]
     parent["n_trials"] += 1
     reports.touch()
@@ -475,8 +478,8 @@ def test_a_parents_later_gate_never_fails_the_run_its_child_still_selects(
 
     assert publication.sync_tracking(experiment)["pending"] == 0
     assert winners["depth"].attempt_id != taken == winners["rate"].attempt_id
-    assert set(_objectives(uploads, taken)) == {_PARENT_LOSS}
     runs = _shown(uploads)
+    assert runs[f"run-{taken}"].objectives == {_PARENT_LOSS}
     for phase in ("depth", "rate"):
         tags = runs[f"run-{winners[phase].attempt_id}"].tags
         assert tags["phasesweep.winner"] == "true"
@@ -499,21 +502,15 @@ def test_the_winner_tag_leaves_the_run_a_childs_former_study_selected(
         if str(first["depth"].attempt_id) not in trained.name:
             (trained / "report.txt").touch()
 
-    def tagged(winners: dict[str, Winner]) -> bool:
-        """Say whether the runs that show the winner tag are exactly the winners'."""
-        return {
-            run for run, shown in _shown(uploads).items() if "phasesweep.winner" in shown.tags
-        } == {f"run-{winner.attempt_id}" for winner in winners.values()}
-
-    assert tagged(first)
+    _shown(uploads, winners=first)
     moved, _ = _published(Experiment.model_validate(gated))
     assert moved["depth"].attempt_id != first["depth"].attempt_id
     assert moved["rate"].attempt_id != first["rate"].attempt_id
-    assert tagged(moved)
+    _shown(uploads, winners=moved)
     back, _ = _published(chain)
     assert back["rate"].attempt_id == first["rate"].attempt_id
-    assert tagged(back)
-    assert set(_objectives(uploads, first["rate"].attempt_id)) == {0.0}
+    runs = _shown(uploads, winners=back)
+    assert runs[f"run-{first['rate'].attempt_id}"].objectives == {0.0}
     sent = len(uploads)
     _published(chain)
     assert publication.sync_tracking(chain)["pending"] == 0
