@@ -604,24 +604,6 @@ def test_the_dry_run_counts_no_more_launches_than_the_target_leaves(
     assert most_launches(caplog, "p") == 8 - 4
 
 
-@pytest.mark.integration
-def test_a_corrected_metric_keeps_the_streak_that_stopped_a_phase(tmp_path: Path) -> None:
-    """A retry completes the first repeat group, and both members of the next one crash, which stops the phase. The corrected metric reads the trials in the order they ran, so the phase stays stopped instead of training more."""
-    trainer, calls = _scripted_trainer(tmp_path, ".F.FF")
-
-    shaped = partial(_shaped, tmp_path, trainer, limit=2, sampler="random", high=None, repeats=2)
-
-    with pytest.raises(NoFeasibleTrialError):
-        run_experiment(shaped(2))
-    with pytest.raises(PhaseSweepError, match="2 consecutive trials failed"):
-        run_experiment(shaped(7))
-    corrected = shaped(7, metric=_BOUNDED_X)
-    with pytest.raises(PhaseSweepError, match="2 consecutive trials failed"):
-        run_experiment(corrected)
-
-    assert len(calls.read_text().splitlines()) == 5
-
-
 def _ordered_trainer(
     tmp_path: Path, order: list[tuple[int, str]], *, workers: int, held: bool = False
 ) -> tuple[Path, Path]:
@@ -728,12 +710,33 @@ def test_a_changed_metric_keeps_the_stop_that_a_parallel_trial_outlived(
 
 
 @pytest.mark.integration
-def test_a_changed_metric_keeps_the_stop_that_followed_a_raise(tmp_path: Path) -> None:
-    """Two crashes stop the phase, and two more stop it again after a raise. The raise answered only the first two, so another metric leaves the phase stopped."""
-    trainer, calls = _scripted_trainer(tmp_path, ".FFFF")
-    for target, metric in ((6, None), (8, None), (8, _ANY_VALUE)):
-        with pytest.raises(PhaseSweepError, match="2 consecutive trials failed"):
-            run_experiment(_grid(tmp_path, trainer, target, cells=6, metric=metric))
+@pytest.mark.parametrize(
+    ("script", "targets", "repeats", "metric"),
+    [
+        pytest.param(".FFFF", (6, 8), False, _ANY_VALUE, id="grid"),
+        pytest.param(".F.FF", (2, 7), True, _BOUNDED_X, id="repeated-random"),
+    ],
+)
+def test_a_changed_metric_keeps_the_stop_that_followed_a_raise(
+    tmp_path: Path, script: str, targets: tuple[int, int], repeats: bool, metric: Metric
+) -> None:
+    """The raise answers the first stop and can complete a repeat group. A metric edit then respects the streak that followed the raise."""
+    trainer, calls = _scripted_trainer(tmp_path, script)
+    initial, raised = targets
+    streak = "2 consecutive trials failed"
+    if repeats:
+        shaped = partial(
+            _shaped, tmp_path, trainer, limit=2, sampler="random", high=None, repeats=2
+        )
+    else:
+        shaped = partial(_grid, tmp_path, trainer, cells=6)
+
+    error = NoFeasibleTrialError if repeats else PhaseSweepError
+    with pytest.raises(error, match=None if repeats else streak):
+        run_experiment(shaped(initial))
+    for experiment in (shaped(raised), shaped(raised, metric=metric)):
+        with pytest.raises(PhaseSweepError, match=streak):
+            run_experiment(experiment)
 
     assert count_launches(calls) == 5
 
@@ -1353,18 +1356,16 @@ def test_seeded_random_remainder_does_not_retire_an_abort_it_cannot_follow(tmp_p
     """A raise below a whole group, with no failed member to retry, leaves an infeasible-streak abort standing with its own text."""
     trainer = write_trainer(tmp_path / "trainer.py", 'print("x=100.0")')
 
-    def experiment(target: int) -> Experiment:
-        phase = Phase(
-            name="p",
-            n_trials=target,
-            max_consecutive_failures=6,
-            sampler=Sampler(type="random", seed=0),
-            search_space={"x": IntParam(type="int", low=1, high=9)},
-            repeats=Repeats(key="seed", values=[1, 2, 3]),
-        )
-        return make_experiment(
-            persistent=tmp_path, trainer=trainer, phases=[phase], metric=bounded_metric(max=10.0)
-        )
+    experiment = partial(
+        _shaped,
+        tmp_path,
+        trainer,
+        limit=6,
+        sampler="random",
+        high=9,
+        repeats=3,
+        metric=bounded_metric(max=10.0),
+    )
 
     with pytest.raises(PhaseTrialsInfeasibleError):
         run_experiment(experiment(6))
