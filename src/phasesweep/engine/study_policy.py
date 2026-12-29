@@ -1325,7 +1325,7 @@ def _reached_study_refusals(
     :return list[Exception]: The refusals in phase order; empty when every study passes.
     """
     from phasesweep.engine.ledger import open_preview_study
-    from phasesweep.engine.selection import trials_left
+    from phasesweep.engine.selection import effective_budget
 
     try:
         reached = _verify_reached_identities(
@@ -1352,9 +1352,9 @@ def _reached_study_refusals(
                 study = open_preview_study(experiment, phase, study_name=name)
             plan = validate_recorded_adoption(experiment, phase, inherited, study, found, pool)
             judged = study if plan is None else plan.failed
-            needs_new_trials = trials_left(judged, experiment, phase) and (
-                plan is None or plan.least_launches
-            )
+            needs_new_trials = effective_budget(
+                judged, experiment, phase, for_launch=True
+            ).remaining and (plan is None or plan.least_launches)
             if needs_new_trials:
                 _launch_preflight(
                     experiment,

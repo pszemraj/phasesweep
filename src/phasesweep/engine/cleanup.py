@@ -50,7 +50,7 @@ from phasesweep.engine.optuna import _study_phase, study_named
 from phasesweep.engine.paths import _experiment_dir, _trial_dir_for
 from phasesweep.engine.progress import _configuration_tail, trial_name
 from phasesweep.engine.reread import finish_assumed, reusable_studies
-from phasesweep.engine.selection import trials_left
+from phasesweep.engine.selection import effective_budget
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     GENERATION_ID_ATTR,
@@ -659,7 +659,11 @@ def _drawn_running(
         payload = _identity_payload(experiment, phase, layer.values)
         drawn = redrawn_params(experiment, study, payload, phase, layer)
         trials = [trial for trial in trials if trial.number in drawn]
-    remaining = phase.n_trials if addressed is None else trials_left(addressed, experiment, phase)
+    remaining = (
+        phase.n_trials
+        if addressed is None
+        else effective_budget(addressed, experiment, phase, for_launch=True).remaining
+    )
     if trials and remaining and study.study_name != name:
         from phasesweep.engine.adoption_plan import plan_adoption
 

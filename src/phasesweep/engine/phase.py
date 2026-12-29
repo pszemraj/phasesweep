@@ -92,7 +92,7 @@ from phasesweep.engine.resume import (
     _winner_completion,
     no_result_timeout,
 )
-from phasesweep.engine.selection import has_partial_result, retries_ended, trials_left
+from phasesweep.engine.selection import effective_budget, has_partial_result, retries_ended
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     CLEANUP_CONFIRMED_ATTR,
@@ -112,7 +112,6 @@ from phasesweep.engine.state import (
     TRIAL_TARGET_ATTR,
     Winner,
     _completed_trainer_duration,
-    _finished_trials,
     _parsed_trial_outcome,
     _trial_lifecycle,
 )
@@ -1214,9 +1213,9 @@ def _run_phase(
         return resumed
     resume = resumed
 
-    trials = study.get_trials(deepcopy=False)
-    finished = len(_finished_trials(trials))
-    remaining = trials_left(study, experiment, phase)
+    draws = DrawHistory(study.get_trials(deepcopy=False))
+    finished = len(draws.finished)
+    remaining = effective_budget(study, experiment, phase, draws=draws, for_launch=True).remaining
     later = () if plan is None else plan.later
     reruns = len(_pending_reruns(study, phase, _experiment_dir(experiment), later))
     taken = counted_takes(study)

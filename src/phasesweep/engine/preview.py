@@ -97,7 +97,6 @@ from phasesweep.engine.selection import (
     accepted_partial,
     effective_budget,
     rank_study,
-    trials_left,
 )
 from phasesweep.engine.state import (
     ASSUMED_ATTR,
@@ -601,7 +600,7 @@ def _replayed_winner(
     )
     if isinstance(judged, Winner):
         return judged
-    if trials_left(study, experiment, phase) or (
+    if effective_budget(study, experiment, phase, for_launch=True).remaining or (
         _assumes_a_result(study) and rank_study(study, experiment, phase).members
     ):
         return None
@@ -889,7 +888,9 @@ def _replay_phases(
                 if judged is None and addressed.waits_for is None:
                     launches = effective_budget(None, experiment, phase).remaining
                 elif plan is None and judged is not None:
-                    launches = trials_left(judged, experiment, phase)
+                    launches = effective_budget(
+                        judged, experiment, phase, for_launch=True
+                    ).remaining
                 trainings.add(
                     experiment,
                     phase,

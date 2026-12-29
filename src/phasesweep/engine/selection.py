@@ -351,8 +351,9 @@ def effective_budget(
     phase: Phase,
     *,
     draws: DrawHistory | None = None,
+    for_launch: bool = False,
 ) -> TrialBudget:
-    """Return the target and remaining slots after applying the failure limit.
+    """Return the target and remaining slots for reporting or launch.
 
     A report reads it for a damaged study as well, whose failure streak then ends nothing.
 
@@ -361,8 +362,11 @@ def effective_budget(
     :param Experiment experiment: Parsed experiment supplying goal, bounds and constraints.
     :param Phase phase: The phase.
     :param DrawHistory | None draws: Draw history of the rows being reported, read if omitted.
-    :return TrialBudget: The finished count and zero slots once the retries end, else :meth:`DrawHistory.budget`.
+    :param bool for_launch: Stop at an accepted partial result. Reports keep the draw target, and preview judges the partial result with the winner.
+    :return TrialBudget: Target and unspent slots, zero slots if a partial result stands or the failure limit ends retries.
     """
+    if for_launch and study is not None and accepted_partial(study, experiment, phase) is not None:
+        return TrialBudget(phase.n_trials, 0)
     if draws is None:
         draws = DrawHistory(() if study is None else study.get_trials(deepcopy=False))
     if study is not None:
@@ -370,19 +374,6 @@ def effective_budget(
             if retries_ended(study, experiment, phase, draws=draws):
                 return TrialBudget(len(draws.finished), 0)
     return draws.budget(phase)
-
-
-def trials_left(study: optuna.Study, experiment: Experiment, phase: Phase) -> int:
-    """Count the finished trials a recorded phase still needs: none once it is over, however it ended.
-
-    :param optuna.Study study: The phase's study, live or an in-memory copy.
-    :param Experiment experiment: Parsed experiment supplying goal, bounds and constraints.
-    :param Phase phase: The phase.
-    :return int: The slots left by :func:`effective_budget`, or 0 for an accepted partial result.
-    """
-    if accepted_partial(study, experiment, phase) is not None:
-        return 0
-    return effective_budget(study, experiment, phase).remaining
 
 
 def no_winner_error(
