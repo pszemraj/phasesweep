@@ -21,9 +21,9 @@ PHASE_DECISION_SCHEMA_VERSION = 5
 TRAINER_INPUT_SCHEMA_VERSION = 1
 ALLOCATION_CONTEXT_SCHEMA_VERSION = 2
 # Objective-evidence provenance, a trial attr copied into each winner record.
-EVIDENCE_PROVENANCE_SCHEMA_VERSION = 10
-# Log-regex evaluation revision, hashed into provenance. Revision 4 matches with UTF-8 replacement.
-LOG_REGEX_EVALUATION_REVISION = 4
+EVIDENCE_PROVENANCE_SCHEMA_VERSION = 11
+# Log-regex evaluation revision, hashed into provenance. Selection spans the trial's captured attempts.
+LOG_REGEX_EVALUATION_REVISION = 5
 # The compiled MLflow query a provenance capture records and its verification re-checks.
 MLFLOW_QUERY_REVISION = 1
 
@@ -57,7 +57,7 @@ ATTEMPT_LIFECYCLE_SCHEMA_VERSION = 4
 
 # MCP state directory, guarded by MCP_STATE_FORMAT_VERSION.
 MCP_STATE_FORMAT_VERSION = 20
-CLEANUP_UNCERTAINTY_SCHEMA_VERSION = 1
+CLEANUP_UNCERTAINTY_SCHEMA_VERSION = 2
 ResultSnapshotSchemaVersion: TypeAlias = Literal[12]
 RESULT_SNAPSHOT_SCHEMA_VERSION: ResultSnapshotSchemaVersion = 12
 
