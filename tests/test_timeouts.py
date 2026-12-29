@@ -10,7 +10,7 @@ from pathlib import Path
 import optuna
 import pytest
 
-from phasesweep import run_experiment
+from phasesweep import Winner, run_experiment
 from phasesweep.config.models import Experiment, Metric, Phase
 from phasesweep.config.search import FloatParam, IntParam, Repeats, Sampler, SearchParam
 from phasesweep.engine.errors import (
@@ -293,18 +293,27 @@ def test_a_deadline_before_any_result_accepts_nothing_and_the_rerun_finishes_the
     assert count_launches(launches) == 1 + 3
 
 
-def _trainer_that_holds_launch(
-    tmp_path: Path, started: Path, *, hold_launch: int, score: str
-) -> tuple[Path, Path]:
-    """Write a trainer that hangs on one launch and reports an objective on the others.
+def _cut_grid(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    choices: tuple[int, ...],
+    *,
+    score: str,
+    hold_launch: int = 2,
+    **fields: JsonValue,
+) -> tuple[partial[Experiment], Path, Winner]:
+    """Run a grid up to a chosen launch and keep its partial result.
 
-    :param Path tmp_path: Directory holding the trainer and launch counter.
-    :param Path started: Marker written just before the held launch hangs.
-    :param int hold_launch: One-based launch number to hold.
-    :param str score: Python expression for the objective value.
-    :return tuple[Path, Path]: Trainer script and its launch counter.
+    :param Path tmp_path: Directory for the trainer and its artifacts.
+    :param pytest.MonkeyPatch monkeypatch: Inject the phase deadline.
+    :param tuple[int, ...] choices: Initial grid values.
+    :param str score: Python expression for the objective on completed launches.
+    :param int hold_launch: One-based launch at which to cut training, defaults to 2.
+    :param JsonValue fields: Parent phase settings retained on edits.
+    :return tuple[partial[Experiment], Path, Winner]: Config builder, launch log and partial winner.
     """
-    return write_launching_trainer(
+    started = tmp_path / "started"
+    trainer, launches = write_launching_trainer(
         tmp_path,
         f"""
         if launch == {hold_launch}:
@@ -313,6 +322,12 @@ def _trainer_that_holds_launch(
         out.write_text(json.dumps({{"loss": {score}}}))
         """,
     )
+    grid = partial(_partial_grid, tmp_path, trainer, choices=choices, **fields)
+    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=hold_launch - 1, started=started)
+    winner = run_experiment(grid())["p"]
+    assert killed_while_training(cut)
+    assert winner.completion["incomplete"] is True
+    return grid, launches, winner
 
 
 _LOSS_GATE: JsonObject = {"type": "json_scalar_bound", "path": "r.json", "key": "loss", "max": 3}
@@ -355,17 +370,8 @@ def test_a_partial_result_no_trial_can_win_any_more_lets_the_phase_finish(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Once a new bound rejects the one measured cell of an accepted partial result, the same target trains the other cell instead of failing on the accepted result every time, and undoing the bound keeps both."""
-    started = tmp_path / "started"
-    trainer, launches = _trainer_that_holds_launch(
-        tmp_path, started, hold_launch=2, score="5 if launch == 1 else 1"
-    )
-
-    initial = _partial_grid(tmp_path, trainer, (1, 2))
-    bounded = _partial_grid(tmp_path, trainer, (1, 2), timeout=90, ceiling=3)
-
-    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=1, started=started)
-    assert run_experiment(initial)["p"].completion["incomplete"] is True
-    assert killed_while_training(cut)
+    grid, launches, _ = _cut_grid(tmp_path, monkeypatch, (1, 2), score="5 if launch == 1 else 1")
+    bounded = grid(timeout=90, ceiling=3)
     config = write_experiment_config(tmp_path / "exp.yaml", bounded)
     preview = invoke_cli(["run", str(config), "--dry-run"])
     assert preview.exit_code == 0, preview.output
@@ -374,7 +380,7 @@ def test_a_partial_result_no_trial_can_win_any_more_lets_the_phase_finish(
     winner = run_experiment(bounded)["p"]
 
     assert (winner.metric, winner.completion["incomplete"]) == (1.0, False)
-    undone = run_experiment(initial)["p"]
+    undone = run_experiment(grid())["p"]
     assert (undone.metric, undone.completion["incomplete"]) == (1.0, False)
     assert count_launches(launches) == 3
 
@@ -384,21 +390,14 @@ def test_kept_results_replace_an_accepted_partial_one_that_a_new_bound_rejects(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A narrower search trains the values that an accepted partial result lacks. Back under the first search, with a bound that rejects the partial result, the run takes all of them and launches nothing, as the dry run says."""
-    started = tmp_path / "started"
-    trainer, launches = _trainer_that_holds_launch(
-        tmp_path, started, hold_launch=2, score="9 if launch == 1 else launch"
-    )
-
     choices = (1, 2, 3, 4)
-    initial = _partial_grid(tmp_path, trainer, choices)
-    bounded = _partial_grid(tmp_path, trainer, choices, ceiling=8)
-
-    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=1, started=started)
-    partial = run_experiment(initial)["p"]
-    assert (partial.metric, partial.completion["incomplete"]) == (9.0, True)
-    assert killed_while_training(cut)
-    kept = tuple(x for x in choices if x != partial.params["x"])
-    best = run_experiment(_partial_grid(tmp_path, trainer, kept))["p"]
+    grid, launches, measured = _cut_grid(
+        tmp_path, monkeypatch, choices, score="9 if launch == 1 else launch"
+    )
+    assert measured.metric == 9.0
+    kept = tuple(x for x in choices if x != measured.params["x"])
+    best = run_experiment(grid(choices=kept))["p"]
+    bounded = grid(ceiling=8)
     assert count_launches(launches) == 2 + 3
     config = write_experiment_config(tmp_path / "exp.yaml", bounded)
 
@@ -413,25 +412,16 @@ def test_the_dry_run_leaves_open_what_a_partial_result_launches_once_nothing_ran
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """After a new gate fails one member of each measured repeat group of an accepted partial result, nothing is left to win, so the run trains the other two trials and the dry run says it may."""
-    started = tmp_path / "started"
-    trainer, launches = _trainer_that_holds_launch(
-        tmp_path, started, hold_launch=7, score='5 if launch < 7 and "--seed=1" in _ else 1'
-    )
-
-    repeated = partial(
-        _partial_grid,
+    repeated, launches, _ = _cut_grid(
         tmp_path,
-        trainer,
+        monkeypatch,
         (1, 2, 3, 4),
+        hold_launch=7,
+        score='5 if launch < 7 and "--seed=1" in _ else 1',
         n_trials=8,
         repeats={"key": "seed", "values": [1, 2]},
     )
-    initial = repeated()
     gated = repeated(timeout=90, gates=[_LOSS_GATE])
-
-    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=6, started=started)
-    assert run_experiment(initial)["p"].completion["incomplete"] is True
-    assert killed_while_training(cut)
     config = write_experiment_config(tmp_path / "exp.yaml", gated)
 
     preview = invoke_cli(["run", str(config), "--dry-run"])
@@ -448,18 +438,11 @@ def test_a_gate_that_fails_a_cut_phase_records_its_abort_on_the_failed_trial(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A new gate fails the one measured trial, which reaches the failure limit, and the trial the deadline cut comes after it. The run stops at the limit, launches nothing and leaves a study that a raised limit continues."""
-    started = tmp_path / "started"
-    trainer, launches = _trainer_that_holds_launch(
-        tmp_path, started, hold_launch=2, score="5 if launch == 1 else 1"
+    grid, launches, _ = _cut_grid(
+        tmp_path, monkeypatch, (1, 2), score="5 if launch == 1 else 1", max_consecutive_failures=1
     )
-    grid = partial(_partial_grid, tmp_path, trainer, (1, 2))
-    initial = grid(max_consecutive_failures=1)
-    gated = grid(max_consecutive_failures=1, gates=[_LOSS_GATE])
+    gated = grid(gates=[_LOSS_GATE])
     raised = grid(max_consecutive_failures=2, gates=[_LOSS_GATE])
-
-    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=1, started=started)
-    run_experiment(initial)
-    assert killed_while_training(cut)
     config = write_experiment_config(tmp_path / "exp.yaml", gated)
     assert "would launch 0 trials" in invoke_cli(["run", str(config), "--dry-run"]).output
     for dry_run in (False, True, False):
