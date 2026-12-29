@@ -1192,7 +1192,6 @@ def _run_phase(
         phase,
         inherited_winners,
         study,
-        policy_state=_load_phase_policy_state(study, experiment),
         phase_fingerprint=phase_fingerprint,
         verify_evidence=True,
     )

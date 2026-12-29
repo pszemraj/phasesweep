@@ -513,7 +513,6 @@ def _preview_recorded(
             phase,
             inherited_winners,
             study,
-            policy_state=_load_phase_policy_state(study, experiment),
             phase_fingerprint=phase_fingerprint,
             verify_evidence=False,
         )
@@ -598,7 +597,6 @@ def _replayed_winner(
         phase,
         inherited_winners,
         study,
-        policy_state=_load_phase_policy_state(study, experiment),
         phase_fingerprint=_phase_fingerprint(experiment, phase, inherited_winners),
         verify_evidence=False,
     )

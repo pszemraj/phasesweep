@@ -51,6 +51,7 @@ from phasesweep.engine.state import (
     _finished_trials,
 )
 from phasesweep.engine.study_policy import (
+    _load_phase_policy_state,
     _PhasePolicyState,
     _standing_abort,
     _verify_reached_identities,
@@ -500,7 +501,6 @@ def _judge_recorded_phase(
     inherited_winners: dict[str, Winner],
     study: optuna.Study,
     *,
-    policy_state: _PhasePolicyState,
     phase_fingerprint: str,
     verify_evidence: bool,
 ) -> _PhaseResume | Winner:
@@ -510,7 +510,6 @@ def _judge_recorded_phase(
     :param Phase phase: The phase being judged.
     :param dict[str, Winner] inherited_winners: Winners for phases earlier in the chain.
     :param optuna.Study study: The phase's study, live or a read-only snapshot.
-    :param _PhasePolicyState policy_state: The study's replayed failure-policy state.
     :param str phase_fingerprint: Fingerprint carried on a replayed winner.
     :param bool verify_evidence: Whether this is the run's own judgement, which re-proves a replayed winner's evidence and reports its advisories, rather than a preview's.
     :raises PhaseAbortRefusedError: A recorded abort or failure streak still stops the phase.
@@ -518,6 +517,7 @@ def _judge_recorded_phase(
     :raises TrialEvidenceMissingError: A replayed winner's evidence is missing or altered.
     :return _PhaseResume | Winner: The validated state, or the replayed partial-timeout winner.
     """
+    policy_state = _load_phase_policy_state(study, experiment)
     partial_decision = accepted_partial(study, experiment, phase)
     if partial_decision is not None:
         trials = study.get_trials(deepcopy=False)
