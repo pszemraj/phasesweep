@@ -158,6 +158,28 @@ def test_stopped_raise_keeps_unspent_retries_on_a_gate_edit(tmp_path: Path) -> N
     assert len(launches.read_text().splitlines()) == 7
 
 
+def test_borrower_uses_the_newest_attempt_its_gate_accepts(tmp_path: Path) -> None:
+    """A borrower rejecting the third result tries the second before the first."""
+    trainer, log = write_launching_trainer(
+        tmp_path,
+        """
+        results = [(0.5, 95, 12), (0.1, 80, 10), (0.7, 82, 15), (0.9, 95, 25), (0.9, 95, 12)]
+        loss, quality, latency = results[launch - 1]
+        out.write_text(json.dumps(dict(loss=loss, quality=quality, latency=latency)))
+        """,
+    )
+    bound: JsonObject = {"type": "json_scalar_bound", "path": "r.json"}
+    for target in (2, 3, 4):
+        parent, _ = _search(1, 2, n_trials=target)
+        parent["gates"] = [{**bound, "key": "quality", "min": 90}]
+        run_experiment(parent_child_experiment(tmp_path, trainer, parent=parent, parent_only=True))
+    child, _ = _search(1, 2, 3, n_trials=3)
+    child.update({"inherits": [], "gates": [{**bound, "key": "latency", "max": 20}]})
+    edited = parent_child_experiment(tmp_path, trainer, parent=parent, child=child)
+    assert run_experiment(edited)["c"].params == {"x": 2}
+    assert len(log.read_text().splitlines()) == 5
+
+
 def test_tied_borrower_keeps_its_first_draw(tmp_path: Path) -> None:
     """The borrower drew 2 before 3, though the producer trained 3 before 2."""
     trainer, log = write_xy_trainer(tmp_path)

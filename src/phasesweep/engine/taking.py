@@ -208,13 +208,14 @@ def lend(
         )
     if not matches:
         return Lending(studies=pool.studies, former=former, left_out=left_out)
-    # A finished trainer runs again only when a raised ``n_trials`` asks for it, so its newest
-    # result goes before the ones it replaced.
-    newest = {attempt.trained.key: attempt for attempt, _, _ in matches}
+    # Keep the order in which the inputs last ran. Within an input the stable
+    # sort keeps every fallback newest first, after any chosen parent.
+    newest = {attempt.trained.key: i for i, (attempt, _, _) in enumerate(matches)}
+    matches.reverse()
     matches.sort(
         key=lambda match: (
             _attempt_id(match[0].owner.trial) not in first,
-            match[0] is not newest[match[0].trained.key],
+            newest[match[0].trained.key],
         )
     )
     readings = attempt_readings(
