@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import shlex
+from collections.abc import Callable, Iterator
 from dataclasses import replace
 from pathlib import Path
 from typing import Literal
@@ -289,6 +290,26 @@ def test_a_read_stopped_at_the_deadline_leaves_every_trial_to_the_rerun(tmp_path
     assert winner.params["x"] == 1 and winner.metric == 4
 
 
+@contextlib.contextmanager
+def _reread_deadline(expires_on: Callable[[int], bool]) -> Iterator[Mock]:
+    """Report the phase deadline exhausted on the specified evidence reads.
+
+    :param Callable[[int], bool] expires_on: Predicate on the one-based read number.
+    :return Iterator[Mock]: The counter forwarding calls to the actual reader.
+    """
+    original = Mock(side_effect=reread_ops.read_finished_attempt)
+
+    def read(*args: object, **kwargs: object) -> TrialResult:
+        result = original(*args, **kwargs)
+        assert isinstance(result, TrialResult)
+        if expires_on(original.call_count):
+            return replace(result, metric=None, failure_reason="deadline", deadline_exhausted=True)
+        return result
+
+    with patch.object(reread_ops, "read_finished_attempt", read):
+        yield original
+
+
 @pytest.mark.integration
 def test_a_budget_too_short_to_rank_the_kept_trials_is_raised_rather_than_retried(
     tmp_path: Path,
@@ -303,17 +324,8 @@ def test_a_budget_too_short_to_rank_the_kept_trials_is_raised_rather_than_retrie
     first_run = run_experiment(_config(tmp_path, trainer, repeated(4, 0, 1)))
     extended = repeated(3, 0, 1, 2).model_copy(update={"timeout_seconds_per_phase": 60})
     target = _config(tmp_path, trainer, extended, "acc")
-    first = Mock(side_effect=reread_ops.read_finished_attempt)
-
-    def read(*args: object, **kwargs: object) -> TrialResult:
-        result = first(*args, **kwargs)
-        assert isinstance(result, TrialResult)
-        if first.call_count == 1:
-            return result
-        return replace(result, metric=None, failure_reason="deadline", deadline_exhausted=True)
-
     with (
-        patch.object(reread_ops, "read_finished_attempt", read),
+        _reread_deadline(lambda call_number: call_number > 1) as first,
         pytest.raises(PhaseTimeoutError, match="before it finished a trial in this run") as stopped,
     ):
         run_experiment(target)
@@ -333,16 +345,7 @@ def test_a_deadline_within_the_re_reads_keeps_what_it_read(tmp_path: Path) -> No
     first_run = run_experiment(_config(tmp_path, trainer, _phase("tpe", 4)))
     fewer = _phase("tpe", 2).model_copy(update={"timeout_seconds_per_phase": 60})
     target = _config(tmp_path, trainer, fewer, "acc")
-    read_attempt = Mock(side_effect=reread_ops.read_finished_attempt)
-
-    def read(*args: object, **kwargs: object) -> TrialResult:
-        result = read_attempt(*args, **kwargs)
-        assert isinstance(result, TrialResult)
-        if read_attempt.call_count != 2:
-            return result
-        return replace(result, metric=None, failure_reason="deadline", deadline_exhausted=True)
-
-    with patch.object(reread_ops, "read_finished_attempt", read):
+    with _reread_deadline(lambda call_number: call_number == 2) as read_attempt:
         with pytest.raises(PhaseTimeoutError, match="A rerun continues it with a fresh budget"):
             run_experiment(target)
         assert len(addressed_phase_study(target).trials) == 1
