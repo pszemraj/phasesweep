@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import pytest
-import yaml
 from pydantic import ValidationError
 
 from phasesweep import load_experiment
@@ -16,7 +14,7 @@ from phasesweep.engine.ledger import _resolve_storage
 from phasesweep.engine.run import run_experiment
 from phasesweep.runtime.files import storage_locator
 from tests.conftest import make_experiment, read_status, study_name
-from tests.experiments import json_metric, phase_payload, write_experiment
+from tests.experiments import json_metric, write_experiment
 
 
 @pytest.mark.parametrize("n_jobs", [1, 2])
@@ -51,24 +49,6 @@ def test_auto_storage_preserves_paths_across_run_resume_and_recovery(
     assert read_status(topup)["publication_integrity"] == "ok"
 
 
-def _storage_policy_config(
-    tmp_path: Path,
-    *,
-    storage: str,
-    n_jobs: int,
-) -> Path:
-    phase = phase_payload()
-    if n_jobs > 1:
-        phase.update(n_jobs=n_jobs, allow_no_gpu_isolation=True)
-    return write_experiment(
-        tmp_path / "exp.yaml",
-        storage=yaml.safe_load(storage),
-        workdir=str(tmp_path / "runs"),
-        metric={"name": "x", "goal": "minimize", **json_metric(path="r.json")},
-        phases=[phase],
-    )
-
-
 @pytest.mark.parametrize(
     "storage",
     [
@@ -85,7 +65,12 @@ def _storage_policy_config(
 )
 def test_non_journal_storage_is_refused_at_config_load(tmp_path: Path, storage: str) -> None:
     """Every spelling but null, auto, and lowercase journal:/// is refused, naming the value."""
-    path = _storage_policy_config(tmp_path, storage=json.dumps(storage), n_jobs=1)
+    path = write_experiment(
+        tmp_path / "exp.yaml",
+        storage=storage,
+        workdir=str(tmp_path / "runs"),
+        metric={"name": "x", "goal": "minimize", **json_metric(path="r.json")},
+    )
 
     with pytest.raises(ValidationError) as excinfo:
         load_experiment(path)
