@@ -655,17 +655,17 @@ def grid_search_space(
     counts: dict[str, int] = {}
     for name, param in search_space.items():
         where = f"phases[{phase_name}].search_space.{name}"
-        if isinstance(param, CategoricalParam):
-            counts[name] = len(param.choices)
-            continue
-        if param.log:
-            raise ValueError(
-                f"{where}: the grid sampler does not take log: true; a log-spaced grid is a list "
-                "of choices."
-            )
-        if param.step is None:
-            raise ValueError(f"{where}: the grid sampler needs a step on a float.")
-        counts[name] = _step_count(param.low, param.high, param.step) + 1
+        if not isinstance(param, CategoricalParam):
+            if param.log:
+                raise ValueError(
+                    f"{where}: the grid sampler does not take log: true; a log-spaced grid is a list "
+                    "of choices."
+                )
+            if param.step is None:
+                raise ValueError(f"{where}: the grid sampler needs a step on a float.")
+        size = param.size()
+        assert size is not None
+        counts[name] = size
     cardinality = math.prod(counts.values())
     if cardinality > _MAX_GRID_CARDINALITY:
         raise ValueError(
