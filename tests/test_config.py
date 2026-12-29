@@ -215,6 +215,8 @@ def test_diamond_carrying_one_sampled_origin_is_valid_and_reaches_the_child() ->
     )
 
     exports = _winner_exports(experiment, {"root": {"model.depth": 12}})
+    assert experiment.phases_inheriting("root") == ("left", "right", "join")
+    assert experiment.phases_inheriting("left") == ("join",)
     join = experiment.phase("join")
     assert trial_overrides(join, parent_layer(join, exports), {}) == {
         "model.depth": 12,
