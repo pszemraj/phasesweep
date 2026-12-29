@@ -527,8 +527,8 @@ def kept_attempts(
         rows = study_rows[other]
         trials = list(rows.values())
         draws = DrawHistory(trials)
-        for number, key in draws.draw_keys(repeated_only=True).items():
-            independent.setdefault(rows[number].user_attrs.get(ATTEMPT_ID_ATTR), key)
+        for draw_number, key in draws.draw_keys(repeated_only=True).items():
+            independent.setdefault(rows[draw_number].user_attrs.get(ATTEMPT_ID_ATTR), key)
         if target := _reached_target(other, draws):
             for row in draws.finished:
                 attrs = row.user_attrs
