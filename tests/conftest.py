@@ -382,13 +382,9 @@ def eval_loss_metric(goal: str = "minimize") -> Metric:
     )
 
 
-def study_name(
-    experiment: Experiment,
-    phase_name: str = "p",
-    inherited: Mapping[str, object] | None = None,
-) -> str:
-    """Return the name of the first study that holds a phase's trials, given the values it inherits."""
-    return study_address(experiment, experiment.phase(phase_name), inherited or {})
+def study_name(experiment: Experiment, phase_name: str = "p") -> str:
+    """Return the first study name for a phase without inherited values."""
+    return study_address(experiment, experiment.phase(phase_name), {})
 
 
 def new_phase_study(experiment: Experiment, phase_name: str) -> optuna.Study:
@@ -819,11 +815,11 @@ def make_experiment(
     return Experiment.model_validate(kwargs)
 
 
-def grid_experiment(name: str = "phasesweep_starter") -> Experiment:
+def grid_experiment() -> Experiment:
     """Build the starter's shape: two grid phases of two trials each on the CPU."""
     grid = {"x": CategoricalParam(type="categorical", choices=[1, 2])}
     return make_experiment(
-        experiment=name,
+        experiment="phasesweep_starter",
         metric=FAKE_TRAIN_METRIC,
         storage="auto",
         phases=[
@@ -1714,11 +1710,9 @@ def await_later_tick(directory: Path) -> None:
 def make_trial_context(
     tmp_path: Path,
     *,
-    phase: str = "p",
-    trial_id: int = 0,
     wandb: WandbExtractor | WandbSummaryRequiredGate | None = None,
 ) -> TrialContext:
-    """Build a minimal extractor trial context for unit tests.
+    """Build an extractor context for trial 0 of phase ``p``.
 
     A ``wandb`` consumer gets the query a phase with that one W&B consumer compiles.
     """
@@ -1732,8 +1726,8 @@ def make_trial_context(
         query = WandbQuery(wandb, (), tuple(sorted(set(wandb.keys))))
     return TrialContext(
         wandb_query=query,
-        phase=phase,
-        trial_id=trial_id,
+        phase="p",
+        trial_id=0,
         generation_id="generation-test",
         attempt_id="attempt-test",
         overrides_sha256="a" * 64,

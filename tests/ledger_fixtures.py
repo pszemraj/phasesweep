@@ -315,15 +315,14 @@ def reanchor_summary_pointer(pointer_path: Path, summary_path: Path) -> None:
     pointer_path.write_text(yaml.safe_dump(pointer, sort_keys=False))
 
 
-def winner_payload(experiment: Experiment, generation_id: str, phase: str = "p") -> JsonObject:
-    """Read one phase's raw winner payload from the selected generation.
+def winner_payload(experiment: Experiment, generation_id: str) -> JsonObject:
+    """Read the raw winner payload for phase ``p`` from the selected generation.
 
     :param Experiment experiment: Experiment holding the publication.
     :param str generation_id: Generation whose winner is read.
-    :param str phase: Phase owning the winner, defaults to ``p``.
     :return JsonObject: The winner YAML mapping, without publication validation.
     """
-    loaded = yaml.safe_load(_generation_winner_path(experiment, generation_id, phase).read_text())
+    loaded = yaml.safe_load(_generation_winner_path(experiment, generation_id, "p").read_text())
     assert isinstance(loaded, dict)
     return loaded
 
