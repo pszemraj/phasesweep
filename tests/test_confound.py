@@ -309,42 +309,30 @@ def test_evaluation_point_is_not_checked_without_every_position(
     assert reason in check["reason"]
 
 
-def _ranked_groups(
-    trials: list[optuna.trial.FrozenTrial], groups: list[list[int]], reduce: ReduceName = "mean"
-) -> list[RankedGroup]:
-    """Rank complete grid repeat groups over ``seed`` by ``reduce``."""
-    by_number = {trial.number: trial for trial in trials}
-    return [
+def _assess_groups(
+    trials: list[optuna.trial.FrozenTrial], groups: list[list[int]], *, reduce: ReduceName = "mean"
+) -> tuple[ConfoundBlock, list[RankedGroup]]:
+    """Return the confound verdict and the groups that determined it for numbered grid trials."""
+    ranked_groups = [
         ranked_group(
-            [(number, float(by_number[number].value or 0.0)) for number in members],
-            {"x": by_number[members[0]].params["x"]},
+            [(number, float(trials[number].value)) for number in members],
+            {"x": trials[members[0]].params["x"]},
             reduce,
         )
         for members in groups
     ]
-
-
-def _assess_groups(
-    trials: list[optuna.trial.FrozenTrial],
-    groups: list[list[int]],
-    *,
-    reduce: ReduceName = "mean",
-) -> dict[str, object]:
-    """Assess complete grid repeat groups over ``seed`` by ``reduce``, lowest aggregate winning."""
-    by_number = {trial.number: trial for trial in trials}
-    ranked_groups = _ranked_groups(trials, groups, reduce)
     best = min(ranked_groups, key=lambda group: (group.aggregate, group.numbers[0]))
-    ranked = [by_number[number] for members in groups for number in members]
-    return _assess_population(
+    ranked = [trials[number] for members in groups for number in members]
+    block = _assess_population(
         trials,
         ranked,
-        by_number[best.representative],
+        trials[best.representative],
         provenance={trial.number: log_regex_provenance() for trial in ranked},
         code_sources={},
         axis=RepeatAxis(key="seed", values=(0, 1, 2), reduce=reduce),
         groups=ranked_groups,
-        incomplete_group=(),
     )
+    return block, ranked_groups
 
 
 def test_repeats_tie_pools_the_spread_of_every_ranked_group() -> None:
@@ -364,7 +352,7 @@ def test_repeats_tie_pools_the_spread_of_every_ranked_group() -> None:
         (_COMPLETE, 1.7, 3, 1),
     )
     groups = [[0, 1], [2, 3], [4, 5]]
-    block = _assess_groups(trials, groups)
+    block, ranked = _assess_groups(trials, groups)
 
     assert block["ranked_groups"] == groups
     tie = block["checks"]["tie"]
@@ -375,7 +363,6 @@ def test_repeats_tie_pools_the_spread_of_every_ranked_group() -> None:
         "pooled_sd": pytest.approx(math.sqrt(0.015)),
         "df": 3,
     }
-    ranked = _ranked_groups(trials, groups)
     (comparison,) = tie_group_comparisons(ranked[0], ranked)
     assert (comparison["trial_number"], comparison["gap"], comparison["threshold"]) == (
         3,
@@ -402,7 +389,7 @@ def test_repeats_median_reducer_flags_only_an_exact_tie_and_judges_no_noise() ->
     )
     groups = [[0, 1, 2], [3, 4, 5]]
 
-    median = _assess_groups(trials, groups, reduce="median")
+    median, _ = _assess_groups(trials, groups, reduce="median")
     assert median["checks"]["tie"] == {
         "verdict": "heterogeneous",
         "detail": {
@@ -420,7 +407,8 @@ def test_repeats_median_reducer_flags_only_an_exact_tie_and_judges_no_noise() ->
         (_COMPLETE, 2.0, 2, 1),
         (_COMPLETE, 3.0, 2, 2),
     )
-    assert _assess_groups(apart, groups, reduce="median")["checks"]["tie"]["verdict"] == "n/a"
+    separated, _ = _assess_groups(apart, groups, reduce="median")
+    assert separated["checks"]["tie"]["verdict"] == "n/a"
 
 
 def test_validator_reads_recorded_verdicts_without_rejudging_them() -> None:
