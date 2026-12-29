@@ -1701,27 +1701,35 @@ def test_prune_keeps_the_directories_a_winners_checkpoint_link_reaches(
     assert (_directory(winner) / "ckpt.bin").read_bytes() == b"w" * 8192
 
 
+_SIZE_GATE = ArtifactSizeGate(
+    type="artifact_size", path="checkpoint", source="directory", min_bytes=5
+)
+
+
 @pytest.mark.parametrize("case", ["published", "downstream-failed", "taken"])
 def test_prune_keeps_files_measured_through_a_symlinked_gate_directory(
     tmp_path: Path, case: str
 ) -> None:
     """A winner's gate protects linked files even when a downstream failure stops publication, or when only a phase that took the trial has the gate."""
     trainer = write_linked_checkpoint_trainer(tmp_path)
-    gate = ArtifactSizeGate(
-        type="artifact_size", path="checkpoint", source="directory", min_bytes=5
-    )
     experiment = make_experiment(
-        persistent=tmp_path, trainer=trainer, gates=[gate] if case == "published" else []
+        persistent=tmp_path, trainer=trainer, gates=[_SIZE_GATE] if case == "published" else []
     )
     assert run_experiment(experiment)["p"].trial_number == 1
     loser, winner = [_directory(row) for row in _rows(experiment)]
     if case == "taken":
-        takes = {"name": "c", "inherits": ["p"], "n_trials": 1, "search_space": {}, "gates": [gate]}
+        takes = {
+            "name": "c",
+            "inherits": ["p"],
+            "n_trials": 1,
+            "search_space": {},
+            "gates": [_SIZE_GATE],
+        }
         c = experiment.phases[0].model_copy(update=takes)
         experiment = experiment.model_copy(update={"phases": [*experiment.phases, c]})
         assert run_experiment(experiment)["c"].trial_dir == f"p/{winner.name}"
     if case == "downstream-failed":
-        p = experiment.phases[0].model_copy(update={"gates": [gate]})
+        p = experiment.phases[0].model_copy(update={"gates": [_SIZE_GATE]})
         q = experiment.phases[0].model_copy(update={"name": "q", "max_consecutive_failures": 1})
         checked = experiment.model_copy(update={"phases": [p, q]})
         with pytest.raises(PhaseTrialsFailedError):
@@ -1777,10 +1785,7 @@ def test_prune_keeps_the_target_of_a_link_from_a_removed_phase_that_never_publis
     )
     if shared:
         (tmp_path / "shared").mkdir()
-        gate = ArtifactSizeGate(
-            type="artifact_size", path="checkpoint", source="directory", min_bytes=5
-        )
-        q = q.model_copy(update={"gates": [gate]})
+        q = q.model_copy(update={"gates": [_SIZE_GATE]})
     experiment = make_experiment(persistent=tmp_path, trainer=trainer, phases=[p, q])
     with pytest.raises(PhaseSweepError):
         run_experiment(experiment)

@@ -65,8 +65,18 @@ def _parent_reference(experiment: Experiment, x: float) -> str:
     return _trial_dir_reference(Path(str(row.user_attrs[TRIAL_DIR_ATTR])))
 
 
-def _write_saving_trainer(tmp_path: Path) -> tuple[Path, Path]:
-    """Drop a trainer that logs each launch, scores a higher ``x`` better and a higher ``y`` or ``mode`` worse, and saves ``best.ckpt``. A file ``broken`` beside it holds a condition under which it crashes."""
+def _saving_experiment(
+    tmp_path: Path, phases: list[Phase], *, trainer_config: JsonObject | None = None
+) -> tuple[Experiment, Path]:
+    """Build a sweep whose trainer saves best.ckpt and logs each launch.
+
+    Higher x scores better and higher y or mode worse. A file named broken beside the trainer holds a condition under which it crashes.
+
+    :param Path tmp_path: Directory for the trainer, ledger and trial artifacts.
+    :param list[Phase] phases: Phases of the experiment.
+    :param JsonObject | None trainer_config: Base trainer configuration, defaults to mode zero.
+    :return tuple[Experiment, Path]: The experiment and its launch log.
+    """
     launches = tmp_path / "launches.txt"
     trainer = write_trainer(
         tmp_path / "trainer.py",
@@ -88,37 +98,21 @@ def _write_saving_trainer(tmp_path: Path) -> tuple[Path, Path]:
             '"--mode", type=int, required=True',
         ),
     )
-    return trainer, launches
+    experiment = make_experiment(
+        persistent=tmp_path,
+        trainer=trainer,
+        trainer_config={"mode": 0} if trainer_config is None else trainer_config,
+        metric=json_key_metric("loss"),
+        phases=phases,
+    )
+    return experiment, launches
 
 
 def test_prune_keeps_checkpoints_for_pending_takes(tmp_path: Path) -> None:
     """A new gated phase that searches a finished phase's values takes its losers with their files."""
-    trainer, launches = _write_saving_trainer(tmp_path)
-    coarse = Phase.model_validate(
-        {
-            "name": "p",
-            "sampler": {"type": "grid"},
-            "n_trials": 4,
-            "search_space": {"x": {"type": "categorical", "choices": [1, 2, 3, 4]}},
-            "gpu_policy": "none",
-        }
-    )
-    narrow = Phase.model_validate(
-        {
-            **coarse.model_dump(),
-            "name": "narrow",
-            "n_trials": 2,
-            "search_space": {"x": {"type": "categorical", "choices": [1, 2]}},
-            "gates": [{"type": "required_file", "path": "best.ckpt"}],
-        }
-    )
-    experiment = make_experiment(
-        persistent=tmp_path,
-        trainer=trainer,
-        trainer_config={"mode": 0},
-        metric=json_key_metric("loss"),
-        phases=[coarse],
-    )
+    coarse = _phase("p", {"x": [1, 2, 3, 4]})
+    narrow = _phase("narrow", {"x": [1, 2]}, gates=_CHECKPOINT)
+    experiment, launches = _saving_experiment(tmp_path, [coarse])
     assert run_experiment(experiment)["p"].params == {"x": 4}
     added = experiment.model_copy(update={"phases": [coarse, narrow]})
     root = _experiment_dir(experiment)
@@ -214,16 +208,11 @@ def test_prune_keeps_a_parents_loser_that_a_fixed_value_makes_the_childs_draw(
     tmp_path: Path, case: str
 ) -> None:
     """A gated phase fixes ``x`` to 1 over the parent's search and inherits its ``y``, which the parent's last trial changes, or another parent has yet to run. The parent's trials it can take stay, its other losers go, and prune costs no training."""
-    trainer, launches = _write_saving_trainer(tmp_path)
     space = {"x": [1, 2, 3], "y": [0, 1]}
     settled = case == "settled beside open"
     parent = _phase("p", space, **({} if settled else {"n_trials": 5, "allow_partial_grid": True}))
-    first = make_experiment(
-        persistent=tmp_path,
-        trainer=trainer,
-        trainer_config={"x": 3, "y": 0, "mode": 0},
-        metric=json_key_metric("loss"),
-        phases=[parent],
+    first, launches = _saving_experiment(
+        tmp_path, [parent], trainer_config={"x": 3, "y": 0, "mode": 0}
     )
     selected = (3, 0) if settled else (3, 1)
     assert tuple(run_experiment(first)["p"].params.values()) == selected
@@ -264,36 +253,36 @@ def test_prune_keeps_what_a_phase_without_a_winner_continues_from(
     tmp_path: Path, case: str
 ) -> None:
     """A crashing trainer leaves a phase without a winner, beside a trial it took or before one it would take. The next run selects that trial after the edit the error names, so prune in between costs neither a training nor the winner's files."""
-    trainer, launches = _write_saving_trainer(tmp_path)
     took = case == "only its own trials crashed"
-
-    def sweep(**raised: object) -> Experiment:
-        if took:
-            other = _phase("q", {"x": [1, 2, 3]})
-            fields = {"inherits": ["q"], "fixed_overrides": {"x": 1}, "n_trials": 3, **raised}
-            phase = _phase("p", {"y": [0, 1, 2]}, **fields)
-        else:
-            other = _phase("q", {"x": [3, 4]})
-            fields = {"n_trials": 4, "max_consecutive_failures": 2, **raised}
-            phase = _phase("p", {"x": [0, 1, 2, 3, 4]}, allow_partial_grid=True, **fields)
-        return make_experiment(
-            persistent=tmp_path,
-            trainer=trainer,
-            trainer_config={"x": 0, "y": 0, "mode": 0},
-            metric=json_key_metric("loss"),
-            phases=[other, phase, _phase("c", {"mode": [0, 1]}, inherits=["p"], gates=_CHECKPOINT)],
+    if took:
+        other = _phase("q", {"x": [1, 2, 3]})
+        phase = _phase("p", {"y": [0, 1, 2]}, inherits=["q"], fixed_overrides={"x": 1})
+    else:
+        other = _phase("q", {"x": [3, 4]})
+        phase = _phase(
+            "p",
+            {"x": [0, 1, 2, 3, 4]},
+            n_trials=4,
+            allow_partial_grid=True,
+            max_consecutive_failures=2,
         )
+    child = _phase("c", {"mode": [0, 1]}, inherits=["p"], gates=_CHECKPOINT)
+    first, launches = _saving_experiment(
+        tmp_path, [other, phase, child], trainer_config={"x": 0, "y": 0, "mode": 0}
+    )
 
     broken = tmp_path / "broken"
     broken.write_text("y > 0" if took else "x < 3", encoding="utf-8")
     with pytest.raises(PhaseSweepError):
-        run_experiment(sweep())
+        run_experiment(first)
     broken.unlink()
     before = count_launches(launches)
 
-    config = write_experiment_config(tmp_path / "exp.yaml", sweep())
+    config = write_experiment_config(tmp_path / "exp.yaml", first)
     invoke_cli(["prune", str(config), "--confirm"])
-    edited = sweep(n_trials=5) if took else sweep(max_consecutive_failures=9)
+    raised = {"n_trials": 5} if took else {"max_consecutive_failures": 9}
+    grown = Phase.model_validate({**phase.model_dump(), **raised})
+    edited = first.model_copy(update={"phases": [other, grown, child]})
     winners = run_experiment(edited)
 
     selected = _experiment_dir(edited) / str(winners["p"].trial_dir)
@@ -307,19 +296,12 @@ def test_prune_keeps_a_loser_at_a_value_the_child_holds_while_its_parent_moves_o
     tmp_path: Path,
 ) -> None:
     """The parent inherits a ``mode`` that its own parent can select anew, and a child keeps to the present one. The parent may then select another ``x`` under another ``mode``, so its losers under this one can be the child's draw."""
-    trainer, _ = _write_saving_trainer(tmp_path)
 
     def sweep(n_modes: int) -> list[Phase]:
         modes = _phase("m", {"mode": [0, 1, 2]}, n_trials=n_modes, allow_partial_grid=n_modes < 3)
         return [modes, _phase("p", {"x": [1, 2, 3]}, inherits=["m"])]
 
-    first = make_experiment(
-        persistent=tmp_path,
-        trainer=trainer,
-        trainer_config={"x": 4},
-        metric=json_key_metric("loss"),
-        phases=sweep(2),
-    )
+    first, _ = _saving_experiment(tmp_path, sweep(2), trainer_config={"x": 4})
     mode = run_experiment(first)["m"].params["mode"]
     child = _phase("c", {}, inherits=["p"], fixed_overrides={"mode": mode}, gates=_CHECKPOINT)
 
@@ -331,14 +313,7 @@ def test_prune_keeps_a_loser_at_a_value_the_child_holds_while_its_parent_moves_o
 
 def test_prune_keeps_what_a_child_draws_from_a_search_its_parent_left(tmp_path: Path) -> None:
     """The parent searches ``x`` again under another ``mode``, over fewer values, and a new child goes back to the first ``mode``. It may take any earlier trial at an ``x`` the parent can still select, and no other."""
-    trainer, launches = _write_saving_trainer(tmp_path)
-    first = make_experiment(
-        persistent=tmp_path,
-        trainer=trainer,
-        trainer_config={"mode": 0},
-        metric=json_key_metric("loss"),
-        phases=[_phase("p", {"x": [1, 2, 3, 4]})],
-    )
+    first, launches = _saving_experiment(tmp_path, [_phase("p", {"x": [1, 2, 3, 4]})])
     winner = run_experiment(first)["p"]
     earlier = {x: _parent_reference(first, x) for x in (1, 2, 3, 4)}
     assert winner.trial_dir == earlier[4]
@@ -400,6 +375,33 @@ def test_prune_deletes_the_losers_of_a_parent_with_trials_left(
     assert kept == {winners["p"].trial_dir}
 
 
+def _checkpoint_retry_sweep(
+    tmp_path: Path,
+    trainer: Path,
+    target: int,
+    trainer_config: JsonObject,
+    *later: Phase,
+) -> Experiment:
+    """Build the evaluable four-cell parent and any subsequent phases.
+
+    :param Path tmp_path: Directory for the ledger and trial artifacts.
+    :param Path trainer: Trainer writing the evaluation file.
+    :param int target: The parent's trial budget, including retries.
+    :param JsonObject trainer_config: Base trainer configuration.
+    :param Phase later: Phases that run after the parent.
+    :return Experiment: The experiment.
+    """
+    gates = [{"type": "required_file", "path": "eval.json"}]
+    parent = _phase("p", {"x": [1, 2, 3, 4]}, n_trials=target, gates=gates)
+    return make_experiment(
+        persistent=tmp_path,
+        trainer=trainer,
+        trainer_config=trainer_config,
+        metric=json_key_metric("loss"),
+        phases=[parent, *later],
+    )
+
+
 @pytest.mark.parametrize("pruned_at", [5, 6], ids=["before the child is added", "parent open"])
 def test_prune_keeps_every_attempt_at_the_winners_input(tmp_path: Path, pruned_at: int) -> None:
     """The parent's winner is the retry of a trial that saved ``best.ckpt`` but failed the parent's own gate, and the retry saved none. A child that requires the checkpoint takes the first attempt, so its directory stays, whether the parent is done or has a trial left, and the parent's loser goes."""
@@ -414,34 +416,29 @@ def test_prune_keeps_every_attempt_at_the_winners_input(tmp_path: Path, pruned_a
         """,
     )
 
-    def sweep(n_trials: int) -> Experiment:
-        return parent_child_experiment(
-            tmp_path,
-            trainer,
-            parent={
-                "n_trials": n_trials,
-                "search_space": {"x": {"type": "categorical", "choices": [1, 2, 3, 4]}},
-                "gates": [{"type": "required_file", "path": "eval.json"}],
-            },
-            child={"search_space": {}, "n_trials": 1, "gates": _CHECKPOINT},
-            parent_only=n_trials < 6,
-        )
+    settings: JsonObject = {"y": 0}
+    first_draw = _checkpoint_retry_sweep(tmp_path, trainer, 4, settings)
+    retried = _checkpoint_retry_sweep(tmp_path, trainer, 5, settings)
+    child = _phase("c", {}, inherits=["p"], gates=_CHECKPOINT)
+    borrowing = _checkpoint_retry_sweep(tmp_path, trainer, 6, settings, child)
 
-    run_experiment(sweep(4))
-    run_experiment(sweep(5))
+    run_experiment(first_draw)
+    run_experiment(retried)
     first, _, loser, _, retry = [
         _trial_dir_reference(Path(str(row.user_attrs[TRIAL_DIR_ATTR])))
-        for row in phase_trials(sweep(5))
+        for row in phase_trials(retried)
     ]
-    config = write_experiment_config(tmp_path / "exp.yaml", sweep(pruned_at))
+    config = write_experiment_config(
+        tmp_path / "exp.yaml", retried if pruned_at == 5 else borrowing
+    )
 
     shown = invoke_cli(["prune", str(config), "--confirm"]).output
 
-    root = _experiment_dir(sweep(6))
+    root = _experiment_dir(borrowing)
     assert "same input as p/trial_00004, which is kept" in shown
     assert (root / first).is_dir()
     assert not (root / loser).exists()
-    winners = run_experiment(sweep(6))
+    winners = run_experiment(borrowing)
     assert (winners["p"].trial_dir, winners["c"].trial_dir) == (retry, first)
     assert count_launches(launches) == 6
 
@@ -462,23 +459,14 @@ def test_prune_keeps_every_attempt_at_the_input_of_a_loser_it_keeps(
         """,
     )
 
-    def sweep(n_trials: int, *others: Phase) -> Experiment:
-        gates = [{"type": "required_file", "path": "eval.json"}]
-        search = _phase("p", {"x": [1, 2, 3, 4]}, n_trials=n_trials, gates=gates)
-        return make_experiment(
-            persistent=tmp_path,
-            trainer=trainer,
-            trainer_config={"x": 0, "y": 0},
-            metric=json_key_metric("loss"),
-            phases=[search, *others],
-        )
-
+    settings: JsonObject = {"x": 0, "y": 0}
     other = _phase("q", {}, n_trials=1)
-    run_experiment(sweep(4))
-    winners = run_experiment(sweep(5, other))
-    root = _experiment_dir(sweep(5))
+    run_experiment(_checkpoint_retry_sweep(tmp_path, trainer, 4, settings))
+    retried = _checkpoint_retry_sweep(tmp_path, trainer, 5, settings, other)
+    winners = run_experiment(retried)
+    root = _experiment_dir(retried)
     first, best, linked, loser, retry = [
-        Path(str(row.user_attrs[TRIAL_DIR_ATTR])) for row in phase_trials(sweep(5))
+        Path(str(row.user_attrs[TRIAL_DIR_ATTR])) for row in phase_trials(retried)
     ]
     assert root / str(winners["p"].trial_dir) == best
     if kept_for == "being a symlink":
@@ -487,14 +475,15 @@ def test_prune_keeps_every_attempt_at_the_input_of_a_loser_it_keeps(
         holder = best if kept_for == "a link" else root / str(winners["q"].trial_dir)
         (holder / "init.json").symlink_to(retry / "r.json")
     (first / "init.ckpt").symlink_to(linked / "best.ckpt")
-    config = write_experiment_config(tmp_path / "exp.yaml", sweep(5, other))
+    config = write_experiment_config(tmp_path / "exp.yaml", retried)
 
     invoke_cli(["prune", str(config), "--confirm"])
 
     assert {path for path in (first, best, linked, loser, retry) if not path.exists()} == {loser}
-    at_first = {"x": phase_trials(sweep(5))[0].params["x"]}
+    at_first = {"x": phase_trials(retried)[0].params["x"]}
     child = _phase("c", {}, n_trials=1, fixed_overrides=at_first, gates=_CHECKPOINT)
-    taken = root / str(run_experiment(sweep(5, other, child))["c"].trial_dir)
+    borrowing = _checkpoint_retry_sweep(tmp_path, trainer, 5, settings, other, child)
+    taken = root / str(run_experiment(borrowing)["c"].trial_dir)
     assert taken == first
     assert [(taken / name).read_text() for name in ("best.ckpt", "init.ckpt")] == ["1", "3"]
     assert count_launches(launches) == 6
@@ -732,30 +721,21 @@ def test_a_corrected_metric_after_prune_reads_the_gate_file_only_the_child_requi
 
 def test_prune_keeps_what_a_raise_lets_a_full_phase_take(tmp_path: Path) -> None:
     """Two phases search the same ``x``, the second only part of it. Prune keeps the first one's trials at the values the second has not drawn, and a raise takes them with their checkpoints instead of training them."""
-    trainer, launches = _write_saving_trainer(tmp_path)
+    space = {"x": [1, 2, 3, 4]}
+    all_cells = _phase("all", space)
+    some = _phase("some", space, n_trials=2, allow_partial_grid=True, gates=_CHECKPOINT)
+    first, launches = _saving_experiment(tmp_path, [all_cells, some])
 
-    def sweep(target: int) -> Experiment:
-        space = {"x": [1, 2, 3, 4]}
-        return make_experiment(
-            persistent=tmp_path,
-            trial_command=f"python {trainer} --out {{trial_dir}}/r.json {{overrides}}",
-            metric=json_key_metric("loss"),
-            trainer_config={"mode": 0},
-            phases=[
-                _phase("all", space),
-                _phase("some", space, n_trials=target, allow_partial_grid=True, gates=_CHECKPOINT),
-            ],
-        )
-
-    run_experiment(sweep(2))
+    run_experiment(first)
     before = count_launches(launches)
-    config = write_experiment_config(tmp_path / "exp.yaml", sweep(2))
+    config = write_experiment_config(tmp_path / "exp.yaml", first)
     invoke_cli(["prune", str(config), "--confirm"])
 
-    winner = run_experiment(sweep(4))["some"]
+    full = first.model_copy(update={"phases": [all_cells, some.model_copy(update={"n_trials": 4})]})
+    winner = run_experiment(full)["some"]
 
     assert count_launches(launches) == before
-    assert (_experiment_dir(sweep(4)) / str(winner.trial_dir) / "best.ckpt").is_file()
+    assert (_experiment_dir(full) / str(winner.trial_dir) / "best.ckpt").is_file()
 
 
 def test_prune_keeps_the_directory_an_unpublished_child_took(tmp_path: Path) -> None:
