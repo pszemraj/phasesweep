@@ -14,7 +14,6 @@ import optuna
 import pytest
 
 import phasesweep.engine.attempts as attempts_module
-from phasesweep.config.models import Experiment
 from phasesweep.config.search import Sampler
 from phasesweep.engine.attempts import _preflight_active_attempts, _PreflightCleanupReport
 from phasesweep.engine.errors import ActiveAttemptPersistenceError, ArtifactRootConflictError
@@ -65,10 +64,8 @@ def test_renamed_phase_cannot_hide_stale_trainer_from_recovery(
         """,
     )
 
-    def named(phase_name: str) -> Experiment:
-        return make_experiment(persistent=tmp_path, trainer=trainer, name=phase_name, n_trials=1)
-
-    abandoned = fabricate_registered_attempt(named("old"), "old", attempt_id="renamed-attempt")
+    old = make_experiment(persistent=tmp_path, trainer=trainer, name="old", n_trials=1)
+    abandoned = fabricate_registered_attempt(old, "old", attempt_id="renamed-attempt")
     stale = subprocess.Popen(
         [sys.executable, "-c", _STUBBORN], start_new_session=True, stdout=subprocess.PIPE
     )
@@ -85,7 +82,8 @@ def test_renamed_phase_cannot_hide_stale_trainer_from_recovery(
         )
 
         # The trainer scores only when it finds the stale one gone.
-        assert run_experiment(named("new"))["new"].metric == 1.0
+        new = make_experiment(persistent=tmp_path, trainer=trainer, name="new", n_trials=1)
+        assert run_experiment(new)["new"].metric == 1.0
 
         assert stale.wait(timeout=5) == -signal.SIGKILL
     finally:
@@ -96,7 +94,7 @@ def test_renamed_phase_cannot_hide_stale_trainer_from_recovery(
         stale.stdout.close()
     trials = abandoned.study.get_trials(deepcopy=False)
     assert trials[abandoned.number].state == optuna.trial.TrialState.FAIL
-    assert not list(_attempts_dir(named("new")).glob("*.json"))
+    assert not list(_attempts_dir(new).glob("*.json"))
 
 
 @pytest.mark.integration
@@ -194,10 +192,8 @@ def test_unpersistable_attempt_refuses_to_launch_its_trainer(
         """,
     )
 
-    def with_target(n_trials: int) -> Experiment:
-        return make_experiment(persistent=tmp_path, trainer=trainer, n_trials=n_trials)
-
-    attempts_dir = _attempts_dir(with_target(1))
+    experiment = make_experiment(persistent=tmp_path, trainer=trainer, n_trials=1)
+    attempts_dir = _attempts_dir(experiment)
     write_text = attempts_module.private_atomic_write_text
 
     def refuse_registry_writes(path: Path, text: str) -> None:
@@ -208,8 +204,9 @@ def test_unpersistable_attempt_refuses_to_launch_its_trainer(
     with monkeypatch.context() as refused:
         refused.setattr(attempts_module, "private_atomic_write_text", refuse_registry_writes)
         with pytest.raises(ActiveAttemptPersistenceError, match="No trainer was started"):
-            run_experiment(with_target(1))
+            run_experiment(experiment)
     assert not launched.exists()
 
-    assert run_experiment(with_target(2))["p"].metric == 0.5
+    raised = make_experiment(persistent=tmp_path, trainer=trainer, n_trials=2)
+    assert run_experiment(raised)["p"].metric == 0.5
     assert launched.exists()
