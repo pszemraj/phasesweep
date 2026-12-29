@@ -380,10 +380,11 @@ def test_a_lowered_target_gives_no_trial_back(
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("add_gate", [False, True], ids=["same-reading", "new-gate"])
 def test_a_raise_after_narrowing_retries_the_retained_failure(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, add_gate: bool
 ) -> None:
-    """After six values shrink to three, the fourth slot can recover the missing winner."""
+    """After six values shrink to three, the fourth slot can recover the missing winner even when the raise adds a gate."""
     trainer, calls = write_launching_trainer(
         tmp_path,
         """
@@ -394,7 +395,15 @@ def test_a_raise_after_narrowing_retries_the_retained_failure(
     )
     caplog.set_level(logging.INFO)
     for cells, target, expected in [(6, 6, 6), (3, 3, 0), (3, 4, 1), (3, 4, 0), (6, 6, 0)]:
-        config = _grid(tmp_path, trainer, target, cells=cells, metric=json_key_metric("loss"))
+        config = _shaped(
+            tmp_path,
+            trainer,
+            target,
+            limit=2,
+            high=cells,
+            metric=json_key_metric("loss"),
+            gates=(_STDOUT,) if add_gate and target == 4 else (),
+        )
         before = count_launches(calls)
         caplog.clear()
         run_experiment(config, dry_run=True)

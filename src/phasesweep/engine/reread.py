@@ -82,6 +82,7 @@ from phasesweep.engine.optuna import (
     _sampling_trial_for_reread,
     _suggest_all,
     _trial_count_state,
+    left_target,
     taken_from,
     tpe_feasibility,
 )
@@ -530,8 +531,7 @@ def kept_attempts(
         for draw_number, key in draws.draw_keys(repeated_only=True).items():
             independent.setdefault(rows[draw_number].user_attrs.get(ATTEMPT_ID_ATTR), key)
         target = _reached_target(other, draws)
-        # A smaller grid no longer spends the trials of dropped values. Lowering
-        # n_trials alone or keeping the same target gives no spent raise back.
+        # A smaller grid no longer spends the trials of dropped values.
         removed = (
             sum(row.user_attrs.get(ATTEMPT_ID_ATTR) not in retained for row in draws.finished)
             if phase.sampler.type == "grid"
@@ -539,11 +539,13 @@ def kept_attempts(
         )
         for row in draws.finished:
             attrs = row.user_attrs
-            threshold = max(target, _launch_target(phase, row))
-            if threshold > phase.n_trials:
-                threshold = max(phase.n_trials, threshold - removed)
+            threshold = max(target, left_target(phase, row))
             for attempt in (attrs.get(ATTEMPT_ID_ATTR), *attrs.get(PASSED_OVER_ATTR, ())):
-                left_under[attempt] = max(left_under[attempt], threshold)
+                # Same-search studies come first. Once the narrower grid has
+                # recorded a target, a new reading must preserve a raise above it.
+                floor = left_under.get(attempt, phase.n_trials)
+                adjusted = max(threshold - removed, min(floor, threshold))
+                left_under[attempt] = max(left_under[attempt], adjusted)
         # A loan's launch time belongs to its producer. Only the borrower's row
         # says which draw came first, and a later replay must not move it.
         for row in trials:

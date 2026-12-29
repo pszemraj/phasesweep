@@ -48,7 +48,7 @@ class _Candidate(NamedTuple):
     measurements: Sequence[GateMeasurement]
     #: Whether another phase trained it, or this one under a former name.
     lent: bool = False
-    #: The highest ``n_trials`` at which a study that holds it ran to its end.
+    #: The retry threshold carried by this attempt after discounting removed grid values.
     left_under: int = 0
     #: First position in this phase, including interruptions that spent no trial.
     allocation: int | None = None
