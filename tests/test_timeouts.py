@@ -24,6 +24,7 @@ from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     FAILURE_REASON_ATTR,
     PHASE_DECISION_ATTR,
+    RERUN_OF_ATTR,
     TRIAL_OUTCOME_ATTR,
     _trial_attempt_dir,
 )
@@ -620,23 +621,30 @@ def test_a_deadline_during_a_finished_trainers_evidence_read_keeps_its_training(
 
 @pytest.mark.integration
 @pytest.mark.parametrize(
-    ("x", "advice"),
+    ("sampler", "x", "advice"),
     [
         (
+            Sampler(type="random", seed=0),
             FloatParam(type="float", low=0.0, high=10.0),
             "It runs again once phases[p].n_trials is at least 3.",
         ),
         (
+            Sampler(type="tpe", seed=0),
+            FloatParam(type="float", low=0.0, high=10.0),
+            "It runs again once phases[p].n_trials is at least 3.",
+        ),
+        (
+            Sampler(type="random", seed=0),
             IntParam(type="int", low=0, high=1),
             "phases[p].n_trials=4 runs the 2 missing results.",
         ),
     ],
-    ids=["endless", "finite"],
+    ids=["endless-random", "endless-tpe", "finite"],
 )
 def test_a_raised_per_trial_timeout_continues_a_study_its_timeouts_stopped(
-    tmp_path: Path, x: SearchParam, advice: str
+    tmp_path: Path, sampler: Sampler, x: SearchParam, advice: str
 ) -> None:
-    """Each trial records the timeout that ended it, and the text says to raise the timeout before the target it names. Both raised, the study continues with its trials kept."""
+    """Raising the timeout and target continues timed-out draws in their checkpoint directories before new draws."""
     release = tmp_path / "release"
     trainer = write_trainer(
         tmp_path,
@@ -646,8 +654,11 @@ def test_a_raised_per_trial_timeout_continues_a_study_its_timeouts_stopped(
         ap = argparse.ArgumentParser()
         ap.add_argument("--out", required=True)
         args, _ = ap.parse_known_args()
+        checkpoint = Path(args.out).with_name("checkpoint")
         if not Path({str(release)!r}).exists():
+            checkpoint.write_text("step 10")
             time.sleep(30.0)
+        assert checkpoint.read_text() == "step 10"
         with open(args.out, "w") as f:
             json.dump({{"x": 1.0}}, f)
         print("x=1.0")
@@ -660,7 +671,7 @@ def test_a_raised_per_trial_timeout_continues_a_study_its_timeouts_stopped(
             n_trials=n_trials,
             max_consecutive_failures=2,
             timeout_seconds_per_trial=timeout,
-            sampler=Sampler(type="random", seed=0),
+            sampler=sampler,
             search_space={"x": x},
         )
 
@@ -684,7 +695,10 @@ def test_a_raised_per_trial_timeout_continues_a_study_its_timeouts_stopped(
     release.touch()
     raised = make_experiment(persistent=tmp_path, trainer=trainer, phases=[phase(4, 5.0)])
     run_experiment(raised)
-    assert [trial.state.name for trial in phase_trials(raised, "p")] == [
+    trials = phase_trials(raised, "p")
+    assert [row.user_attrs[RERUN_OF_ATTR] for row in trials[2:]] == [0, 1]
+    assert [row.params for row in trials[2:]] == [row.params for row in trials[:2]]
+    assert [trial.state.name for trial in trials] == [
         "FAIL",
         "FAIL",
         "COMPLETE",

@@ -818,12 +818,24 @@ def _scheduled_reruns(
             # A retry that was interrupted waits as well. A new group starts only behind it.
             sources = [row for row in sources if draws.positions[row.number] not in draws.tries]
         return sources
-    if cells is None or phase.n_trials <= cells:
+    if cells is not None and phase.n_trials <= cells:
         return sources
     waiting = sum(trial.state == optuna.trial.TrialState.WAITING for trial in trials)
     finished = len(draws.finished)
     slots = max(0, phase.n_trials - finished - len(sources) - waiting - undrawn)
-    return [*sources, *_failed_draws(phase, draws)[:slots]]
+    if not slots:
+        return sources
+    failed = _failed_draws(phase, draws)
+    if cells is None:
+        # An endless search always has another draw. Only a raise pays to finish a timed-out one first.
+        reopened = draws.reopened(phase)
+        failed = [
+            trial
+            for trial in failed
+            if draws.positions[trial.number] in reopened
+            and _failure_reason_starts(trial, TIMEOUT_REASON_PREFIX)
+        ]
+    return [*sources, *failed[:slots]]
 
 
 def _rerun_slots(
@@ -893,7 +905,7 @@ def _settled_trial_count(study: optuna.Study) -> int:
 
 
 def _failed_draws(phase: Phase, draws: DrawHistory) -> list[optuna.trial.FrozenTrial]:
-    """Return one standing failure per grid cell the target owes a retry.
+    """Return one standing failure per input in retry order.
 
     A settled draw (:meth:`phasesweep.engine.optuna.DrawHistory.settled`) is owed none.
 
