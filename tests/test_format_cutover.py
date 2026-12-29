@@ -352,16 +352,18 @@ def test_claim_ledger_writes_tree_binding_before_claiming_studies(
         assert study.user_attrs[ARTIFACT_ROOT_ATTR] == reclaimed.artifact_root
 
 
-def _bound_tree_with_foreign_study(tmp_path: Path) -> Experiment:
-    """Build a bound current-format tree with a populated, unmarked ``legacy::p`` study.
+def _interrupt_foreign_study_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, times: int
+) -> tuple[Experiment, list[str | None]]:
+    """Interrupt the initial format scans of a current ledger containing an unmarked study.
 
-    The phase study is current-format and root-claimed, so every refusal these
-    tests observe comes from the ledger-wide format scan and its handling, not
-    from the phase study itself.
-
-    :param Path tmp_path: Test-owned directory for the tree and the ledger.
-    :return Experiment: Experiment whose tree is bound to that ledger.
+    :param Path tmp_path: Directory for the bound tree and journal.
+    :param pytest.MonkeyPatch monkeypatch: Fixture that owns the patch.
+    :param int times: How many scans encounter a locked journal.
+    :return tuple[Experiment, list[str | None]]: The experiment and the attempted scan URLs.
     """
+    import phasesweep.engine.ledger as ledger_module
+
     storage = f"journal:///{tmp_path / 'current.journal'}"
     experiment = _experiment(tmp_path, storage=storage)
     study = new_phase_study(experiment, "p")
@@ -369,17 +371,9 @@ def _bound_tree_with_foreign_study(tmp_path: Path) -> Experiment:
     stamp_artifact_root(study, experiment)
     other = optuna.create_study(study_name="legacy::p", storage=_resolve_storage(storage))
     add_synthetic_trial(other, value=0.5, state=optuna.trial.TrialState.COMPLETE)
-    return experiment
 
-
-def _scan_fails(monkeypatch: pytest.MonkeyPatch, *, times: int) -> list[str | None]:
-    """Make the ledger-wide format scan fail as if the ledger were briefly locked.
-
-    :param pytest.MonkeyPatch monkeypatch: Fixture that owns the patch.
-    :param int times: Number of leading scans that fail before scans run for real.
-    :return list[str | None]: Storage URL of every scan attempted, in order.
-    """
-    import phasesweep.engine.ledger as ledger_module
+    with pytest.raises(StudySchemaMismatchError, match="'legacy::p'"):
+        read_status(experiment)
 
     real_scan = ledger_module._scan_ledger_format
     attempts: list[str | None] = []
@@ -391,7 +385,7 @@ def _scan_fails(monkeypatch: pytest.MonkeyPatch, *, times: int) -> list[str | No
         real_scan(storage)
 
     monkeypatch.setattr(ledger_module, "_scan_ledger_format", flaky_scan)
-    return attempts
+    return experiment, attempts
 
 
 def test_inconclusive_scan_on_a_bound_tree_never_reports_unchecked_counts(
@@ -404,10 +398,7 @@ def test_inconclusive_scan_on_a_bound_tree_never_reports_unchecked_counts(
     completed scan can tell. Counts read around that gap would present the
     ledger as current-format when nothing verified it.
     """
-    experiment = _bound_tree_with_foreign_study(tmp_path)
-    with pytest.raises(StudySchemaMismatchError, match="'legacy::p'"):
-        read_status(experiment)
-    _scan_fails(monkeypatch, times=1)
+    experiment, _ = _interrupt_foreign_study_scan(tmp_path, monkeypatch, times=1)
 
     status = read_status(experiment)
 
@@ -428,10 +419,11 @@ def test_claim_rescans_an_unverified_ledger_before_discovery(
     and a second unreadable scan stops it as unavailable storage. Nothing is
     written either way.
     """
-    experiment = _bound_tree_with_foreign_study(tmp_path)
+    experiment, scans = _interrupt_foreign_study_scan(
+        tmp_path, monkeypatch, times=1 if second_scan == "completes" else 2
+    )
     ledger_file = tmp_path / "current.journal"
     before = ledger_file.read_bytes()
-    scans = _scan_fails(monkeypatch, times=1 if second_scan == "completes" else 2)
 
     if second_scan == "completes":
         with pytest.raises(StudySchemaMismatchError, match="'legacy::p'"):
