@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 
 import optuna
@@ -31,7 +32,7 @@ from phasesweep.errors import PhaseSweepError
 from phasesweep.evidence.evaluation import TrialContext
 from phasesweep.evidence.models import ObjectiveExtractor, compile_wandb_query
 from phasesweep.mcp.failures import terminal_failure_payload
-from phasesweep.runtime.json import JsonObject
+from phasesweep.runtime.json import JsonObject, JsonValue
 from phasesweep.runtime.process import ProcessResult, read_attempt_lifecycle
 from tests.conftest import (
     ClockFactory,
@@ -314,23 +315,26 @@ def _trainer_that_holds_launch(
     )
 
 
+_LOSS_GATE: JsonObject = {"type": "json_scalar_bound", "path": "r.json", "key": "loss", "max": 3}
+
+
 def _partial_grid(
     tmp_path: Path,
     trainer: Path,
     choices: tuple[int, ...],
     *,
-    timeout: float,
+    timeout: float = 60,
     ceiling: int | None = None,
-    parent_fields: JsonObject | None = None,
+    **parent_fields: JsonValue,
 ) -> Experiment:
     """Build the parent grid whose deadline may leave an accepted partial result.
 
     :param Path tmp_path: Directory holding the trainer's ledger and trial artifacts.
     :param Path trainer: Trainer script.
     :param tuple[int, ...] choices: Values of the grid's search parameter.
-    :param float timeout: Phase deadline in seconds.
+    :param float timeout: Phase deadline in seconds, defaults to 60.
     :param int | None ceiling: Objective upper bound, defaults to no bound.
-    :param JsonObject | None parent_fields: Phase fields that override the grid defaults.
+    :param JsonValue parent_fields: Phase fields that override the grid defaults.
     :return Experiment: An experiment containing only the parent phase.
     """
     parent: JsonObject = {
@@ -338,7 +342,7 @@ def _partial_grid(
         "search_space": {"x": {"type": "categorical", "choices": list(choices)}},
         "timeout_seconds_per_phase": timeout,
         "allow_incomplete_on_timeout": True,
-        **(parent_fields or {}),
+        **parent_fields,
     }
     built = parent_child_experiment(tmp_path, trainer, parent=parent, parent_only=True)
     if ceiling is not None:
@@ -356,7 +360,7 @@ def test_a_partial_result_no_trial_can_win_any_more_lets_the_phase_finish(
         tmp_path, started, hold_launch=2, score="5 if launch == 1 else 1"
     )
 
-    initial = _partial_grid(tmp_path, trainer, (1, 2), timeout=60)
+    initial = _partial_grid(tmp_path, trainer, (1, 2))
     bounded = _partial_grid(tmp_path, trainer, (1, 2), timeout=90, ceiling=3)
 
     cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=1, started=started)
@@ -386,15 +390,15 @@ def test_kept_results_replace_an_accepted_partial_one_that_a_new_bound_rejects(
     )
 
     choices = (1, 2, 3, 4)
-    initial = _partial_grid(tmp_path, trainer, choices, timeout=60)
-    bounded = _partial_grid(tmp_path, trainer, choices, timeout=60, ceiling=8)
+    initial = _partial_grid(tmp_path, trainer, choices)
+    bounded = _partial_grid(tmp_path, trainer, choices, ceiling=8)
 
     cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=1, started=started)
     partial = run_experiment(initial)["p"]
     assert (partial.metric, partial.completion["incomplete"]) == (9.0, True)
     assert killed_while_training(cut)
     kept = tuple(x for x in choices if x != partial.params["x"])
-    best = run_experiment(_partial_grid(tmp_path, trainer, kept, timeout=60))["p"]
+    best = run_experiment(_partial_grid(tmp_path, trainer, kept))["p"]
     assert count_launches(launches) == 2 + 3
     config = write_experiment_config(tmp_path / "exp.yaml", bounded)
 
@@ -414,20 +418,16 @@ def test_the_dry_run_leaves_open_what_a_partial_result_launches_once_nothing_ran
         tmp_path, started, hold_launch=7, score='5 if launch < 7 and "--seed=1" in _ else 1'
     )
 
-    repeat_fields: JsonObject = {"n_trials": 8, "repeats": {"key": "seed", "values": [1, 2]}}
-    initial = _partial_grid(
-        tmp_path, trainer, (1, 2, 3, 4), timeout=60, parent_fields=repeat_fields
-    )
-    gated = _partial_grid(
+    repeated = partial(
+        _partial_grid,
         tmp_path,
         trainer,
         (1, 2, 3, 4),
-        timeout=90,
-        parent_fields={
-            **repeat_fields,
-            "gates": [{"type": "json_scalar_bound", "path": "r.json", "key": "loss", "max": 3}],
-        },
+        n_trials=8,
+        repeats={"key": "seed", "values": [1, 2]},
     )
+    initial = repeated()
+    gated = repeated(timeout=90, gates=[_LOSS_GATE])
 
     cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=6, started=started)
     assert run_experiment(initial)["p"].completion["incomplete"] is True
@@ -452,24 +452,10 @@ def test_a_gate_that_fails_a_cut_phase_records_its_abort_on_the_failed_trial(
     trainer, launches = _trainer_that_holds_launch(
         tmp_path, started, hold_launch=2, score="5 if launch == 1 else 1"
     )
-    gate: JsonObject = {"type": "json_scalar_bound", "path": "r.json", "key": "loss", "max": 3}
-    initial = _partial_grid(
-        tmp_path, trainer, (1, 2), timeout=60, parent_fields={"max_consecutive_failures": 1}
-    )
-    gated = _partial_grid(
-        tmp_path,
-        trainer,
-        (1, 2),
-        timeout=60,
-        parent_fields={"max_consecutive_failures": 1, "gates": [gate]},
-    )
-    raised = _partial_grid(
-        tmp_path,
-        trainer,
-        (1, 2),
-        timeout=60,
-        parent_fields={"max_consecutive_failures": 2, "gates": [gate]},
-    )
+    grid = partial(_partial_grid, tmp_path, trainer, (1, 2))
+    initial = grid(max_consecutive_failures=1)
+    gated = grid(max_consecutive_failures=1, gates=[_LOSS_GATE])
+    raised = grid(max_consecutive_failures=2, gates=[_LOSS_GATE])
 
     cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=1, started=started)
     run_experiment(initial)
