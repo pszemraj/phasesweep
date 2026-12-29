@@ -198,7 +198,10 @@ def test_renamed_borrower_keeps_first_target(tmp_path: Path) -> None:
         assert len(log.read_text().splitlines()) == 4
 
 
-def test_expanded_groups_take_measured_members_before_ranking(tmp_path: Path) -> None:
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_expanded_groups_take_measured_members_before_ranking(
+    tmp_path: Path, interrupted: bool
+) -> None:
     """Both triples are already measured. The added repeat reverses the ranking."""
     trainer, log = write_launching_trainer(
         tmp_path,
@@ -206,6 +209,9 @@ def test_expanded_groups_take_measured_members_before_ranking(tmp_path: Path) ->
         import sys
         flags = dict(arg.split("=", 1) for arg in sys.argv[3:])
         x = int(flags["--x"])
+        if launch == 4 and saves:
+            Path(__file__).with_name("waiting").touch()
+            time.sleep(60)
         loss = 0.6 - x * 0.01 if flags.get("--seed") == "2" else 0.5 + x * 0.001
         out.write_text(json.dumps({"loss": loss}))
         """,
@@ -225,11 +231,35 @@ def test_expanded_groups_take_measured_members_before_ranking(tmp_path: Path) ->
         search["repeats"] = {"key": "seed", "values": [*seeds]}
         return parent_child_experiment(tmp_path, trainer, parent=search, child=extra)
 
-    assert run_experiment(config(0, 1))["p"].params == {"x": 5}
-    after = run_experiment(config(0, 1, 2))["p"]
+    pairs, triples = config(0, 1), config(0, 1, 2)
+    if interrupted:
+        (tmp_path / "saves").touch()
+        runs = PhasesweepRuns(tmp_path)
+        try:
+            runs.interrupt_when(
+                write_experiment_config(tmp_path / "experiment.yaml", pairs),
+                (tmp_path / "waiting").exists,
+                signal.SIGINT,
+                waiting_for="the fourth member",
+            )
+        finally:
+            runs.kill_survivors()
+        p, sibling = triples.phases
+        repair = sibling.model_copy(
+            update={
+                "name": "repair",
+                "n_trials": 1,
+                "search_space": {},
+                "fixed_overrides": {"x": 10, "seed": 1},
+            }
+        )
+        triples = triples.model_copy(update={"phases": [sibling, repair, p]})
+    else:
+        assert run_experiment(pairs)["p"].params == {"x": 5}
+    after = run_experiment(triples)["p"]
     assert after.params == {"x": 10}
     assert after.metric == pytest.approx((0.51 + 0.51 + 0.5) / 3)
-    assert len(log.read_text().splitlines()) == 6
+    assert len(log.read_text().splitlines()) == 6 + interrupted
 
 
 def test_one_borrowed_member_is_not_a_second_group(tmp_path: Path) -> None:

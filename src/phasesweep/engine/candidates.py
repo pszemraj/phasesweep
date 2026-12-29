@@ -164,14 +164,14 @@ def phase_history(
     if axis is not None:
         groups.update(group_key(each[0].owner.trial.params, axis) for each in tries.values())
     for draw, each in at_draw.items():
-        if draw in measured or draw in tries:
+        if draw in measured or any(kept.terminal for kept in tries.get(draw, ())):
             continue
         if draw in attempted or (
             axis is not None and group_key(each[0].owner.trial.params, axis) in groups
         ):
             for kept in each:
                 if kept.measured and read(kept).state == _COMPLETE:
-                    tries[draw] = [kept]
+                    tries.setdefault(draw, []).append(kept)
                     break
     for draw in _without_room(experiment, phase, opened, tries, read):
         del tries[draw]
