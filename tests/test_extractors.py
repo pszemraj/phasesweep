@@ -105,45 +105,31 @@ def test_wandb_terminal_runs_cannot_win(monkeypatch, state):
 
 
 class _HistoryRun:
-    """A finished run whose history, and the index describing it, a test controls.
+    """A finished run with fixed history and a W&B-style key index.
 
-    The index looks like the live service's: it lists every logged key and every
-    summary key, aggregates such as ``eval/loss.min`` included although no row carries
-    them, each with a count of 2 whatever the row count. ``indexed_steps`` are the
-    index's last steps on successive loads before it reaches the last row, ``None`` for
-    a null index and -1 for one without keys, as W&B serves before indexing; ``visible``
-    slices the rows successive sampled reads return, as W&B has served scanned rows
-    before sampled ones; ``summaries`` are the summaries successive loads serve after the
-    one the lookup returned.
+    The index lists every logged key and every summary key, including aggregates such as
+    ``eval/loss.min`` that appear in no rows. Each key has a count of 2 whatever the row count.
     """
 
-    def __init__(self, summary, rows, indexed_steps=(), visible=(), summaries=()):
+    def __init__(self, summary, rows):
         self.state = "finished"
         self.summary_metrics = summary
         self.rows = rows
-        self.indexed_steps = iter(indexed_steps)
-        self.visible = iter(visible)
-        self.summaries = iter(summaries)
         self.history_keys = None
         self.reads = []
 
     def load(self, force=False):
         assert force is True
-        self.summary_metrics = next(self.summaries, self.summary_metrics)
         listed = {key for row in self.rows for key in row} | set(self.summary_metrics)
-        indexed = next(self.indexed_steps, max((row["_step"] for row in self.rows), default=-1))
-        self.history_keys = (
-            None
-            if indexed is None
-            else {
-                "lastStep": indexed,
-                "keys": {
-                    key: {"typeCounts": [{"type": "number", "count": 2}]}
-                    for key in listed | {"_runtime", "_timestamp"}
-                    if indexed >= 0
-                },
-            }
-        )
+        indexed = max((row["_step"] for row in self.rows), default=-1)
+        self.history_keys = {
+            "lastStep": indexed,
+            "keys": {
+                key: {"typeCounts": [{"type": "number", "count": 2}]}
+                for key in listed | {"_runtime", "_timestamp"}
+                if indexed >= 0
+            },
+        }
 
     def _logged(self, keys):
         # Like the server, only rows that logged every requested key.
@@ -152,7 +138,7 @@ class _HistoryRun:
     def history(self, keys, samples=500, pandas=True):
         assert pandas is False
         self.reads.append(("history", keys))
-        rows = self._logged(keys)[next(self.visible, slice(None))]
+        rows = self._logged(keys)
         # The server returns a series of at least ``samples`` rows as a sample.
         return rows if len(rows) < samples else rows[::2][:samples]
 
@@ -163,15 +149,7 @@ class _HistoryRun:
         return self._logged(keys)
 
 
-def _history_position(
-    monkeypatch,
-    run,
-    metric_key="eval/loss",
-    axis="_step",
-    poll_seconds=0.001,
-    timeout_seconds=1,
-    value=None,
-):
+def _history_position(monkeypatch, run, metric_key, axis):
     public = pytest.importorskip("wandb.apis.public")
     monkeypatch.setattr(public, "Api", lambda **_: SimpleNamespace(run=lambda path: run))
     return wandb_reader._locate_wandb_position(
@@ -179,11 +157,11 @@ def _history_position(
         entity="entity",
         project="project",
         run_id="attempt",
-        poll_seconds=poll_seconds,
+        poll_seconds=0.001,
         metric_key=metric_key,
         axis=axis,
-        value=run.summary_metrics[metric_key] if value is None else value,
-        deadline=wandb_reader.time.monotonic() + timeout_seconds,
+        value=run.summary_metrics[metric_key],
+        deadline=wandb_reader.time.monotonic() + 1,
     )
 
 

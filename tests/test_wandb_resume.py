@@ -217,32 +217,6 @@ def test_nonfinite_first_measurement_replaces_the_earlier_suffix(
         )
 
 
-def _late_runs(
-    opener_summary: dict[str, object], on_read: Callable[[list[str]], None] | None = None
-) -> tuple[dict[str, SimpleNamespace], list[dict[str, int | float]]]:
-    """Build a rerun from the checkpoint at eval step 20 and its opener, whose history starts unserved.
-
-    The opener's history index already reaches its last row, and its rows are served once
-    they are appended to the returned list.
-
-    :param dict[str, object] opener_summary: The summary W&B serves for the opener.
-    :param Callable[[list[str]], None] | None on_read: Called before each opener history read.
-    :return tuple[dict[str, SimpleNamespace], list[dict[str, int | float]]]: The runs by ID,
-        and the opener's served rows.
-    """
-    served: list[dict[str, int | float]] = []
-    opener = _run("killed", opener_summary, served, on_read)
-    opener.historyLineCount = 3
-    opener.history_keys = {
-        "lastStep": 2,
-        "keys": {"_step": {"typeCounts": [{"type": "number", "count": 3}]}},
-    }
-    rerun = _run(
-        "finished", {"_step": 2, "eval/loss.min": 0.1}, _rows(0.2, 0.1, 0.15, axis=(25, 30, 40))
-    )
-    return {"opener": opener, "rerun": rerun}, served
-
-
 @pytest.mark.parametrize("empty_rerun", [False, True])
 def test_an_unsettled_closed_earlier_run_stays_pending_at_the_deadline(
     monkeypatch: pytest.MonkeyPatch, empty_rerun: bool
@@ -251,10 +225,12 @@ def test_an_unsettled_closed_earlier_run_stays_pending_at_the_deadline(
     from phasesweep.evidence.wandb import WandbPollTimeout
 
     key = "eval/loss.min"
-    runs, served = _late_runs({"_step": 0, key: 0.4})
-    served.extend(_rows(0.4, 0.05, 0.01, axis=(10, 20, 30)))
-    if empty_rerun:
-        runs["rerun"] = _run("finished", {})
+    runs = {
+        "opener": _run("killed", {"_step": 0, key: 0.4}, _rows(0.4, 0.05, 0.01, axis=(10, 20, 30))),
+        "rerun": _run("finished", {})
+        if empty_rerun
+        else _run("finished", {"_step": 2, key: 0.1}, _rows(0.2, 0.1, 0.15, axis=(25, 30, 40))),
+    }
     clock, _ = _serve(monkeypatch, runs)
     with pytest.raises(WandbPollTimeout) as caught:
         _poll("opener", required=(key,), merged_keys=(key,), objective_key=key)
@@ -693,21 +669,17 @@ def _interrupted_wandb_trial(
     tracker: SimpleNamespace,
     *,
     rerun_logs: bool,
-    metric_key: str = "x",
-    merge_attempts: bool = False,
 ) -> Experiment:
     """Leave a persistent W&B trial that Ctrl-C interrupted while its trainer was running.
 
     Every launch appends its ``WANDB_RUN_ID``, ``WANDB_RESUME`` and attempt ID to ``envs``. The
-    first logs ``0.5`` under ``metric_key`` to a run its session closed as ``killed``, touches ``first`` and sleeps
-    until it is stopped; a later attempt finds the training finished and
-    exits 0, logging ``1.0`` to a finished run of its own only when ``rerun_logs``.
+    first logs ``0.5`` under ``x`` to a run its session closed as ``killed``, touches ``first`` and sleeps
+    until stopped. A later attempt exits 0, logging ``1.0`` to a finished run of its own only
+    when ``rerun_logs``.
 
     :param Path tmp_path: Scratch directory.
     :param SimpleNamespace tracker: The fake W&B server's files.
     :param bool rerun_logs: Whether a rerun logs a run of its own.
-    :param str metric_key: The objective's W&B summary key.
-    :param bool merge_attempts: Whether the objective reduces that key across attempts.
     :return Experiment: The one-trial experiment.
     """
     trainer = write_trainer(
@@ -715,7 +687,7 @@ def _interrupted_wandb_trial(
         f"""
         import json, os, time
         from pathlib import Path
-        {_log_run(tracker.runs, metric_key)}
+        {_log_run(tracker.runs, "x")}
         names =["WANDB_RUN_ID", "WANDB_RESUME", "PHASESWEEP_ATTEMPT_ID"]
         with Path({str(tmp_path / "envs")!r}).open("a") as envs:
             envs.write(json.dumps([os.environ.get(name) for name in names]) + "\\n")
@@ -733,8 +705,8 @@ def _interrupted_wandb_trial(
         base_url=_BASE_URL,
         entity="e",
         project="p",
-        metric_key=metric_key,
-        merge_attempts=merge_attempts,
+        metric_key="x",
+        merge_attempts=False,
         poll_seconds=0.05,
         timeout_seconds=2 if not rerun_logs else 30,
     )
