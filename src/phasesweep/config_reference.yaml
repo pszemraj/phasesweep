@@ -65,7 +65,7 @@ metric: object (required)
 # With repeats under seeded random, n_trials is at least the number of repeat values, and only its whole multiples of that number draw new groups.
 # A search_space without a continuous float range is finite: no sampler draws a configuration twice, and an inherited one comes first.
 # Finite searches, fixed configurations and seeded draws reuse matching trainer inputs across phases. Numeric types must match even at zero.
-# Warning: {phase} or {trial_id} in trial_command or trainer_config keeps results within their phase. Name runs by {run_name}, which does not.
+# Warning: {phase}, {trial_id}, $PHASESWEEP_PHASE or $PHASESWEEP_TRIAL_ID in the command or trainer input limits reuse to one phase. Use {run_name} for names.
 # A fixed configuration (empty search_space, no repeats) is one trial. Trials above it, a finite space's size or whole repeat groups only retry failures.
 # Such a trial retries a failed trainer once. After n_trials is raised again, it also retries one that finished without a usable result.
 # See: ../../docs/config.md#phase-composition
@@ -73,7 +73,7 @@ metric: object (required)
 # Ordered list of phase objects, at least one. Preview the plan and its warnings with run --dry-run. See ../../docs/runtime.md#validate-and-preview
 phases: list[object] (required)
   # Phase name, for example learning_rate: nonempty, with only A-Z a-z 0-9 _ and -, unique ignoring case, and not attempts, generations or tracking in any case.
-  # Renaming a phase starts a new study that goes on from its trials, unless the trainer input holds {phase} or {trial_id}.
+  # A renamed phase keeps eligible trials. See ../../docs/runtime.md#reuse-the-parents-result for renames, splits and merges.
   - name: string (required)
 
     # Target finished trials, an integer >= 1. COMPLETE, INFEASIBLE and FAIL count, including results taken from another phase. Interrupted attempts do not.
@@ -117,7 +117,7 @@ phases: list[object] (required)
         # Under override_format argparse and hydra the choices must also be distinct as command-line values, so [1, "1"] fails under argparse.
         choices: list[null | bool | int | float | string] (required)
 
-        # Variant float: sample a float between low and high. The trainer receives a Python float, unrounded by samplers other than grid even with a step.
+        # Variant float: sample a float between low and high. With a step, every sampler uses the decimal value of low + i * step.
         type: "float" (required)
 
         # Inclusive lower bound, in trainer-defined units.

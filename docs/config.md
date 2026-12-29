@@ -1,8 +1,8 @@
 # Configuration guide
 
-A configuration is one YAML file with the trainer's base inputs, an objective metric, and an ordered list of phases. Use [`phasesweep validate CONFIG` and `phasesweep run CONFIG --dry-run`](runtime.md#validate-and-preview) to check a config and preview its launches.
+A configuration is one UTF-8 YAML mapping with the trainer's base inputs, an objective metric, and an ordered list of phases. Duplicate keys and unknown schema keys are refused. Use [`phasesweep validate CONFIG` and `phasesweep run CONFIG --dry-run`](runtime.md#validate-and-preview) to check a config and preview its launches.
 
-Field types, defaults and validation constraints are in [config_reference.yaml](../src/phasesweep/config_reference.yaml) and available through [`phasesweep explain`](#reference-lookups). For runnable YAML, start with a [template](#templates) or [example.yaml](../examples/example.yaml) for one local CPU toy-trainer attempt. Relative config paths resolve against the YAML file's directory in the CLI and MCP. An `Experiment` built in Python resolves them against the process working directory. See [run-time overrides](#run-time-overrides) for `--set` and the [MCP operator guide](mcp.md#the-catalog) for separate catalog paths.
+Field types, defaults and validation constraints are in [config_reference.yaml](../src/phasesweep/config_reference.yaml) and available through [`phasesweep explain`](#reference-lookups). For runnable YAML, start with a [template](#templates) or [example.yaml](../examples/example.yaml) for one local CPU toy-trainer attempt. Relative `workdir`, journal and `execution.cwd` paths resolve from the YAML file's directory after following any symlinks to the file. An `Experiment` built directly in Python uses the process working directory. See [run-time overrides](#run-time-overrides) for `--set` and the [MCP operator guide](mcp.md#the-catalog) for separate catalog paths.
 
 ## Reference lookups
 
@@ -156,11 +156,11 @@ Paths inside `--set` retain the YAML file's directory as their base, including `
 
 A search space is finite if each key is categorical, an integer range or a float range with a `step` or equal bounds. A float range with distinct bounds and no `step` is continuous. For a stepped float range, the sampler records and launches the decimal lattice point, so a step from `0.05` by `0.1` trains at `0.15` under every sampler. In a finite space, the sampler draws each configuration at most once. After exhausting the space, a phase can only [retry failures](runtime.md#retry-fixed-configurations-and-grids).
 
-`grid` requires a `step` on every float, even with equal bounds. It shuffles the cells using the sampler seed. Set `allow_partial_grid` to run fewer trials than the grid has cells.
+`grid` shuffles up to 4,096 cells (including repeats) using the sampler seed. Every float needs a `step`, even with equal bounds. For logarithmic spacing, supply categorical choices because `grid` rejects `log: true`. Set `allow_partial_grid` to run fewer trials than the grid has cells.
 
 See `phasesweep explain 'phases[].sampler'` for valid settings and [Noisy objectives and small budgets](#noisy-objectives-and-small-budgets) for choosing a sampler.
 
-With persistent storage, see [what a search edit or rename keeps](runtime.md#reuse-the-parents-result) and [how to budget for new values](runtime.md#retry-fixed-configurations-and-grids). For example, adding a key with one choice equal to the value every trial ran at trains nothing. Persistent stochastic searches need `sampler.seed`. Check coverage with the [numeric-edge advisory](runtime.md#a-winner-at-the-edge-of-the-search) and [survivorship check](runtime.md#confound-verdicts).
+With persistent storage, a phase that draws with `random`, `tpe` or `cmaes` needs `sampler.seed`. See [what a search edit or rename keeps](runtime.md#reuse-the-parents-result) and [how to budget for new values](runtime.md#retry-fixed-configurations-and-grids). Adding a key with one choice that matches every trial's input requires no extra training. Check coverage with the [numeric-edge advisory](runtime.md#a-winner-at-the-edge-of-the-search) and [survivorship check](runtime.md#confound-verdicts).
 
 ### Repeats
 
@@ -230,7 +230,7 @@ Similar noise levels make pooling informative. A noisier configuration gets too 
   When the tie check flags a gap inside the noise band, use cost to choose between options. [Stop between stages](#stopping-between-stages) to decide before a child runs. Choosing by a held-out observation makes it a selection signal.
 
 - **Audit one baseline if its noise affects a decision.** Leave `search_space` empty, set `sampler: {type: grid}`, and set `repeats` with `n_trials` equal to the number of values. Compare the group's score and spread in `phasesweep show-winners CONFIG`. The audit samples no parameters for a child to inherit.
-- **Use a log range for scale parameters.** Seeded `random` can cover orders of magnitude with `log: true`, a positive `low`, and no custom `step`. Grid needs explicit log-spaced values. See [draw reproducibility](runtime.md#interrupted-trials-rerun).
+- **Use a log range for scale parameters.** Seeded `random` can cover orders of magnitude with `log: true`, a positive `low`, and no custom `step`. See [grid limits](#search-spaces-and-samplers) and [draw reproducibility](runtime.md#interrupted-trials-rerun).
 - **Size TPE startup to the budget.** TPE starts with `n_startup_trials` random measurements, ten by default. COMPLETE and INFEASIBLE trials count, so failures extend startup. Use seeded `random` or lower `n_startup_trials` if the budget leaves no adaptive draws. TPE and CMA-ES learn from single trials, so pin the trainer seed if its variation would obscure the search.
 - **Give TPE a score for a diverged run.** TPE learns nothing from a failed trial, and a NaN score fails the trial, so a search whose best values lie near divergence can spend its remaining trials on values that diverge. Have the trainer write a large finite loss for such a run. `metric.max` below that loss marks it `INFEASIBLE`, which TPE also steers away from. Do not do this for CMA-ES: it ignores failed trials safely, but a flat penalty can hold it in the diverging region.
 - **Set a time limit.** Use `timeout_seconds_per_phase` with a trial ceiling you would accept running in full. Use `allow_incomplete_on_timeout: true` only if a [partial winner](runtime.md#timeouts-cleanup-and-continuation) is useful.
@@ -451,11 +451,11 @@ PhaseSweep sets `PHASESWEEP_TRIAL_DIR`, `PHASESWEEP_TRIAL_ID`, `PHASESWEEP_PHASE
 
 Before the trainer exits, follow the [result file rules](#objective-evidence-constraints-and-gates) and wait for every child, including data loaders and helpers. Start services that must outlive the trial outside its command. See [process cleanup](runtime.md#timeouts-cleanup-and-continuation) for the grace period and failure rules.
 
-The plan shows the trainer directory and environment contract. [Inspection commands](runtime.md#inspection-commands) describes when PhaseSweep checks trainer executables. A replay that only reads retained results needs no trainer.
+The plan shows the trainer directory and environment contract. See [when PhaseSweep checks trainer executables](runtime.md#validate-and-preview). A replay that only reads retained results needs no trainer.
 
 `inherit_env: none` starts with the base variables listed by `phasesweep explain execution.inherit_env`. Use `inherit_env: [NAME, ...]` to add selected ambient variables or `inherit_env: all` for the whole environment. In every mode, `execution.passthrough_env` adds the listed variables when set, then explicit `env` values take precedence. Quote `env` values so they remain strings. If the trainer cannot import a package or find a program, inspect its [recorded reason and stderr](runtime.md#following-a-run) before widening inheritance.
 
-Before new trials, `run` and `run --dry-run` warn about names listed in either environment list that the composed trainer environment lacks. Base variables, `TMPDIR`, the names PhaseSweep sets for each trial and `CUDA_VISIBLE_DEVICES` are exempt, and `env` or a tracker can supply a listed name. An unset `CUDA_VISIBLE_DEVICES` under `gpu_policy: none` shows the trainer every GPU. `validate` skips this check.
+Before new trials, `run` and `run --dry-run` warn about names listed in either environment list that the composed trainer environment lacks. Base variables, `PYTHONUNBUFFERED`, the names PhaseSweep sets for each trial and `CUDA_VISIBLE_DEVICES` are exempt, and `env` or a tracker can supply a listed name. An unset `CUDA_VISIBLE_DEVICES` under `gpu_policy: none` shows the trainer every GPU. `validate` skips this check.
 
 A persistent study tracks explicit `env` values and names listed in `execution.inherit_env`. Base variables and the other variables passed by `all` reach the trainer untracked. To pin a value such as `PATH`, list its name or set it in `env`. Switching between `none` and `[]` keeps the same study. See [environment comparisons](runtime.md#resolve-a-changed-study-or-trainer-environment) and the [MLflow target check](mlflow.md#configure-the-source-experiment).
 
@@ -513,13 +513,11 @@ writes this file and returns its path:
 }
 ```
 
-The arguments:
-
 - `value` is required and accepts a finite Python or NumPy real scalar. Convert a scalar tensor or a 0-D array with `.item()` or `float()` first.
 - `name`, `split` and `policy` are required keywords. They must equal the extractor's `objective_name`, `split` and `policy`; a mismatch fails the trial.
 - `checkpoint` is a required nonempty string naming the evaluated checkpoint. It must equal the extractor's `checkpoint` when that is set.
 - `step` is a required non-negative integer, equal to the extractor's `expected_step` when that is set.
-- `progress` is optional and maps names such as `tokens` to finite non-negative numbers. The envelope already supplies `step`, so it cannot be a key here. Supply the configured axis when `evaluation_axis` selects one of these names.
+- `progress` is optional and maps names such as `tokens` to finite non-negative numbers. The envelope already supplies `step`, so it cannot be a key here. When `evaluation_axis` selects one of these names, omitting its position fails the trial.
 - `extra` is optional: more top-level fields for the file, as described below.
 
 The helper writes atomically to `PHASESWEEP_OBJECTIVE_PATH`, set only for a `json_envelope` metric and defaulting to `result.json` within the trial directory. It embeds the managed generation ID, attempt ID, and input digest. The digest covers the exact generated trainer configuration or the resolved CLI input record. A later call replaces the envelope. A path edit changes new attempts' destination, and a re-read uses each producing attempt's original path.
