@@ -92,7 +92,7 @@ FailureCode: TypeAlias = Literal[
 
 FailureStage: TypeAlias = Literal["preflight", "execution", "cleanup"]
 #: Where a sweep no MCP run describes stands: running, published, or stopped by a shutdown
-#: signal, by its time limit with or without a finished trial, by another recorded error, or with
+#: signal, by its time limit with or without progress to carry forward, by another recorded error, or with
 #: no outcome recorded.
 OutsideSweepOutcome: TypeAlias = Literal[
     "running", "published", "signal", "timeout", "budget_below_one_trial", "error", "no_outcome"
