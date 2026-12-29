@@ -1,6 +1,6 @@
 """Project what adoption would do to a study, for the reads that write nothing.
 
-A dry run, preflight and ``status`` need the study a run would leave without reading evidence or writing a row. :func:`plan_adoption` walks the kept attempts in memory with :func:`~phasesweep.engine.reread.walk`, once assuming every re-read measures and once assuming every one fails, and :func:`addressed_adoption` and :func:`pending_reread` build the status notices from it. The module is separate from :mod:`phasesweep.engine.reread` because that module is the writing path (:func:`~phasesweep.engine.reread.adopt_kept_attempts`), and these projections only read it: they depend on its walk and never the reverse.
+A dry run, preflight and ``status`` need the study a run would leave without reading evidence or writing a row. :func:`plan_adoption` walks the kept attempts in memory with :func:`~phasesweep.engine.reread.walk`, once assuming every re-read measures and once assuming every one fails, and :func:`pending_reread` builds the status notices from it. The module is separate from :mod:`phasesweep.engine.reread` because that module is the writing path (:func:`~phasesweep.engine.reread.adopt_kept_attempts`), and these projections only read it: they depend on its walk and never the reverse.
 """
 
 from __future__ import annotations
@@ -57,7 +57,7 @@ from phasesweep.engine.study_policy import (
     _standing_abort,
     validate_adopted_environment,
 )
-from phasesweep.engine.taking import NOTHING_LENT, Lending, lend
+from phasesweep.engine.taking import Lending, lend
 from phasesweep.engine.trainings import TrainingPool
 from phasesweep.runtime.json import JsonValue
 from phasesweep.runtime.terminal import and_list, plural
@@ -133,7 +133,8 @@ def plan_adoption(
     if not others and not lending.attempts:
         return None
     record = None
-    if study is None or not study.get_trials(deepcopy=False):
+    rows = () if study is None else study.get_trials(deepcopy=False)
+    if not rows:
         refuse_changed_training(experiment, phase, inherited, others)
         record = _judge_record(
             None, (), study_name, experiment, phase, inherited, recorded_root=None
@@ -155,7 +156,6 @@ def plan_adoption(
     waiting = _released_trials([*complete.study.get_trials(deepcopy=False), *complete.later])
     open_draws = complete.open_draws or failed.open_draws
     if open_draws:
-        rows = () if study is None else study.get_trials(deepcopy=False)
         spent = sum(
             row.user_attrs.get(LEFT_NOTHING_TO_SCORE_ATTR) is not True
             for row in _finished_trials(rows)
@@ -465,14 +465,20 @@ def pending_reread(
         for each in lending.attempts
         if each.continued and ASSUMED_ATTR not in each.owner.trial.user_attrs
     ]
-    projected = addressed_adoption(
-        experiment, phase, address, addressed, others, lending=lending._replace(attempts=former)
+    plan = plan_adoption(
+        experiment,
+        phase,
+        address.inherited,
+        addressed,
+        others,
+        study_name=address.name,
+        lending=lending._replace(attempts=former),
     )
-    if projected is None:
+    if plan is None:
         return None
-    validate_adopted_environment(experiment, phase, projected.plan)
-    reused = projected.plan.whole_run
-    finished = reused.finished + sum(projected.plan.taken.values())
+    validate_adopted_environment(experiment, phase, plan)
+    reused = plan.whole_run
+    finished = reused.finished + sum(plan.taken.values())
     if not finished:
         return None
     if not (reused.rereads or reused.taken_rereads or unsettled):
@@ -482,55 +488,10 @@ def pending_reread(
             _selection_evidence(
                 experiment,
                 phase,
-                projected.plan.failed,
-                siblings=(*lending.former, *projected.plan.siblings),
+                plan.failed,
+                siblings=(*lending.former, *plan.siblings),
             )
         except TrialEvidenceMissingError as exc:
             return exc
-    return _pending_notice(finished, projected.changes, phase.name, unsettled)
-
-
-class AddressedAdoption(NamedTuple):
-    """What a run adopts into the study it addresses, and how its reading differs from theirs."""
-
-    plan: AdoptionPlan
-    #: The reading settings that changed since those trials were read.
-    changes: ReadingChanges
-
-
-def addressed_adoption(
-    experiment: Experiment,
-    phase: Phase,
-    address: StudyAddress,
-    study: optuna.Study | None,
-    others: Sequence[optuna.Study],
-    *,
-    lending: Lending = NOTHING_LENT,
-) -> AddressedAdoption | None:
-    """Project what the next run adopts into the study it addresses, whether or not that study holds rows.
-
-    The attempts actually adopted supply the reading settings the changes are named against.
-
-    :param Experiment experiment: Current config.
-    :param Phase phase: The phase.
-    :param StudyAddress address: The study the run addresses.
-    :param optuna.Study | None study: The addressed study, or None if absent.
-    :param Sequence[optuna.Study] others: The phase's eligible siblings from :func:`reusable_studies`, oldest first.
-    :param Lending lending: What other phases trained for the phase, defaults to nothing.
-    :raises StudyFingerprintMismatchError: See :func:`phasesweep.engine.fingerprints.refuse_changed_training`.
-    :return AddressedAdoption | None: The projection, or ``None`` when the study takes nothing.
-    """
-    plan = plan_adoption(
-        experiment,
-        phase,
-        address.inherited,
-        study,
-        others,
-        study_name=address.name,
-        lending=lending,
-    )
-    if plan is None:
-        return None
-    return AddressedAdoption(
-        plan, plan.whole_run.reading_changes(reading_settings(experiment, phase))
-    )
+    changes = reused.reading_changes(reading_settings(experiment, phase))
+    return _pending_notice(finished, changes, phase.name, unsettled)

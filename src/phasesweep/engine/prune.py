@@ -39,7 +39,7 @@ from phasesweep.config.composition import effective_inherited, parent_layer, win
 from phasesweep.config.io import describe_validation_error, load_experiment_bytes
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import SearchParam, distinct_trials
-from phasesweep.engine.adoption_plan import addressed_adoption
+from phasesweep.engine.adoption_plan import plan_adoption
 from phasesweep.engine.artifact_roots import refuse_copy_sharing_original
 from phasesweep.engine.artifacts import read_yaml_or_none
 from phasesweep.engine.bounds import selection_bounds
@@ -126,7 +126,7 @@ from phasesweep.engine.study_policy import (
     _standing_abort,
     _tripped_streak,
 )
-from phasesweep.engine.taking import _attempt_id, lend, possible_takes
+from phasesweep.engine.taking import NOTHING_LENT, _attempt_id, lend, possible_takes
 from phasesweep.engine.trainings import (
     ExperimentAttempt,
     TrainingPool,
@@ -849,10 +849,18 @@ def _refuse_unplaced_trials(
                 others, _ = reusable_studies(
                     experiment, phase, address.inherited, study, phase_studies, any_shell=True
                 )
-                projected = addressed_adoption(experiment, phase, address, study, others)
+                projected = plan_adoption(
+                    experiment,
+                    phase,
+                    address.inherited,
+                    study,
+                    others,
+                    study_name=address.name,
+                    lending=NOTHING_LENT,
+                )
         # The run also adopts between launches, so a trial it reuses anywhere counts. The changed
         # settings name what needs a re-read when anything does.
-        adopted = None if projected is None else projected.plan.whole_run
+        adopted = None if projected is None else projected.whole_run
         reused = 0 if adopted is None else adopted.rereads or adopted.carried
         if parents := replayed.unresolved.get(phase.name, ()):
             # As status and the dry run say, those parents' next winners choose the study this
@@ -877,10 +885,10 @@ def _refuse_unplaced_trials(
                     f"{' and '.join(map(repr, parents))}, so prune cannot tell which of its "
                     "trials that run selects."
                 )
-        if projected is None or not reused:
+        if adopted is None or not reused:
             continue
         trials = plural(reused, "finished trial")
-        changes = projected.changes.text
+        changes = adopted.reading_changes(reading_settings(experiment, phase)).text
         raise PruneRefusedError(
             f"The reading settings of phase {phase.name!r} changed since {trials} "
             f"{'was' if reused == 1 else 'were'} scored ({changes}), so prune cannot tell which "
