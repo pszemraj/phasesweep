@@ -9,7 +9,7 @@ import pytest
 
 import phasesweep.engine.prune as prune_ops
 from phasesweep import run_experiment
-from phasesweep.config.models import Experiment, Phase
+from phasesweep.config.models import Experiment, Observation, Phase
 from phasesweep.engine.errors import PhaseTrialsFailedError
 from phasesweep.engine.optuna import taken_from
 from phasesweep.engine.paths import (
@@ -19,6 +19,7 @@ from phasesweep.engine.paths import (
 )
 from phasesweep.engine.state import TRIAL_DIR_ATTR, Winner
 from phasesweep.errors import PhaseSweepError
+from phasesweep.evidence.models import JsonExtractor
 from phasesweep.runtime.json import JsonObject
 from tests.conftest import (
     addressed_phase_study,
@@ -658,6 +659,27 @@ def test_producer_can_use_the_borrowers_checkpoint_verdict_after_prune(tmp_path:
     )
     winners = run_experiment(edited)
     assert winners["p"].params == winners["q"].params == {"x": 1}
+    assert count_launches(launches) == 2
+
+
+def test_missing_observation_does_not_retrain_a_pruned_trial(tmp_path: Path) -> None:
+    """A borrower can evaluate its gate from a retained result without the optional observation."""
+    space = {"x": [1, 2]}
+    producer = _phase("p", space)
+    original, launches = _saving_experiment(tmp_path, [producer])
+    run_experiment(original)
+    one = _experiment_dir(original) / _parent_reference(original, 1)
+    prune_ops.prune_trial_directories(original, planned=lambda _: None, deleted=lambda *_: None)
+    assert not one.exists()
+
+    gate = {"type": "json_scalar_bound", "path": "r.json", "key": "loss", "min": 0}
+    extra = Observation(
+        name="speed", extractor=JsonExtractor(type="json", path="extra.json", key="speed")
+    )
+    edited = original.model_copy(
+        update={"observe": [extra], "phases": [producer, _phase("q", space, gates=[gate])]}
+    )
+    assert run_experiment(edited)["q"].params == {"x": 2}
     assert count_launches(launches) == 2
 
 

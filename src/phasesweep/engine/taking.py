@@ -507,7 +507,10 @@ def _as_lent(
         return LentAttempt(owner, results[-1], unasked, measurements, continued)
     record = _trial_attempt(attempt.owner.trial, attempt.phase, _experiment_dir(experiment))
     verdicts = artifact_gate_verdicts(record, gates=phase.gates, measurements=measurements)
-    if uncopied_value_files(record, experiment) or (verdicts is not None and verdicts.untested):
+    # An unavailable observation stays blank. Its file is required only if the
+    # metric, a constraint or a gate also needs it.
+    required = experiment.model_copy(update={"observe": []}) if experiment.observe else experiment
+    if uncopied_value_files(record, required) or (verdicts is not None and verdicts.untested):
         return None
     return LentAttempt(owner, None, unasked, measurements, continued)
 
