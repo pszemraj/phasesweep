@@ -641,6 +641,35 @@ def test_a_corrected_goal_publishes_a_pruned_parent_trial_and_its_child_takes_it
     assert count_launches(launches) == len(trained)
 
 
+def test_prune_keeps_values_from_a_finished_trainer_rejected_by_a_gate(tmp_path: Path) -> None:
+    """An earlier attempt can beat its scored retry when the gate changes after prune."""
+    trainer, launches = write_launching_trainer(
+        tmp_path,
+        """
+        loss, quality, latency = [(0.5, 95, 12), (0.1, 80, 10), (0.9, 95, 25)][launch - 1]
+        out.write_text(json.dumps(dict(loss=loss, quality=quality, latency=latency)))
+        """,
+    )
+
+    def config(target: int, gate: JsonObject) -> Experiment:
+        rule = {"type": "json_scalar_bound", "path": "r.json", **gate}
+        phase = _phase("p", {"x": [1, 2]}, n_trials=target, gates=[rule])
+        return make_experiment(
+            persistent=tmp_path, trainer=trainer, phases=[phase], metric=json_key_metric("loss")
+        )
+
+    for target in (2, 3):
+        prior = config(target, {"key": "quality", "min": 90})
+        assert run_experiment(prior)["p"].metric == 0.5
+    first = Path(phase_trials(prior)[1].user_attrs[TRIAL_DIR_ATTR])
+    assert (first / "r.json").is_file()
+    prune_ops.prune_trial_directories(prior, planned=lambda _: None, deleted=lambda *_: None)
+    assert not first.exists()
+    winner = run_experiment(config(3, {"key": "latency", "max": 20}))["p"]
+    assert winner.metric == 0.1
+    assert count_launches(launches) == 3
+
+
 def test_producer_can_use_the_borrowers_checkpoint_verdict_after_prune(tmp_path: Path) -> None:
     """A passed gate follows the physical attempt back to the phase that trained it."""
     space = {"x": [1, 2]}

@@ -30,6 +30,7 @@ from phasesweep.engine.state import (
     TRAINER_INPUT_ATTR,
     Winner,
     _required_trial_dir,
+    _trainer_seconds,
     constraint_attr,
 )
 from phasesweep.engine.trial_dirs import (
@@ -155,11 +156,11 @@ class _SharedMeasurement:
 
 @dataclass
 class _SharedFiles:
-    """What the measured attempts that trained in one trainer directory read there."""
+    """What the finished trainers in one directory left for later readings."""
 
     #: Each objective and constraint file and trainer input, as the ledger records it.
     measurements: set[_SharedMeasurement] = field(default_factory=set)
-    #: Every measured attempt by ID, with the value files that the JSON gates of every reading
+    #: Every successful trainer by attempt ID, with the value files that the JSON gates of every reading
     #: of it read, whatever its verdict; no record holds their digests.
     gate_values: dict[str, set[str]] = field(default_factory=dict)
 
@@ -204,9 +205,9 @@ def _measured_files(attempt_id: str, provenance: JsonObject) -> set[_SharedMeasu
 
 
 def _shared_measurements(studies: Iterable[optuna.Study]) -> dict[str, _SharedFiles]:
-    """Index what measured attempts read from directories prune may delete.
+    """Index what finished trainers left in directories prune may delete.
 
-    Once one reading measured an attempt, the gates of every reading of it count: a reading that failed it on one gate still passed it on the files of the others.
+    A trainer that exited successfully can still score after a gate or extractor edit, even if no reading has accepted it yet.
 
     :param Iterable[optuna.Study] studies: Studies including the phases that took these measurements.
     :return dict[str, _SharedFiles]: The files by the original trainer directory's phase and name.
@@ -229,12 +230,15 @@ def _shared_measurements(studies: Iterable[optuna.Study]) -> dict[str, _SharedFi
                 continue
             read = gated.setdefault((directory, attempt_id), set())
             read.update(gate_values)
-            if _selection_candidate_identity(trial) is None:
+            scored = _selection_candidate_identity(trial) is not None
+            if not scored and _trainer_seconds(trial) is None:
                 continue
             shared = by_directory.setdefault(directory, _SharedFiles())
             shared.gate_values[attempt_id] = read
             if (trainer_input := _trainer_input_measurement(trial, attempt_id)) is not None:
                 shared.measurements.add(trainer_input)
+            if not scored:
+                continue
             try:
                 provenance = _trial_objective_provenance(trial)
             except (TrialEvidenceMissingError, ValueError):
