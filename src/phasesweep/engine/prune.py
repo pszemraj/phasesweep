@@ -954,7 +954,9 @@ def _keep_pending_takes(
             )
             lending = lend(experiment, phase, inherited, pool, environment)
             if distinct_trials(phase) is None:
-                # A draw that lands on another phase's input takes the recorded score, which no directory has to hold.
+                # A seeded draw can need an unread gate on another phase's checkpoint. Keep the
+                # directory when that gate needs artifacts that won't be copied by prune.
+                artifact_gates = any(path.kind != "value" for path in trial_read_paths(phase.gates))
                 payload = _identity_payload(experiment, phase, inherited)
                 planned = {
                     _attempt_id(attempt.owner.trial)
@@ -967,6 +969,7 @@ def _keep_pending_takes(
                         each
                         for each in lending.attempts
                         if _attempt_id(each.owner.trial) in planned
+                        or (artifact_gates and each.recorded is None)
                     ]
                 )
             if study is None:

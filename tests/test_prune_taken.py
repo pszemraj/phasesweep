@@ -163,6 +163,54 @@ def _phase(name: str, space: dict[str, list[int]], **fields: object) -> Phase:
 _CHECKPOINT: list[JsonObject] = [{"type": "required_file", "path": "best.ckpt"}]
 
 
+@pytest.mark.parametrize("gated", [False, True], ids=["score-only", "artifact-gate"])
+def test_prune_keeps_a_seeded_draws_unread_artifact(tmp_path: Path, gated: bool) -> None:
+    """Pruning before a new phase reuses its seeded draw keeps evidence its gate still reads."""
+    trainer, launches = write_launching_trainer(
+        tmp_path,
+        """
+        out.write_text(json.dumps({"loss": -launch}), encoding="utf-8")
+        out.with_name("model.bin").write_text(str(launch), encoding="utf-8")
+        """,
+    )
+    original = Phase.model_validate(
+        {
+            "name": "continuous",
+            "sampler": {"type": "random", "seed": 13},
+            "n_trials": 3,
+            "search_space": {"y": {"type": "float", "low": 0.1, "high": 1.0}},
+            "gpu_policy": "none",
+        }
+    )
+    experiment = make_experiment(
+        persistent=tmp_path, trainer=trainer, metric=json_key_metric("loss"), phases=[original]
+    )
+    run_experiment(experiment)
+    recorded = addressed_phase_study(experiment, "continuous").trials[0]
+    reference = _trial_dir_reference(Path(str(recorded.user_attrs[TRIAL_DIR_ATTR])))
+    checkpoint = _experiment_dir(experiment) / reference / "model.bin"
+    assert checkpoint.read_text(encoding="utf-8") == "1"
+    renamed = original.model_copy(update={"name": "coarse"})
+    run_experiment(experiment.model_copy(update={"phases": [renamed]}))
+    entrant = Phase.model_validate(
+        {
+            **original.model_dump(),
+            "n_trials": 1,
+            "gates": [{"type": "required_file", "path": "model.bin"}] if gated else [],
+        }
+    )
+    sweep = experiment.model_copy(update={"phases": [renamed, entrant]})
+    config = write_experiment_config(tmp_path / "exp.yaml", sweep)
+
+    invoke_cli(["prune", str(config), "--confirm"])
+
+    assert checkpoint.exists() is gated
+    winner = run_experiment(sweep)["continuous"]
+    assert winner.trial_dir == reference
+    assert winner.metric == recorded.value
+    assert count_launches(launches) == 3
+
+
 @pytest.mark.parametrize("case", ["child", "grandchild", "settled beside open"])
 def test_prune_keeps_a_parents_loser_that_a_fixed_value_makes_the_childs_draw(
     tmp_path: Path, case: str
