@@ -279,61 +279,52 @@ def test_a_value_that_always_crashes_beside_misread_ones_is_retried_once(
 
 @pytest.mark.integration
 @pytest.mark.parametrize(
-    ("edit", "targets"),
+    ("taken", "edit", "targets"),
     [
-        ("none", [8]),
-        ("metric", [8]),
-        ("gate", [8]),
-        ("value-added", [8, 9]),
-        ("value-added", [9]),
+        pytest.param(False, "none", (8,), id="none-targets0"),
+        pytest.param(False, "metric", (8,), id="metric-targets1"),
+        pytest.param(False, "gate", (8,), id="gate-targets2"),
+        pytest.param(False, "value-added", (8, 9), id="value-added-targets3"),
+        pytest.param(False, "value-added", (9,), id="value-added-targets4"),
+        pytest.param(True, "none", (8,), id="taken-none"),
+        pytest.param(True, "no-gate", (8,), id="taken-no-gate"),
+        pytest.param(True, "gate", (8,), id="taken-gate"),
+        pytest.param(True, "metric", (8,), id="taken-metric"),
+        pytest.param(True, "metric", (7, 8), id="taken-metric-before-raise"),
     ],
 )
 def test_a_raise_by_one_launches_one_trial_after_a_retry_scored(
-    tmp_path: Path, edit: str, targets: list[int]
+    tmp_path: Path, taken: bool, edit: str, targets: tuple[int, ...]
 ) -> None:
-    """Of four values one scores, one is unreadable and two crash. A raise by three retries those three, and only the unreadable one scores. All seven trials stay spent, so each further trial of the target launches one, whatever else the edit changes."""
-    trainer, calls = _scripted_trainer(tmp_path, "FFN.FF.")
-
+    """A successful retry of an unread result or a taken result leaves all seven trials spent."""
+    script = ".FF.FF." if taken else "FFN.FF."
+    trainer, calls = _scripted_trainer(tmp_path, script, keeps_file_from=int(taken))
     shaped = partial(_shaped, tmp_path, trainer, limit=9, high=4)
-    for target in (4, 7):
-        run_experiment(shaped(target))
-        assert len(calls.read_text().splitlines()) == target
+    gates: tuple[RequiredFileGate, ...] = ()
+    earlier: list[Phase] = []
+    if taken:
+        # The donor does not write model.bin on its first launch, so p's gate rejects its result.
+        donor = shaped(1, space={"x": IntParam(type="int", low=2, high=2)}).phase("p")
+        earlier.append(donor.model_copy(update={"name": "a"}))
+        gates = (RequiredFileGate(type="required_file", path="model.bin"),)
 
-    high = 5 if edit == "value-added" else 4
-    metric = _BOUNDED_X if edit == "metric" else _DEFAULT_X
-    gates = (RequiredFileGate(type="required_file", path="stdout.log"),) if edit == "gate" else ()
-    for target in [*targets, targets[-1]]:
-        run_experiment(shaped(target, high=high, metric=metric, gates=gates))
-        assert len(calls.read_text().splitlines()) == target
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    ("edit", "targets"),
-    [("none", [8]), ("no-gate", [8]), ("gate", [8]), ("metric", [8]), ("metric", [7, 8])],
-)
-def test_a_raise_by_one_launches_one_trial_after_a_retry_replaced_a_taken_result(
-    tmp_path: Path, edit: str, targets: list[int]
-) -> None:
-    """An earlier phase trained one of four values without the file that this phase's gate requires, one value scores and two crash. A raise by three retries those three, and only the taken value's retry scores. The taken result stays one of the seven trials spent, so the next trial of the target launches one, whatever else the edit changes."""
-    trainer, calls = _scripted_trainer(tmp_path, ".FF.FF.", keeps_file_from=1)
-    kept = RequiredFileGate(type="required_file", path="model.bin")
-    also = RequiredFileGate(type="required_file", path="stdout.log")
-
-    shaped = partial(_shaped, tmp_path, trainer, limit=9, high=4)
-    lender = shaped(1, space={"x": IntParam(type="int", low=2, high=2)}).phase("p")
-    lender = lender.model_copy(update={"name": "a"})
-
-    edited_gates = {"no-gate": (), "gate": (kept, also)}.get(edit, (kept,))
+    edited_gates = gates
+    if edit == "no-gate":
+        edited_gates = ()
+    elif edit == "gate":
+        edited_gates = (*gates, RequiredFileGate(type="required_file", path="stdout.log"))
     edited_metric = _BOUNDED_X if edit == "metric" else _DEFAULT_X
-    for target, gates, metric in [
-        (4, (kept,), _DEFAULT_X),
-        (7, (kept,), _DEFAULT_X),
-        *((target, edited_gates, edited_metric) for target in [*targets, targets[-1]]),
+    edited_high = 5 if edit == "value-added" else 4
+    for target, high, metric, required in [
+        (4, 4, _DEFAULT_X, gates),
+        (7, 4, _DEFAULT_X, gates),
+        *((target, edited_high, edited_metric, edited_gates) for target in (*targets, targets[-1])),
     ]:
-        experiment = shaped(target, gates=gates, metric=metric)
-        run_experiment(experiment.model_copy(update={"phases": [lender, *experiment.phases]}))
-        assert len(calls.read_text().splitlines()) == target
+        experiment = shaped(target, high=high, metric=metric, gates=required)
+        if earlier:
+            experiment = experiment.model_copy(update={"phases": [*earlier, *experiment.phases]})
+        run_experiment(experiment)
+        assert count_launches(calls) == target
 
 
 @pytest.mark.integration
