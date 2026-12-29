@@ -160,16 +160,13 @@ def test_interrupted_first_draw_keeps_a_tie(tmp_path: Path) -> None:
     parent, _ = _search(2, 3, n_trials=2)
     parent.update({"n_jobs": 2, "allow_no_gpu_isolation": True})
     original = parent_child_experiment(tmp_path, trainer, parent=parent, parent_only=True)
-    runs = PhasesweepRuns(tmp_path)
-    try:
+    with PhasesweepRuns(tmp_path).managed() as runs:
         runs.interrupt_when(
             write_experiment_config(tmp_path / "experiment.yaml", original),
             lambda: (tmp_path / "started").exists() and "COMPLETE" in runs.log.read_text(),
             signal.SIGINT,
             waiting_for="the second draw to finish",
         )
-    finally:
-        runs.kill_survivors()
     edited = parent_child_experiment(
         tmp_path, trainer, parent=parent, parent_only=True, key="loss2"
     )
@@ -234,16 +231,13 @@ def test_expanded_groups_take_measured_members_before_ranking(
     pairs, triples = config(0, 1), config(0, 1, 2)
     if interrupted:
         (tmp_path / "saves").touch()
-        runs = PhasesweepRuns(tmp_path)
-        try:
+        with PhasesweepRuns(tmp_path).managed() as runs:
             runs.interrupt_when(
                 write_experiment_config(tmp_path / "experiment.yaml", pairs),
                 (tmp_path / "waiting").exists,
                 signal.SIGINT,
                 waiting_for="the fourth member",
             )
-        finally:
-            runs.kill_survivors()
         p, sibling = triples.phases
         repair = sibling.model_copy(
             update={

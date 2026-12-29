@@ -11,7 +11,7 @@ import sys
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import NamedTuple
+from typing import NamedTuple, Self
 
 import optuna
 from click.testing import CliRunner
@@ -406,21 +406,28 @@ class PhasesweepRuns:
         proc = self.spawn(config, *options)
         assert proc.wait(timeout=_WAIT_SECONDS) == 0, self.log.read_text()
 
-    def kill_survivors(self) -> None:
-        """Kill every spawned run still alive and every trainer group its trials recorded."""
-        for proc in self.spawned:
-            if proc.poll() is None:
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(proc.pid, signal.SIGKILL)
-                proc.wait(timeout=10)
-        for path in self.root.rglob(PROCESS_IDENTITY_FILE):
-            identity = json.loads(path.read_text())
-            kill_stale_group(
-                identity["pid"],
-                identity["proc_starttime"],
-                pgid=identity["pgid"],
-                grace_seconds=1.0,
-            )
+    @contextlib.contextmanager
+    def managed(self) -> Iterator[Self]:
+        """Yield the run owner, then kill surviving runners and their recorded trainers.
+
+        :return Iterator[Self]: The run owner, preserving its concrete type.
+        """
+        try:
+            yield self
+        finally:
+            for proc in self.spawned:
+                if proc.poll() is None:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    proc.wait(timeout=10)
+            for path in self.root.rglob(PROCESS_IDENTITY_FILE):
+                identity = json.loads(path.read_text())
+                kill_stale_group(
+                    identity["pid"],
+                    identity["proc_starttime"],
+                    pgid=identity["pgid"],
+                    grace_seconds=1.0,
+                )
 
 
 class RerunHarness(PhasesweepRuns):

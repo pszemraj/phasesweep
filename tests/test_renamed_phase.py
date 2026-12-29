@@ -113,11 +113,8 @@ class _Sweep(PhasesweepRuns):
 @pytest.fixture
 def sweep(tmp_path: Path) -> Iterator[_Sweep]:
     """Yield the runs and kill whatever they leave alive."""
-    built = _Sweep(tmp_path)
-    try:
+    with _Sweep(tmp_path).managed() as built:
         yield built
-    finally:
-        built.kill_survivors()
 
 
 def _grid(name: str, *values: int, n_trials: int | None = None, **fields: object) -> Phase:

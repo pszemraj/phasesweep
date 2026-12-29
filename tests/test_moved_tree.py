@@ -223,11 +223,8 @@ def _trainer_ending(project: Path) -> dict[str, object]:
 @pytest.fixture
 def runs(tmp_path: Path) -> Iterator[PhasesweepRuns]:
     """Spawned runs, killed with their trainers at teardown."""
-    spawned = PhasesweepRuns(tmp_path)
-    try:
+    with PhasesweepRuns(tmp_path).managed() as spawned:
         yield spawned
-    finally:
-        spawned.kill_survivors()
 
 
 def _interrupt_trial_1(

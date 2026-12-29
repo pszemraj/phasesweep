@@ -213,11 +213,8 @@ class _CleanSweeps:
         if (trainer, config_name) not in self.done:
             root = self.factory.mktemp(f"clean-{trainer}-{Path(config_name).stem}")
             sweep = Sweep.of(trainer, config_name, root, self.mlflow)
-            runs = PhasesweepRuns(root)
-            try:
+            with PhasesweepRuns(root).managed() as runs:
                 runs.complete(sweep.config, *sweep.options)
-            finally:
-                runs.kill_survivors()
             self.done[trainer, config_name] = sweep
         return self.done[trainer, config_name]
 
@@ -323,11 +320,8 @@ def test_stepped_warmup_matches_the_fixed_training_schedule(tmp_path: Path) -> N
         },
     ]
     config.write_text(yaml.safe_dump(raw), encoding="utf-8")
-    runs = PhasesweepRuns(tmp_path)
-    try:
+    with PhasesweepRuns(tmp_path).managed() as runs:
         runs.complete(config)
-    finally:
-        runs.kill_survivors()
 
     root = tmp_path / "runs" / raw["experiment"]
     winner = next(root.glob("generations/*/phases/comparison/winner.yaml"))
@@ -354,11 +348,8 @@ def test_accelerate_loop_reports_a_single_update(
         "--set",
         "phases[learning_rate].n_trials=1",
     )
-    runs = PhasesweepRuns(tmp_path)
-    try:
+    with PhasesweepRuns(tmp_path).managed() as runs:
         runs.complete(sweep.config, *sweep.options)
-    finally:
-        runs.kill_survivors()
 
     (trial_dir,) = sweep.trial_dirs()
     (row,) = trace(trial_dir)
@@ -406,9 +397,8 @@ def test_interrupted_trial_resumes_from_its_checkpoint_in_place(
             and trace_file.read_text(encoding="utf-8").count("\n") > stop_after
         )
 
-    runs = PhasesweepRuns(tmp_path)
     restored_step = None
-    try:
+    with PhasesweepRuns(tmp_path).managed() as runs:
         runs.interrupt_when(
             sweep.config,
             past_checkpoint,
@@ -428,8 +418,6 @@ def test_interrupted_trial_resumes_from_its_checkpoint_in_place(
             # The Trainer writes this file in place after saving the rest of the checkpoint.
             newest.write_text("{", encoding="utf-8")
         runs.complete(sweep.config, *sweep.options)
-    finally:
-        runs.kill_survivors()
 
     (trial_dir,) = sweep.trial_dirs()
     clean_dir = clean.trial_dirs()[0]
@@ -520,8 +508,7 @@ def test_trial_stopped_after_its_final_checkpoint_reruns_without_training_and_re
         last_file = window.last_file.format(n=sweep.max_steps)
         return bool(trial_dirs) and (trial_dirs[0] / "checkpoints" / last_file).is_file()
 
-    runs = PhasesweepRuns(tmp_path)
-    try:
+    with PhasesweepRuns(tmp_path).managed() as runs:
         runs.interrupt_when(
             sweep.config,
             final_checkpoint_saved,
@@ -532,8 +519,6 @@ def test_trial_stopped_after_its_final_checkpoint_reruns_without_training_and_re
         (trial_dir,) = sweep.trial_dirs()
         assert not (trial_dir / "result.json").exists(), "trial already reported its objective"
         runs.complete(sweep.config, *sweep.options)
-    finally:
-        runs.kill_survivors()
 
     rows = trace(trial_dir)
     assert [row["update"] for row in rows] == list(range(1, sweep.max_steps + 1))

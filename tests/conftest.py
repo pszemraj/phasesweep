@@ -1779,9 +1779,6 @@ def harness(tmp_path: Path) -> Iterator[RerunHarness]:
     # recovery_helpers imports this module, so the class is imported at call time.
     from tests.recovery_helpers import RerunHarness
 
-    built = RerunHarness(tmp_path)
-    try:
+    with RerunHarness(tmp_path).managed() as built:
         yield built
-    finally:
-        built.kill_survivors()
-        built.release()
+    built.release()
