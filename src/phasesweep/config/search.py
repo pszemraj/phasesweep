@@ -409,15 +409,14 @@ def draws_adaptively(phase: Phase) -> bool:
 
 
 def draws_by_result(phase: Phase) -> bool:
-    """Say whether results to come decide which known points a phase's draws land on: under tpe and cmaes in part of a finite space.
+    """Say whether results to come decide which known points the sampler draws.
 
-    In an endless space, only a draw that no result steers can be exactly a known point, such as tpe's random startup, and that one can be told before its trials run.
+    After an edit, a seeded adaptive search can return to a trial it drew after startup, even in a continuous space. A search that covers its whole space can use every result before asking.
 
     :param Phase phase: The phase.
     :return bool: Whether they do.
     """
-    finite = distinct_trials(phase) is not None
-    return finite and draws_adaptively(phase) and not draws_whole_space(phase)
+    return draws_known_points(phase) and draws_adaptively(phase) and not draws_whole_space(phase)
 
 
 def draws_known_points(phase: Phase) -> bool:

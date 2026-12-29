@@ -231,6 +231,81 @@ def test_the_dry_run_bounds_the_launches_of_every_outcome_of_the_re_reads(
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("rank_changes", [False, True], ids=["same-ranking", "changed-ranking"])
+def test_a_continuous_tpe_retest_can_fill_a_draw_after_startup(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, rank_changes: bool
+) -> None:
+    """A retested winner can fill an adaptive draw, and the preview covers a changed ranking."""
+    launches = tmp_path / "launches"
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        f"""
+        import argparse, json
+        from pathlib import Path
+
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--out", type=Path, required=True)
+        parser.add_argument("--x", type=float, default=0.5)
+        parser.add_argument("--y", type=int, required=True)
+        args = parser.parse_args()
+        with Path({str(launches)!r}).open("a", encoding="utf-8") as log:
+            log.write(f"{{args.y}} {{args.x!r}}\\n")
+        loss = -args.x if {rank_changes!r} and args.y == 0 else args.x
+        args.out.write_text(json.dumps({{"loss": loss}}), encoding="utf-8")
+        """,
+    )
+    parent = Phase(
+        name="p",
+        gpu_policy="none",
+        sampler=Sampler(type="grid"),
+        n_trials=1,
+        search_space={"y": CategoricalParam(type="categorical", choices=[0])},
+    )
+    search = Phase(
+        name="c",
+        gpu_policy="none",
+        inherits=["p"],
+        sampler=Sampler(type="tpe", seed=7, n_startup_trials=2),
+        n_trials=3,
+        search_space={"x": FloatParam(type="float", low=0, high=1)},
+    )
+    original = make_experiment(
+        persistent=tmp_path,
+        trainer=trainer,
+        metric=json_key_metric("loss"),
+        phases=[parent, search],
+    )
+    point = run_experiment(original)["c"].params["x"]
+    new_parent = parent.model_copy(
+        update={"search_space": {"y": CategoricalParam(type="categorical", choices=[1])}}
+    )
+    retest = Phase(
+        name="q",
+        gpu_policy="none",
+        inherits=["p"],
+        sampler=Sampler(type="grid"),
+        n_trials=1,
+        search_space={"x": CategoricalParam(type="categorical", choices=[point])},
+    )
+    retested = original.model_copy(update={"phases": [new_parent, retest]})
+    donor = run_experiment(retested)["q"]
+    edited = retested.model_copy(update={"phases": [new_parent, retest, search]})
+    before = launches.read_text().splitlines()
+
+    lines = _preview(edited, tmp_path, caplog)
+    winner = run_experiment(edited)["c"]
+
+    assert "c  would launch 2 to 3 trials, depending on the values its sampler draws" in lines
+    after = launches.read_text().splitlines()
+    assert len(after) - len(before) == (3 if rank_changes else 2)
+    assert len(after) == len(set(after))
+    if not rank_changes:
+        assert winner.attempt_id == donor.attempt_id
+    assert run_experiment(edited)["c"].attempt_id == winner.attempt_id
+    assert launches.read_text().splitlines() == after
+
+
+@pytest.mark.integration
 def test_mixed_re_reads_can_change_which_adaptive_draws_need_launches(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
