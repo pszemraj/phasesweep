@@ -49,7 +49,7 @@ from tests.mcp_helpers import (
     make_mcp_app,
     run_claimed_runner,
     runner_argv,
-    wait_for_mcp_terminal,
+    wait_for_mcp_run,
     write_mcp_catalog,
     write_slow_mcp_config,
     write_srv_catalog,
@@ -157,7 +157,7 @@ def test_damaged_storage_recovery_unblocks_launches(tmp_path: Path) -> None:
     # Nothing of the dead run is left running, so it holds up no other experiment.
     other_id = app.launch("other")["run_id"]
     assert isinstance(other_id, str)
-    assert wait_for_mcp_terminal(app, other_id, timeout=30) == "succeeded"
+    assert wait_for_mcp_run(app, other_id, timeout=30, until_running_trial=False) == "succeeded"
 
     for confirm in (False, True):
         blocked = recover_run_cli(registry.state_dir, run_id, confirm=confirm)
@@ -174,7 +174,7 @@ def test_damaged_storage_recovery_unblocks_launches(tmp_path: Path) -> None:
     assert recovered["failure"]["retryable"] is True
     relaunch_id = app.launch("t")["run_id"]
     assert isinstance(relaunch_id, str)
-    assert wait_for_mcp_terminal(app, relaunch_id, timeout=30) == "succeeded"
+    assert wait_for_mcp_run(app, relaunch_id, timeout=30, until_running_trial=False) == "succeeded"
 
 
 @pytest.mark.integration

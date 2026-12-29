@@ -28,7 +28,7 @@ from tests.mcp_helpers import (
     runner_argv,
     runner_main,
     stage_dead_run,
-    wait_for_mcp_terminal,
+    wait_for_mcp_run,
     write_mcp_catalog,
 )
 from tests.recovery_helpers import PhasesweepRuns, recover_run_cli
@@ -686,7 +686,7 @@ def test_a_copied_projects_catalog_neither_lists_nor_cancels_the_originals_live_
         with pytest.raises(McpToolError, match=run_id):
             copy.launch("srv")
         (gate / "hold-0").unlink()
-        ended = wait_for_mcp_terminal(app, run_id, timeout=60)
+        ended = wait_for_mcp_run(app, run_id, timeout=60, until_running_trial=False)
     finally:
         cancel_mcp_run_quietly(app, run_id)
 

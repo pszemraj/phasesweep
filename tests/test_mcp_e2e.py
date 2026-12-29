@@ -44,7 +44,7 @@ from tests.mcp_helpers import (
     make_mcp_app,
     side_effect_app,
     slow_mcp_config_text,
-    wait_for_mcp_running_trial,
+    wait_for_mcp_run,
     write_mcp_config_catalog,
 )
 
@@ -175,7 +175,7 @@ def test_launch_then_cancel_from_restarted_server_then_relaunch(tmp_path: Path) 
     run_id = app.launch("slow")["run_id"]
     second_run_id = None
     try:
-        got = wait_for_mcp_running_trial(app, run_id, timeout=30)
+        got = wait_for_mcp_run(app, run_id, timeout=30, until_running_trial=True)
         assert got == "running", f"expected a running trial, got {got}"
         # A second launch while one is live is refused.
         with pytest.raises(ExperimentBusyError, match="already has a running sweep"):
@@ -218,7 +218,7 @@ def test_sweep_guard_serializes_mcp_sweeps(tmp_path: Path) -> None:
     run_a = app.launch("slowa")["run_id"]
     run_b = None
     try:
-        assert wait_for_mcp_running_trial(app, run_a, timeout=30) == "running"
+        assert wait_for_mcp_run(app, run_a, timeout=30, until_running_trial=True) == "running"
         with pytest.raises(SweepsRunningError) as exc_info:
             app.launch("slowb")
         assert repr(run_a) in str(exc_info.value)
