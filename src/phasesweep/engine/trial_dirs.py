@@ -62,8 +62,20 @@ class ProducingAttempt(NamedTuple):
         return named[1]
 
 
+def numbered_trials(trials: Iterable[FrozenTrial]) -> dict[int, FrozenTrial]:
+    """Index a study's trials by their number.
+
+    :param Iterable[FrozenTrial] trials: The rows in trial-number order.
+    :return dict[int, FrozenTrial]: The indexed rows in the same order.
+    """
+    return {trial.number: trial for trial in trials}
+
+
 def producing_attempts(
-    studies: Sequence[Study], *, root: Path | None = None
+    studies: Sequence[Study],
+    *,
+    root: Path | None = None,
+    study_rows: Mapping[Study, Mapping[int, FrozenTrial]] | None = None,
 ) -> dict[str, ProducingAttempt]:
     """Resolve physical attempts by ID across all studies of a phase, each owned by the study that launched it.
 
@@ -75,12 +87,17 @@ def producing_attempts(
     :param Path | None root: The artifact root where the tree is now, whose frozen generations
         tell apart studies sharing an attempt; without it they are read where each attempt's
         directory was recorded, defaults to None.
+    :param Mapping[Study, Mapping[int, FrozenTrial]] | None study_rows: Numbered rows already read for each supplied study.
     :return dict[str, ProducingAttempt]: Unambiguous producing rows by attempt ID.
     """
     from phasesweep.engine.study_policy import _allocated_generations
 
     numbered = {
-        study.study_name: {trial.number: trial for trial in study.get_trials(deepcopy=False)}
+        study.study_name: (
+            numbered_trials(study.get_trials(deepcopy=False))
+            if study_rows is None
+            else study_rows[study]
+        )
         for study in studies
     }
     rows = {

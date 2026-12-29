@@ -357,6 +357,8 @@ def redrawn_params(
     payload: JsonObject,
     phase: Phase,
     layer: ParentLayer = NO_PARENT,
+    *,
+    trials: Collection[optuna.trial.FrozenTrial] | None = None,
 ) -> dict[int, JsonObject]:
     """Find the params under which a phase draws again what the trials of a study trained.
 
@@ -365,6 +367,7 @@ def redrawn_params(
     :param JsonObject payload: The phase's current identity payload.
     :param Phase phase: The phase.
     :param ParentLayer layer: What the phase inherits, if ``payload`` holds marks, so that a trial counts while some selection makes the phase draw it, defaults to no open value.
+    :param Collection[optuna.trial.FrozenTrial] | None trials: A snapshot of the study's trials, or None to read them.
     :return dict[int, JsonObject]: The params by trial number, without the trials it no longer draws.
     """
     source = _payload_today(experiment, study)
@@ -372,7 +375,9 @@ def redrawn_params(
         return {}
     searched = json_object(json_object(source["phase"])["search_space"]).keys()
     found = {}
-    for trial in study.get_trials(deepcopy=False):
+    if trials is None:
+        trials = study.get_trials(deepcopy=False)
+    for trial in trials:
         # A trial stopped before it drew its values trained nothing.
         if searched <= trial.params.keys():
             trained = trained_input(source, json_object(trial.params))

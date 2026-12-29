@@ -145,6 +145,7 @@ from phasesweep.engine.trial_dirs import (
     ProducingAttempt,
     directory_history,
     directory_launches,
+    numbered_trials,
     producing_attempts,
 )
 from phasesweep.errors import ProcessCleanupUncertainError
@@ -394,8 +395,9 @@ def kept_attempts(
     :param Lending lending: What other phases trained for the phase.
     :return list[_Candidate]: The terminal and interrupted attempts whose input a draw of this study trains.
     """
+    current_trials = study.get_trials(deepcopy=False)
     present: set[object] = set()
-    for trial in study.get_trials(deepcopy=False):
+    for trial in current_trials:
         present.add(trial.user_attrs.get(ATTEMPT_ID_ATTR))
         present.update(trial.user_attrs.get(PASSED_OVER_ATTR, ()))
     taken = [
@@ -425,9 +427,13 @@ def kept_attempts(
     readings: dict[str, list[JsonObject]] = {}
     has_artifacts = any(artifact_path(gate) is not None for gate in phase.gates)
     pool = [kept for kept in taken if not kept.lent]
-    owners = producing_attempts((study, *others), root=_experiment_dir(experiment))
+    study_rows = {other: numbered_trials(other.get_trials(deepcopy=False)) for other in others}
+    study_rows[study] = numbered_trials(current_trials)
+    owners = producing_attempts(
+        (study, *others), root=_experiment_dir(experiment), study_rows=study_rows
+    )
     for other in (*others, study):
-        rows = {trial.number: trial for trial in other.get_trials(deepcopy=False)}
+        rows = study_rows[other]
         reading = recorded_reading(other)
         matches = same_extraction(reading, current)
         gates = recorded_gates(reading) if has_artifacts else []
@@ -449,7 +455,10 @@ def kept_attempts(
                     GateMeasurement(trial, gates, original)
                 )
     drawn = {
-        other.study_name: redrawn_params(experiment, other, payload, phase) for other in others
+        other.study_name: redrawn_params(
+            experiment, other, payload, phase, trials=study_rows[other].values()
+        )
+        for other in others
     }
     same_search = {other.study_name: _same_search(study, other) for other in others}
     for attempt_id, owner in owners.items():
@@ -491,7 +500,10 @@ def kept_attempts(
     spent: set[object] = set()
     queued: set[object] = set()
     for other in sorted((*lending.former, *others), key=lambda study: study._study_id):
-        trials = other.get_trials(deepcopy=False)
+        if other not in study_rows:
+            study_rows[other] = numbered_trials(other.get_trials(deepcopy=False))
+        rows = study_rows[other]
+        trials = rows.values()
         finished = _finished_trials(trials)
         rerun = {row.user_attrs.get(RERUN_OF_ATTR) for row in trials if row.state.is_finished()}
         # An interrupted study leaves the failures it had not reached to the next one.
@@ -510,7 +522,7 @@ def kept_attempts(
                 allocations.setdefault(attempt, len(allocations))
         spent.update(row.user_attrs.get(ATTEMPT_ID_ATTR) for row in finished)
         queued.update(
-            trials[number].user_attrs.get(ATTEMPT_ID_ATTR)
+            rows[number].user_attrs.get(ATTEMPT_ID_ATTR)
             for row in trials
             if row.state == optuna.trial.TrialState.WAITING
             and isinstance(number := row.user_attrs.get(RERUN_OF_ATTR), int)
