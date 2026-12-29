@@ -84,6 +84,8 @@ from tests.recovery_helpers import runner_once
 
 pytestmark = pytest.mark.integration
 
+_X_RESULT_ARGS = ('"--out", type=Path, required=True', '"--x", type=int, required=True')
+
 
 def _experiment(tmp_path: Path, *, key: str = "loss", **phase: object) -> Experiment:
     """Build a phase, four random trials unless overridden, whose trainer writes ``r.json`` and a
@@ -905,17 +907,13 @@ def test_prune_preserves_value_paths_from_the_producing_config(tmp_path: Path) -
     write_trainer(
         tmp_path / "trainer.py",
         """
-        import argparse, json
-        from pathlib import Path
+        import json
 
-        ap = argparse.ArgumentParser()
-        ap.add_argument("--out", type=Path, required=True)
-        ap.add_argument("--x", type=int, required=True)
-        args = ap.parse_args()
         args.out.write_text(json.dumps({"loss": args.x, "double": 2 * args.x}))
         (args.out.parent / "earlier.json").write_text(json.dumps({"ok": True, "x": args.x}))
         (args.out.parent / "current.json").write_text(json.dumps({"ok": True}))
         """,
+        arguments=_X_RESULT_ARGS,
     )
     earlier_gate = JsonEqualsGate(type="json_equals", path="earlier.json", key="ok", value=True)
     observation = Observation(
@@ -950,16 +948,12 @@ def test_prune_keeps_a_file_only_another_readings_observation_read(tmp_path: Pat
     write_trainer(
         tmp_path / "trainer.py",
         """
-        import argparse, json
-        from pathlib import Path
+        import json
 
-        ap = argparse.ArgumentParser()
-        ap.add_argument("--out", type=Path, required=True)
-        ap.add_argument("--x", type=int, required=True)
-        args = ap.parse_args()
         args.out.write_text(json.dumps({"loss": args.x, "aux": {"double": 2 * args.x}}))
         (args.out.parent / "eval.json").write_text(json.dumps({"score": -args.x}))
         """,
+        arguments=_X_RESULT_ARGS,
     )
     grid = {
         "search_space": {"x": IntParam(type="int", low=1, high=2)},
@@ -1044,16 +1038,12 @@ def test_prune_keeps_an_interrupted_readings_saved_repeat_winner(tmp_path: Path)
     write_trainer(
         tmp_path / "trainer.py",
         """
-        import argparse, json
-        from pathlib import Path
-        ap = argparse.ArgumentParser()
-        ap.add_argument("--out", type=Path, required=True)
-        ap.add_argument("--x", type=int, required=True)
-        ap.add_argument("--seed", type=int, required=True)
-        args = ap.parse_args()
+        import json
+
         losses = [[0, 0, 9], [2, 2, 2], [4, 4, 4]]
         args.out.write_text(json.dumps({"loss": losses[args.x][args.seed]}))
         """,
+        arguments=(*_X_RESULT_ARGS, '"--seed", type=int, required=True'),
     )
     grid = {
         "search_space": {"x": IntParam(type="int", low=0, high=2)},
@@ -1250,6 +1240,13 @@ def test_a_dry_run_counts_pruned_trials_whose_envelope_constraint_file_was_not_k
     assert any(line.endswith(notice) for line in plan_lines(caplog))
 
 
+_THREE_CELL_GRID = {
+    "search_space": {"x": IntParam(type="int", low=1, high=3)},
+    "sampler": Sampler(type="grid", seed=1),
+    "n_trials": 3,
+}
+
+
 def test_prune_refuses_a_changed_reading_until_a_run_rereads_its_trials(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1263,25 +1260,16 @@ def test_prune_refuses_a_changed_reading_until_a_run_rereads_its_trials(
     write_trainer(
         tmp_path / "trainer.py",
         """
-        import argparse, json
-        from pathlib import Path
+        import json
 
-        ap = argparse.ArgumentParser()
-        ap.add_argument("--out", type=Path, required=True)
-        ap.add_argument("--x", type=int, required=True)
-        args = ap.parse_args()
         args.out.write_text(json.dumps({"loss": args.x, "corrected": -args.x}))
         """,
+        arguments=_X_RESULT_ARGS,
     )
-    grid = {
-        "search_space": {"x": IntParam(type="int", low=1, high=3)},
-        "sampler": Sampler(type="grid", seed=1),
-        "n_trials": 3,
-    }
-    original = _experiment(tmp_path, **grid)
+    original = _experiment(tmp_path, **_THREE_CELL_GRID)
     assert run_experiment(original)["p"].metric == 1
     directories = {row.params["x"]: _directory(row) for row in _rows(original)}
-    edited = _experiment(tmp_path, key="corrected", **grid)
+    edited = _experiment(tmp_path, key="corrected", **_THREE_CELL_GRID)
 
     refusal = (
         "The reading settings of phase 'p' changed since 3 finished trials were scored "
@@ -1316,23 +1304,14 @@ def test_the_winner_of_two_readings_is_named_the_current_winner(tmp_path: Path) 
     write_trainer(
         tmp_path / "trainer.py",
         """
-        import argparse, json
-        from pathlib import Path
+        import json
 
-        ap = argparse.ArgumentParser()
-        ap.add_argument("--out", type=Path, required=True)
-        ap.add_argument("--x", type=int, required=True)
-        args = ap.parse_args()
         args.out.write_text(json.dumps({"loss": args.x, "corrected": 2 * args.x}))
         """,
+        arguments=_X_RESULT_ARGS,
     )
-    grid = {
-        "search_space": {"x": IntParam(type="int", low=1, high=3)},
-        "sampler": Sampler(type="grid", seed=1),
-        "n_trials": 3,
-    }
-    run_experiment(_experiment(tmp_path, **grid))
-    corrected = _experiment(tmp_path, key="corrected", **grid)
+    run_experiment(_experiment(tmp_path, **_THREE_CELL_GRID))
+    corrected = _experiment(tmp_path, key="corrected", **_THREE_CELL_GRID)
     winner = run_experiment(corrected)["p"]
 
     entries = prune_ops.plan_prune(corrected).phases[0].entries
@@ -1342,13 +1321,10 @@ def test_the_winner_of_two_readings_is_named_the_current_winner(tmp_path: Path) 
 
 def test_prune_refuses_a_changed_reading_beside_a_changed_tmpdir(tmp_path: Path) -> None:
     """``TMPDIR`` is a pass-through name even when ``env`` sets it, so a new value beside a changed reading still leaves the trials to the run that re-reads them."""
-    grid = {
-        "search_space": {"x": IntParam(type="int", low=1, high=3)},
-        "sampler": Sampler(type="grid", seed=1),
-        "n_trials": 3,
-    }
-    run_experiment(_experiment(tmp_path, env={"TMPDIR": str(tmp_path)}, **grid))
-    edited = _experiment(tmp_path, key="aux.double", env={"TMPDIR": str(tmp_path / "runs")}, **grid)
+    run_experiment(_experiment(tmp_path, env={"TMPDIR": str(tmp_path)}, **_THREE_CELL_GRID))
+    edited = _experiment(
+        tmp_path, key="aux.double", env={"TMPDIR": str(tmp_path / "runs")}, **_THREE_CELL_GRID
+    )
 
     with pytest.raises(prune_ops.PruneRefusedError, match="3 finished trials were scored"):
         prune_ops.plan_prune(edited)
@@ -1649,16 +1625,12 @@ def test_prune_preserves_json_gate_inputs_from_an_unpublished_reading(tmp_path: 
     write_trainer(
         tmp_path / "trainer.py",
         """
-        import argparse, json
-        from pathlib import Path
+        import json
 
-        parser = argparse.ArgumentParser()
-        parser.add_argument("--out", type=Path, required=True)
-        parser.add_argument("--x", type=int, required=True)
-        args = parser.parse_args()
         args.out.write_text(json.dumps({"loss": args.x, "corrected": -args.x}))
         (args.out.parent / "eligible.json").write_text(json.dumps({"ok": args.x != 2}))
         """,
+        arguments=_X_RESULT_ARGS,
     )
     grid = {
         "search_space": {"x": IntParam(type="int", low=1, high=3)},
