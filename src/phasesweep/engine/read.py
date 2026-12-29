@@ -60,6 +60,7 @@ from phasesweep.engine.ledger import (
 )
 from phasesweep.engine.locking import unreachable_launch_path
 from phasesweep.engine.optuna import (
+    DrawHistory,
     _count_states,
     _PhaseTrialStats,
     _study_phase,
@@ -107,7 +108,7 @@ from phasesweep.engine.selection import (
     _edge_advisory,
     _inherited_advisory,
     _rank_groups,
-    effective_target,
+    effective_budget,
 )
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
@@ -1308,7 +1309,7 @@ def _read_status(
                 # Unread trials leave the target at n_trials; a phase with no study yet
                 # completes where a fresh one does.
                 target=(
-                    effective_target(study, experiment, phase)
+                    effective_budget(study, experiment, phase).target
                     if stats.available
                     else phase.n_trials
                 ),
@@ -1714,13 +1715,18 @@ def _trial_table(
     code_groups = study_code_states(trials)
     states_counted = Counter(states.values())
     states_counted["INTERRUPTED"] = len(_unreplaced_attempts(trials, interrupted=True))
+    draws = DrawHistory(trials)
     return TrialTable(
         phase=phase.name,
         available=available,
         columns=columns,
         rows=tuple(rows),
-        finished=len(_finished_trials(trials)),
-        target=(effective_target(study, experiment, phase) if available else phase.n_trials),
+        finished=len(draws.finished),
+        target=(
+            effective_budget(study, experiment, phase, draws=draws).target
+            if available
+            else phase.n_trials
+        ),
         uncounted=tuple(
             (state, states_counted[state])
             for state in TRIAL_STATE_NAMES

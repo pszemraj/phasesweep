@@ -1332,7 +1332,7 @@ def _run_phase(
                             catch=(TrialExecutionError,),
                         )
                     draws = DrawHistory(study.get_trials(deepcopy=False))
-                    remaining = draws.remaining(phase)
+                    remaining = draws.budget(phase).remaining
                     released_abort = (
                         run.aborted
                         and run.fatal_error is None
@@ -1374,7 +1374,7 @@ def _run_phase(
                             if abort is not None and not retired:
                                 run.stop_launches()
                                 break
-                            remaining = draws.remaining(phase)
+                            remaining = draws.budget(phase).remaining
                             if remaining <= 0:
                                 break
                         if optimize_deadline is not None:

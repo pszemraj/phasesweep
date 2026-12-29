@@ -265,6 +265,13 @@ def left_target(phase: Phase, trial: optuna.trial.FrozenTrial) -> int:
     return max(_launch_target(phase, trial), left if isinstance(left, int) else 0)
 
 
+class TrialBudget(NamedTuple):
+    """Target and unspent slots for the same set of draws."""
+
+    target: int
+    remaining: int
+
+
 class DrawHistory:
     """Draws and retries in one study snapshot. Rebuild after a trial changes."""
 
@@ -424,13 +431,14 @@ class DrawHistory:
             wanted = max(wanted, finished + untried)
         return min(wanted, ceiling)
 
-    def remaining(self, phase: Phase) -> int:
-        """Count the finished trials still needed to meet the phase's draw target.
+    def budget(self, phase: Phase) -> TrialBudget:
+        """Compute the draw target and the trials still needed to meet it.
 
         :param Phase phase: Phase whose target is judged.
-        :return int: Unspent slots, or zero when its target is met.
+        :return TrialBudget: The target and unspent slots, zero once the target is met.
         """
-        return max(0, self.target(phase) - len(self.finished))
+        target = self.target(phase)
+        return TrialBudget(target, max(0, target - len(self.finished)))
 
     def requested(self, phase: Phase) -> int:
         """Return the finished trials that a text about a phase stopped short counts toward.

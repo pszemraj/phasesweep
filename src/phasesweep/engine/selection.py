@@ -40,6 +40,7 @@ from phasesweep.engine.launch_environment import _trainer_finished
 from phasesweep.engine.ledger import phase_studies_for
 from phasesweep.engine.optuna import (
     DrawHistory,
+    TrialBudget,
     _draw_positions,
     _trial_count_state,
     _trial_run_state,
@@ -314,6 +315,7 @@ def retries_ended(
     experiment: Experiment,
     phase: Phase,
     *,
+    draws: DrawHistory | None = None,
     standing_abort: Mapping[str, object] | None = None,
 ) -> bool:
     """Say whether a failure streak only ended a phase's retries, so the phase is complete.
@@ -325,6 +327,7 @@ def retries_ended(
     :param optuna.Study study: The phase's study, live or an in-memory copy.
     :param Experiment experiment: Parsed experiment supplying goal, bounds and constraints.
     :param Phase phase: The phase.
+    :param DrawHistory | None draws: Existing draw history, read if needed and omitted.
     :param Mapping[str, object] | None standing_abort: An abort already judged to stand on these
         trials. When omitted, replay the study's failure policy.
     :return bool: Whether the phase stops at the limit with a result that stands.
@@ -335,21 +338,21 @@ def retries_ended(
         )
         if standing_abort is None or retired:
             return False
-    return (
-        _tripped_streak(standing_abort) is not None
-        and not DrawHistory(study.get_trials(deepcopy=False)).untried(phase)
-        and bool(rank_study(study, experiment, phase).members)
-    )
+    if _tripped_streak(standing_abort) is None:
+        return False
+    if draws is None:
+        draws = DrawHistory(study.get_trials(deepcopy=False))
+    return not draws.untried(phase) and bool(rank_study(study, experiment, phase).members)
 
 
-def effective_target(
+def effective_budget(
     study: optuna.Study | None,
     experiment: Experiment,
     phase: Phase,
     *,
     draws: DrawHistory | None = None,
-) -> int:
-    """Return the finished trials that complete a phase, once the failure limit ended its retries too.
+) -> TrialBudget:
+    """Return the target and remaining slots after applying the failure limit.
 
     A report reads it for a damaged study as well, whose failure streak then ends nothing.
 
@@ -358,15 +361,15 @@ def effective_target(
     :param Experiment experiment: Parsed experiment supplying goal, bounds and constraints.
     :param Phase phase: The phase.
     :param DrawHistory | None draws: Draw history of the rows being reported, read if omitted.
-    :return int: The finished count once the retries ended, else :meth:`DrawHistory.target`.
+    :return TrialBudget: The finished count and zero slots once the retries end, else :meth:`DrawHistory.budget`.
     """
     if draws is None:
         draws = DrawHistory(() if study is None else study.get_trials(deepcopy=False))
     if study is not None:
         with contextlib.suppress(StudySchemaMismatchError):
-            if retries_ended(study, experiment, phase):
-                return len(draws.finished)
-    return draws.target(phase)
+            if retries_ended(study, experiment, phase, draws=draws):
+                return TrialBudget(len(draws.finished), 0)
+    return draws.budget(phase)
 
 
 def trials_left(study: optuna.Study, experiment: Experiment, phase: Phase) -> int:
@@ -375,13 +378,11 @@ def trials_left(study: optuna.Study, experiment: Experiment, phase: Phase) -> in
     :param optuna.Study study: The phase's study, live or an in-memory copy.
     :param Experiment experiment: Parsed experiment supplying goal, bounds and constraints.
     :param Phase phase: The phase.
-    :return int: The trials up to :func:`effective_target`, or 0 for an accepted partial result.
+    :return int: The slots left by :func:`effective_budget`, or 0 for an accepted partial result.
     """
     if accepted_partial(study, experiment, phase) is not None:
         return 0
-    draws = DrawHistory(study.get_trials(deepcopy=False))
-    target = effective_target(study, experiment, phase, draws=draws)
-    return max(0, target - len(draws.finished))
+    return effective_budget(study, experiment, phase).remaining
 
 
 def no_winner_error(

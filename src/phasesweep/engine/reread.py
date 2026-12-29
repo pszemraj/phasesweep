@@ -1656,7 +1656,7 @@ def launch_batch(
     """
     trials = study.get_trials(deepcopy=False)
     draws = DrawHistory(trials)
-    remaining = draws.remaining(phase)
+    remaining = draws.budget(phase).remaining
     if undrawn := draws.undrawn(phase):
         waiting = sum(trial.state == optuna.trial.TrialState.WAITING for trial in trials)
         remaining = min(remaining, waiting + undrawn)

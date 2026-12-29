@@ -95,7 +95,7 @@ from phasesweep.engine.resume import (
 )
 from phasesweep.engine.selection import (
     accepted_partial,
-    effective_target,
+    effective_budget,
     rank_study,
     trials_left,
 )
@@ -316,7 +316,7 @@ def _addressed_study(
         # preflight checks only a phase that inherits nothing.
         _verify_recorded_identity(study, experiment, phase)
     draws = DrawHistory(trials)
-    remaining = draws.remaining(phase)
+    remaining = draws.budget(phase).remaining
     others, environment = reusable_studies(experiment, phase, inherited, study, siblings)
     assert environment is not None  # This shell's launch decides where no trial does.
     lending, open_takes = NOTHING_LENT, 0
@@ -493,8 +493,7 @@ def _preview_recorded(
     draws = DrawHistory(trials)
     finished = len(draws.finished)
     reruns: list[optuna.trial.FrozenTrial] = []
-    target = effective_target(study, experiment, phase, draws=draws)
-    remaining = max(0, target - finished)
+    target, remaining = effective_budget(study, experiment, phase, draws=draws)
     resume: _PhaseResume | None = None
     if study is not None:
         phase_fingerprint = (
@@ -888,7 +887,7 @@ def _replay_phases(
             if winner is None and (reached is None or phase.name in reached):
                 launches = None if plan is None else plan.certain_launches
                 if judged is None and addressed.waits_for is None:
-                    launches = effective_target(None, experiment, phase)
+                    launches = effective_budget(None, experiment, phase).remaining
                 elif plan is None and judged is not None:
                     launches = trials_left(judged, experiment, phase)
                 trainings.add(
