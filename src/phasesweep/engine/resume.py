@@ -29,7 +29,7 @@ from phasesweep.engine.errors import (
     phase_timeout,
 )
 from phasesweep.engine.fingerprints import _inherited_override_payload
-from phasesweep.engine.launch_environment import _launch_preflight
+from phasesweep.engine.launch_environment import _launch_preflight, replay_environment
 from phasesweep.engine.ledger import every_study
 from phasesweep.engine.lineage import StudyLineage
 from phasesweep.engine.optuna import (
@@ -283,7 +283,9 @@ def _load_winner(
             f"Winner file {path} of phase {phase.name!r} is damaged: {exc}"
         ) from exc
     if studies is not None:
-        # A skipped winner's environment drift only warns; ordinary top-ups refuse it.
+        # A different shell only warns. A winner selected across different
+        # recorded environments cannot be passed to a child.
+        replay_environment(experiment, phase, study)
         trial = winning_trial(
             () if study is None else study.get_trials(deepcopy=False),
             winner.trial_number,

@@ -69,6 +69,7 @@ from phasesweep.engine.launch_environment import (
     _environment_difference,
     _validate_environment_cohort,
     phase_environment,
+    replay_environment,
 )
 from phasesweep.engine.optuna import (
     DrawHistory,
@@ -258,7 +259,7 @@ def reusable_studies(
     ]
     root = _experiment_dir(experiment)
     environment = phase_environment(
-        _environment_identity(experiment, phase.name, require_wandb_online=False),
+        replay_environment(experiment, phase, study),
         [*([] if study is None else [study]), *beside],
         root,
         any_shell=any_shell,

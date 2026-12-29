@@ -592,6 +592,50 @@ def test_an_accepted_partial_result_replays_every_time_under_another_environment
 
 
 @pytest.mark.integration
+def test_restored_tracking_refuses_a_mixed_winner_on_replay_and_skip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A borrowed score and a local score must still agree once a name is tracked again."""
+    monkeypatch.setenv("PATH", _REAL_PATH)
+    monkeypatch.setenv("DATASET", "a")
+    p, q = [
+        Phase(
+            name=name,
+            n_trials=3 - low,
+            gpu_policy="none",
+            sampler=Sampler(type="grid"),
+            search_space={"x": IntParam(type="int", low=low, high=2)},
+        )
+        for name, low in (("p", 2), ("q", 1))
+    ]
+    original = make_experiment(
+        persistent=tmp_path,
+        trainer=write_constant_trainer(tmp_path),
+        phases=[p],
+        execution=ExecutionContext(inherit_env=["DATASET"]),
+    )
+    run_experiment(original)
+    monkeypatch.setenv("DATASET", "b")
+    shared = original.model_copy(
+        update={"phases": [p, q], "execution": ExecutionContext(passthrough_env=["DATASET"])}
+    )
+    run_experiment(shared)
+    assert {
+        trial.user_attrs[TRAINER_ENV_ATTR].get("DATASET") for trial in phase_trials(shared, "q")
+    } == {"a", None}
+
+    monkeypatch.setenv("DATASET", "a")
+    child = Phase(name="r", n_trials=1, gpu_policy="none", inherits=["q"], fixed_overrides={"y": 1})
+    restored = original.model_copy(update={"phases": [p, q, child]})
+    for start in (None, "r"):
+        for dry_run in (True, False):
+            with pytest.raises(
+                StudyFingerprintMismatchError, match="phase 'q'.*more than one.*DATASET"
+            ):
+                run_experiment(restored, from_phase=start, dry_run=dry_run)
+
+
+@pytest.mark.integration
 def test_a_skipped_winner_is_compared_through_its_trial_recorded_environment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:

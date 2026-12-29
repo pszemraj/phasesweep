@@ -308,6 +308,25 @@ def _environment_holders(
     return holders
 
 
+def replay_environment(
+    experiment: Experiment, phase: Phase, study: optuna.Study | None
+) -> EnvironmentIdentity:
+    """Check that the results to replay still agree under the current tracking rules.
+
+    :param Experiment experiment: Current config, including names passed through.
+    :param Phase phase: Phase whose winner the run can use.
+    :param optuna.Study | None study: Its addressed study, when one exists.
+    :raises StudyFingerprintMismatchError: Recorded results belong to different environments.
+    :return EnvironmentIdentity: The current shell's identity, which may differ on replay.
+    """
+    current = _environment_identity(experiment, phase.name, require_wandb_online=False)
+    if study is not None:
+        _validate_environment_cohort(
+            study, phase, current, root=_experiment_dir(experiment), launching=False
+        )
+    return current
+
+
 def phase_environment(
     current: EnvironmentIdentity,
     studies: Sequence[optuna.Study],
