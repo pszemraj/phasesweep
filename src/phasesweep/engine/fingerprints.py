@@ -1160,12 +1160,21 @@ def _judge_record(
     # record made while one was a tracked ``env`` value is compared without it too.
     passthrough = frozenset(experiment.execution.effective_passthrough_env())
     recorded = _without_names(record["payload"], passthrough)
-    aligned = {
+    aligned: JsonObject = {
         **recorded,
         "phase": {**json_object(recorded["phase"]), **draw_settings(json_object(payload["phase"]))},
         READING_KEY: payload[READING_KEY],
     }
-    changes = _without_moved_keys(_changed_payload_keys(aligned, payload), recorded, payload)
+    # Both payloads omit the base values their own phase sets. Strip the same
+    # keys before comparing so moving a leaf never hides a changed sibling.
+    moved = _keys_a_phase_sets(recorded["phase"]) ^ _keys_a_phase_sets(payload["phase"])
+    if moved:
+        aligned["trainer_config"] = without_replaced(json_object(recorded["trainer_config"]), moved)
+        payload = {
+            **payload,
+            "trainer_config": without_replaced(json_object(payload["trainer_config"]), moved),
+        }
+    changes = _changed_payload_keys(aligned, payload)
     if not trials or not changes:
         return _IdentityVerdict(fingerprint, fresh)
     raise _mismatch_refusal(study_name, experiment, changes, recorded_root=recorded_root)
@@ -1260,27 +1269,6 @@ def _keys_a_phase_sets(dump: object) -> set[str]:
     keys = {str(key) for layer in layers if isinstance(layer, Mapping) for key in layer}
     repeats = phase.get("repeats")
     return keys | {str(repeats["key"])} if isinstance(repeats, Mapping) else keys
-
-
-def _without_moved_keys(
-    changes: list[tuple[str, object, object]], recorded: JsonObject, payload: JsonObject
-) -> list[tuple[str, object, object]]:
-    """Leave out the ``trainer_config`` values that came or went because the phase now sets the key or no longer does.
-
-    A payload omits a value the phase replaces, so adding ``repeats`` over ``seed`` reads as a removed ``trainer_config.seed`` the user never touched.
-
-    :param list[tuple[str, object, object]] changes: Every changed path.
-    :param JsonObject recorded: The recorded payload.
-    :param JsonObject payload: The current payload.
-    :return list[tuple[str, object, object]]: The paths the user changed.
-    """
-    moved = _keys_a_phase_sets(recorded.get("phase")) ^ _keys_a_phase_sets(payload.get("phase"))
-    return [
-        (path, old, new)
-        for path, old, new in changes
-        if _ABSENT not in (old, new)
-        or not any(f"trainer_config.{key}.".startswith(f"{path}.") for key in moved)
-    ]
 
 
 def _phases_reading(path: str, experiment: Experiment) -> int:

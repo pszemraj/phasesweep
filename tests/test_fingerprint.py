@@ -142,6 +142,25 @@ def test_a_base_value_every_trial_overrides_is_outside_the_study_identity(tmp_pa
         run_experiment(received)
 
 
+@pytest.mark.integration
+def test_moving_a_nested_override_does_not_hide_a_dropped_sibling(tmp_path: Path) -> None:
+    """Only the moved key leaves the identity when a phase starts supplying it."""
+    original = make_experiment(
+        persistent=tmp_path,
+        trainer=write_constant_trainer(tmp_path),
+        n_trials=1,
+        trainer_config={"optimizer": {"lr": 0.1, "weight_decay": 0.01}},
+    )
+    winner = run_experiment(original)["p"]
+    phase = original.phases[0].model_copy(update={"fixed_overrides": {"optimizer.lr": 0.1}})
+    dropped = original.model_copy(update={"phases": [phase], "trainer_config": {}})
+    for dry_run in (True, False):
+        with pytest.raises(StudyFingerprintMismatchError, match="weight_decay"):
+            run_experiment(dropped, dry_run=dry_run)
+    retained = dropped.model_copy(update={"trainer_config": {"optimizer": {"weight_decay": 0.01}}})
+    assert run_experiment(retained)["p"].attempt_id == winner.attempt_id
+
+
 def test_a_mapping_at_two_trainer_config_positions_is_held_as_two_copies(tmp_path: Path) -> None:
     """Editing a mapping that a YAML alias places at two keys, one of them searched, changes the study identity, and an override of the searched path leaves the other position at its base value in the trainer input."""
 
