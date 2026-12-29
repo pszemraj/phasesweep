@@ -40,6 +40,7 @@ from tests.conftest import (
     count_launches,
     cut_trial_at_phase_deadline,
     invoke_cli,
+    json_key_metric,
     killed_while_training,
     make_experiment,
     make_trial_context,
@@ -143,6 +144,46 @@ def test_a_budget_in_which_no_trial_finished_is_raised_rather_than_retried(
     assert "before it finished a trial in this run" in str(second)
     assert second.remediation == "Raise `timeout_seconds_per_phase`."
     assert retryable(second) is False
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("partial", [False, True])
+def test_first_trial_timeout_can_resume_saved_training(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, partial: bool
+) -> None:
+    """With a checkpoint even the first trial can finish under the same budget on a rerun."""
+    started = tmp_path / "started"
+    trainer, launches = write_launching_trainer(
+        tmp_path,
+        f"""
+        checkpoint = out.with_name("checkpoint")
+        if not checkpoint.exists():
+            checkpoint.write_text("step 1")
+            {announce_start(started)}
+            time.sleep(30)
+        assert checkpoint.read_text() == "step 1"
+        out.write_text(json.dumps({{"loss": 0.1}}))
+        """,
+    )
+    experiment = make_experiment(
+        persistent=tmp_path,
+        trainer=trainer,
+        metric=json_key_metric("loss"),
+        n_trials=1,
+        timeout_seconds_per_phase=600.0,
+        allow_incomplete_on_timeout=partial,
+    )
+    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=0, started=started)
+    with pytest.raises(PhaseTimeoutError) as stopped:
+        run_experiment(experiment)
+    assert killed_while_training(cut)
+    failure = terminal_failure_payload(
+        stopped.value, run_id="r0", stage="execution", cleanup_confirmed=True
+    )
+    assert failure["retryable"] is True
+    assert "if the trainer can resume" in str(stopped.value)
+    assert run_experiment(experiment)["p"].metric == 0.1
+    assert count_launches(launches) == 2
 
 
 @pytest.mark.parametrize(

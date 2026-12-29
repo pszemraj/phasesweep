@@ -47,6 +47,7 @@ from phasesweep.engine.fingerprints import (
 from phasesweep.engine.generation import InvocationGeneration
 from phasesweep.engine.launch_environment import (
     _launch_preflight,
+    _left_training,
     checkpoint_from_elsewhere,
     warn_unset_listed,
 )
@@ -86,11 +87,11 @@ from phasesweep.engine.reread import (
     study_start_note,
 )
 from phasesweep.engine.resume import (
+    NO_RESULT_PROGRESS,
     _judge_recorded_phase,
     _replay_met_target,
     _select_phase_winner,
     _winner_completion,
-    no_result_timeout,
 )
 from phasesweep.engine.selection import effective_budget, has_partial_result, retries_ended
 from phasesweep.engine.state import (
@@ -1065,18 +1066,27 @@ def _finish_phase(run: _PhaseExecution, *, phase_fingerprint: str) -> Winner:
             measured_trials=measured_after,
             timeout_scope=run.timeout_source,
         )
-    if accepted_partial_timeout and not has_partial:
-        # Nothing was recorded as accepted, so the phase stays open for a later run.
-        raise no_result_timeout(
-            experiment, phase, run.timeout_source, finished=run.finished_within_budget()
+    elif timed_out_incomplete:
+        finished = run.finished_within_budget()
+        root = _experiment_dir(experiment)
+        saved_training = (
+            experiment.persistent
+            and not finished
+            and any(
+                run.recorded_outcomes.get(trial.number) == "interrupted"
+                and _left_training(trial, root)
+                for trial in _pending_reruns(study, phase, root)
+            )
         )
-    if timed_out_incomplete and not phase.allow_incomplete_on_timeout:
         raise phase_timeout(
-            f"after {finished_after} of {requested} trials",
+            NO_RESULT_PROGRESS
+            if accepted_partial_timeout
+            else f"after {finished_after} of {requested} trials",
             scope=run.timeout_source,
             experiment=experiment,
             phase=phase,
-            finished=run.finished_within_budget(),
+            finished=finished,
+            saved_training=saved_training,
         )
     return _select_phase_winner(
         experiment,

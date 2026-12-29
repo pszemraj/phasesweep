@@ -570,8 +570,7 @@ def _error_failure(error: BaseException, *, run_id: str, stage: str | None) -> J
         route.code,
         "cleanup" if cleanup else failure_stage,
         _OTHER_FORMAT if error.remediation == OTHER_FORMAT_STEP else route.wording(error, run_id),
-        # Every run starts with a fresh time budget, so a spent one stops a later launch only when
-        # no trial finished in it.
+        # A fresh budget can carry on from a finished trial or a trainer's saved progress.
         retryable=not cleanup
         and (
             error.action is OperatorAction.RETRY

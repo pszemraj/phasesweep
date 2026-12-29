@@ -409,24 +409,7 @@ def _winner_completion(
     }
 
 
-def no_result_timeout(
-    experiment: Experiment, phase: Phase, scope: str | None, *, finished: bool
-) -> PhaseTimeoutError:
-    """Word the timeout of a phase its deadline cut before any trial it trained could win.
-
-    :param Experiment experiment: Parsed experiment config.
-    :param Phase phase: The phase.
-    :param str | None scope: The deadline that cut the phase short.
-    :param bool finished: Whether this run finished a trial within that deadline's budget.
-    :return PhaseTimeoutError: The timeout to raise.
-    """
-    return phase_timeout(
-        "before any trial it trained finished inside the metric bounds and constraints",
-        scope=scope,
-        experiment=experiment,
-        phase=phase,
-        finished=finished,
-    )
+NO_RESULT_PROGRESS = "before any trial it trained finished inside the metric bounds and constraints"
 
 
 def _select_phase_winner(
@@ -470,7 +453,13 @@ def _select_phase_winner(
         if deadline_scope is None:
             raise
         # The phase met its target or ended its retries, which takes a finished trial.
-        raise no_result_timeout(experiment, phase, deadline_scope, finished=True) from exc
+        raise phase_timeout(
+            NO_RESULT_PROGRESS,
+            scope=deadline_scope,
+            experiment=experiment,
+            phase=phase,
+            finished=True,
+        ) from exc
     winner.effective_overrides = winner_overrides(
         phase,
         _inherited_override_payload(phase, inherited_winners),

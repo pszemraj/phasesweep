@@ -273,23 +273,30 @@ class PhaseTimeoutError(PhaseSweepError, TimeoutError):
 
 
 class BudgetBelowOneTrialError(PhaseTimeoutError):
-    """The budget ran out before the run finished a trial, so the same run would stop there again."""
+    """The budget ran out without a finished trial or saved training to continue."""
 
 
 def phase_timeout(
-    progress: str, *, scope: str | None, experiment: Experiment, phase: Phase, finished: bool
+    progress: str,
+    *,
+    scope: str | None,
+    experiment: Experiment,
+    phase: Phase,
+    finished: bool,
+    saved_training: bool = False,
 ) -> PhaseTimeoutError:
     """Build the failure of a phase whose budget ran out, or the run's before it was done.
 
-    Every run starts with a fresh budget, so a rerun continues a phase that got somewhere. A
-    budget in which no trial finished would stop the same work again, so it has to be raised.
+    Every run starts with a fresh budget. A trainer that can resume its checkpoint
+    may finish in several runs even if a single trial exceeds the budget.
 
     :param str progress: How far the phase came, such as ``before it launched a trial``.
     :param str | None scope: ``run`` for the run budget, otherwise the phase budget.
     :param Experiment experiment: Config whose storage decides what a rerun continues.
     :param Phase phase: The phase the deadline stopped.
     :param bool finished: Whether this run finished a trial within the budget.
-    :return PhaseTimeoutError: The failure; :class:`BudgetBelowOneTrialError` when no trial finished.
+    :param bool saved_training: Whether a pending rerun has trainer files it may resume, defaults to False.
+    :return PhaseTimeoutError: The failure, with a required raise only when no progress can carry over.
     """
     key, seconds = (
         ("timeout_seconds_per_run", experiment.timeout_seconds_per_run)
@@ -298,10 +305,12 @@ def phase_timeout(
     )
     reached = f"Phase {phase.name!r} reached {key}={param_text(seconds)}"
     if not finished:
-        return BudgetBelowOneTrialError(
-            f"{reached} before it finished a trial in this run.",
-            remediation=PathFreeStep(f"Raise `{key}`."),
-        )
+        stopped = f"{reached} before it finished a trial in this run."
+        if saved_training:
+            return PhaseTimeoutError(
+                f"{stopped} Rerun if the trainer can resume from its saved files. Otherwise raise `{key}`."
+            )
+        return BudgetBelowOneTrialError(stopped, remediation=PathFreeStep(f"Raise `{key}`."))
     rerun = (
         "A rerun continues it with a fresh budget"
         if experiment.persistent
