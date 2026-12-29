@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import dataclasses
 import os
 import re
@@ -18,9 +19,9 @@ from phasesweep import run_experiment
 from phasesweep.config.models import CategoricalParam, Constraint, Experiment, Metric, Sampler
 from phasesweep.config.search import FloatParam
 from phasesweep.engine.errors import NoFeasibleTrialError, PhaseTrialsFailedError
-from phasesweep.engine.paths import _attempt_dir, _experiment_dir
+from phasesweep.engine.paths import _attempt_dir, _experiment_dir, _trials_csv_path
 from phasesweep.engine.prune import prune_trial_directories
-from phasesweep.engine.read import read_result
+from phasesweep.engine.read import read_result, read_trial_tables
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     EARLIER_ATTEMPT_RESULT_ATTR,
@@ -636,10 +637,19 @@ def test_a_failure_before_the_first_measurement_reruns_after_it(tmp_path: Path) 
         "success",
     ]
     assert trials[3].user_attrs[RERUN_OF_ATTR] == 1
+    assert re.search(r"trial 2\s+COMPLETE[^\n]+ 1/2\b", ran)
+    assert re.search(r"trial 3\s+COMPLETE[^\n]+ 2/2\b", ran)
     assert "1 phase, 2 trials, 0 from a previous run\n\n  p  2 complete\n" in ran
     (status,) = read_result(experiment)[0].phases
     assert status.stats.counts == {"INTERRUPTED": 2, "COMPLETE": 2}
     assert status.generation_trials == {"INTERRUPTED": 1, "COMPLETE": 2}
+    (table,) = read_trial_tables(experiment).phases
+    by_number = {row["trial"]: row["state"] for row in table.rows}
+    assert by_number[1] == "INTERRUPTED"
+    with _trials_csv_path(experiment, "p").open(encoding="utf-8", newline="") as snapshot:
+        assert {row["number"]: row["state"] for row in csv.DictReader(snapshot)} == {
+            str(number): state for number, state in by_number.items()
+        }
     winner = run_experiment(experiment)["p"]
     assert (winner.trial_number, winner.metric) == (3, 0.5)
     assert len(phase_trials(experiment)) == 4

@@ -60,10 +60,9 @@ from phasesweep.engine.ledger import (
 )
 from phasesweep.engine.locking import unreachable_launch_path
 from phasesweep.engine.optuna import (
+    _count_states,
     _PhaseTrialStats,
     _study_phase,
-    _trial_count_state,
-    _trial_run_state,
     study_named,
     taken_rows,
     winning_trial,
@@ -144,7 +143,6 @@ from phasesweep.errors import (
 from phasesweep.evidence.models import EXTRACTOR_KINDS
 from phasesweep.runtime.json import (
     JsonObject,
-    JsonValue,
     json_object,
     json_required,
     number_or_none,
@@ -1593,24 +1591,7 @@ def _experiment_status(
     return json_object(payload), capture
 
 
-#: ``(header, getter)`` pairs for the columns every trial table starts with.
-_CORE_TRIAL_COLUMNS: tuple[
-    tuple[str, Callable[[optuna.trial.FrozenTrial, Experiment], JsonValue]], ...
-] = (
-    ("trial", lambda trial, _: trial.number),
-    ("state", _trial_count_state),
-    ("value", lambda trial, _: trial.value),
-    ("params", lambda trial, _: dict(trial.params)),
-    ("duration_s", lambda trial, _: number_or_none(trial.user_attrs.get(DURATION_ATTR))),
-    (
-        "trial_dir",
-        lambda trial, experiment: (
-            None
-            if (path := _recorded_trial_dir(trial, _experiment_dir(experiment))) is None
-            else str(path)
-        ),
-    ),
-)
+_CORE_TRIAL_COLUMNS = ("trial", "state", "value", "params", "duration_s", "trial_dir")
 _REPEAT_GROUP_COLUMN = "repeat_group"
 _RERUN_OF_COLUMN = "rerun_of"
 _TAKEN_FROM_COLUMN = "taken_from"
@@ -1681,7 +1662,7 @@ def _trial_table(
     taken = {} if study is None else taken_rows(study)
     labels = {} if study is None else source_labels(experiment, study, current)
     columns = (
-        *(header for header, _ in _CORE_TRIAL_COLUMNS),
+        *_CORE_TRIAL_COLUMNS,
         *([] if axis is None else [_REPEAT_GROUP_COLUMN]),
         *([_RERUN_OF_COLUMN] if reruns else []),
         *([_TAKEN_FROM_COLUMN] if taken else []),
@@ -1699,9 +1680,16 @@ def _trial_table(
         )
     )
     rows: list[JsonObject] = []
+    states = _count_states(trials, experiment)
     for trial in trials:
+        path = _recorded_trial_dir(trial, root)
         row: JsonObject = {
-            header: getter(trial, experiment) for header, getter in _CORE_TRIAL_COLUMNS
+            "trial": trial.number,
+            "state": states[trial.number],
+            "value": trial.value,
+            "params": dict(trial.params),
+            "duration_s": number_or_none(trial.user_attrs.get(DURATION_ATTR)),
+            "trial_dir": None if path is None else str(path),
         }
         if axis is not None:
             row[_REPEAT_GROUP_COLUMN] = groups.get(trial.number)
@@ -1716,8 +1704,7 @@ def _trial_table(
         row[_WINNER_COLUMN] = "*" if _stands_under_winner(trial, standing) else ""
         rows.append(row)
     code_groups = study_code_states(trials)
-    states = [_trial_run_state(trial) for trial in trials]
-    states_counted = Counter(states)
+    states_counted = Counter(states.values())
     states_counted["INTERRUPTED"] = len(_unreplaced_attempts(trials, interrupted=True))
     return TrialTable(
         phase=phase.name,

@@ -124,14 +124,19 @@ def _trial_run_state(trial: optuna.trial.FrozenTrial) -> TrialStateName:
     raise ValueError(f"Trial {trial.number} has a damaged record.")
 
 
-def _trial_count_state(trial: optuna.trial.FrozenTrial, experiment: Experiment) -> TrialStateName:
-    """Return the state every run log line and trial table reports a trial under.
+def _trial_count_state(
+    trial: optuna.trial.FrozenTrial, experiment: Experiment, *, released: Collection[int] = ()
+) -> TrialStateName:
+    """Return a trial's state under the current bounds and released slots.
 
     :param optuna.trial.FrozenTrial trial: Trial to classify.
     :param Experiment experiment: Config supplying the current metric and constraint bounds.
-    :return TrialStateName: ``INFEASIBLE`` for a measured trial outside the bounds,
+    :param Collection[int] released: Trial numbers that spend no slot and can rerun.
+    :return TrialStateName: ``INTERRUPTED`` for a released slot, ``INFEASIBLE`` for a measured trial outside the bounds,
         otherwise :func:`_trial_run_state`.
     """
+    if trial.number in released:
+        return "INTERRUPTED"
     state = _trial_run_state(trial)
     if state == "COMPLETE" and trial_bound_violations(trial, experiment):
         return "INFEASIBLE"
@@ -155,10 +160,7 @@ def _count_states(
     trials = list(trials)
     released = _released_trials(trials)
     return {
-        trial.number: (
-            "INTERRUPTED" if trial.number in released else _trial_count_state(trial, experiment)
-        )
-        for trial in trials
+        trial.number: _trial_count_state(trial, experiment, released=released) for trial in trials
     }
 
 

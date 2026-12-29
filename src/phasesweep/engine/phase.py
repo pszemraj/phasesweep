@@ -285,9 +285,7 @@ class _PhaseExecution:
     completion_sequence: int = 0
     consecutive_failures: int = 0
     recorded_outcomes: dict[int, str] = field(default_factory=dict)
-    # Trials counting toward n_trials; ``finished_ordinals`` keeps the count each trial took.
     finished_trials: int = 0
-    finished_ordinals: dict[int, int] = field(default_factory=dict)
     aborted: bool = False
     # Set once an outcome carrying this execution's abort record is durable.
     abort_recorded: bool = False
@@ -316,9 +314,6 @@ class _PhaseExecution:
         """
         self.completion_sequence += 1
         self.recorded_outcomes[trial_number] = outcome
-        if outcome != "interrupted":
-            self.finished_trials += 1
-        self.finished_ordinals[trial_number] = self.finished_trials
         self.consecutive_failures = _next_consecutive_failures(self.consecutive_failures, outcome)
 
     def finished_within_budget(self) -> bool:
@@ -1009,11 +1004,15 @@ def _after_trial(
                 study.stop()
         trials = study.get_trials(deepcopy=False)
         draws = DrawHistory(trials)
-        finished = len(draws.finished)
-        target = draws.target(phase)
-        # A first measurement can release an earlier failure this ordinal still counts.
-        ordinal = min(run.finished_ordinals.get(trial.number, finished), target)
-        log_trial_line(experiment, phase, trial, trials, ordinal, recovered=False, target=target)
+        log_trial_line(
+            experiment,
+            phase,
+            trial,
+            trials,
+            len(draws.finished),
+            recovered=False,
+            target=draws.target(phase),
+        )
         cleaned = not _trial_requires_cleanup_recovery(trial)
         attempt_id = trial.user_attrs.get(ATTEMPT_ID_ATTR)
         if isinstance(attempt_id, str) and attempt_id and cleaned:

@@ -16,7 +16,7 @@ from phasesweep.config.models import Experiment, Phase
 from phasesweep.engine.bounds import trial_reason
 from phasesweep.engine.optuna import _trial_count_state
 from phasesweep.engine.paths import _experiment_dir
-from phasesweep.engine.state import DURATION_ATTR, _rerun_source
+from phasesweep.engine.state import DURATION_ATTR, _released_trials, _rerun_source
 from phasesweep.evidence.models import compile_wandb_query, is_extremum_key
 from phasesweep.run_report import duration_text, progress_line, report
 from phasesweep.runtime.terminal import PhaseWarning, Style, objective_text, param_facts, param_text
@@ -125,7 +125,7 @@ def log_trial_line(
         seconds = None
     else:
         seconds = trial.duration.total_seconds()
-    state = _trial_count_state(trial, experiment)
+    state = _trial_count_state(trial, experiment, released=_released_trials(trials))
     facts = [
         f"trial {trial.number}",
         state,
