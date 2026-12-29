@@ -578,6 +578,28 @@ def test_set_edits_only_the_addressed_phase_with_an_aliased_mapping() -> None:
     ]
 
 
+def test_set_refuses_a_temporarily_ambiguous_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A later rename would make both names unique again, after the ambiguous edit."""
+    code = invoke_cli_boundary(
+        [
+            "run",
+            str(_two_phase_config(tmp_path)),
+            "--dry-run",
+            "--set",
+            "phases[wd].name=lr",
+            "--set",
+            "phases[lr].n_trials=3",
+            "--set",
+            "phases[0].name=first",
+        ],
+        monkeypatch,
+    )
+    assert code == 2
+    assert "2 elements of 'phases' are named 'lr'" in capsys.readouterr().err
+
+
 def test_set_edits_only_the_addressed_phase_with_an_aliased_list() -> None:
     """An indexed assignment changes only the selected nested list under one phase."""
     payload = load_yaml_mapping(

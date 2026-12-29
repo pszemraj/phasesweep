@@ -178,7 +178,7 @@ def _list_position(setting: str, segment: _Segment, prefix: str, items: list[obj
     :param _Segment segment: Numeric index or bracketed name to resolve.
     :param str prefix: Path identifying the list in an error message.
     :param list[object] items: Existing list elements; resolution never extends the list.
-    :raises SetPathError: The index is out of range or no element has the name.
+    :raises SetPathError: The index is out of range or the name does not select exactly one element.
     :return int: Zero-based position of the selected element.
     """
     if _INDEX.fullmatch(segment.name):
@@ -196,8 +196,14 @@ def _list_position(setting: str, segment: _Segment, prefix: str, items: list[obj
             f"segment {segment.text!r} is not an index of the list {prefix!r}",
         )
     names = [item.get("name") if isinstance(item, dict) else None for item in items]
-    # Validation refuses two elements with one name, so a second match needs no error here.
-    if segment.name in names:
+    # Each assignment sees earlier renames, before validation of the final config.
+    matches = names.count(segment.name)
+    if matches > 1:
+        raise _path_error(
+            setting,
+            f"{matches} elements of {prefix!r} are named {segment.name!r}. Use an index.",
+        )
+    if matches:
         return names.index(segment.name)
     known = ", ".join(name for name in names if isinstance(name, str)) or "none"
     raise _path_error(
