@@ -37,7 +37,7 @@ from tests.conftest import (
     write_launching_trainer,
     write_trainer,
 )
-from tests.plan_helpers import plan_lines
+from tests.plan_helpers import LAUNCH_RANGE, logged_plan, plan_lines
 
 #: The trainer's configuration before any phase tunes it.
 _BASE: JsonObject = {"x": 1, "y": 0, "z": 0, "seed": 0}
@@ -196,13 +196,15 @@ def _counted(experiment: Experiment, caplog: pytest.LogCaptureFixture) -> tuple[
     """Return the fewest and the most launches a dry run announces, if no trial fails."""
     caplog.clear()
     run_experiment(experiment, dry_run=True)
+    _, outlook = logged_plan(caplog)
+    verdicts = {item.name: item.verdict for item in outlook.phases}
     least = most = 0
     for phase in experiment.phases:
-        verdict = next(line for line in plan_lines(caplog) if line.startswith(f"{phase.name}  "))
+        verdict = verdicts[phase.name]
         if "launch count unresolved" in verdict:
             most += phase.n_trials
             continue
-        counts = re.search(r"would launch (\d+)(?: to (\d+))? trial", verdict)
+        counts = LAUNCH_RANGE.search(verdict)
         if counts is None:
             assert re.search(r"launch none|nothing to run", verdict), verdict
             continue
