@@ -57,8 +57,7 @@ def write_experiment(path: Path, **fields: object) -> Path:
 def repeats_phase(**fields: object) -> Phase:
     """Build a seeded phase with two draws and three repeats per draw."""
     payload = phase_payload(n_trials=6, repeats={"key": "seed", "values": [0, 1, 2]})
-    payload.update(fields)
-    return Phase.model_validate(payload)
+    return Phase.model_validate(payload | fields)
 
 
 def write_anchored_config(path: Path, **fields: object) -> Path:
