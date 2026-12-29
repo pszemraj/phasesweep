@@ -662,6 +662,29 @@ def test_producer_can_use_the_borrowers_checkpoint_verdict_after_prune(tmp_path:
     assert count_launches(launches) == 2
 
 
+@pytest.mark.parametrize("prior", ["rename", "borrower", "new"])
+def test_unchecked_gate_after_prune_preserves_spent_trials(tmp_path: Path, prior: str) -> None:
+    """A missing checkpoint costs only a new borrower a launch at an unchanged target."""
+    space = {"x": [1, 2]}
+    producer = _phase("p", space)
+    phases = [producer, _phase("q", space)] if prior == "borrower" else [producer]
+    original, launches = _saving_experiment(tmp_path, phases)
+    run_experiment(original)
+    prune_ops.prune_trial_directories(original, planned=lambda _: None, deleted=lambda *_: None)
+
+    gated = _phase("q", space, gates=_CHECKPOINT)
+    edited = original.model_copy(
+        update={
+            "metric": json_key_metric("loss", goal="maximize"),
+            "phases": [gated] if prior == "rename" else [producer, gated],
+        }
+    )
+    winner = run_experiment(edited)["q"]
+    assert (winner.params, count_launches(launches)) == (
+        ({"x": 1}, 3) if prior == "new" else ({"x": 2}, 2)
+    )
+
+
 def test_missing_observation_does_not_retrain_a_pruned_trial(tmp_path: Path) -> None:
     """A borrower can evaluate its gate from a retained result without the optional observation."""
     space = {"x": [1, 2]}

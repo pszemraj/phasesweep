@@ -505,6 +505,10 @@ def _as_lent(
         # A study that measured it goes before the one that recorded its failure.
         results.sort(key=lambda result: result[1].state == optuna.trial.TrialState.COMPLETE)
         return LentAttempt(owner, results[-1], unasked, measurements, continued)
+    # The phase already spent this trial, even under a former name. Missing
+    # evidence fails its re-read just as it does for a trial it trained itself.
+    if held_at:
+        return LentAttempt(owner, None, unasked, measurements, continued)
     record = _trial_attempt(attempt.owner.trial, attempt.phase, _experiment_dir(experiment))
     verdicts = artifact_gate_verdicts(record, gates=phase.gates, measurements=measurements)
     # An unavailable observation stays blank. Its file is required only if the
