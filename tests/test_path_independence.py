@@ -206,6 +206,24 @@ def test_expanded_groups_take_measured_members_before_ranking(tmp_path: Path) ->
     assert len(log.read_text().splitlines()) == 6
 
 
+def test_one_borrowed_member_is_not_a_second_group(tmp_path: Path) -> None:
+    """The phase takes three results, then crashes at the only member it trains."""
+    trainer, log = write_launching_trainer(
+        tmp_path,
+        """
+        if launch > 3:
+            raise SystemExit(1)
+        out.write_text(json.dumps({"loss": 0.5}))
+        """,
+    )
+    grid, _ = _search(1, 2, n_trials=4)
+    grid["repeats"] = {"key": "seed", "values": [0, 1]}
+    config = parent_child_experiment(tmp_path, trainer, parent=grid, child={**grid, "inherits": []})
+    with pytest.raises(NoFeasibleTrialError, match="every trial it trained failed"):
+        run_experiment(config)
+    assert len(log.read_text().splitlines()) == 5
+
+
 def test_dry_run_counts_restored_gate(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     """A gate that refuses x=1 is added, dropped, and put back with one more trial. The gate already refused that result once, so the dry run names the one retry instead of leaving it open."""
     trainer, launches = write_xy_trainer(tmp_path)

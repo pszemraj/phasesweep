@@ -7,7 +7,7 @@ import json
 import logging
 import math
 import typing
-from collections.abc import Container, Iterable, Mapping, Sequence
+from collections.abc import Container, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -17,7 +17,6 @@ from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import (
     CategoricalParam,
     SearchParam,
-    configuration_id,
     space_size,
 )
 from phasesweep.engine.artifacts import _warn_environment_drift
@@ -55,6 +54,7 @@ from phasesweep.engine.repeats import (
     RankedGroup,
     RepeatAxis,
     RepeatsRecord,
+    configuration_slots,
     group_labels_for,
     noise_band,
     observed_means,
@@ -248,27 +248,30 @@ def _only_taken_is_left(study: optuna.Study, phase: Phase | None) -> bool:
         len(own) < len(finished)
         and any(draws.positions[trial.number] not in draws.measured for trial in own)
         and not any(map(_trainer_finished, own))
-        and not _took_a_search(finished, taken, phase)
+        and not _took_a_search(finished, taken, study_repeat_axis(study, phase))
     )
 
 
 def _took_a_search(
-    trials: Iterable[optuna.trial.FrozenTrial], taken: Container[int], phase: Phase | None
+    trials: Sequence[optuna.trial.FrozenTrial], taken: Container[int], axis: RepeatAxis | None
 ) -> bool:
-    """Say whether the results a phase took compare several configurations.
+    """Say whether the measurements a phase took cover at least two complete configurations.
 
-    :param Iterable[optuna.trial.FrozenTrial] trials: Trials of the phase's study.
+    :param Sequence[optuna.trial.FrozenTrial] trials: Finished trials, or only those that rank for a partial result.
     :param Container[int] taken: The numbers of its trials taken from another phase.
-    :param Phase | None phase: The phase, or ``None`` for a study of no configured phase.
-    :return bool: ``False`` for one configuration, whatever its repeats.
+    :param RepeatAxis | None axis: The study's repeat axis, if any.
+    :return bool: Whether those measurements establish a comparison.
     """
-    space = {} if phase is None else phase.search_space
-    configurations = {
-        configuration_id({key: trial.params[key] for key in space if key in trial.params})
-        for trial in trials
-        if trial.number in taken
-    }
-    return len(configurations) > 1
+    measured = [
+        row
+        for row in trials
+        if row.number in taken and row.state == optuna.trial.TrialState.COMPLETE
+    ]
+    groups: dict[str, set[str]] = {}
+    for key, member in configuration_slots(measured, axis).values():
+        groups.setdefault(key, set()).add(member)
+    size = 1 if axis is None else len(axis.values)
+    return sum(len(members) == size for members in groups.values()) > 1
 
 
 def has_partial_result(study: optuna.Study, experiment: Experiment, phase: Phase) -> bool:
@@ -284,7 +287,7 @@ def has_partial_result(study: optuna.Study, experiment: Experiment, phase: Phase
     taken = borrowed_rows(study)
     scored = [trial for trial, _ in rank_study(study, experiment, phase).scored]
     return any(trial.number not in taken for trial in scored) or _took_a_search(
-        scored, taken, phase
+        scored, taken, study_repeat_axis(study, phase)
     )
 
 
