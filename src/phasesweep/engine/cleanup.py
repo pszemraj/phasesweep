@@ -20,6 +20,7 @@ from phasesweep.config.search import (
     configuration_id,
     distinct_trials,
     draws_adaptively,
+    draws_known_points,
     draws_whole_space,
 )
 from phasesweep.engine.artifacts import _refresh_recovered_trials_csv
@@ -606,7 +607,7 @@ def _awaited(
 ) -> Iterator[_Awaited]:
     """Find the RUNNING trials of one study that the next run waits for if their trainers still run.
 
-    Continuing phases claim the trainers they still have room for. Other finite searches can use the rest, including those beyond a lowered target.
+    Continuing phases claim the trainers they still have room for. Other searches that draw the same inputs can use the rest, including those beyond a lowered target.
 
     :param Experiment experiment: Experiment supplying the artifact root.
     :param optuna.Study study: Study whose RUNNING trials are inspected.
@@ -637,7 +638,7 @@ def _awaited(
         if phase not in continuing
         and phase.name in layers
         and (reached is None or phase.name in reached)
-        and distinct_trials(phase) is not None
+        and draws_known_points(phase)
     )
     for phase, borrowed in consumers:
         if not trials:
@@ -692,6 +693,10 @@ def _drawn_running(
     record = _recorded_identity(study)
     if record is None:
         return trials, len(trials)
+    continuous = distinct_trials(phase) is None
+    if borrowed and continuous and layer.marks:
+        # Until the parent selects its values there is no exact draw to match.
+        return [], 0
     inherited = layer.supposing(_recorded_inheritance(record))
     everything = lineage.studies
     siblings = lineage.own(phase)
@@ -703,7 +708,7 @@ def _drawn_running(
         drawn = redrawn_params(experiment, study, payload, phase, layer)
         trials = [trial for trial in trials if trial.number in drawn]
         if borrowed and not layer.marks and addressed is not None:
-            # A free slot elsewhere in the grid cannot take a second score at this input.
+            # A free slot at another input cannot take a second score at this one.
             measured = {
                 configuration_id(row.params)
                 for row in addressed.get_trials(
@@ -728,14 +733,13 @@ def _drawn_running(
             trials = [trial for trial in trials if same_cohort(environment, trial)]
             if not trials:
                 return [], 0
-        predictable = (
+        project_draws = (
             borrowed
             and not layer.marks
             and not draws_whole_space(phase)
-            and not draws_adaptively(phase)
-            and (phase.sampler.type == "grid" or phase.sampler.seed is not None)
+            and (continuous or not draws_adaptively(phase))
         )
-        if predictable:
+        if project_draws:
             # Let a partial search place these results as if the trainers already finished.
             named = _study_phase(study.study_name)
             assert named is not None
@@ -759,8 +763,10 @@ def _drawn_running(
         plan = plan_adoption(
             experiment, phase, inherited, addressed, others, study_name=name, lending=lending
         )
-        if predictable:
-            if plan is None or not plan.unread:
+        if project_draws:
+            # A re-read can change which finite slots are free. For a continuous
+            # range require a projected match, such as a repeat the group lacks.
+            if plan is None or not plan.unread or continuous:
                 rows = (
                     () if plan is None else (*plan.complete.get_trials(deepcopy=False), *plan.later)
                 )
@@ -769,7 +775,6 @@ def _drawn_running(
                     trial for trial in trials if trial.user_attrs.get(ATTEMPT_ID_ATTR) in taken
                 ]
                 remaining = len(trials)
-            # If a re-read can change which slots are free, keep the possible matches.
         elif plan is not None:
             remaining = sum(plan.most_launches)
     return trials, remaining

@@ -187,6 +187,34 @@ def test_a_borrower_does_not_wait_for_a_retry_it_already_scored(sweep: _Sweep) -
     assert [x for x, _ in sweep.launches()[2:]] == [1, 2]
 
 
+@pytest.mark.parametrize("inherits", [True, False])
+def test_extending_repeats_waits_only_for_the_missing_member(sweep: _Sweep, inherits: bool) -> None:
+    """An extra seed running at the winner completes its group. An unrelated value in range cannot."""
+    pair = _range("search", 0, 1, 0, 1).model_copy(update={"n_trials": 2})
+    x = run_experiment(sweep.experiment(pair))["search"].params["x"]
+    assert isinstance(x, float)
+    extra = Phase.model_validate(
+        {
+            "name": "extra",
+            "n_trials": 1,
+            "gpu_policy": "none",
+            "inherits": ["search"] if inherits else [],
+            "fixed_overrides": {"seed": 2} if inherits else {"seed": 2, "x": 0.1},
+        }
+    )
+    sweep.stop_at(sweep.experiment(pair, extra), signal.SIGKILL, x if inherits else 0.1)
+    triple = _range("search", 0, 1, 0, 1, 2).model_copy(update={"n_trials": 3})
+    edited = sweep.experiment(triple)
+    assert read_trial_tables(edited).unsettled_trials.wanted == int(inherits)
+    if inherits:
+        sweep.finish_waiting(edited)
+    else:
+        sweep.release()
+        run_experiment(edited)
+    assert sweep.launches().count((x, False)) == 3
+    assert len(sweep.launches()) == (3 if inherits else 4)
+
+
 @pytest.mark.parametrize("name", ["lr", "rate"], ids=["same-name", "renamed"])
 @pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGKILL])
 def test_a_renamed_phase_goes_on_from_its_former_names_trials(
