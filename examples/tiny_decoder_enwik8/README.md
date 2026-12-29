@@ -61,13 +61,15 @@ phasesweep run examples/tiny_decoder_enwik8/repeats.yaml
 
 The nine trials run sequentially on CUDA device `0`, with 80 optimizer updates, batch size 4, and sequence length 128 each. Each learning rate is ranked by its mean step-80 loss over three seeds, using eight validation batches per checkpoint. Read the per-seed scores, means, and sample standard deviations with [`status --trials`](../../docs/runtime.md#repeat-groups).
 
-The last command replays the finished study under `/tmp/phasesweep-tiny-decoder-enwik8-repeats`. See [continuation](../../docs/runtime.md#timeouts-cleanup-and-continuation) for interruption recovery, failure aborts and retry budgets.
+The last command replays the finished study under `/tmp/phasesweep-tiny-decoder-enwik8-repeats` without further training. See [continuation](../../docs/runtime.md#timeouts-cleanup-and-continuation) for interruption recovery, failure aborts and retry budgets.
 
 ## Continue one checkpoint
 
-Replaying a finished sweep does not train its winner further. To continue one model, choose a member from `show-winners` and pass `trainer/final.pt` under that member's `trial_dir` to the upstream trainer's `--resume` option. The sweep's `run_trial.py` starts training from the supplied config on each attempt.
+When PhaseSweep [reruns an interrupted trial](../../docs/runtime.md#interrupted-trials-rerun), it can reuse the trial directory. This example's [`run_trial.py`](run_trial.py) starts training from the config on each attempt, even when the directory contains a checkpoint.
 
-Replace the checkpoint path with the chosen member's file. The recipe reads the checkpoint's own trainer config and requests five additional optimizer updates. A step-80 checkpoint therefore finishes at step 85. The pinned trainer interprets `num_batches` as additional updates when resuming; setting it to 85 would instead finish at 165.
+To continue one model, choose a member from `show-winners` and pass `trainer/final.pt` under that member's `trial_dir` to the upstream trainer's `--resume` option.
+
+Replace the checkpoint path with the chosen member's file. The recipe reads the checkpoint's own trainer config and requests five additional optimizer updates. A step-80 checkpoint therefore finishes at step 85. The pinned trainer treats `num_batches` as additional updates on resume. Setting it to 85 would finish at step 165.
 
 ```bash
 python - /absolute/path/to/selected-member/trainer/final.pt /tmp/phasesweep-decoder-continued <<'PY'
@@ -94,7 +96,7 @@ subprocess.run(
 PY
 ```
 
-The continued checkpoint is `/tmp/phasesweep-decoder-continued/trainer/final.pt`. This standalone continuation restores model and optimizer state; the pinned trainer does not restore RNG or data-loader state, so it does not reproduce an uninterrupted stochastic trajectory. It leaves the sweep's saved validation scores intact.
+The continued checkpoint is `/tmp/phasesweep-decoder-continued/trainer/final.pt`. This standalone continuation restores model and optimizer state. The pinned trainer does not restore RNG or data-loader state, so it does not reproduce an uninterrupted stochastic trajectory. It leaves the sweep's saved validation scores intact.
 
 ## Native MLflow GPU smoke
 
