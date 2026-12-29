@@ -517,25 +517,28 @@ def await_left_trainers(
     waiting: list[tuple[float, StaleProcessIdentity]] = []
     try:
         for ran_as, siblings in studies.items():
-            for each in [
-                each
-                for study in siblings
-                for each in _awaited(experiment, study, studies, layers, reached=reached)
-            ]:
-                phase = each.phase
-                left = _live(experiment, ran_as, each.training)
-                # Stopped before the wait, during which it could finish and exceed the target.
-                for _, attempt, _, _ in left[each.slots :]:
+            for study in siblings:
+                unclaimed = {
+                    row.number: row for row in study.get_trials(deepcopy=False, states=(_RUNNING,))
+                }
+                for each in _awaited(experiment, study, studies, layers, reached=reached):
+                    phase = each.phase
+                    for row in (*each.training, *each.ended):
+                        unclaimed.pop(row.number)
+                    left = _live(experiment, ran_as, each.training)
+                    for trial, attempt, identity, age in left[: each.slots]:
+                        producer = each.producer or _producing_phase(attempt, experiment)[0]
+                        timeout = producer.timeout_seconds_per_trial
+                        limit = math.inf if timeout is None else time.monotonic() + timeout - age
+                        waiting.append((limit, identity))
+                        facts = _configuration_tail(phase, trial.params)
+                        note = "left by an earlier run; waiting for its result; Ctrl-C stops it"
+                        head = [trial_name(phase, ran_as, trial.number), "RUNNING"]
+                        run_report.info(progress_line(experiment, phase, head, [*facts, note]))
+                # Every eligible borrower has had a chance to claim these trainers.
+                # Stop dropped inputs and surplus draws before waiting for useful work.
+                for _, attempt, _, _ in _live(experiment, ran_as, list(unclaimed.values())):
                     _resolve_attempt(attempt, confirm=True)
-                for trial, attempt, identity, age in left[: each.slots]:
-                    producer = each.producer or _producing_phase(attempt, experiment)[0]
-                    timeout = producer.timeout_seconds_per_trial
-                    limit = math.inf if timeout is None else time.monotonic() + timeout - age
-                    waiting.append((limit, identity))
-                    facts = _configuration_tail(phase, trial.params)
-                    note = "left by an earlier run; waiting for its result; Ctrl-C stops it"
-                    head = [trial_name(phase, ran_as, trial.number), "RUNNING"]
-                    run_report.info(progress_line(experiment, phase, head, [*facts, note]))
         for limit, identity in sorted(waiting, key=itemgetter(0)):
             while _stale_guardian_state(identity) != "gone" and time.monotonic() < deadline:
                 if time.monotonic() >= limit:
@@ -630,7 +633,6 @@ def _awaited(
     ):
         return
     # Try every eligible consumer before stopping a live trainer that exceeds a target.
-    excess: set[int] = set()
     consumers = [(phase, False) for phase in continuing]
     consumers.extend(
         (phase, True)
@@ -658,15 +660,11 @@ def _awaited(
             named = _study_phase(study.study_name)
             assert named is not None
             overflow = {row.number for row, *_ in _live(experiment, named[1], training)[slots:]}
-            excess.update(overflow)
             training = [trial for trial in training if trial.number not in overflow]
         claimed = {trial.number for trial in (*training, *ended)}
         trials = [trial for trial in trials if trial.number not in claimed]
-        excess.difference_update(claimed)
         producer = next(iter(continuing), None) if borrowed else phase
         yield _Awaited(phase, training, ended, slots, producer)
-    if excess:
-        yield _Awaited(phase, [trial for trial in trials if trial.number in excess], [], 0)
 
 
 def _drawn_running(

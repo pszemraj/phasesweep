@@ -126,8 +126,9 @@ def _kill_beside_two_trainers(
         _await_end(experiment, 2)
 
 
-def test_two_live_trainers_are_waited_for_and_scored(harness: RerunHarness) -> None:
-    """Two parallel trainers that outlived their killed run finish under the next one, which names each and trains only what is left."""
+@pytest.mark.parametrize("narrow", [False, True])
+def test_two_live_trainers_are_waited_for_and_scored(harness: RerunHarness, narrow: bool) -> None:
+    """Before waiting for useful survivors, the next run stops any trainer whose value was removed."""
     experiment = harness.experiment("killed", _PAIR)
     config = harness.config(experiment)
     reached = [harness.gate / f"reached-{trial}" for trial in (0, 1)]
@@ -139,6 +140,21 @@ def test_two_live_trainers_are_waited_for_and_scored(harness: RerunHarness) -> N
         signal.SIGKILL,
         waiting_for="trials 0 and 1 started",
     )
+
+    if narrow:
+        kept = phase_trials(experiment)[0].params["optimizer.lr"]
+        edited = harness.experiment("killed", _rates(kept))
+        omitted = _attempt(experiment, 1) / ATTEMPT_LIFECYCLE_FILE
+        run = harness.spawn(harness.config(edited))
+        deadline = time.monotonic() + 15
+        while _WAITING not in harness.log.read_text() or "exited" not in omitted.read_text():
+            assert run.poll() is None and time.monotonic() < deadline, harness.log.read_text()
+            time.sleep(0.05)
+        harness.release()
+        assert run.wait(timeout=60) == 0, harness.log.read_text()
+        assert addressed_phase_study(edited).best_params == {"optimizer.lr": kept}
+        assert _launches(harness) == 2
+        return
 
     _finish_during_the_wait(harness, config, waiting=2)
 
