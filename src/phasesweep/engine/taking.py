@@ -207,7 +207,7 @@ def lend(
             "{trial_id}), which keeps a result within its phase; {run_name} does not."
         )
     if not matches:
-        return Lending(former=former, left_out=left_out)
+        return Lending(studies=pool.studies, former=former, left_out=left_out)
     # A finished trainer runs again only when a raised ``n_trials`` asks for it, so its newest
     # result goes before the ones it replaced.
     newest = {attempt.trained.key: attempt for attempt, _, _ in matches}
@@ -217,7 +217,9 @@ def lend(
             match[0] is not newest[match[0].trained.key],
         )
     )
-    readings = _readings(pool.studies, {_attempt_id(match[0].owner.trial) for match in matches})
+    readings = attempt_readings(
+        pool.studies, {_attempt_id(match[0].owner.trial) for match in matches}
+    )
     history = {study.study_name for study in (*mine, *former)}
     lent = (
         _as_lent(
@@ -386,7 +388,9 @@ def _attempt_id(trial: optuna.trial.FrozenTrial) -> str:
     return str(trial.user_attrs[ATTEMPT_ID_ATTR])
 
 
-def _readings(studies: Sequence[optuna.Study], attempts: set[str]) -> dict[str, list[_Reading]]:
+def attempt_readings(
+    studies: Sequence[optuna.Study], attempts: set[str]
+) -> dict[str, list[_Reading]]:
     """Find every row that holds one of some attempts, whichever phase's study read it.
 
     :param Sequence[optuna.Study] studies: Every study of the experiment.
@@ -403,6 +407,21 @@ def _readings(studies: Sequence[optuna.Study], attempts: set[str]) -> dict[str, 
             if isinstance(attempt_id, str) and attempt_id in attempts and row.state.is_finished():
                 found[attempt_id].append((study, reading, row))
     return found
+
+
+def gate_measurements(
+    owner: ProducingAttempt, readings: Sequence[_Reading]
+) -> list[GateMeasurement]:
+    """Collect gate verdicts for one physical attempt, including those of borrowers.
+
+    :param ProducingAttempt owner: The attempt as launched.
+    :param Sequence[_Reading] readings: Finished rows holding that attempt.
+    :return list[GateMeasurement]: Verdicts with the original reading marked.
+    """
+    return [
+        GateMeasurement(row, recorded_gates(reading), study.study_name == owner.study.study_name)
+        for study, reading, row in readings
+    ]
 
 
 def taken_row(
@@ -470,10 +489,7 @@ def _as_lent(
         return LentAttempt(owner, (owner.study, owner.trial), unasked, continued=continued)
     if not attempt.finished:
         return LentAttempt(owner, None, unasked, continued=continued)
-    measurements = [
-        GateMeasurement(row, recorded_gates(reading), study.study_name == owner.study.study_name)
-        for study, reading, row in readings
-    ]
+    measurements = gate_measurements(owner, readings)
     current = reading_settings(experiment, phase)
     results = [
         (study, taken_row(judged, params, source, target))

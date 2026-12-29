@@ -640,6 +640,27 @@ def test_a_corrected_goal_publishes_a_pruned_parent_trial_and_its_child_takes_it
     assert count_launches(launches) == len(trained)
 
 
+def test_producer_can_use_the_borrowers_checkpoint_verdict_after_prune(tmp_path: Path) -> None:
+    """A passed gate follows the physical attempt back to the phase that trained it."""
+    space = {"x": [1, 2]}
+    borrower = _phase("q", space, gates=_CHECKPOINT)
+    original, launches = _saving_experiment(tmp_path, [_phase("p", space), borrower])
+    run_experiment(original)
+    one = _experiment_dir(original) / _parent_reference(original, 1)
+    prune_ops.prune_trial_directories(original, planned=lambda _: None, deleted=lambda *_: None)
+    assert not one.exists()
+
+    edited = original.model_copy(
+        update={
+            "metric": json_key_metric("loss", goal="maximize"),
+            "phases": [_phase("p", space, gates=_CHECKPOINT), borrower],
+        }
+    )
+    winners = run_experiment(edited)
+    assert winners["p"].params == winners["q"].params == {"x": 1}
+    assert count_launches(launches) == 2
+
+
 def test_prune_keeps_a_gate_file_only_the_borrower_measured(tmp_path: Path) -> None:
     """A new key in a borrowed trial's JSON file can select it after a retry and prune."""
     trainer, launches = write_launching_trainer(

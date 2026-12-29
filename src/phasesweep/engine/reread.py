@@ -26,7 +26,6 @@ from phasesweep.config.search import (
     sampler_search_space,
 )
 from phasesweep.engine.attempts import (
-    GateMeasurement,
     _pending_evidence_refusal,
     _settle_waiting,
     _trial_attempt,
@@ -63,7 +62,6 @@ from phasesweep.engine.fingerprints import (
     draw_settings,
     format_changed_keys,
     reading_settings,
-    recorded_gates,
     recorded_reading,
     same_extraction,
 )
@@ -129,7 +127,7 @@ from phasesweep.engine.study_policy import (
     _standing_abort,
     queue_rerun,
 )
-from phasesweep.engine.taking import Lending
+from phasesweep.engine.taking import Lending, attempt_readings, gate_measurements
 from phasesweep.engine.trainings import _launched_at, redrawn_params
 from phasesweep.engine.trial import (
     EnvironmentIdentity,
@@ -444,7 +442,6 @@ def kept_attempts(
     # extraction matches holds the attempt's current result whether it launched, re-read or
     # carried it. Two such studies hold the same measurement, so taking the newest is right.
     recorded: dict[str, tuple[optuna.Study, optuna.trial.FrozenTrial]] = {}
-    measurements: dict[str, list[GateMeasurement]] = {}
     readings: dict[str, list[JsonObject]] = {}
     has_artifacts = any(artifact_path(gate) is not None for gate in phase.gates)
     pool = [kept for kept in taken if not kept.lent]
@@ -457,7 +454,6 @@ def kept_attempts(
         rows = study_rows[other]
         reading = recorded_reading(other)
         matches = same_extraction(reading, current)
-        gates = recorded_gates(reading) if has_artifacts else []
         for trial in rows.values():
             attempt_id = trial.user_attrs.get(ATTEMPT_ID_ATTR)
             if not isinstance(attempt_id, str) or taken_from(trial) is not None:
@@ -470,11 +466,11 @@ def kept_attempts(
                 recorded[attempt_id] = other, trial
             if reading is not None and trial.state.is_finished():
                 readings.setdefault(attempt_id, []).append(reading)
-            if gates and trial.state.is_finished():
-                original = owners[attempt_id].study.study_name == other.study_name
-                measurements.setdefault(attempt_id, []).append(
-                    GateMeasurement(trial, gates, original)
-                )
+    # The producer owns the row, but a borrower may have been the only phase that
+    # checked an artifact before prune removed it.
+    judged = (
+        attempt_readings(lending.studies or (*others, study), set(owners)) if has_artifacts else {}
+    )
     drawn = {
         other.study_name: redrawn_params(
             experiment, other, payload, phase, trials=study_rows[other].values()
@@ -511,7 +507,7 @@ def kept_attempts(
                 owner=owner._replace(trial=_as_drawn(owner.trial, params, same_search=same)),
                 draw=configuration_id(params),
                 recorded=kept and (kept[0], _as_drawn(kept[1], params, same_search=same)),
-                measurements=measurements.get(attempt_id, ()),
+                measurements=gate_measurements(owner, judged.get(attempt_id, ())),
                 readings=[each for each in read if same_extraction(each, current)] or read,
             )
         )
