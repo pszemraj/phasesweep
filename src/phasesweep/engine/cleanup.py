@@ -48,7 +48,7 @@ from phasesweep.engine.lineage import (
 from phasesweep.engine.optuna import _study_phase, study_named
 from phasesweep.engine.paths import _experiment_dir, _trial_dir_for
 from phasesweep.engine.progress import _configuration_tail, trial_name
-from phasesweep.engine.reread import finish_assumed
+from phasesweep.engine.reread import finish_assumed, reusable_studies
 from phasesweep.engine.selection import trials_left
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
@@ -649,12 +649,13 @@ def _drawn_running(
         # at the most that a changed reading might still need.
         from phasesweep.engine.adoption_plan import plan_adoption
 
+        _, environment = reusable_studies(experiment, phase, inherited, addressed, siblings)
         lending = lend(
             experiment,
             phase,
             inherited,
             training_pool(experiment, everything),
-            None,
+            environment,
         )
         plan = plan_adoption(
             experiment, phase, inherited, addressed, siblings, study_name=name, lending=lending

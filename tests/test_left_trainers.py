@@ -663,6 +663,36 @@ def test_a_wider_search_does_not_wait_past_its_lower_target(
     assert _launches(harness) == 2
 
 
+def test_changed_reading_waits_for_trainer_in_the_matching_environment(
+    harness: RerunHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A result from a different environment cannot fill a surviving trainer's slot after a reading edit."""
+    first = _rates(1e-3, 2e-3, name="a")
+    second = _rates(1e-3, 2e-3, name="b")
+    experiment = harness.experiment("killed", first).model_copy(
+        update={"execution": ExecutionContext(inherit_env=["MODE"])}
+    )
+    monkeypatch.setenv("MODE", "a")
+    harness.complete(harness.config(experiment))
+    monkeypatch.setenv("MODE", "b")
+    running = experiment.model_copy(update={"phases": [first, second]})
+    harness.interrupt(harness.config(running), 1, signal.SIGKILL)
+    survivor = phase_trials(running, "b")[1]
+
+    changed = running.model_copy(
+        update={"metric": running.metric.model_copy(update={"goal": "maximize"})}
+    )
+    assert read_trial_tables(changed).unsettled_trials.wanted == 1
+    _finish_during_the_wait(harness, harness.config(changed), waiting=1)
+
+    assert _launches(harness) == 4
+    assert any(
+        _trial_run_state(row) == "COMPLETE"
+        and row.user_attrs[ATTEMPT_ID_ATTR] == survivor.user_attrs[ATTEMPT_ID_ATTR]
+        for row in addressed_phase_study(changed, "b").get_trials(deepcopy=False)
+    )
+
+
 @pytest.mark.parametrize(
     ("space", "kept"),
     [
