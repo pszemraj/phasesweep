@@ -84,9 +84,9 @@ def _envelope(
     }
 
 
-def _wandb(value: float | None = 1000, axis: str = "eval/step") -> JsonObject:
+def _wandb(value: float | None) -> JsonObject:
     """Return a current-format ``wandb`` objective provenance record."""
-    located: JsonObject = {"axis": axis, "value": value}
+    located: JsonObject = {"axis": "eval/step", "value": value}
     return {
         "schema_version": EVIDENCE_PROVENANCE_SCHEMA_VERSION,
         "extractor": {"kind": "wandb", "config_sha256": "0" * 64},
@@ -145,8 +145,61 @@ def _assess(
     )
 
 
-def _state_trials(*states: CodeState | None) -> list[optuna.trial.FrozenTrial]:
-    """Build one COMPLETE trial per entry, each launched under the given code state."""
+_COMMIT_A = "a" * 40
+_COMMIT_B = "b" * 40
+_TREE_A = "1" * 64
+_TREE_B = "2" * 64
+_DIFF = "3" * 64
+_CLEAN: CodeState = {"commit": _COMMIT_A, "tree": _TREE_A, "diff": None}
+_SAME_FILES: CodeState = {"commit": _COMMIT_B, "tree": _TREE_A, "diff": None}
+_DIRTY: CodeState = {"commit": _COMMIT_A, "tree": _TREE_A, "diff": _DIFF}
+_OTHER_TREE: CodeState = {"commit": _COMMIT_B, "tree": _TREE_B, "diff": None}
+_MIXED = (_CLEAN, None, _CLEAN, None)
+
+
+@pytest.mark.parametrize(
+    ("states", "sources", "ranked", "verdict", "reason"),
+    [
+        pytest.param((_CLEAN, _SAME_FILES), {}, slice(None), "ok", None, id="same-files"),
+        pytest.param(
+            (None, None),
+            {},
+            slice(None),
+            "n/a",
+            "no ranked trial recorded a code state",
+            id="unrecorded",
+        ),
+        pytest.param(
+            (_CLEAN, _OTHER_TREE), {}, slice(None), "heterogeneous", None, id="different-tree"
+        ),
+        pytest.param(
+            (_CLEAN, _SAME_FILES, _DIRTY, None, _DIRTY),
+            {},
+            slice(None),
+            "heterogeneous",
+            None,
+            id="different-diff",
+        ),
+        pytest.param(
+            _MIXED,
+            {1: (_CLEAN,)},
+            slice(None),
+            "n/a",
+            "no code state recorded for ranked trials 1, 3",
+            id="mixed",
+        ),
+        pytest.param(_MIXED, {0: (None,)}, slice(None, None, 2), "ok", None, id="known-ranked"),
+        pytest.param(_MIXED, {1: (_DIRTY,)}, slice(None), "heterogeneous", None, id="earlier-diff"),
+    ],
+)
+def test_code_revision_compares_recorded_files(
+    states: tuple[CodeState | None, ...],
+    sources: Mapping[int, Sequence[CodeState | None]],
+    ranked: slice,
+    verdict: str,
+    reason: str | None,
+) -> None:
+    """Ranked code states distinguish file changes and leave incomplete comparisons inconclusive."""
     study = optuna.create_study()
     for number, state in enumerate(states):
         add_synthetic_trial(
@@ -156,64 +209,17 @@ def _state_trials(*states: CodeState | None) -> list[optuna.trial.FrozenTrial]:
             distributions={"x": optuna.distributions.IntDistribution(0, 100)},
             user_attrs={} if state is None else {CODE_STATE_ATTR: dict(state)},
         )
-    return study.get_trials(deepcopy=False)
-
-
-_COMMIT_A = "a" * 40
-_COMMIT_B = "b" * 40
-_TREE_A = "1" * 64
-_TREE_B = "2" * 64
-_DIFF = "3" * 64
-
-
-def test_code_revision_flags_only_code_that_differs_and_never_raises() -> None:
-    """File or diff changes distinguish states, even when a launch has no recorded state."""
-    clean: CodeState = {"commit": _COMMIT_A, "tree": _TREE_A, "diff": None}
-    same_files: CodeState = {"commit": _COMMIT_B, "tree": _TREE_A, "diff": None}
-    dirty: CodeState = {"commit": _COMMIT_A, "tree": _TREE_A, "diff": _DIFF}
-    trials = _state_trials(clean, same_files, dirty, None, dirty)
-    block = _assess(trials, trials)
-
+    trials = study.get_trials(deepcopy=False)
+    block = _assess(trials, trials[ranked], code_sources=sources)
     check = block["checks"]["code_revision"]
-    assert check["verdict"] == "heterogeneous"
-    assert [
-        (state["commit"], state["diff"], state["trials"]) for state in check["detail"]["states"]
-    ] == [
-        (_COMMIT_A, None, [0, 1]),
-        (_COMMIT_A, _DIFF, [2, 4]),
-    ]
-    assert _validate_confound_block(block, winner_trial=4) == block
-
-    unchanged = _state_trials(clean, same_files)
-    assert _assess(unchanged, unchanged)["checks"]["code_revision"]["verdict"] == "ok"
-    unrecorded = _state_trials(None, None)
-    assert _assess(unrecorded, unrecorded)["checks"]["code_revision"] == {
-        "verdict": "n/a",
-        "reason": "no ranked trial recorded a code state",
-    }
-    other_tree = _state_trials(clean, {"commit": _COMMIT_B, "tree": _TREE_B, "diff": None})
-    assert _assess(other_tree, other_tree)["checks"]["code_revision"]["verdict"] == (
-        "heterogeneous"
-    )
-
-
-def test_code_revision_is_inconclusive_for_mixed_recorded_and_unrecorded_launches() -> None:
-    """A single state cannot account for unknown ranked launches, even with known ancestry."""
-    clean: CodeState = {"commit": _COMMIT_A, "tree": _TREE_A, "diff": None}
-    dirty: CodeState = {"commit": _COMMIT_A, "tree": _TREE_A, "diff": _DIFF}
-    trials = _state_trials(clean, None, clean, None)
-
-    block = _assess(trials, trials, code_sources={1: (clean,)})
-    assert block["checks"]["code_revision"] == {
-        "verdict": "n/a",
-        "reason": "no code state recorded for ranked trials 1, 3",
-    }
-    assert _validate_confound_block(block, winner_trial=3) == block
-
-    known = _assess(trials, trials[::2], code_sources={0: (None,)})
-    assert known["checks"]["code_revision"]["verdict"] == "ok"
-    distinct = _assess(trials, trials, code_sources={1: (dirty,)})
-    assert distinct["checks"]["code_revision"]["verdict"] == "heterogeneous"
+    assert check["verdict"] == verdict
+    if reason is not None:
+        assert check == {"verdict": "n/a", "reason": reason}
+    if _DIRTY in states:
+        assert [
+            (state["commit"], state["diff"], state["trials"]) for state in check["detail"]["states"]
+        ] == [(_COMMIT_A, None, [0, 1]), (_COMMIT_A, _DIFF, [2, 4])]
+    assert _validate_confound_block(block, winner_trial=trials[ranked][-1].number) == block
 
 
 def test_verdicts_are_three_distinct_values_and_not_checked_is_never_ok() -> None:
@@ -322,7 +328,6 @@ def _assess_groups(
     trials: list[optuna.trial.FrozenTrial],
     groups: list[list[int]],
     *,
-    incomplete: tuple[int, ...] = (),
     reduce: ReduceName = "mean",
 ) -> dict[str, object]:
     """Assess complete grid repeat groups over ``seed`` by ``reduce``, lowest aggregate winning."""
@@ -338,7 +343,7 @@ def _assess_groups(
         code_sources={},
         axis=RepeatAxis(key="seed", values=(0, 1, 2), reduce=reduce),
         groups=ranked_groups,
-        incomplete_group=incomplete,
+        incomplete_group=(),
     )
 
 
