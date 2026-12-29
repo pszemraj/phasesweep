@@ -533,8 +533,6 @@ def _preview_recorded(
         return PhasePreview(winner=winner, launches=0, reruns=0)
     if (study is None or phase.inherits) and remaining > addressed.surviving:
         _launch_preflight(experiment, phase.name, study, later=())
-    check_gpus(experiment, phase, out)
-    warn_unset_listed(experiment, _environment_identity(experiment, phase.name))
     return _preview_launches(
         experiment,
         phase,
@@ -543,7 +541,8 @@ def _preview_recorded(
         reruns,
         finished,
         out,
-        least=remaining if reached else 0,
+        least=remaining,
+        reached=reached,
         open_takes=addressed.open_takes,
         conditional_reruns=conditional_retries(phase, target, remaining),
         surviving=addressed.surviving,
@@ -696,11 +695,8 @@ def _preview_adoption(
             else _nothing_to_run(phase, study, finished, partial=plan.partial, condition=condition)
         )
         return PhasePreview(winner=winner, launches=0, reruns=0, taken=taken, stops=stops)
-    if launching > 0:
-        if (phase.inherits or source is None) and launching > addressed.surviving:
-            _launch_preflight(experiment, phase.name, study, later=plan.later)
-        warn_unset_listed(experiment, _environment_identity(experiment, phase.name))
-        check_gpus(experiment, phase, out)
+    if (phase.inherits or source is None) and launching > addressed.surviving:
+        _launch_preflight(experiment, phase.name, study, later=plan.later)
     out.study = addressed.name
     preview = _preview_launches(
         experiment,
@@ -710,7 +706,8 @@ def _preview_adoption(
         _pending_reruns(study, phase, _experiment_dir(experiment), plan.later)[:most],
         own,
         out,
-        least=launching if reached and not stops else 0,
+        least=launching,
+        reached=reached and not stops,
         open_takes=addressed.open_takes,
         conditional_reruns=retries,
         taken={} if plan.open_draws else plan.taken,
@@ -1113,6 +1110,7 @@ def _preview_launches(
     out: PhaseOutlook,
     *,
     least: int,
+    reached: bool,
     open_takes: int,
     conditional_reruns: int,
     taken: Mapping[str, int] = MappingProxyType({}),
@@ -1128,8 +1126,8 @@ def _preview_launches(
     :param Sequence[optuna.trial.FrozenTrial] reruns: The trials that launches resume or retry.
     :param int finished: Trials that already count toward the target, none of them in ``taken``.
     :param PhaseOutlook out: Receives the verdict and the example command.
-    :param int least: The fewest launches the re-reads leave, 0 when one of their outcomes stops the
-        run before the phase launches.
+    :param int least: Fewest launches among the re-read outcomes that let the run proceed.
+    :param bool reached: Whether every outcome lets the run reach those launches.
     :param int open_takes: The most launches that a value yet to be selected or drawn can make needless.
     :param int conditional_reruns: Additional budget for retries of failures.
     :param Mapping[str, int] taken: Trials taken instead of launched, by the phase that trains them, defaults to none.
@@ -1137,6 +1135,11 @@ def _preview_launches(
     :param int surviving: How many of the launches a surviving trainer makes needless, defaults to 0.
     :return PhasePreview: Projected winner and the reported counts.
     """
+    if least:
+        check_gpus(experiment, phase, out)
+        warn_unset_listed(experiment, _environment_identity(experiment, phase.name))
+    if not reached:
+        least = 0
     if least < launches or open_takes:
         most = plural(launches + conditional_reruns, "trial")
         searches = draws_by_result(phase) or (
