@@ -15,7 +15,7 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from pathlib import Path
 from typing import NoReturn
 
@@ -49,37 +49,6 @@ def _wait_for(condition: Callable[[], bool], what: str) -> None:
         if time.monotonic() >= deadline:
             pytest.fail(f"timed out waiting for {what}")
         time.sleep(0.02)
-
-
-def _leader_exited(pid: int) -> bool:
-    """Return whether ``pid`` reads ``Z`` while ``/proc/<pid>/task`` lists another thread.
-
-    :param int pid: Process to inspect.
-    :return bool: Whether its main thread has ended and another thread still runs.
-    """
-    stat = reaper.process_info(pid)
-    try:
-        tasks = os.listdir(f"/proc/{pid}/task")
-    except FileNotFoundError:
-        return False
-    return stat is not None and stat.state == "Z" and tasks != [str(pid)]
-
-
-@pytest.fixture
-def leader_exited(tmp_path: Path) -> Iterator[subprocess.Popen[bytes]]:
-    """Start a process, in its own group, whose main thread has ended while a thread runs."""
-    marker = tmp_path / "pid"
-    proc = subprocess.Popen(
-        [sys.executable, "-c", _LEADER_EXIT_SCRIPT, str(marker)], start_new_session=True
-    )
-    try:
-        _wait_for(lambda: _leader_exited(proc.pid), "the main thread to end")
-        yield proc
-    finally:
-        if proc.poll() is None:
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(proc.pid, signal.SIGKILL)
-        proc.wait(timeout=5)
 
 
 @pytest.mark.integration
