@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from typing import Literal
-
 import pytest
 
 from phasesweep.config.models import Experiment, Metric
@@ -21,12 +19,61 @@ def _identity(experiment: Experiment) -> tuple[str, str]:
     )
 
 
-def test_bounds_judge_results_so_only_a_published_result_records_them() -> None:
-    """Moving a bound leaves the training study available for reselection."""
-    study, publication = _identity(make_experiment(metric=bounded_metric(max=2.0)))
-    updated_study, updated_publication = _identity(make_experiment(metric=bounded_metric(max=3.0)))
-    assert study == updated_study
-    assert publication != updated_publication
+_REPEAT_SAMPLER = Sampler(type="random", seed=0)
+_FIRST_GROUP = Repeats(key="seed", values=[0, 1], reduce="mean")
+_TPE = Sampler(type="tpe", seed=1, n_startup_trials=2)
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "new_study", "new_publication"),
+    [
+        pytest.param(
+            make_experiment(metric=bounded_metric(max=2.0)),
+            make_experiment(metric=bounded_metric(max=3.0)),
+            False,
+            True,
+            id="bound",
+        ),
+        pytest.param(
+            make_experiment(sampler=_REPEAT_SAMPLER, repeats=_FIRST_GROUP),
+            make_experiment(
+                sampler=_REPEAT_SAMPLER, repeats=Repeats(key="seed", values=[0, 1], reduce="median")
+            ),
+            False,
+            True,
+            id="reducer",
+        ),
+        pytest.param(
+            make_experiment(sampler=_REPEAT_SAMPLER, repeats=_FIRST_GROUP),
+            make_experiment(sampler=_REPEAT_SAMPLER, repeats=Repeats(key="seed", values=[2, 3])),
+            True,
+            True,
+            id="members",
+        ),
+        pytest.param(
+            make_experiment(sampler=_TPE),
+            make_experiment(sampler=Sampler(type="tpe", seed=2, n_startup_trials=2)),
+            True,
+            True,
+            id="seed",
+        ),
+        pytest.param(
+            make_experiment(sampler=_TPE),
+            make_experiment(sampler=Sampler(type="tpe", seed=1, n_startup_trials=5)),
+            False,
+            False,
+            id="startup",
+        ),
+    ],
+)
+def test_study_and_publication_identity_after_edit(
+    before: Experiment, after: Experiment, new_study: bool, new_publication: bool
+) -> None:
+    """Training inputs change both identities, ranking changes publication and TPE startup changes neither."""
+    study, publication = _identity(before)
+    updated_study, updated_publication = _identity(after)
+    assert (study != updated_study) is new_study
+    assert (publication != updated_publication) is new_publication
 
 
 @pytest.mark.parametrize("key", ["poll_seconds", "evaluation_axis"])
@@ -47,41 +94,6 @@ def test_wandb_identity_separates_read_controls_from_the_evaluation_axis(key: st
 def test_trial_budget_topup_keeps_study_and_publication_identity() -> None:
     """More attempts reuse the study without changing how the result is read."""
     assert _identity(make_experiment(n_trials=3)) == _identity(make_experiment(n_trials=6))
-
-
-def test_tpe_startup_count_keeps_identity_while_the_seed_moves_it() -> None:
-    """``n_startup_trials`` only steers which configurations later trials draw, so changing it keeps the study; a changed seed asks for an independent run."""
-
-    def tpe(seed: int, startup: int) -> Experiment:
-        return make_experiment(sampler=Sampler(type="tpe", seed=seed, n_startup_trials=startup))
-
-    assert _identity(tpe(1, 2)) == _identity(tpe(1, 5))
-    assert all(a != b for a, b in zip(_identity(tpe(1, 2)), _identity(tpe(2, 2)), strict=True))
-
-
-def test_repeat_reducer_ranks_groups_so_only_a_published_result_records_it() -> None:
-    """``repeats.reduce`` only ranks finished groups, as bounds do: the study continues and only the publication identity moves."""
-    sampler = Sampler(type="random", seed=0)
-
-    def reduced(reduce: Literal["mean", "median"]) -> Experiment:
-        repeats = Repeats(key="seed", values=[0, 1], reduce=reduce)
-        return make_experiment(n_trials=2, sampler=sampler, repeats=repeats)
-
-    (study, publication), (updated_study, updated_publication) = map(
-        _identity, (reduced("mean"), reduced("median"))
-    )
-    assert study == updated_study
-    assert publication != updated_publication
-
-
-def test_repeat_members_change_study_and_publication_identity() -> None:
-    """Repeat inputs assign different work even when the number of members is unchanged."""
-    sampler = Sampler(type="random", seed=0)
-    first = make_experiment(n_trials=2, sampler=sampler, repeats=Repeats(key="seed", values=[0, 1]))
-    second = make_experiment(
-        n_trials=2, sampler=sampler, repeats=Repeats(key="seed", values=[2, 3])
-    )
-    assert all(a != b for a, b in zip(_identity(first), _identity(second), strict=True))
 
 
 def test_gate_scalar_types_change_study_identity() -> None:
