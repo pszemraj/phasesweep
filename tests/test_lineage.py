@@ -66,9 +66,8 @@ def _joint() -> Phase:
     return _phase("joint", (), lr={"type": "float", "low": 0, "high": 1}, wd=wd)
 
 
-def _part(name: str, wd: int, high: float = 1) -> Phase:
-    """Search learning rates under one of the values that :func:`_joint` searches."""
-    return _lr(name, 0, high, fixed_overrides={"wd": wd})
+_WD_OFF = _lr("off", 0, 1, fixed_overrides={"wd": 0})
+_WD_ON = _lr("on", 0, 1, fixed_overrides={"wd": 1})
 
 
 #: By edit, the phases of each config and, for the last one, the former names of each phase that is not simply the same or new.
@@ -481,19 +480,19 @@ _EDITS: dict[str, tuple[list[list[Phase]], dict[str, list[str]]]] = {
         {"phase1": ["phase2"]},
     ),
     "joint-split-by-value": (
-        [[_joint()], [_part("off", 0), _part("on", 1)]],
+        [[_joint()], [_WD_OFF, _WD_ON]],
         {"off": ["joint"], "on": ["joint"]},
     ),
     "joint-split-over-two-days": (
-        [[_joint()], [_part("off", 0)], [_part("off", 0), _part("on", 1)]],
+        [[_joint()], [_WD_OFF], [_WD_OFF, _WD_ON]],
         {"on": ["joint"]},
     ),
     "joint-back-after-its-parts": (
-        [[_joint()], [_part("off", 0)], [_part("on", 1)], [_joint()]],
+        [[_joint()], [_WD_OFF], [_WD_ON], [_joint()]],
         {"joint": ["off", "on"]},
     ),
     "parts-merged": (
-        [[_part("off", 0), _part("on", 1)], [_joint()]],
+        [[_WD_OFF, _WD_ON], [_joint()]],
         {"joint": ["off", "on"]},
     ),
     "chain-merged": (
@@ -557,7 +556,7 @@ _EDITS: dict[str, tuple[list[list[Phase]], dict[str, list[str]]]] = {
     "child-of-split": (
         [
             [_joint(), _warmup("warmup", "joint")],
-            [_part("off", 0), _part("on", 1), _warmup("w_off", "off"), _warmup("w_on", "on")],
+            [_WD_OFF, _WD_ON, _warmup("w_off", "off"), _warmup("w_on", "on")],
         ],
         {"off": ["joint"], "on": ["joint"], "w_off": ["warmup"], "w_on": ["warmup"]},
     ),

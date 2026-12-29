@@ -501,20 +501,19 @@ def test_a_changed_goal_keeps_the_retries_that_completed_a_groups_members(
         "search_space": {"x": {"type": "int", "low": 1, "high": 4}},
     }
 
-    def tune(n_trials: int, goal: str = "minimize") -> Experiment:
-        return _experiment(tmp_path, trainer, "grid", n_trials, goal=goal, **shape)
-
     with contextlib.suppress(PhaseSweepError):
-        run_experiment(tune(5))
-    run_experiment(tune(6))
-    measured = addressed_phase_study(tune(6)).get_trials(states=[TrialState.COMPLETE])
+        run_experiment(_experiment(tmp_path, trainer, "grid", 5, **shape))
+    raised = _experiment(tmp_path, trainer, "grid", 6, **shape)
+    run_experiment(raised)
+    measured = addressed_phase_study(raised).get_trials(states=[TrialState.COMPLETE])
     before = _launched(launches)
     assert len(before) == 6
 
-    winner = run_experiment(tune(6, "maximize"))["p"]
+    maximized = _experiment(tmp_path, trainer, "grid", 6, goal="maximize", **shape)
+    winner = run_experiment(maximized)["p"]
 
     assert _launched(launches) == before
-    kept = addressed_phase_study(tune(6, "maximize")).get_trials(states=[TrialState.COMPLETE])
+    kept = addressed_phase_study(maximized).get_trials(states=[TrialState.COMPLETE])
     assert sorted(trial.value for trial in kept) == sorted(trial.value for trial in measured)
     assert winner.params["x"] in {trial.params["x"] for trial in kept}
 
