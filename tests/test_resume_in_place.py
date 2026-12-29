@@ -11,6 +11,7 @@ import signal
 import subprocess
 import sys
 from pathlib import Path
+from typing import Literal
 
 import optuna
 import pytest
@@ -149,28 +150,43 @@ def test_an_earlier_attempts_truncated_result_leaves_nothing_to_score(
     assert isinstance(raised.value, NothingToScoreError) is unscored
 
 
-def test_a_stopped_attempts_result_file_without_a_line_end_is_scored(tmp_path: Path) -> None:
-    """A result file the rerun left alone may end without a line end, which is no sign of a cut in a file the trainer wrote."""
-    extractor = LogRegexExtractor(type="log_regex", file="result.txt", pattern=r"x=(?P<value>\S+)")
+@pytest.mark.parametrize(
+    ("filename", "pattern", "earlier", "appended", "select", "expected"),
+    [
+        pytest.param(
+            "result.txt", r"x=(?P<value>\S+)", b"x=0.5", b"", "last", 0.5, id="unterminated-result"
+        ),
+        pytest.param(
+            "train.log",
+            r"x=(?P<value>[0-9.]+)",
+            b"x=0.5\nx=0.1\n",
+            b"x=0.7\n",
+            "min",
+            0.1,
+            id="earlier-minimum",
+        ),
+    ],
+)
+def test_resumed_log_regex_scores_earlier_contents(
+    tmp_path: Path,
+    filename: str,
+    pattern: str,
+    earlier: bytes,
+    appended: bytes,
+    select: Literal["last", "min"],
+    expected: float,
+) -> None:
+    """A result file remains readable across attempts, with appended scores ranked alongside earlier ones."""
+    extractor = LogRegexExtractor(type="log_regex", file=filename, pattern=pattern, select=select)
     (tmp_path / "trial").mkdir()
-    (tmp_path / "trial" / "result.txt").write_text("x=0.5", encoding="utf-8")
-    _, ctx = _resumed_context(tmp_path, extractor)
-    assert run_extractor(ctx, extractor) == 0.5
-
-
-def test_a_resumed_log_is_scored_from_every_line(tmp_path: Path) -> None:
-    """A trainer log kept across attempts selects over the earlier attempt's lines too once the rerun appends."""
-    extractor = LogRegexExtractor(
-        type="log_regex", file="train.log", pattern=r"x=(?P<value>[0-9.]+)", select="min"
-    )
-    (tmp_path / "trial").mkdir()
-    log = tmp_path / "trial" / "train.log"
-    log.write_text("x=0.5\nx=0.1\n", encoding="utf-8")
+    log = tmp_path / "trial" / filename
+    log.write_bytes(earlier)
     _, ctx = _resumed_context(tmp_path, extractor)
 
-    with log.open("a", encoding="utf-8") as stream:
-        stream.write("x=0.7\n")
-    assert run_extractor(ctx, extractor) == 0.1
+    if appended:
+        with log.open("ab") as stream:
+            stream.write(appended)
+    assert run_extractor(ctx, extractor) == expected
 
 
 @pytest.mark.parametrize(
@@ -298,14 +314,34 @@ def _trainer(tmp_path: Path, first_body: str, rerun_body: str) -> str:
     )
 
 
-_SKIPS_WHEN_DONE = """
-with first.with_name("launches.txt").open("a") as launches:
+_COUNT_RERUN = """
+with first.with_name("launches.txt").open("a+") as launches:
     launches.write("launch\\n")
-if (trial / "ckpt.txt").exists() and (trial / "ckpt.txt").read_text() == "5":
-    sys.exit(0)
+"""
+
+
+_TRAIN_TO_COMPLETION = """
 for step in range(5):
     (trial / "ckpt.txt").write_text(str(step + 1))
 (trial / "r.json").write_text(json.dumps({"loss": 0.5}))
+"""
+
+
+_SKIPS_WHEN_DONE = (
+    _COUNT_RERUN
+    + """
+if (trial / "ckpt.txt").exists() and (trial / "ckpt.txt").read_text() == "5":
+    sys.exit(0)
+"""
+    + _TRAIN_TO_COMPLETION
+)
+
+
+_FAIL_SELECTED_RERUNS = """
+    launches.seek(0)
+    if len(launches.readlines()) in {failures!r}:
+        sys.exit(1)
+(trial / "r.json").write_text(json.dumps({{"loss": 0.5}}))
 """
 
 
@@ -362,10 +398,9 @@ def test_a_rerun_that_leaves_nothing_to_score_reruns_once_in_a_fresh_directory(
 @pytest.mark.integration
 def test_a_rerun_its_study_did_not_count_takes_no_trial_of_a_raise(tmp_path: Path) -> None:
     """A rerun left nothing to score, so its study ran the value again without counting it. After a raise by one beside a metric that no trial has, one value trains again."""
-    logs = _SKIPS_WHEN_DONE[: _SKIPS_WHEN_DONE.index("if (trial")]
     experiment = _interrupt_first_attempt(
         tmp_path,
-        _MEASURED_FIRST + _trainer(tmp_path, _CHECKPOINTING, logs),
+        _MEASURED_FIRST + _trainer(tmp_path, _CHECKPOINTING, _COUNT_RERUN),
         _JSON_METRIC,
         n_trials=2,
         sampler=Sampler(type="grid"),
@@ -387,14 +422,7 @@ def test_a_rerun_its_study_did_not_count_takes_no_trial_of_a_raise(tmp_path: Pat
 def test_a_raise_does_not_train_a_value_whose_uncounted_rerun_scores(tmp_path: Path) -> None:
     """The rerun of a stopped trial left out a required file, so its study launched the value again without counting it, and that launch crashed. Without the gate the rerun scores and takes the crash's trial, so the raise in the same edit has nothing to train, and the next one neither."""
     gate = RequiredFileGate(type="required_file", path="model.bin")
-    rerun = """
-with first.with_name("launches.txt").open("a+") as launches:
-    launches.write("launch\\n")
-    launches.seek(0)
-    if len(launches.readlines()) == 2:
-        sys.exit(1)
-(trial / "r.json").write_text(json.dumps({"loss": 0.5}))
-"""
+    rerun = _COUNT_RERUN + _FAIL_SELECTED_RERUNS.format(failures=(2,))
     measured = _MEASURED_FIRST.replace(
         "    sys.exit(0)",
         '    (Path(os.environ["PHASESWEEP_TRIAL_DIR"]) / "model.bin").touch()\n    sys.exit(0)',
@@ -421,14 +449,7 @@ with first.with_name("launches.txt").open("a+") as launches:
 @pytest.mark.integration
 def test_a_rerun_its_study_counted_keeps_its_trial_after_an_edit(tmp_path: Path) -> None:
     """The rerun of a stopped trial left out a required file before anything scored, so it counts, and two values crashed. A raise by three repeats all three outcomes. Without the gate the first value scores, and a raise by one in the same edit retries one crash."""
-    rerun = """
-with first.with_name("launches.txt").open("a+") as launches:
-    launches.write("launch\\n")
-    launches.seek(0)
-    if len(launches.readlines()) in (2, 3, 4, 5):
-        sys.exit(1)
-(trial / "r.json").write_text(json.dumps({"loss": 0.5}))
-"""
+    rerun = _COUNT_RERUN + _FAIL_SELECTED_RERUNS.format(failures=(2, 3, 4, 5))
     experiment = _interrupt_first_attempt(
         tmp_path,
         _trainer(tmp_path, _CHECKPOINTING, rerun),
@@ -820,7 +841,7 @@ def test_a_corrected_reading_reruns_only_the_trial_that_left_nothing(
     with pytest.raises(NoFeasibleTrialError) as failed:
         run_experiment(experiment)
     assert (raise_named in str(failed.value)) == (n_trials == 1)
-    assert len(launches.read_text().splitlines()) == n_trials
+    assert count_launches(launches) == n_trials
 
     if n_trials == 1:
         with pytest.raises(NoFeasibleTrialError, match=re.escape(raise_named)):
@@ -835,7 +856,7 @@ def test_a_corrected_reading_reruns_only_the_trial_that_left_nothing(
 
     ran = invoke_cli(["run", str(config)]).output
     assert "  1 trial to run, 1 of them a rerun" in ran
-    assert len(launches.read_text().splitlines()) == n_trials + 1
+    assert count_launches(launches) == n_trials + 1
     trials = addressed_phase_study(corrected).get_trials(deepcopy=False)
     marked = trials[trials[-1].user_attrs[RERUN_OF_ATTR]]
     assert sum(trial.state.name == "COMPLETE" for trial in trials) == n_trials
@@ -903,8 +924,10 @@ def test_a_reading_never_trains_a_scored_trial_again_for_evidence_that_is_gone(
     tmp_path: Path,
 ) -> None:
     """A trial that was resumed and scored fails a reading whose file it no longer has, although the reading scores the other trial, and is not trained for it."""
-    rerun_body = _SKIPS_WHEN_DONE.replace('"5"', '"never"') + (
-        '(trial / "other.json").write_text(json.dumps({"loss": 0.7}))\n'
+    rerun_body = (
+        _COUNT_RERUN
+        + _TRAIN_TO_COMPLETION
+        + ('(trial / "other.json").write_text(json.dumps({"loss": 0.7}))\n')
     )
     body = _trainer(tmp_path, _CHECKPOINTING, rerun_body)
     experiment = _interrupt_first_attempt(tmp_path, body, _JSON_METRIC, n_trials=2)
@@ -914,7 +937,7 @@ def test_a_reading_never_trains_a_scored_trial_again_for_evidence_that_is_gone(
 
     other = Metric(extractor=_EXTRACTOR.model_copy(update={"path": "other.json"}))
     assert run_experiment(experiment.model_copy(update={"metric": other}))["p"].metric == 0.7
-    assert len((tmp_path / "launches.txt").read_text().splitlines()) == 2
+    assert count_launches(tmp_path / "launches.txt") == 2
 
 
 @pytest.mark.integration
