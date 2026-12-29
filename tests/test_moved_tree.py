@@ -158,36 +158,25 @@ def _phasesweep(
     )
 
 
-def _ok(result: subprocess.CompletedProcess[str]) -> str:
-    """Require success and return the command's output with whitespace collapsed.
+def _output(result: subprocess.CompletedProcess[str], *, success: bool = True) -> str:
+    """Check the command's outcome and return its output with whitespace collapsed.
 
     :param subprocess.CompletedProcess[str] result: The finished command.
+    :param bool success: Whether the command should exit zero.
     :return str: Its stdout and stderr, each run of whitespace one space.
     """
     output = " ".join((result.stdout + result.stderr).split())
-    assert result.returncode == 0, output
+    assert (result.returncode == 0) is success, output
     return output
 
 
-def _refused(result: subprocess.CompletedProcess[str]) -> str:
-    """Require a refusal and return its output with whitespace collapsed.
-
-    :param subprocess.CompletedProcess[str] result: The finished command.
-    :return str: Its stdout and stderr, each run of whitespace one space.
-    """
-    output = " ".join((result.stdout + result.stderr).split())
-    assert result.returncode != 0, output
-    return output
-
-
-def _bound_root(project: Path, experiment: str = "t") -> str:
+def _bound_root(project: Path) -> str:
     """Read the artifact root the tree's binding records.
 
     :param Path project: Project directory holding ``runs``.
-    :param str experiment: Experiment name.
     :return str: The recorded root.
     """
-    binding = project / "runs" / experiment / "artifact_root_binding.json"
+    binding = project / "runs" / "t" / "artifact_root_binding.json"
     recorded = json.loads(binding.read_text(encoding="utf-8"))["artifact_root"]
     assert isinstance(recorded, str)
     return recorded
@@ -288,13 +277,13 @@ def test_an_interrupted_trial_resumes_in_its_moved_directory(
     (tmp_path / "a").rename(tmp_path / "b")
     new = tmp_path / "b" / "proj"
 
-    output = _ok(_phasesweep(new, "run", "experiment.yaml"))
+    output = _output(_phasesweep(new, "run", "experiment.yaml"))
 
     assert "trial 2 RERUN of trial 1" in output and "in trial 1's directory" in output
     (directory,) = (new / "runs" / "t" / "depth").glob("trial_00001__*")
     trainer_input = (directory / "trainer_config.yaml").read_text(encoding="utf-8")
     assert f"output_dir: {directory}/ckpt" in trainer_input
-    assert "2 of 2 trials" in _ok(_phasesweep(new, "status", "experiment.yaml", "--trials"))
+    assert "2 of 2 trials" in _output(_phasesweep(new, "status", "experiment.yaml", "--trials"))
 
 
 @pytest.mark.integration
@@ -304,19 +293,19 @@ def test_reads_after_a_move_write_nothing_and_a_confirmed_prune_records_it(
     """``status``, ``show-winners`` and a prune report leave the old root recorded; ``--confirm`` moves it."""
     old = tmp_path / "a" / "proj"
     config = _project(old, tmp_path / "gate")
-    _ok(_phasesweep(old, "run", str(config)))
+    _output(_phasesweep(old, "run", str(config)))
     new = tmp_path / "b"
     old.rename(new)
 
-    status = _ok(_phasesweep(new, "status", "experiment.yaml", "--trials"))
-    winners = _ok(_phasesweep(new, "show-winners", "experiment.yaml"))
-    report = _ok(_phasesweep(new, "prune", "experiment.yaml"))
+    status = _output(_phasesweep(new, "status", "experiment.yaml", "--trials"))
+    winners = _output(_phasesweep(new, "show-winners", "experiment.yaml"))
+    report = _output(_phasesweep(new, "prune", "experiment.yaml"))
 
     assert "2 of 2 trials" in status
     assert f"# trial_dir: {new / 'runs' / 't' / 'depth'}/trial_0000" in winners
     assert "delete 1 of 2 trial directories" in report
     assert _bound_root(new) == str(old / "runs" / "t")
-    assert _notice(old, new) in _ok(_phasesweep(new, "prune", "experiment.yaml", "--confirm"))
+    assert _notice(old, new) in _output(_phasesweep(new, "prune", "experiment.yaml", "--confirm"))
     assert _bound_root(new) == str(new / "runs" / "t")
 
 
@@ -326,14 +315,14 @@ def test_an_external_ledger_follows_its_moved_tree_and_refuses_a_copy(tmp_path: 
     ledger = tmp_path / "ledger" / "studies.journal"
     old = tmp_path / "proj"
     config = _project(old, tmp_path / "gate", storage=f"journal:///{ledger}")
-    _ok(_phasesweep(old, "run", str(config)))
+    _output(_phasesweep(old, "run", str(config)))
     copy = tmp_path / "copy"
     shutil.copytree(old, copy)
     new = tmp_path / "Proj"
     old.rename(new)
 
-    moved = _ok(_phasesweep(new, "run", "experiment.yaml", *_TOP_UP))
-    refused = _refused(_phasesweep(copy, "run", "experiment.yaml", *_TOP_UP))
+    moved = _output(_phasesweep(new, "run", "experiment.yaml", *_TOP_UP))
+    refused = _output(_phasesweep(copy, "run", "experiment.yaml", *_TOP_UP), success=False)
 
     assert moved.count(_notice(old, new)) == 1 and "1 trial to run" in moved
     # A case-insensitive filesystem still finds the renamed original at the copy's recorded root.
@@ -349,11 +338,11 @@ def test_a_tree_renamed_to_another_experiment_is_refused(tmp_path: Path) -> None
     """Renaming the experiment's directory and name together does not adopt the tree."""
     project = tmp_path / "proj"
     config = _project(project, tmp_path / "gate")
-    _ok(_phasesweep(project, "run", str(config)))
+    _output(_phasesweep(project, "run", str(config)))
     (project / "runs" / "t").rename(project / "runs" / "u")
     config.write_text(_config_text(experiment="u"), encoding="utf-8")
 
-    refused = _refused(_phasesweep(project, "run", "experiment.yaml"))
+    refused = _output(_phasesweep(project, "run", "experiment.yaml"), success=False)
 
     assert "was created for experiment 't', not 'u'" in refused
 
@@ -363,12 +352,12 @@ def test_a_copied_tree_with_its_own_journal_continues_as_a_fork(tmp_path: Path) 
     """A copy whose journal is in its tree and the original each continue on their own ledger."""
     original = tmp_path / "proj"
     config = _project(original, tmp_path / "gate")
-    _ok(_phasesweep(original, "run", str(config)))
+    _output(_phasesweep(original, "run", str(config)))
     fork = tmp_path / "fork"
     shutil.copytree(original, fork)
 
-    forked = _ok(_phasesweep(fork, "run", "experiment.yaml", *_TOP_UP))
-    kept = _ok(_phasesweep(original, "run", "experiment.yaml", *_TOP_UP))
+    forked = _output(_phasesweep(fork, "run", "experiment.yaml", *_TOP_UP))
+    kept = _output(_phasesweep(original, "run", "experiment.yaml", *_TOP_UP))
 
     assert "1 trial to run" in forked and "1 trial to run" in kept
     assert _bound_root(fork) == str(fork / "runs" / "t")
@@ -380,18 +369,18 @@ def test_a_copy_sharing_the_originals_lock_needs_an_independent_copy(tmp_path: P
     """A hard-linked copy is refused, since its writes would land in the original's journal, and a real copy of it continues."""
     original = tmp_path / "proj"
     config = _project(original, tmp_path / "gate")
-    _ok(_phasesweep(original, "run", str(config)))
+    _output(_phasesweep(original, "run", str(config)))
     backup = tmp_path / "backup"
     shutil.copytree(original, backup, copy_function=os.link)
     journal = original / "runs" / "t" / "study.journal"
     before = journal.read_bytes()
 
-    refused = _refused(_phasesweep(backup, "run", "experiment.yaml", *_TOP_UP))
+    refused = _output(_phasesweep(backup, "run", "experiment.yaml", *_TOP_UP), success=False)
     independent = tmp_path / "independent"
     shutil.copytree(backup, independent)
 
     assert _copy_refusal(backup, original, "experiment lock") in refused
-    assert "1 trial to run" in _ok(_phasesweep(independent, "run", "experiment.yaml", *_TOP_UP))
+    assert "1 trial to run" in _output(_phasesweep(independent, "run", "experiment.yaml", *_TOP_UP))
     assert journal.read_bytes() == before
 
 
@@ -410,11 +399,11 @@ def test_a_renamed_project_with_its_journal_beside_the_tree_continues(
     if linked:
         old.symlink_to(new)
 
-    first = _ok(_phasesweep(new, "run", "experiment.yaml"))
-    status = _ok(_phasesweep(new, "status", "experiment.yaml", "--trials"))
-    winners = _ok(_phasesweep(new, "show-winners", "experiment.yaml"))
-    report = _ok(_phasesweep(new, "prune", "experiment.yaml"))
-    resumed = _ok(_phasesweep(new, *_FROM_LR))
+    first = _output(_phasesweep(new, "run", "experiment.yaml"))
+    status = _output(_phasesweep(new, "status", "experiment.yaml", "--trials"))
+    winners = _output(_phasesweep(new, "show-winners", "experiment.yaml"))
+    report = _output(_phasesweep(new, "prune", "experiment.yaml"))
+    resumed = _output(_phasesweep(new, *_FROM_LR))
 
     assert first.count(_notice(old, new)) == 1
     assert "1 of them a rerun, 1 at a time, 1 already finished" in first
@@ -434,21 +423,21 @@ def test_a_copied_project_with_its_journal_beside_the_tree_reads_and_refuses_eve
     """A copy whose journal sits beside its tree answers reads from its own records and refuses a dry run, a prune and a run alike, while the original continues."""
     original = tmp_path / "proj"
     config = _project(original, tmp_path / "gate", storage=_BESIDE_TREE)
-    _ok(_phasesweep(original, "run", str(config)))
+    _output(_phasesweep(original, "run", str(config)))
     copy = tmp_path / "copy"
     shutil.copytree(original, copy)
 
-    status = _ok(_phasesweep(copy, "status", "experiment.yaml", "--trials"))
-    winners = _ok(_phasesweep(copy, "show-winners", "experiment.yaml"))
+    status = _output(_phasesweep(copy, "status", "experiment.yaml", "--trials"))
+    winners = _output(_phasesweep(copy, "show-winners", "experiment.yaml"))
     refusals = [
-        _refused(_phasesweep(copy, *command))
+        _output(_phasesweep(copy, *command), success=False)
         for command in (
             ("run", "experiment.yaml", "--dry-run", *_TOP_UP),
             ("prune", "experiment.yaml", "--confirm"),
             ("run", "experiment.yaml", *_TOP_UP),
         )
     ]
-    kept = _ok(_phasesweep(original, "run", "experiment.yaml", *_TOP_UP))
+    kept = _output(_phasesweep(original, "run", "experiment.yaml", *_TOP_UP))
 
     assert "depth: 2 of 2 trials" in status
     assert f"# trial_dir: {copy / 'runs' / 't' / 'depth'}/trial_0000" in winners
@@ -468,7 +457,9 @@ def test_a_tree_moved_next_to_another_projects_journal_is_refused_without_retrai
     config = _project(old, gate, storage=_BESIDE_TREE)
     _interrupt_trial_1(runs, config, gate)
     new = tmp_path / "new"
-    _ok(_phasesweep(new, "run", str(_project(new, gate, experiment="o", storage=_BESIDE_TREE))))
+    _output(
+        _phasesweep(new, "run", str(_project(new, gate, experiment="o", storage=_BESIDE_TREE))),
+    )
     (old / "runs" / "t").rename(new / "runs" / "t")
     config.rename(new / "t.yaml")
     depth = new / "runs" / "t" / "depth"
@@ -476,9 +467,11 @@ def test_a_tree_moved_next_to_another_projects_journal_is_refused_without_retrai
     setting = f"journal:///{old / 'runs' / 'phases.journal'}"
 
     for command in (("status", "t.yaml"), ("run", "t.yaml", "--dry-run"), ("run", "t.yaml")):
-        assert f"fix: Set `storage: {setting}`." in _refused(_phasesweep(new, *command))
+        assert f"fix: Set `storage: {setting}`." in _output(
+            _phasesweep(new, *command), success=False
+        )
     assert sorted(depth.glob("trial_*")) == trials
-    resumed = _ok(_phasesweep(new, "run", "t.yaml", "--set", f"storage={setting}"))
+    resumed = _output(_phasesweep(new, "run", "t.yaml", "--set", f"storage={setting}"))
 
     assert resumed.count(_notice(old, new)) == 1
     assert "1 of them a rerun, 1 at a time, 1 already finished" in resumed
@@ -498,14 +491,15 @@ def test_a_copy_of_a_tree_whose_sweep_is_running_is_refused_until_that_sweep_sto
     journal = copy / "runs" / "t" / "study.journal"
     before = journal.read_bytes()
 
-    claimed = _refused(
-        _phasesweep(copy, "run", "experiment.yaml", "--set", "allow_concurrent_sweeps=true")
+    claimed = _output(
+        _phasesweep(copy, "run", "experiment.yaml", "--set", "allow_concurrent_sweeps=true"),
+        success=False,
     )
-    pruned = _refused(_phasesweep(copy, "prune", "experiment.yaml", "--confirm"))
+    pruned = _output(_phasesweep(copy, "prune", "experiment.yaml", "--confirm"), success=False)
     unchanged = journal.read_bytes() == before
     (gate / "hold-1").unlink()
     assert live.wait(timeout=60) == 0, runs.log.read_text()
-    forked = _ok(_phasesweep(copy, "run", "experiment.yaml"))
+    forked = _output(_phasesweep(copy, "run", "experiment.yaml"))
 
     refusal = _copy_refusal(copy, original, "running trainers")
     assert refusal in claimed and refusal in pruned
@@ -528,20 +522,20 @@ def test_a_copy_is_refused_while_a_trainer_of_its_killed_original_runs(
     copy = tmp_path / "copy"
     shutil.copytree(original, copy)
 
-    status = _ok(_phasesweep(copy, "status", "experiment.yaml"))
+    status = _output(_phasesweep(copy, "status", "experiment.yaml"))
     previewed = _phasesweep(copy, "run", "experiment.yaml", "--dry-run")
     refused = _phasesweep(copy, "run", "experiment.yaml", "--set", "allow_concurrent_sweeps=true")
     (gate / "hold-1").unlink()
     ended = _trainer_ending(original)
-    forked = _ok(_phasesweep(copy, "run", "experiment.yaml"))
-    resumed = _ok(_phasesweep(original, "run", "experiment.yaml"))
+    forked = _output(_phasesweep(copy, "run", "experiment.yaml"))
+    resumed = _output(_phasesweep(original, "run", "experiment.yaml"))
 
     refusal = _copy_refusal(copy, original, "running trainers")
     assert refusal in status
     for result in (previewed, refused):
         # The one refusal of a copy that waiting ends.
         assert result.returncode == 75, result.args
-        assert refusal in _refused(result)
+        assert refusal in _output(result, success=False)
     assert (ended["ended_by"], ended["return_code"]) == ("trainer", 0)
     assert "RERUN of trial 1" in forked
     assert "trial 1 COMPLETE" in resumed and "No trial launched" in resumed
@@ -579,13 +573,15 @@ def test_an_unset_cwd_follows_the_moved_project_but_not_another_directory(
     """With ``execution.cwd`` unset, a run from the moved project continues; one from outside is refused."""
     old = tmp_path / "a" / "proj"
     config = _project(old, tmp_path / "gate", execution="inherit_env: none")
-    _ok(_phasesweep(old, "run", str(config)))
+    _output(_phasesweep(old, "run", str(config)))
     new = tmp_path / "b" / "proj"
     new.parent.mkdir()
     old.rename(new)
 
-    _ok(_phasesweep(new, "run", "experiment.yaml", *_TOP_UP))
-    refused = _refused(_phasesweep(tmp_path, "run", str(new / "experiment.yaml"), *_TOP_UP))
+    _output(_phasesweep(new, "run", "experiment.yaml", *_TOP_UP))
+    refused = _output(
+        _phasesweep(tmp_path, "run", str(new / "experiment.yaml"), *_TOP_UP), success=False
+    )
 
     assert _trainer_change(new, tmp_path) in refused
 
@@ -595,12 +591,14 @@ def test_moving_an_env_name_to_passthrough_env_keeps_the_study(tmp_path: Path) -
     """A name moved from ``env`` to ``execution.passthrough_env`` is not a changed environment."""
     project = tmp_path / "proj"
     config = _project(project, tmp_path / "gate", env="env: {MY_TOKEN: abc}\n")
-    _ok(_phasesweep(project, "run", str(config)))
+    _output(_phasesweep(project, "run", str(config)))
     config.write_text(
         _config_text(execution="cwd: ., passthrough_env: [MY_TOKEN]"), encoding="utf-8"
     )
 
-    output = _ok(_phasesweep(project, "run", "experiment.yaml", *_TOP_UP, env={"MY_TOKEN": "abc"}))
+    output = _output(
+        _phasesweep(project, "run", "experiment.yaml", *_TOP_UP, env={"MY_TOKEN": "abc"}),
+    )
 
     assert "1 trial to run" in output
 
@@ -641,7 +639,7 @@ def test_an_id_read_of_a_project_renamed_with_its_journal_names_the_cli_read_unt
     """MCP reads by experiment id refuse a CLI sweep renamed with its explicit journal, path-free and naming ``phasesweep status``, until a run trains a trial there."""
     old = tmp_path / "proj"
     config = _project(old, tmp_path / "gate", storage=_BESIDE_TREE)
-    _ok(_phasesweep(old, "run", str(config)))
+    _output(_phasesweep(old, "run", str(config)))
     new = tmp_path / "renamed"
     old.rename(new)
     app, _, _ = make_mcp_app(write_mcp_catalog(tmp_path, {"srv": new / "experiment.yaml"}))
@@ -650,7 +648,7 @@ def test_an_id_read_of_a_project_renamed_with_its_journal_names_the_cli_read_unt
         app.status("srv")
     assert "`phasesweep status CONFIG`" in str(refused.value)
     assert str(tmp_path) not in str(refused.value)
-    _ok(_phasesweep(new, "run", "experiment.yaml", *_TOP_UP))
+    _output(_phasesweep(new, "run", "experiment.yaml", *_TOP_UP))
     assert app.status("srv")["phases"][0]["finished_trials_total"] == 3
 
 
@@ -736,18 +734,18 @@ def test_a_project_moved_away_from_its_outside_workdir_continues_and_says_so_onc
     """With ``workdir`` outside the project, a project renamed, if only in case, tops up and names both trainer directories once; ``status`` before that writes nothing."""
     old = tmp_path / "proj"
     config = _project(old, tmp_path / "gate", workdir=str(tmp_path / "data" / "runs"))
-    _ok(_phasesweep(old, "run", str(config)))
+    _output(_phasesweep(old, "run", str(config)))
     journal = tmp_path / "data" / "runs" / "t" / "study.journal"
     new = tmp_path / "Proj"
     old.rename(new)
 
     recorded = journal.read_bytes()
-    assert "different config" not in _ok(_phasesweep(new, "status", "experiment.yaml"))
+    assert "different config" not in _output(_phasesweep(new, "status", "experiment.yaml"))
     assert journal.read_bytes() == recorded
-    first = _ok(_phasesweep(new, "run", "experiment.yaml", *_TOP_UP))
+    first = _output(_phasesweep(new, "run", "experiment.yaml", *_TOP_UP))
     assert first.count(_trainer_notice(old, new)) == 1
     assert "1 trial to run" in first and "2 already finished" in first
-    again = _ok(_phasesweep(new, "run", "experiment.yaml", *_TOP_UP))
+    again = _output(_phasesweep(new, "run", "experiment.yaml", *_TOP_UP))
     assert "records now name the trainer directory" not in again and "nothing to run" in again
 
 
@@ -765,9 +763,9 @@ def test_a_renamed_project_beside_its_workdir_continues(
     new = tmp_path / "projE"
     old.rename(new)
 
-    first = _ok(_phasesweep(new, "run", "experiment.yaml"))
-    resumed = _ok(_phasesweep(new, *_FROM_LR))
-    again = _ok(_phasesweep(new, *_FROM_LR))
+    first = _output(_phasesweep(new, "run", "experiment.yaml"))
+    resumed = _output(_phasesweep(new, *_FROM_LR))
+    again = _output(_phasesweep(new, *_FROM_LR))
 
     assert first.count(_trainer_notice(old, new)) == 1
     assert "1 of them a rerun, 1 at a time, 1 already finished" in first
@@ -782,17 +780,17 @@ def test_a_command_from_another_checkout_leaves_the_one_that_ran_the_sweep_able_
     """After ``./runs`` moved out alone, another checkout stays refused through a retry and a confirmed prune, and the checkout that ran the sweep continues without retraining."""
     project = tmp_path / "x" / "proj"
     config = _project(project, tmp_path / "gate")
-    _ok(_phasesweep(project, "run", str(config)))
+    _output(_phasesweep(project, "run", str(config)))
     elsewhere = tmp_path / "mnt"
     elsewhere.mkdir()
     (project / "runs").rename(elsewhere / "runs")
     config.write_text(_config_text(workdir=str(elsewhere / "runs")), encoding="utf-8")
     other = _project(tmp_path / "x" / "other", tmp_path / "gate", workdir=str(elsewhere / "runs"))
 
-    first = _refused(_phasesweep(other.parent, "run", str(other), *_TOP_UP))
+    first = _output(_phasesweep(other.parent, "run", str(other), *_TOP_UP), success=False)
     _phasesweep(other.parent, "prune", str(other), "--confirm")
-    again = _refused(_phasesweep(other.parent, "run", str(other), *_TOP_UP))
-    resumed = _ok(_phasesweep(project, "run", str(config), *_TOP_UP))
+    again = _output(_phasesweep(other.parent, "run", str(other), *_TOP_UP), success=False)
+    resumed = _output(_phasesweep(project, "run", str(config), *_TOP_UP))
 
     for refused in (first, again):
         assert _trainer_change(project, other.parent) in refused and "COMPLETE" not in refused
@@ -807,7 +805,7 @@ def test_commands_left_at_a_moved_workdir_create_nothing_there_so_the_corrected_
     journal = tmp_path / "ext" / "phases.journal"
     project = tmp_path / "proj"
     config = _project(project, tmp_path / "gate", child=True, storage=f"journal:///{journal}")
-    _ok(_phasesweep(project, "run", str(config)))
+    _output(_phasesweep(project, "run", str(config)))
     drive = tmp_path / "drive"
     drive.mkdir()
     (project / "runs").rename(drive / "runs")
@@ -819,11 +817,11 @@ def test_commands_left_at_a_moved_workdir_create_nothing_there_so_the_corrected_
         ("run", "--dry-run", "experiment.yaml"),
         ("status", "experiment.yaml"),
     ):
-        refused = _refused(_phasesweep(project, *command))
+        refused = _output(_phasesweep(project, *command), success=False)
         assert f"Artifact tree {project / 'runs' / 't'} is missing" in refused
     assert not (project / "runs").exists() and journal.read_bytes() == before
     corrected = ("--set", f"workdir={drive / 'runs'}")
-    resumed = _ok(_phasesweep(project, "run", "experiment.yaml", *_TOP_UP, *corrected))
+    resumed = _output(_phasesweep(project, "run", "experiment.yaml", *_TOP_UP, *corrected))
 
     assert resumed.count(_notice(project, drive)) == 1
     assert "1 trial to run" in resumed and "2 already finished" in resumed
@@ -834,7 +832,7 @@ def test_an_in_memory_winner_can_be_carried_after_its_workdir_moves(tmp_path: Pa
     """With ``storage: null``, a moved ``workdir`` keeps the published parent winner usable instead of training its phase again."""
     project = tmp_path / "project"
     config = _project(project, tmp_path / "gate", child=True, storage="null")
-    _ok(_phasesweep(project, "run", config.name))
+    _output(_phasesweep(project, "run", config.name))
     trials = {path.name for path in (project / "runs" / "t" / "depth").glob("trial_*")}
     assert len(trials) == 2
     (tmp_path / "disk").mkdir()
@@ -842,7 +840,7 @@ def test_an_in_memory_winner_can_be_carried_after_its_workdir_moves(tmp_path: Pa
 
     relocated = ("run", config.name, "--from-phase", "lr", "--set", "workdir=../disk/runs")
     for command in ((*relocated, "--dry-run"), relocated):
-        assert _CARRIED in _ok(_phasesweep(project, *command))
+        assert _CARRIED in _output(_phasesweep(project, *command))
     assert {path.name for path in (moved / "t" / "depth").glob("trial_*")} == trials
 
 
@@ -856,7 +854,7 @@ def test_a_workdir_moved_into_its_project_from_another_disk_reads_as_the_next_ru
     config = _project(
         project, tmp_path / "gate", child=True, execution="inherit_env: none", workdir=str(disk)
     )
-    _ok(_phasesweep(project, "run", str(config)))
+    _output(_phasesweep(project, "run", str(config)))
     disk.rename(project / "runs")
     config.write_text(_config_text(execution="inherit_env: none") + _CHILD_PHASE, encoding="utf-8")
     journal = project / "runs" / "t" / "study.journal"
@@ -869,14 +867,14 @@ def test_a_workdir_moved_into_its_project_from_another_disk_reads_as_the_next_ru
         ("status", "experiment.yaml", "--trials"),
         ("show-winners", "experiment.yaml"),
     ):
-        output = _ok(_phasesweep(project, *command))
+        output = _output(_phasesweep(project, *command))
         assert "different config" not in output and "Historical" not in output, command
-    status = _ok(_phasesweep(project, "status", "experiment.yaml"))
+    status = _output(_phasesweep(project, "status", "experiment.yaml"))
     assert "winner_config_matches_current: true" in status
-    flipped = _ok(_phasesweep(project, *dry, "--set", "metric.goal=maximize"))
+    flipped = _output(_phasesweep(project, *dry, "--set", "metric.goal=maximize"))
     assert "finished trials as recorded" in flipped
     assert journal.read_bytes() == recorded
-    resumed = _ok(_phasesweep(project, "run", "experiment.yaml", *_FROM_LR[-2:]))
+    resumed = _output(_phasesweep(project, "run", "experiment.yaml", *_FROM_LR[-2:]))
 
     assert "lr 1 trial to run" in resumed and "4 from a previous run" in resumed
 
