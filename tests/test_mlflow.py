@@ -167,8 +167,20 @@ def test_unsuccessful_remote_cannot_be_finished(status, delivered):
     run = mlflow_run(binding, status=status)
     run.data.tags.update({"phasesweep.outcome": status} if delivered else {})
     client = SimpleNamespace(get_run=lambda _: run)
+    objective = spec()
+    request = {
+        "binding": binding,
+        "earlier": [],
+        "query": {
+            "objective": objective.model_dump(),
+            "selections": {observation_id(objective): objective.model_dump()},
+            "gates": [],
+        },
+        "settings": {"timeout_seconds": 1, "poll_seconds": 2},
+        "timeout_at": 0,
+    }
     with pytest.raises(ValueError, match=f"ended in '{status}'; only finished runs can provide"):
-        _capture(client, _capture_request(binding, timeout_seconds=1, timeout_at=0))
+        _capture(client, request)
 
 
 class _Page(list):
@@ -549,21 +561,6 @@ def test_wrong_binding_is_rejected_before_remote_access(tmp_path, monkeypatch, f
     match = "bind_mlflow_run" if field == "unbound" else f"{session.BINDING_FILE} is damaged"
     with pytest.raises(ExtractorError, match=match):
         _capture_mlflow(ctx, deadline=None)
-
-
-def _capture_request(binding, *, gates=(), timeout_seconds=120, timeout_at=100.0):
-    """Build a capture of metric ``loss`` plus the given presence gates, on the fake clock."""
-    return {
-        "binding": binding,
-        "earlier": [],
-        "query": {
-            "objective": spec().model_dump(),
-            "selections": {observation_id(spec()): spec().model_dump()},
-            "gates": [gate.model_dump() for gate in gates],
-        },
-        "settings": {"timeout_seconds": timeout_seconds, "poll_seconds": 2},
-        "timeout_at": timeout_at,
-    }
 
 
 @pytest.mark.parametrize("reused", [False, True], ids=["own-directory", "reused-directory"])

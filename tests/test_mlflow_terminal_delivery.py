@@ -462,26 +462,6 @@ def test_interrupted_summary_creation_is_reconciled(
     assert not pending.exists()
 
 
-def _add_bound_attempt(
-    experiment, study, phase, generation, attempt, number, *, trial, run_mode="managed"
-):
-    """Persist a fresh trial and its generation-owned native run binding."""
-    directory = session.attempt_tracking_dir(_experiment_dir(experiment), generation, attempt)
-    write_record(
-        directory / BINDING_FILE,
-        {
-            **mlflow_binding(),
-            "phase": phase,
-            "generation_id": generation,
-            "attempt_id": attempt,
-            "run_mode": run_mode,
-        },
-    )
-    trial.user_attrs.update({ATTEMPT_ID_ATTR: attempt, GENERATION_ID_ATTR: generation})
-    study.add_trial(trial)
-    return directory
-
-
 @pytest.mark.parametrize("storage", ["journal", "memory"])
 def test_failed_invocation_leaves_a_pending_trials_managed_run_open_only_when_persistent(
     tmp_path, monkeypatch, storage
@@ -506,21 +486,27 @@ def test_failed_invocation_leaves_a_pending_trials_managed_run_open_only_when_pe
     study = open_phase_study(ledger, phase, study_name(experiment, phase.name))
     study.set_user_attr(STUDY_SCHEMA_ATTR, STUDY_SCHEMA_VERSION)
     attempt = "1" * 32
-    directory = _add_bound_attempt(
-        experiment,
-        study,
-        phase.name,
-        generation,
-        attempt,
-        0,
-        trial=create_trial(
+    directory = session.attempt_tracking_dir(_experiment_dir(experiment), generation, attempt)
+    write_record(
+        directory / BINDING_FILE,
+        {
+            **mlflow_binding(),
+            "phase": phase.name,
+            "generation_id": generation,
+            "attempt_id": attempt,
+        },
+    )
+    study.add_trial(
+        create_trial(
             state=TrialState.RUNNING,
             user_attrs={
+                ATTEMPT_ID_ATTR: attempt,
+                GENERATION_ID_ATTR: generation,
                 OVERRIDES_ATTR: json.dumps({"model.depth": 2}),
                 RETURN_CODE_ATTR: 0,
                 DURATION_ATTR: 3.0,
             },
-        ),
+        )
     )
     write_record(
         directory / INHERITS_FILE, {"schema_version": MLFLOW_RECORD_SCHEMA_VERSION, "inherits": {}}
