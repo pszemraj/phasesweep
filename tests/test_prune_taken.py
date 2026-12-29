@@ -17,7 +17,7 @@ from phasesweep.engine.paths import (
     _generation_winner_path,
     _trial_dir_reference,
 )
-from phasesweep.engine.state import TRIAL_DIR_ATTR
+from phasesweep.engine.state import TRIAL_DIR_ATTR, Winner
 from phasesweep.errors import PhaseSweepError
 from phasesweep.runtime.json import JsonObject
 from tests.conftest import (
@@ -374,31 +374,30 @@ def test_prune_deletes_the_losers_of_a_parent_with_trials_left(
     assert kept == {winners["p"].trial_dir}
 
 
-def _checkpoint_retry_sweep(
-    tmp_path: Path,
-    trainer: Path,
-    target: int,
-    trainer_config: JsonObject,
-    *later: Phase,
-) -> Experiment:
-    """Build the evaluable four-cell parent and any subsequent phases.
+def _retry_parent(
+    tmp_path: Path, trainer: Path, trainer_config: JsonObject, *later: Phase
+) -> tuple[Experiment, dict[str, Winner]]:
+    """Run four cells, then allow one retry alongside any additional phases.
 
-    :param Path tmp_path: Directory for the ledger and trial artifacts.
-    :param Path trainer: Trainer writing the evaluation file.
-    :param int target: The parent's trial budget, including retries.
-    :param JsonObject trainer_config: Base trainer configuration.
-    :param Phase later: Phases that run after the parent.
-    :return Experiment: The experiment.
+    :param Path tmp_path: Ledger and artifact directory.
+    :param Path trainer: Trainer that writes eval.json on successful attempts.
+    :param JsonObject trainer_config: Fixed settings for the trainer.
+    :param Phase later: Additional phases to run on the second pass.
+    :return tuple[Experiment, dict[str, Winner]]: The second config and its winners.
     """
     gates = [{"type": "required_file", "path": "eval.json"}]
-    parent = _phase("p", {"x": [1, 2, 3, 4]}, n_trials=target, gates=gates)
-    return make_experiment(
+    parent = _phase("p", {"x": [1, 2, 3, 4]}, n_trials=4, gates=gates)
+    first = make_experiment(
         persistent=tmp_path,
         trainer=trainer,
         trainer_config=trainer_config,
         metric=json_key_metric("loss"),
-        phases=[parent, *later],
+        phases=[parent],
     )
+    run_experiment(first)
+    raised = parent.model_copy(update={"n_trials": 5})
+    retried = first.model_copy(update={"phases": [raised, *later]})
+    return retried, run_experiment(retried)
 
 
 @pytest.mark.parametrize("pruned_at", [5, 6], ids=["before the child is added", "parent open"])
@@ -415,14 +414,10 @@ def test_prune_keeps_every_attempt_at_the_winners_input(tmp_path: Path, pruned_a
         """,
     )
 
-    settings: JsonObject = {"y": 0}
-    first_draw = _checkpoint_retry_sweep(tmp_path, trainer, 4, settings)
-    retried = _checkpoint_retry_sweep(tmp_path, trainer, 5, settings)
+    retried, _ = _retry_parent(tmp_path, trainer, {"y": 0})
+    parent = retried.phases[0].model_copy(update={"n_trials": 6})
     child = _phase("c", {}, inherits=["p"], gates=_CHECKPOINT)
-    borrowing = _checkpoint_retry_sweep(tmp_path, trainer, 6, settings, child)
-
-    run_experiment(first_draw)
-    run_experiment(retried)
+    borrowing = retried.model_copy(update={"phases": [parent, child]})
     first, _, loser, _, retry = [
         _trial_dir_reference(Path(str(row.user_attrs[TRIAL_DIR_ATTR])))
         for row in phase_trials(retried)
@@ -458,11 +453,8 @@ def test_prune_keeps_every_attempt_at_the_input_of_a_loser_it_keeps(
         """,
     )
 
-    settings: JsonObject = {"x": 0, "y": 0}
     other = _phase("q", {}, n_trials=1)
-    run_experiment(_checkpoint_retry_sweep(tmp_path, trainer, 4, settings))
-    retried = _checkpoint_retry_sweep(tmp_path, trainer, 5, settings, other)
-    winners = run_experiment(retried)
+    retried, winners = _retry_parent(tmp_path, trainer, {"x": 0, "y": 0}, other)
     root = _experiment_dir(retried)
     first, best, linked, loser, retry = [
         Path(str(row.user_attrs[TRIAL_DIR_ATTR])) for row in phase_trials(retried)
@@ -481,7 +473,7 @@ def test_prune_keeps_every_attempt_at_the_input_of_a_loser_it_keeps(
     assert {path for path in (first, best, linked, loser, retry) if not path.exists()} == {loser}
     at_first = {"x": phase_trials(retried)[0].params["x"]}
     child = _phase("c", {}, n_trials=1, fixed_overrides=at_first, gates=_CHECKPOINT)
-    borrowing = _checkpoint_retry_sweep(tmp_path, trainer, 5, settings, other, child)
+    borrowing = retried.model_copy(update={"phases": [*retried.phases, child]})
     taken = root / str(run_experiment(borrowing)["c"].trial_dir)
     assert taken == first
     assert [(taken / name).read_text() for name in ("best.ckpt", "init.ckpt")] == ["1", "3"]
