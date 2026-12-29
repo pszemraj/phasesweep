@@ -2,7 +2,7 @@
 
 :func:`lend` matches every settled attempt of the experiment (:func:`phasesweep.engine.trainings.training_pool`) to the params under which a phase draws the same input. The matches join the phase's own kept attempts as candidates (:func:`phasesweep.engine.reread.kept_attempts`), so one walk decides every draw, and a trial the phase trained to its end goes before another phase's.
 
-A taken row holds the result under the taking phase's own metric, constraints and gates and names the trial that trained it. It belongs to the study that took it alone: no other study adopts it, and a study under changed reading settings takes the attempt again from the phase that trained it, which alone, also under a new name, keeps and retries what the attempt left on disk, unless that phase left the config.
+A taken row holds the result under the taking phase's own metric, constraints and gates and names the trial that trained it. A study under changed reading settings takes the attempt again from the phase that trained it. At a matching draw, a finite search can also continue an interrupted attempt from its checkpoint.
 """
 
 from __future__ import annotations
@@ -42,11 +42,7 @@ from phasesweep.engine.launch_environment import (
     environment_changes,
     same_cohort,
 )
-from phasesweep.engine.lineage import (
-    former_studies,
-    own_studies,
-    unclaimed_studies,
-)
+from phasesweep.engine.lineage import former_studies, own_studies
 from phasesweep.engine.optuna import (
     DrawHistory,
     TakenFrom,
@@ -98,7 +94,7 @@ class LentAttempt(NamedTuple):
     unasked: bool
     #: Gate verdicts from every study that read it.
     measurements: Sequence[GateMeasurement] = ()
-    #: Whether it belongs to the phase's own search under a former name, or was interrupted in a study that no phase goes on from, so that the phase goes on from it as from its own trials: it reruns an interrupted one, and a crash has spent a trial.
+    #: Whether it belongs to the phase's own search under a former name, which preserves its trial spending and interrupted draws.
     continued: bool = False
 
 
@@ -151,7 +147,6 @@ def lend(
     """
     payload = _identity_payload(experiment, phase, inherited)
     former = former_studies(experiment, phase, pool.studies)
-    abandoned = _abandoned(experiment, phase, pool.attempts, pool.studies)
     mine = own_studies(experiment, phase, pool.studies)
     search = _own_search(former, mine)
     drawn = [
@@ -171,6 +166,7 @@ def lend(
         if attempt.ran_as(phase) and drawn_params(payload, phase, attempt.trained) is not None
     }
     whole = draws_whole_space(phase)
+    finite = distinct_trials(phase) is not None
     may_come = draws_known_points(phase)
     start = inherited_start(phase, inherited_baselines(experiment, phase, inherited))
     unfinished = _unfinished_inputs(payload, phase, pool.attempts, search)
@@ -183,8 +179,7 @@ def lend(
         unnamed = attempt.trained.unnamed
         attempt_id = _attempt_id(attempt.owner.trial)
         unasked = whole or attempt_id in search
-        # What another phase left unfinished is its own to go on with.
-        if not (attempt.finished or search.get(attempt_id) or attempt_id in abandoned):
+        if not _may_offer(attempt, own_search=search.get(attempt_id, False), finite=finite):
             continue
         first_drawn = start is not None and configuration_id(start) == configuration_id(
             {key: params[key] for key in start}
@@ -233,8 +228,7 @@ def lend(
             readings[_attempt_id(attempt.owner.trial)],
             history,
             unasked=unasked,
-            continued=search.get(_attempt_id(attempt.owner.trial), False)
-            or _attempt_id(attempt.owner.trial) in abandoned,
+            continued=search.get(_attempt_id(attempt.owner.trial), False),
             finishes=unfinished.get(attempt.trained.key, False),
         )
         for attempt, params, unasked in matches
@@ -280,7 +274,6 @@ def possible_takes(
         former_studies(experiment, phase, studies),
         own_studies(experiment, phase, studies),
     )
-    abandoned = _abandoned(experiment, phase, attempts, studies)
     unfinished = _unfinished_inputs(payload, phase, attempts, search)
     for attempt in attempts:
         if attempt.ran_as(phase):
@@ -288,32 +281,21 @@ def possible_takes(
         attempt_id = _attempt_id(attempt.owner.trial)
         if endless and not (attempt_id in search or attempt.trained.key in unfinished):
             continue
-        if not (attempt.finished or search.get(attempt_id) or attempt_id in abandoned):
+        if not _may_offer(attempt, own_search=search.get(attempt_id, False), finite=not endless):
             continue
         if (params := may_draw(payload, phase, attempt.trained, marks)) is not None:
             yield attempt, params
 
 
-def _abandoned(
-    experiment: Experiment,
-    phase: Phase,
-    attempts: Sequence[ExperimentAttempt],
-    studies: Sequence[optuna.Study],
-) -> set[str]:
-    """Find the interrupted attempts that a phase may finish although they are not its own (:func:`unclaimed_studies`).
+def _may_offer(attempt: ExperimentAttempt, *, own_search: bool, finite: bool) -> bool:
+    """Tell whether a matching attempt can supply a result or checkpoint.
 
-    :param Experiment experiment: The config.
-    :param Phase phase: The phase.
-    :param Sequence[ExperimentAttempt] attempts: The attempts.
-    :param Sequence[optuna.Study] studies: Every study of the experiment.
-    :return set[str]: The attempts' IDs.
+    :param ExperimentAttempt attempt: A physical attempt in the experiment.
+    :param bool own_search: Whether the phase goes on from this attempt as its own.
+    :param bool finite: Whether the phase draws from a finite search.
+    :return bool: Whether to offer the result or checkpoint to the draw.
     """
-    left = unclaimed_studies(experiment, phase, studies)
-    return {
-        _attempt_id(attempt.owner.trial)
-        for attempt in attempts
-        if attempt.owner.study.study_name in left and _trial_interrupted(attempt.owner.trial)
-    }
+    return attempt.finished or own_search or (finite and _trial_interrupted(attempt.owner.trial))
 
 
 def _unfinished_inputs(

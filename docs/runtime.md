@@ -591,7 +591,7 @@ A search can be split and merged. When one search over two optimizers becomes a 
 
 Some edits read in two ways. If `phase1` searched 0 to 1, `phase2` searched 0 to 0.5 and only a `phase1` with 0 to 0.5 is left, either `phase1` was narrowed or `phase2` was renumbered. The phase then goes on from the trials of both, so no result is lost. If its range also moved, only the closer one may count. Their finished trials count toward `n_trials` together, so an interrupted one can wait until you raise it.
 
-When two phases that go on from the same trials draw an interrupted one, the phase that runs first continues it and the other takes its result. An interrupted trial that no phase of the config goes on from continues from its checkpoint in any phase whose finite search draws its input, and the run waits for its trainer if that still runs. A phase keeps the results it took through later edits, like the trials it trained.
+The first phase to draw an interrupted trial continues it from the checkpoint. This includes a finite search that draws the same input even if another phase ran the interrupted trial. The phase that originally ran it can take the result. A phase keeps the results it took through later edits, like the trials it trained.
 
 Trainer code is not part of the input: an edit leaves finished trials reusable, and the [`code_revision` check](#confound-verdicts) flags a ranking that mixes versions. After a fix that invalidates recorded results, set a new [`experiment` name](#storage-and-locks). To measure variation, use [`repeats`](config.md#repeats).
 

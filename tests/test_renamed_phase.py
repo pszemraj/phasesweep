@@ -921,6 +921,27 @@ def test_split_repeat_values_keeps_the_checkpoint(sweep: _Sweep) -> None:
     assert sweep.launches()[before:].count((held, True)) == 1
 
 
+@pytest.mark.parametrize("search", ["whole", "draws-checkpoint", "draws-other"])
+def test_inserted_phase_continues_an_input_its_grid_draws(sweep: _Sweep, search: str) -> None:
+    """An earlier phase continues a matching checkpoint without taking over the original search."""
+    original = _grid("lr", 0, 1, 2, 3, 4)
+    probe = _grid("probe", 2, 3)
+    first, second = _order(sweep, probe)
+    held = second if search == "draws-other" else first
+    sweep.stop_at(sweep.experiment(original), signal.SIGINT, held)
+    sweep.release()
+    before = sweep.launches()
+    if search != "whole":
+        probe = probe.model_copy(update={"n_trials": 1, "allow_partial_grid": True})
+
+    result = run_experiment(sweep.experiment(probe, original))
+
+    if search != "whole":
+        assert result["probe"].params == {"x": first}
+    assert [found for value, found in sweep.launches()[len(before) :] if value == held] == [True]
+    assert len(sweep.launches()) == 6
+
+
 def test_split_mixed_search_keeps_the_best_matching_measurement(sweep: _Sweep) -> None:
     """A shared continuous axis cannot make a coarser integer axis cover the finer one."""
 
