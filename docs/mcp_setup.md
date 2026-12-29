@@ -22,11 +22,13 @@ Before cataloging a source-checkout trainer, follow the [trainer environment pre
 phasesweep mcp init-catalog --from ./starter.yaml
 ```
 
-The scaffold validates and writes `catalog.yaml`, provisions [private state](mcp.md#fresh-mcp-state), and prints each trainer's working directory. Repeat `--from` to add experiments or use `-o` for another filename. The catalog must be new. Each config filename supplies an ID. Entries are read-only with `visible_params: none` until you edit their [permissions](mcp.md#the-catalog).
+The scaffold validates and writes `catalog.yaml`, provisions [private state](mcp.md#fresh-mcp-state), and prints each trainer's working directory. Repeat `--from` to add experiments or use `-o` for another filename. The catalog must be new. Each ID comes from the config filename without its extension. Each sequence outside `A-Z`, `a-z`, `0-9`, `_` and `-` becomes one hyphen. Leading and trailing hyphens are stripped. Rename files that give an empty or duplicate ID. Entries are read-only with `visible_params: none` until you edit their [permissions](mcp.md#the-catalog).
 
 For a config beneath the catalog directory, the scaffold writes a relative path and `cwd: "."`. Other configs get absolute paths and use their own directory as `cwd`. See the [catalog fields](mcp.md#the-catalog) for how `cwd` and `execution.cwd` interact.
 
-The scaffold writes an absolute `state_dir` under `PHASESWEEP_HOME/mcp/<catalog-digest>` or, when unset, `${XDG_STATE_HOME:-~/.local/state}/phasesweep/mcp/<catalog-digest>`. It creates missing directories on an absolute `PHASESWEEP_HOME` path with mode 0700, follows symlinks and keeps existing modes. It refuses a relative `PHASESWEEP_HOME`. Later environment changes leave the recorded path in place. To move state, edit `state_dir` and restart the server. Use that catalog for both the server and shell calls, and pass the state path to [recovery](mcp.md#run-state-and-recovery). Each participating shell needs write access.
+The scaffold writes an absolute `state_dir` under `PHASESWEEP_HOME/mcp/<catalog-digest>` when set. Otherwise it uses `phasesweep/mcp/<catalog-digest>` beneath an absolute `XDG_STATE_HOME` or beneath `~/.local/state` when `XDG_STATE_HOME` is unset or relative. It creates missing directories on an absolute `PHASESWEEP_HOME` path with mode 0700, follows symlinks and keeps existing modes. It refuses a relative `PHASESWEEP_HOME`.
+
+Later environment changes leave the recorded path in place. To use a different store, edit `state_dir` and restart the server. Previous runs stay in the original store. Use the same catalog for the server and shell calls, and pass its state path to [recovery](mcp.md#run-state-and-recovery). Each participating shell needs write access.
 
 Validate the reviewed catalog with its absolute path:
 
@@ -82,7 +84,7 @@ ssh -T HOST 'cd /absolute/path/to/entry-cwd && /absolute/path/to/phasesweep run 
 
 The dry run names a missing program when the study still needs trials. Confirm that nothing is printed before the server starts by running `ssh -T HOST true | wc -c`. It must print `0` because output from a shell start-up file corrupts the protocol stream.
 
-The server starts each runner in a new process session. On hosts that put SSH logins in a systemd session scope, the runner and trainer stay in that scope. Check the server's logout policy with `loginctl show-session --property=KillUserProcesses --property=KillOnlyUsers --property=KillExcludeUsers`. If the policy applies to the server account, logind stops the scope on logout. The systemd build sets the default. Lingering keeps the user service manager running while the SSH scope still follows the logout policy. See [logind.conf](https://www.freedesktop.org/software/systemd/man/latest/logind.conf.html#KillUserProcesses=).
+The server starts each runner in a new process session. On hosts that put SSH logins in a systemd session scope, the runner and trainer stay in that scope. Check the server's logout policy with `loginctl show-session --property=KillUserProcesses --property=KillOnlyUsers --property=KillExcludeUsers`. Omit a session ID to query the login manager's settings. If the policy applies to the server account, logind stops the scope on logout. The systemd build sets the default. Lingering keeps the user service manager running while the SSH scope still follows the logout policy. See [logind.conf](https://www.freedesktop.org/software/systemd/man/latest/logind.conf.html#KillUserProcesses=).
 
 After disconnecting, use the [reconnection workflow](mcp.md#tool-workflow). Check `run.recovery_required` before launching again and run [recovery](mcp.md#run-state-and-recovery) on the remote machine as the server's user. For warnings about a replayed winner, see [environment cohorts](runtime.md#resolve-a-changed-study-or-trainer-environment).
 
