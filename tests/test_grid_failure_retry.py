@@ -277,52 +277,48 @@ def test_a_value_that_always_crashes_beside_misread_ones_is_retried_once(
     assert len(calls.read_text().splitlines()) == 4
 
 
+_DEFAULT_X = bounded_metric(max=1.0)
+_BOUNDED_X = Metric(
+    extractor=LogRegexExtractor(type="log_regex", pattern=r"^x=(?P<value>[\d.]+)"),
+    max=1.0,
+)
+_MODEL = RequiredFileGate(type="required_file", path="model.bin")
+_STDOUT = RequiredFileGate(type="required_file", path="stdout.log")
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize(
     ("taken", "edit", "targets"),
     [
-        pytest.param(False, "none", (8,), id="none-targets0"),
-        pytest.param(False, "metric", (8,), id="metric-targets1"),
-        pytest.param(False, "gate", (8,), id="gate-targets2"),
-        pytest.param(False, "value-added", (8, 9), id="value-added-targets3"),
-        pytest.param(False, "value-added", (9,), id="value-added-targets4"),
-        pytest.param(True, "none", (8,), id="taken-none"),
-        pytest.param(True, "no-gate", (8,), id="taken-no-gate"),
-        pytest.param(True, "gate", (8,), id="taken-gate"),
-        pytest.param(True, "metric", (8,), id="taken-metric"),
-        pytest.param(True, "metric", (7, 8), id="taken-metric-before-raise"),
+        pytest.param(False, {}, (8,), id="none-targets0"),
+        pytest.param(False, {"metric": _BOUNDED_X}, (8,), id="metric-targets1"),
+        pytest.param(False, {"gates": (_STDOUT,)}, (8,), id="gate-targets2"),
+        pytest.param(False, {"high": 5}, (8, 9), id="value-added-targets3"),
+        pytest.param(False, {"high": 5}, (9,), id="value-added-targets4"),
+        pytest.param(True, {}, (8,), id="taken-none"),
+        pytest.param(True, {"gates": ()}, (8,), id="taken-no-gate"),
+        pytest.param(True, {"gates": (_MODEL, _STDOUT)}, (8,), id="taken-gate"),
+        pytest.param(True, {"metric": _BOUNDED_X}, (8,), id="taken-metric"),
+        pytest.param(True, {"metric": _BOUNDED_X}, (7, 8), id="taken-metric-before-raise"),
     ],
 )
 def test_a_raise_by_one_launches_one_trial_after_a_retry_scored(
-    tmp_path: Path, taken: bool, edit: str, targets: tuple[int, ...]
+    tmp_path: Path, taken: bool, edit: dict[str, object], targets: tuple[int, ...]
 ) -> None:
-    """A successful retry of an unread result or a taken result leaves all seven trials spent."""
+    """All seven trials stay spent after a successful retry, including a borrowed result rejected by the file gate."""
     script = ".FF.FF." if taken else "FFN.FF."
     trainer, calls = _scripted_trainer(tmp_path, script, keeps_file_from=int(taken))
-    shaped = partial(_shaped, tmp_path, trainer, limit=9, high=4)
-    gates: tuple[RequiredFileGate, ...] = ()
-    earlier: list[Phase] = []
+    grid = partial(_shaped, tmp_path, trainer, limit=9, high=4, gates=(_MODEL,) if taken else ())
+    donor = None
     if taken:
-        # The donor does not write model.bin on its first launch, so p's gate rejects its result.
-        donor = shaped(1, space={"x": IntParam(type="int", low=2, high=2)}).phase("p")
-        earlier.append(donor.model_copy(update={"name": "a"}))
-        gates = (RequiredFileGate(type="required_file", path="model.bin"),)
+        fixed = grid(1, gates=(), space={"x": IntParam(type="int", low=2, high=2)})
+        donor = fixed.phase("p").model_copy(update={"name": "a"})
 
-    edited_gates = gates
-    if edit == "no-gate":
-        edited_gates = ()
-    elif edit == "gate":
-        edited_gates = (*gates, RequiredFileGate(type="required_file", path="stdout.log"))
-    edited_metric = _BOUNDED_X if edit == "metric" else _DEFAULT_X
-    edited_high = 5 if edit == "value-added" else 4
-    for target, high, metric, required in [
-        (4, 4, _DEFAULT_X, gates),
-        (7, 4, _DEFAULT_X, gates),
-        *((target, edited_high, edited_metric, edited_gates) for target in (*targets, targets[-1])),
-    ]:
-        experiment = shaped(target, high=high, metric=metric, gates=required)
-        if earlier:
-            experiment = experiment.model_copy(update={"phases": [*earlier, *experiment.phases]})
+    edited = partial(grid, **edit)
+    for target, build in [(4, grid), (7, grid), *((n, edited) for n in (*targets, targets[-1]))]:
+        experiment = build(target)
+        if donor is not None:
+            experiment = experiment.model_copy(update={"phases": [donor, *experiment.phases]})
         run_experiment(experiment)
         assert count_launches(calls) == target
 
@@ -633,11 +629,6 @@ def _ordered_trainer(
     return trainer, calls
 
 
-_DEFAULT_X = bounded_metric(max=1.0)
-_BOUNDED_X = Metric(
-    extractor=LogRegexExtractor(type="log_regex", pattern=r"^x=(?P<value>[\d.]+)"),
-    max=1.0,
-)
 _MISTYPED_X = Metric(
     extractor=LogRegexExtractor(type="log_regex", pattern=r"lsos=(?P<value>\S+)"),
     max=1.0,
