@@ -130,6 +130,19 @@ def test_grown_grid_resumed_after_an_interruption_covers_each_new_cell_once(
     ]
 
 
+def _cut_config(harness: RerunHarness, repeats: int, target: int, *values: float) -> Path:
+    """Write a config for the interrupted sweep with the given values and repeat count."""
+    phase = _phase([*values], "optimizer.lr", n_trials=target)
+    if repeats:
+        phase = phase.model_copy(
+            update={
+                "sampler": Sampler(type="random", seed=0),
+                "repeats": Repeats(key="seed", values=list(range(repeats))),
+            }
+        )
+    return harness.config(harness.experiment("cut", phase))
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize(
     ("repeats", "crashes", "targets", "added", "beyond"),
@@ -161,27 +174,16 @@ def test_an_interrupted_retry_goes_on_beside_the_values_that_an_edit_adds(
     """One value crashed in both its tries, and Ctrl-C cut the third. The next run trains every draw that a value or a raise adds, beyond ``n_trials`` if the crashes used it up, and that retry where ``n_trials`` has room for it."""
     values = [1e-4, 3e-4, 1e-3][: 3 - added]
 
-    def config(target: int, *more: float) -> Path:
-        phase = _phase([*values, *more], "optimizer.lr", n_trials=target)
-        if repeats:
-            phase = phase.model_copy(
-                update={
-                    "sampler": Sampler(type="random", seed=0),
-                    "repeats": Repeats(key="seed", values=list(range(repeats))),
-                }
-            )
-        return harness.config(harness.experiment("cut", phase))
-
     marks = [harness.gate / f"crash-{launch}" for launch in crashes]
     for mark in marks:
         mark.touch()
-    harness.spawn(config(targets[0])).wait(timeout=60)
+    harness.spawn(_cut_config(harness, repeats, targets[0], *values)).wait(timeout=60)
     spent = crashes[1] + 1
-    harness.interrupt(config(targets[1]), spent, signal.SIGINT)
+    harness.interrupt(_cut_config(harness, repeats, targets[1], *values), spent, signal.SIGINT)
     harness.release()
     for mark in marks:
         mark.unlink()
-    harness.complete(config(targets[2], *[1e-2][:added]))
+    harness.complete(_cut_config(harness, repeats, targets[2], *values, *[1e-2][:added]))
 
     launched = len(list((harness.gate / "launches").glob("*/*")))
     assert launched == targets[2] + 1 + beyond
@@ -195,16 +197,6 @@ def test_an_edit_at_a_lowered_target_leaves_a_stopped_retry_waiting(
 ) -> None:
     """One value crashed, and its retry was stopped. A target lowered to the number of draws has no room for the retry, and an edit there that changes no trainer input launches nothing. The next raise by one continues the retry in its directory."""
 
-    def config(target: int, *values: float) -> Path:
-        phase = _phase([*values], "optimizer.lr", n_trials=target)
-        if repeats:
-            update = {
-                "sampler": Sampler(type="random", seed=0),
-                "repeats": Repeats(key="seed", values=list(range(repeats))),
-            }
-            phase = phase.model_copy(update=update)
-        return harness.config(harness.experiment("cut", phase))
-
     def counts() -> tuple[int, int]:
         started = list((harness.gate / "launches").glob("*/*"))
         return len(started), len(list((harness.root / "cut").glob("**/trial_*")))
@@ -213,16 +205,16 @@ def test_an_edit_at_a_lowered_target_leaves_a_stopped_retry_waiting(
     draws = len(values) * max(1, repeats)
     crash = harness.gate / "crash-0"
     crash.touch()
-    harness.interrupt(config(draws + 1, *values), draws, sig)
+    harness.interrupt(_cut_config(harness, repeats, draws + 1, *values), draws, sig)
     crash.unlink()
     launched, directories = counts()
     assert launched == draws + 1
 
     # The survivor of a kill still holds its gate, so the run has to stop it.
-    harness.complete(config(draws, *reversed(values)))
+    harness.complete(_cut_config(harness, repeats, draws, *reversed(values)))
     assert counts() == (launched, directories)
     harness.release()
-    harness.complete(config(draws + 1, *reversed(values)))
+    harness.complete(_cut_config(harness, repeats, draws + 1, *reversed(values)))
     assert counts() == (launched + 1, directories)
 
 
