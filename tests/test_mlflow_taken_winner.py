@@ -108,24 +108,24 @@ def _winner_run(uploads: list[JsonObject], phase: str) -> str:
 
 
 def _published(
-    experiment: Experiment, *, from_phase: str | None = None
+    experiment: Experiment,
+    *,
+    from_phase: str | None = None,
+    shared_winner: tuple[str, str] | None = None,
 ) -> tuple[dict[str, Winner], str]:
-    """Run the chain, from ``from_phase`` if given, and return its winners and generation ID."""
+    """Run the chain and return its winners and generation ID.
+
+    :param Experiment experiment: The config to publish.
+    :param str | None from_phase: Start the run at this phase when given.
+    :param tuple[str, str] | None shared_winner: The parent and child phases that must select the same attempt.
+    :return tuple[dict[str, Winner], str]: The winners and generation ID.
+    """
     reports: list[TerminalReport] = []
     winners = run_experiment(experiment, from_phase=from_phase, terminal_callback=reports.append)
+    if shared_winner is not None:
+        parent, child = shared_winner
+        assert winners[child].attempt_id == winners[parent].attempt_id
     return winners, reports[0].generation_id
-
-
-def _published_taken(experiment: Experiment) -> tuple[dict[str, Winner], str, str | None]:
-    """Publish the initial chain and identify the parent attempt taken by its child.
-
-    :param Experiment experiment: The depth and rate phases before the edit under test.
-    :return tuple[dict[str, Winner], str, str | None]: The winners, generation and taken attempt.
-    """
-    winners, generation = _published(experiment)
-    taken = winners["depth"].attempt_id
-    assert winners["rate"].attempt_id == taken
-    return winners, generation, taken
 
 
 @pytest.mark.parametrize(
@@ -138,9 +138,8 @@ def test_a_taken_cell_that_wins_the_child_leaves_one_run_that_wins_both_phases(
     experiment, uploads = _chain(tmp_path, monkeypatch, names=names)
     parent, child = names
 
-    winners, generation = _published(experiment)
+    winners, generation = _published(experiment, shared_winner=(parent, child))
 
-    assert winners[child].attempt_id == winners[parent].attempt_id
     # The child has none of the parent's gates, so its taken winner carries no verdict.
     assert [gate["type"] for gate in winners[parent].gates] == ["mlflow_required"]
     assert winners[child].gates == []
@@ -177,9 +176,8 @@ def test_a_taken_run_never_inherits_from_the_childs_other_parent(
     )
     experiment = Experiment.model_validate(config)
 
-    winners, generation = _published(experiment)
+    _, generation = _published(experiment, shared_winner=("depth", "decay"))
 
-    assert winners["decay"].attempt_id == winners["depth"].attempt_id
     run = _shown(uploads)[_winner_run(uploads, "depth")]
     assert run.tags[f"{WINNER_GENERATION_TAG_PREFIX}{generation}"] == "depth,decay"
     assert not [key for key in run.tags if key.startswith("phasesweep.inherits.")]
@@ -348,7 +346,8 @@ def test_a_renamed_parents_run_names_the_phases_that_select_it(
             and run["generation_id"] != first
         ),
     )
-    _, first, taken = _published_taken(chain)
+    earlier, first = _published(chain, shared_winner=("depth", "rate"))
+    taken = earlier["depth"].attempt_id
     config = chain.model_dump(mode="json", exclude_unset=True)
     config["phases"][0]["name"] = "layers"
     child = config["phases"][1]
@@ -385,7 +384,8 @@ def test_the_winner_tag_moves_off_the_run_a_renamed_phase_stops_selecting(
 ) -> None:
     """Narrowing a renamed phase's search moves both current winners and keeps their history."""
     chain, uploads = _chain(tmp_path, monkeypatch)
-    earlier, first, taken = _published_taken(chain)
+    earlier, first = _published(chain, shared_winner=("depth", "rate"))
+    taken = earlier["depth"].attempt_id
     config = chain.model_dump(mode="json", exclude_unset=True)
     parent, child = config["phases"]
     parent["name"] = "layers"
@@ -422,7 +422,8 @@ def test_a_run_its_parent_rejected_finishes_again_once_a_child_selects_it(
 ) -> None:
     """A gate rejects the parent's winner and moves the child to another study, so the run is marked failed. Without the gate, and with the parent renamed, the child returns to the study that took the run, whose reading replaces the failure."""
     chain, _ = _chain(tmp_path, monkeypatch)
-    _, _, taken = _published_taken(chain)
+    earlier, _ = _published(chain, shared_winner=("depth", "rate"))
+    taken = earlier["depth"].attempt_id
 
     def delivered(config: JsonObject) -> tuple[dict[str, Winner], JsonObject]:
         """Publish the config and return its winners and the record of the taken run."""
@@ -468,7 +469,8 @@ def test_a_parents_later_gate_never_fails_the_run_its_child_still_selects(
     )
     parent = config["phases"][0]
     parent["search_space"] = {"model.depth": {"type": "categorical", "choices": [2]}}
-    _, _, taken = _published_taken(Experiment.model_validate(config))
+    earlier, _ = _published(Experiment.model_validate(config), shared_winner=("depth", "rate"))
+    taken = earlier["depth"].attempt_id
     parent["gates"] = [*parent.get("gates", []), {"type": "required_file", "path": "report.txt"}]
     parent["n_trials"] += 1
     reports.touch()
