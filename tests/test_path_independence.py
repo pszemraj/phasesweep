@@ -174,6 +174,35 @@ def test_interrupted_first_draw_keeps_a_tie(tmp_path: Path) -> None:
     assert run_experiment(original)["p"].params == {"x": 3}
 
 
+def test_rereading_expanded_groups_keeps_their_tie_order(tmp_path: Path) -> None:
+    """Only the better pair fits the first triple. The second triple ties it on a later raise."""
+    trainer, log = write_launching_trainer(
+        tmp_path,
+        """
+        loss = [2, 2, 1, 1, 4, 2][launch - 1]
+        out.write_text(json.dumps({"loss": loss, "same": loss}))
+        """,
+    )
+
+    def run(target: int, seeds: int, key: str = "loss") -> str | None:
+        parent: JsonObject = {
+            "sampler": {"type": "random", "seed": 0},
+            "search_space": {"x": {"type": "int", "low": 1, "high": 10}},
+            "repeats": {"key": "seed", "values": list(range(seeds))},
+            "n_trials": target,
+        }
+        exp = parent_child_experiment(tmp_path, trainer, parent_only=True, parent=parent, key=key)
+        return run_experiment(exp)["p"].attempt_id
+
+    run(4, 2)
+    first = run(4, 3)
+    assert first is not None
+    assert run(6, 3) == first
+    assert run(6, 3, "same") == first
+    assert run(6, 3) == first
+    assert len(log.read_text().splitlines()) == 6
+
+
 def test_renamed_borrower_keeps_first_target(tmp_path: Path) -> None:
     """A raise pays for a rejected borrowed result even when the borrower changes name."""
     trainer, log = write_counting_trainer(tmp_path)

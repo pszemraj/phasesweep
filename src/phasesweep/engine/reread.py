@@ -458,7 +458,8 @@ def kept_attempts(
         )
         for other in others
     }
-    same_search = {other.study_name: _same_search(study, other) for other in others}
+    history = (*lending.former, *others)
+    same_search = {other.study_name: _same_search(study, other) for other in history}
     for attempt_id, owner in owners.items():
         name = owner.study.study_name
         outcome = _parsed_trial_outcome(owner.trial.user_attrs.get(TRIAL_OUTCOME_ATTR))
@@ -497,7 +498,9 @@ def kept_attempts(
     allocations: dict[object, int] = {}
     spent: set[object] = set()
     queued: set[object] = set()
-    for other in sorted((*lending.former, *others), key=lambda study: study._study_id):
+    # A search can defer a group until its target grows. Keep the order it established
+    # before filling gaps from earlier searches that admitted the groups differently.
+    for other in sorted(history, key=lambda s: (not same_search[s.study_name], s._study_id)):
         if other not in study_rows:
             study_rows[other] = numbered_trials(other.get_trials(deepcopy=False))
         rows = study_rows[other]
