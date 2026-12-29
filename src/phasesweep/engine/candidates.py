@@ -54,8 +54,10 @@ class _Candidate(NamedTuple):
     lent: bool = False
     #: The highest ``n_trials`` at which a study that holds it ran to its end.
     left_under: int = 0
-    #: The first place this phase spent on the attempt, including a result it took from another phase.
+    #: First position in this phase, including interruptions that spent no trial.
     allocation: int | None = None
+    #: Whether a finished row of the phase spent a trial on this attempt.
+    counted: bool = False
     #: Whether seeded random with ``repeats`` had queued a retry of it that never started.
     queued: bool = False
     #: Whether it fills the next draw as part of the phase's search so far. Another attempt waits until the sampler draws its params, since the search may never go there.
@@ -63,11 +65,6 @@ class _Candidate(NamedTuple):
     #: Reading settings of the studies that read its result: of those with the current extraction,
     #: else of all, the launching study's among them.
     readings: Sequence[JsonObject] = ()
-
-    @property
-    def counted(self) -> bool:
-        """Say whether this phase already spent a trial on the attempt."""
-        return self.allocation is not None
 
     @property
     def content(self) -> optuna.trial.FrozenTrial:
@@ -178,11 +175,12 @@ def phase_history(
                     break
     for draw in _without_room(experiment, phase, opened, tries, read):
         del tries[draw]
-    # Each trial it spent takes a row, and an attempt that spent none can take one more.
+    # An interrupted first attempt reserves the draw's place even when only
+    # its retry gets a row. A score from another phase can take one extra row.
     order = [
         ((kept.allocation is None, kept.allocation, _launched_at(kept.owner.trial)), draw)
         for draw, own in tries.items()
-        for kept in (*(kept for kept in own if kept.counted), own[-1])
+        for kept in (*own, own[-1])
     ]
     by_result = retries_failures(phase)
     filling: dict[str, Iterator[Place]] = {}

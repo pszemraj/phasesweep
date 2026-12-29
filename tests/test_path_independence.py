@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import signal
 from pathlib import Path
 
 import pytest
@@ -15,10 +16,12 @@ from phasesweep.runtime.json import JsonObject, JsonValue
 from tests.conftest import (
     parent_child_experiment,
     write_counting_trainer,
+    write_experiment_config,
     write_launching_trainer,
     write_xy_trainer,
 )
 from tests.plan_helpers import most_launches, plan_total
+from tests.recovery_helpers import PhasesweepRuns
 
 pytestmark = pytest.mark.integration
 
@@ -149,6 +152,29 @@ def test_tied_borrower_keeps_its_first_draw(tmp_path: Path) -> None:
     run_experiment(config(3))
     assert run_experiment(original)["c"].attempt_id == first["c"].attempt_id
     assert len(log.read_text().splitlines()) == 2
+
+
+def test_interrupted_first_draw_keeps_a_tie(tmp_path: Path) -> None:
+    """The first of two workers to finish need not have had the first draw."""
+    trainer, _ = write_xy_trainer(tmp_path, hold_x=3)
+    parent, _ = _search(2, 3, n_trials=2)
+    parent.update({"n_jobs": 2, "allow_no_gpu_isolation": True})
+    original = parent_child_experiment(tmp_path, trainer, parent=parent, parent_only=True)
+    runs = PhasesweepRuns(tmp_path)
+    try:
+        runs.interrupt_when(
+            write_experiment_config(tmp_path / "experiment.yaml", original),
+            lambda: (tmp_path / "started").exists() and "COMPLETE" in runs.log.read_text(),
+            signal.SIGINT,
+            waiting_for="the second draw to finish",
+        )
+    finally:
+        runs.kill_survivors()
+    edited = parent_child_experiment(
+        tmp_path, trainer, parent=parent, parent_only=True, key="loss2"
+    )
+    assert run_experiment(edited)["p"].params == {"x": 3}
+    assert run_experiment(original)["p"].params == {"x": 3}
 
 
 def test_renamed_borrower_keeps_first_target(tmp_path: Path) -> None:

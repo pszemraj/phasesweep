@@ -487,7 +487,8 @@ def kept_attempts(
     # Lent ones first, so that they never break off a failure streak the phase's own trials end on.
     pool = [*lent, *_allocation_order(pool)]
     left_under: Counter[object] = Counter()
-    spent: dict[object, int] = {}
+    allocations: dict[object, int] = {}
+    spent: set[object] = set()
     queued: set[object] = set()
     for other in sorted((*lending.former, *others), key=lambda study: study._study_id):
         trials = other.get_trials(deepcopy=False)
@@ -504,8 +505,10 @@ def kept_attempts(
                     left_under[attempt] = max(left_under[attempt], target or 0)
         # A loan's launch time belongs to its producer. Only the borrower's row
         # says which draw came first, and a later replay must not move it.
-        for row in finished:
-            spent.setdefault(row.user_attrs.get(ATTEMPT_ID_ATTR), len(spent))
+        for row in trials:
+            if (attempt := row.user_attrs.get(ATTEMPT_ID_ATTR)) is not None:
+                allocations.setdefault(attempt, len(allocations))
+        spent.update(row.user_attrs.get(ATTEMPT_ID_ATTR) for row in finished)
         queued.update(
             trials[number].user_attrs.get(ATTEMPT_ID_ATTR)
             for row in trials
@@ -516,7 +519,8 @@ def kept_attempts(
     return [
         each._replace(
             left_under=left_under[each.owner.trial.user_attrs[ATTEMPT_ID_ATTR]],
-            allocation=spent.get(each.owner.trial.user_attrs[ATTEMPT_ID_ATTR]),
+            allocation=allocations.get(each.owner.trial.user_attrs[ATTEMPT_ID_ATTR]),
+            counted=each.owner.trial.user_attrs[ATTEMPT_ID_ATTR] in spent,
             queued=whole_groups and each.owner.trial.user_attrs[ATTEMPT_ID_ATTR] in queued,
         )
         for each in pool
