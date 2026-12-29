@@ -7,12 +7,12 @@ from pathlib import Path
 
 import pytest
 
-from phasesweep.mcp.registry import RegisteredExperiment, Registry
+from phasesweep.mcp.registry import Registry
 from phasesweep.mcp.runs import RunStore
 from phasesweep.tracking.records import WINNER_GENERATION_TAG_PREFIX
 from tests.conftest import REPO
-from tests.experiments import phase_payload
-from tests.mcp_helpers import mcp_experiment_config_text, write_mcp_catalog
+from tests.experiments import experiment_yaml, phase_payload
+from tests.mcp_helpers import mcp_experiment_fields, write_mcp_catalog
 
 
 def _write(path: Path, body: str) -> Path:
@@ -35,7 +35,7 @@ def _experiment_yaml(tmp_path: Path) -> str:
             search_space={"wd": {"type": "float", "low": 0.0, "high": 0.3}},
         ),
     ]
-    return mcp_experiment_config_text(tmp_path, name="reg_ok", phases=phases)
+    return experiment_yaml(**mcp_experiment_fields(tmp_path, name="reg_ok", phases=phases))
 
 
 @pytest.mark.parametrize(
@@ -91,21 +91,16 @@ def test_catalog_paths_resolve_against_catalog_file(tmp_path: Path) -> None:
     assert reg.experiment.execution.cwd == str(run_cwd.resolve())
 
 
-def _registered_nested_config(tmp_path: Path, body: str) -> tuple[RegisteredExperiment, Path]:
-    """Register an experiment whose configuration lives below the catalog directory."""
-    config_dir = tmp_path / "configs"
-    config_dir.mkdir(exist_ok=True)
-    config = _write(config_dir / "exp.yaml", body)
-    return Registry.load(write_mcp_catalog(tmp_path, {"reg_ok": config})).get("reg_ok"), config_dir
-
-
 def test_relative_journal_resolves_against_the_config_for_mcp(tmp_path: Path) -> None:
-    registered, config_dir = _registered_nested_config(
-        tmp_path,
+    config_dir = tmp_path / "configs"
+    config_dir.mkdir()
+    config = _write(
+        config_dir / "exp.yaml",
         _experiment_yaml(tmp_path).replace(
             f"journal:///{tmp_path}/reg_ok.journal", '"journal:///relative.journal"'
         ),
     )
+    registered = Registry.load(write_mcp_catalog(tmp_path, {"reg_ok": config})).get("reg_ok")
 
     assert registered.experiment.storage == f"journal:///{config_dir.resolve()}/relative.journal"
 

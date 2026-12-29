@@ -13,16 +13,16 @@ from phasesweep.cli import cli as cli_main
 from phasesweep.mcp.registry import Registry, check_catalog
 from phasesweep.mcp.runs import FRESH_STATE_DIR_STEP
 from tests.conftest import invoke_cli, patch_path_method_failure
-from tests.mcp_helpers import mcp_experiment_config_text, write_mcp_config_catalog
+from tests.mcp_helpers import write_mcp_catalog, write_srv_config
 
 
 def test_mcp_check_reports_an_unusable_state_dir_beside_a_failing_entry(tmp_path: Path) -> None:
     """The state-directory probe needs no entry, so one check reports both failures."""
-    catalog = write_mcp_config_catalog(
+    catalog = write_mcp_catalog(
         tmp_path,
         {
-            "good": mcp_experiment_config_text(tmp_path, name="good"),
-            "mem": mcp_experiment_config_text(tmp_path, name="mem", with_storage=False),
+            "good": write_srv_config(tmp_path, name="good"),
+            "mem": write_srv_config(tmp_path, name="mem", with_storage=False),
         },
     )
     (tmp_path / "state").write_text("not a directory\n")
@@ -36,8 +36,7 @@ def test_mcp_check_reports_an_unusable_state_dir_beside_a_failing_entry(tmp_path
 
 def test_check_catalog_flags_duplicate_and_missing_config(tmp_path: Path) -> None:
     """A repeated id and a missing config fail their own entries, and a server serves neither entry of the repeated id."""
-    config = tmp_path / "one.yaml"
-    config.write_text(mcp_experiment_config_text(tmp_path, name="one"))
+    config = write_srv_config(tmp_path, name="one")
     catalog = tmp_path / "catalog.yaml"
     catalog.write_text(
         f"""\
@@ -74,14 +73,10 @@ def test_check_catalog_matches_server_cross_entry_identity_rejections(
     expected_error: str,
 ) -> None:
     """The second of two entries over one tree or one study fails, since the busy guard keys on the id and would let both launch."""
-    shared = mcp_experiment_config_text(tmp_path, name="shared")
-    second = shared
-    if alias_kind == "storage":
-        second = second.replace(
-            f"workdir: {tmp_path}/runs/shared",
-            f"workdir: {tmp_path}/runs/other",
-        )
-    catalog = write_mcp_config_catalog(tmp_path, {"first": shared, "second": second})
+    first = write_srv_config(tmp_path, name="shared", filename="first.yaml")
+    second_fields = {"workdir": str(tmp_path / "runs" / "other")} if alias_kind == "storage" else {}
+    second = write_srv_config(tmp_path, name="shared", filename="second.yaml", **second_fields)
+    catalog = write_mcp_catalog(tmp_path, {"first": first, "second": second})
 
     report = check_catalog(catalog)
 
@@ -94,9 +89,9 @@ def test_check_catalog_matches_server_cross_entry_identity_rejections(
 
 def test_check_catalog_refuses_pre_cutover_state_cleanly(tmp_path: Path) -> None:
     """Run data without a format marker refuses the catalog with the fresh state_dir fix, not the writable-path one."""
-    catalog = write_mcp_config_catalog(
+    catalog = write_mcp_catalog(
         tmp_path,
-        {"tiny": mcp_experiment_config_text(tmp_path, name="tiny")},
+        {"tiny": write_srv_config(tmp_path, name="tiny")},
     )
     runs_dir = tmp_path / "state" / "runs"
     runs_dir.parent.mkdir(mode=0o700)
@@ -112,9 +107,9 @@ def test_check_catalog_refuses_pre_cutover_state_cleanly(tmp_path: Path) -> None
 
 def test_mcp_check_cli_exit_codes_and_table(tmp_path: Path) -> None:
     """A valid catalog lists each entry's actions and trainer directory and provisions the state directory; a failed entry exits 2 beside its valid sibling."""
-    good = write_mcp_config_catalog(
+    good = write_mcp_catalog(
         tmp_path,
-        {"tiny": mcp_experiment_config_text(tmp_path, name="tiny")},
+        {"tiny": write_srv_config(tmp_path, name="tiny")},
         allow={"launch": True, "cancel": True},
         filename="good.yaml",
     )
@@ -123,11 +118,11 @@ def test_mcp_check_cli_exit_codes_and_table(tmp_path: Path) -> None:
     assert f"trainer cwd {tmp_path.resolve()}" in output
     assert (tmp_path / "state" / "runs").is_dir()
 
-    bad = write_mcp_config_catalog(
+    bad = write_mcp_catalog(
         tmp_path,
         {
-            "tiny2": mcp_experiment_config_text(tmp_path, name="tiny2"),
-            "mem": mcp_experiment_config_text(tmp_path, name="mem", with_storage=False),
+            "tiny2": write_srv_config(tmp_path, name="tiny2"),
+            "mem": write_srv_config(tmp_path, name="mem", with_storage=False),
         },
         filename="bad.yaml",
     )
@@ -142,13 +137,10 @@ def test_catalog_reports_a_definite_trainer_directory_refusal(
 ) -> None:
     """An entry whose trainer directory this user may not enter is refused with its path."""
     denied = tmp_path / "denied" / "trainer"
-    blocked = mcp_experiment_config_text(tmp_path, name="blocked")
-    catalog = write_mcp_config_catalog(
+    blocked = write_srv_config(tmp_path, name="blocked", execution={"cwd": str(denied)})
+    catalog = write_mcp_catalog(
         tmp_path,
-        {
-            "blocked": blocked + f"execution:\n  cwd: {denied}\n",
-            "healthy": mcp_experiment_config_text(tmp_path, name="healthy"),
-        },
+        {"blocked": blocked, "healthy": write_srv_config(tmp_path, name="healthy")},
         allow={"launch": True},
     )
     patch_path_method_failure(

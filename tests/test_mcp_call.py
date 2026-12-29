@@ -19,8 +19,8 @@ from phasesweep.mcp.tool_names import (
 from tests.mcp_helpers import (
     call_mcp_tool,
     make_mcp_app,
-    mcp_experiment_config_text,
-    write_mcp_config_catalog,
+    write_mcp_catalog,
+    write_srv_config,
 )
 
 pytestmark = pytest.mark.skipif(
@@ -34,12 +34,9 @@ def _catalog(tmp_path: Path) -> Path:
     :param Path tmp_path: Directory receiving the configs, catalog and state.
     :return Path: The written catalog.
     """
-    return write_mcp_config_catalog(
+    return write_mcp_catalog(
         tmp_path,
-        {
-            "srv": mcp_experiment_config_text(tmp_path, name="srv"),
-            "other": mcp_experiment_config_text(tmp_path, name="other"),
-        },
+        {"srv": write_srv_config(tmp_path), "other": write_srv_config(tmp_path, name="other")},
     )
 
 

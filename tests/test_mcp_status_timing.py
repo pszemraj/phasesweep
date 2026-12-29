@@ -26,10 +26,10 @@ from tests.ledger_fixtures import golden_publication
 from tests.mcp_helpers import (
     make_dead_run_handle,
     make_mcp_app,
-    mcp_experiment_config_text,
     stage_live_run,
     write_run_status,
     write_srv_catalog,
+    write_srv_config,
 )
 
 
@@ -47,11 +47,10 @@ def test_await_run_returns_when_phase_gains_winner(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, event: str
 ) -> None:
     """Await returns at once for a phase's winner or the run's end, and at its timeout for trial progress."""
-    config = tmp_path / "srv.yaml"
     run_id = "r1"
     if event == "winner":
         measured, run_id = golden_publication(tmp_path)
-        write_experiment_config(config, measured)
+        config = write_experiment_config(tmp_path / "srv.yaml", measured)
         # Start after the trial finished, just before the winner is written and published.
         _last_successful_generation_path(measured).unlink()
         _generation_summary_path(measured, run_id).unlink()
@@ -59,7 +58,7 @@ def test_await_run_returns_when_phase_gains_winner(
         saved = winner.read_bytes()
         winner.unlink()
     else:
-        config.write_text(mcp_experiment_config_text(tmp_path))
+        config = write_srv_config(tmp_path)
     app, registry, store = make_mcp_app(write_srv_catalog(tmp_path, config))
     stage_live_run(store, run_id, config, "srv")
     experiment = registry.get("srv").experiment

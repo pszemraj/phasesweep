@@ -50,7 +50,7 @@ from tests.conftest import (
     reaped_pid,
     restored_signal_ownership,
 )
-from tests.experiments import experiment_yaml, json_metric, phase_payload
+from tests.experiments import experiment_yaml, json_metric, phase_payload, write_experiment
 
 if typing.TYPE_CHECKING:
     from mcp.types import CallToolResult
@@ -148,39 +148,36 @@ def write_mcp_config_catalog(
     )
 
 
-def _mcp_phase() -> dict[str, object]:
-    """Build the learning-rate phase shared by MCP experiment fixtures."""
-    return phase_payload(
-        search_space={"lr": {"type": "float", "low": 1.0e-5, "high": 1.0e-2, "log": True}}
-    )
-
-
-def mcp_experiment_config_text(
+def mcp_experiment_fields(
     tmp_path: Path,
     *,
     name: str = "srv",
     with_storage: bool = True,
     **overrides: object,
-) -> str:
-    """Build MCP experiment YAML with caller-supplied config fields.
+) -> dict[str, object]:
+    """Build the config fields shared by MCP experiments.
 
     :param Path tmp_path: Directory for the ledger and the run tree.
     :param str name: Experiment name.
     :param bool with_storage: Give the config a journal ledger.
     :param object overrides: Config fields that replace the defaults.
-    :return str: Serialized experiment.
+    :return dict[str, object]: Experiment configuration payload.
     """
     fields: dict[str, object] = {
         "experiment": name,
         "workdir": str(tmp_path / "runs" / name),
         "trial_command": "python train.py --out {trial_dir}/r.json {overrides}",
         "metric": {"name": "loss", "goal": "minimize", **json_metric("loss", path="r.json")},
-        "phases": [_mcp_phase()],
+        "phases": [
+            phase_payload(
+                search_space={"lr": {"type": "float", "low": 1.0e-5, "high": 1.0e-2, "log": True}}
+            )
+        ],
     }
     if with_storage:
         fields["storage"] = f"journal:///{tmp_path}/{name}.journal"
     fields.update(overrides)
-    return experiment_yaml(**fields)
+    return fields
 
 
 def slow_mcp_config_text(
@@ -189,7 +186,7 @@ def slow_mcp_config_text(
     trainer: Path,
     name: str = "slow",
 ) -> str:
-    return mcp_experiment_config_text(
+    fields = mcp_experiment_fields(
         tmp_path,
         name=name,
         trial_command=f"{sys.executable} {trainer} --sleep 30.0 {{overrides}}",
@@ -199,6 +196,7 @@ def slow_mcp_config_text(
             **json_metric("eval_loss", path="result.json", split="validation", policy="synthetic"),
         },
     )
+    return experiment_yaml(**fields)
 
 
 def make_mcp_app(catalog: Path) -> tuple[PhaseSweepMCP, Registry, RunStore]:
@@ -752,8 +750,7 @@ def write_srv_config(
     :return Path: The config file.
     """
     path = tmp_path / (filename if filename is not None else f"{name}.yaml")
-    path.write_text(mcp_experiment_config_text(tmp_path, name=name, **config_fields))
-    return path
+    return write_experiment(path, **mcp_experiment_fields(tmp_path, name=name, **config_fields))
 
 
 def write_srv_catalog(
