@@ -294,39 +294,38 @@ def test_a_phase_inserted_or_removed_at_the_base_value_retrains_nothing_after_it
 
 
 @pytest.mark.integration
-def test_an_inserted_phase_beside_a_replaced_search_space_trains_only_the_new_values(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    ("insert_middle", "expected_launches"),
+    [
+        pytest.param(True, ["middle", "last"], id="insert-and-change-search"),
+        pytest.param(False, [], id="remove-and-pin-winner"),
+    ],
+)
+def test_an_edited_phase_chain_reuses_matching_training(
+    tmp_path: Path, insert_middle: bool, expected_launches: list[str]
 ) -> None:
-    """Values dropped from the space the last phase had are no reason to refuse its new study, which still reuses the values both spaces hold."""
+    """An edited chain reuses the finished inputs the last phase can still draw."""
     trainer, calls = _sum_trainer(tmp_path)
-    run_experiment(_chain(tmp_path, trainer, middle=False, ys=(0, 1), sampler="grid"))
+    initial = _chain(tmp_path, trainer, middle=not insert_middle, sampler="grid", zs=(1, 2))
+    before = run_experiment(initial)["last"]
     trained = len(_calls(calls))
 
-    edited = _chain(tmp_path, trainer, middle=True, ys=(1, 2), sampler="grid")
+    if insert_middle:
+        edited = _chain(tmp_path, trainer, middle=True, ys=(1, 2), sampler="grid")
+    else:
+        pinned = _chain(tmp_path, trainer, middle=False, sampler="grid")
+        last = pinned.phases[1].model_copy(update={"fixed_overrides": {"z": 1}})
+        edited = pinned.model_copy(update={"phases": [pinned.phases[0], last]})
 
-    winner = run_experiment(edited)
+    after = run_experiment(edited)["last"]
 
-    assert _calls(calls)[trained:] == ["middle", "last"]
-    assert winner["last"].params == {"y": 1}
-
-
-@pytest.mark.integration
-def test_a_winner_copied_into_fixed_overrides_retrains_nothing_after_its_phase(
-    tmp_path: Path,
-) -> None:
-    """Dropping a finished phase and fixing its winner's value instead gives the last phase the input it already trained."""
-    trainer, calls = _sum_trainer(tmp_path)
-    swept = _chain(tmp_path, trainer, middle=True, sampler="grid", zs=(1, 2))
-    before = run_experiment(swept)["last"]
-    trained = len(_calls(calls))
-    pinned = _chain(tmp_path, trainer, middle=False, sampler="grid")
-    last = pinned.phases[1].model_copy(update={"fixed_overrides": {"z": 1}})
-
-    after = run_experiment(pinned.model_copy(update={"phases": [pinned.phases[0], last]}))["last"]
-
-    assert _calls(calls)[trained:] == []
-    assert (after.params, after.metric) == (before.params, before.metric)
-    assert after.effective_overrides == before.effective_overrides
+    assert _calls(calls)[trained:] == expected_launches
+    if insert_middle:
+        assert after.params == {"y": 1}
+        assert after.effective_overrides["z"] == 0
+    else:
+        assert (after.params, after.metric) == (before.params, before.metric)
+        assert after.effective_overrides == before.effective_overrides
 
 
 @pytest.mark.integration
