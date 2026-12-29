@@ -378,6 +378,32 @@ def test_a_lowered_target_gives_no_trial_back(
         assert len(calls.read_text().splitlines()) == launched
 
 
+@pytest.mark.integration
+def test_a_raise_after_narrowing_retries_the_retained_failure(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """After six values shrink to three, the fourth slot can recover the missing winner."""
+    trainer, calls = write_launching_trainer(
+        tmp_path,
+        """
+        result = {} if args.x == 2 and not saves else {"loss": abs(args.x - 2)}
+        out.write_text(json.dumps(result))
+        """,
+        arguments=('"--out", required=True', '"--x", type=int'),
+    )
+    caplog.set_level(logging.INFO)
+    for cells, target, expected in [(6, 6, 6), (3, 3, 0), (3, 4, 1), (3, 4, 0), (6, 6, 0)]:
+        config = _grid(tmp_path, trainer, target, cells=cells, metric=json_key_metric("loss"))
+        before = count_launches(calls)
+        caplog.clear()
+        run_experiment(config, dry_run=True)
+        assert most_launches(caplog, "p") == expected
+        winner = run_experiment(config)["p"]
+        assert count_launches(calls) - before == expected
+        assert (winner.params["x"] == 2) == (before + expected > 6)
+        (tmp_path / "saves").touch()
+
+
 _THREE_CELLS: dict[str, SearchParam] = {
     "x": CategoricalParam(type="categorical", choices=[1, 2, 3])
 }

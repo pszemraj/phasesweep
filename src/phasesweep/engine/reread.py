@@ -513,6 +513,7 @@ def kept_attempts(
         )
     # Lent ones first, so that they never break off a failure streak the phase's own trials end on.
     pool = [*lent, *_allocation_order(pool)]
+    retained = present | {each.owner.trial.user_attrs[ATTEMPT_ID_ATTR] for each in pool}
     left_under: Counter[object] = Counter()
     allocations: dict[object, int] = {}
     independent: dict[object, str] = {}
@@ -528,11 +529,21 @@ def kept_attempts(
         draws = DrawHistory(trials)
         for draw_number, key in draws.draw_keys(repeated_only=True).items():
             independent.setdefault(rows[draw_number].user_attrs.get(ATTEMPT_ID_ATTR), key)
-        if target := _reached_target(other, draws):
-            for row in draws.finished:
-                attrs = row.user_attrs
-                for attempt in (attrs.get(ATTEMPT_ID_ATTR), *attrs.get(PASSED_OVER_ATTR, ())):
-                    left_under[attempt] = max(left_under[attempt], target)
+        target = _reached_target(other, draws)
+        # A smaller grid no longer spends the trials of dropped values. Lowering
+        # n_trials alone or keeping the same target gives no spent raise back.
+        removed = (
+            sum(row.user_attrs.get(ATTEMPT_ID_ATTR) not in retained for row in draws.finished)
+            if phase.sampler.type == "grid"
+            else 0
+        )
+        for row in draws.finished:
+            attrs = row.user_attrs
+            threshold = max(target, _launch_target(phase, row))
+            if threshold > phase.n_trials:
+                threshold = max(phase.n_trials, threshold - removed)
+            for attempt in (attrs.get(ATTEMPT_ID_ATTR), *attrs.get(PASSED_OVER_ATTR, ())):
+                left_under[attempt] = max(left_under[attempt], threshold)
         # A loan's launch time belongs to its producer. Only the borrower's row
         # says which draw came first, and a later replay must not move it.
         for row in trials:
@@ -1014,7 +1025,8 @@ def _add_adopted(
     measured = _parsed_trial_outcome(content.user_attrs.get(TRIAL_OUTCOME_ATTR))
     assert measured is not None  # kept_attempts takes only attempts with an outcome.
     row = _adopted_row(phase, mirror, slot, content, asked, measured, sequence, abort)
-    launched_under = row.user_attrs[TRIAL_TARGET_ATTR] = _launch_target(phase, row)
+    launched_under = _launch_target(phase, row)
+    row.user_attrs[TRIAL_TARGET_ATTR] = min(launched_under, match.left_under or launched_under)
     row.user_attrs.pop(LEFT_UNDER_ATTR, None)
     if match.left_under > launched_under:
         row.user_attrs[LEFT_UNDER_ATTR] = match.left_under
