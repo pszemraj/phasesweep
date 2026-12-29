@@ -2,7 +2,7 @@
 
 :func:`lend` matches every settled attempt of the experiment (:func:`phasesweep.engine.trainings.training_pool`) to the params under which a phase draws the same input. The matches join the phase's own kept attempts as candidates (:func:`phasesweep.engine.reread.kept_attempts`), so one walk decides every draw, and a trial the phase trained to its end goes before another phase's.
 
-A taken row holds the result under the taking phase's own metric, constraints and gates and names the trial that trained it. A study under changed reading settings takes the attempt again from the phase that trained it. At a matching draw, a finite search can also continue an interrupted attempt from its checkpoint.
+A taken row holds the result under the taking phase's own metric, constraints and gates and names the trial that trained it. A study under changed reading settings takes the attempt again from the phase that trained it. A finite or seeded search that draws a matching input can also continue an interrupted attempt from its checkpoint.
 """
 
 from __future__ import annotations
@@ -166,7 +166,6 @@ def lend(
         if attempt.ran_as(phase) and drawn_params(payload, phase, attempt.trained) is not None
     }
     whole = draws_whole_space(phase)
-    finite = distinct_trials(phase) is not None
     may_come = draws_known_points(phase)
     start = inherited_start(phase, inherited_baselines(experiment, phase, inherited))
     unfinished = _unfinished_inputs(payload, phase, pool.attempts, search)
@@ -179,7 +178,7 @@ def lend(
         unnamed = attempt.trained.unnamed
         attempt_id = _attempt_id(attempt.owner.trial)
         unasked = whole or attempt_id in search
-        if not _may_offer(attempt, own_search=search.get(attempt_id, False), finite=finite):
+        if not _may_offer(attempt, own_search=search.get(attempt_id, False), checkpoint=may_come):
             continue
         first_drawn = start is not None and configuration_id(start) == configuration_id(
             {key: params[key] for key in start}
@@ -270,6 +269,7 @@ def possible_takes(
     :return Iterator[tuple[ExperimentAttempt, JsonObject]]: Each such attempt and the params the phase would draw it under.
     """
     endless = distinct_trials(phase) is None
+    checkpoints = draws_known_points(phase)
     search = _own_search(
         former_studies(experiment, phase, studies),
         own_studies(experiment, phase, studies),
@@ -281,21 +281,25 @@ def possible_takes(
         attempt_id = _attempt_id(attempt.owner.trial)
         if endless and not (attempt_id in search or attempt.trained.key in unfinished):
             continue
-        if not _may_offer(attempt, own_search=search.get(attempt_id, False), finite=not endless):
+        if not _may_offer(
+            attempt, own_search=search.get(attempt_id, False), checkpoint=checkpoints
+        ):
             continue
         if (params := may_draw(payload, phase, attempt.trained, marks)) is not None:
             yield attempt, params
 
 
-def _may_offer(attempt: ExperimentAttempt, *, own_search: bool, finite: bool) -> bool:
+def _may_offer(attempt: ExperimentAttempt, *, own_search: bool, checkpoint: bool) -> bool:
     """Tell whether a matching attempt can supply a result or checkpoint.
 
     :param ExperimentAttempt attempt: A physical attempt in the experiment.
     :param bool own_search: Whether the phase goes on from this attempt as its own.
-    :param bool finite: Whether the phase draws from a finite search.
+    :param bool checkpoint: Whether the phase can draw the attempt's exact input again.
     :return bool: Whether to offer the result or checkpoint to the draw.
     """
-    return attempt.finished or own_search or (finite and _trial_interrupted(attempt.owner.trial))
+    return (
+        attempt.finished or own_search or (checkpoint and _trial_interrupted(attempt.owner.trial))
+    )
 
 
 def _unfinished_inputs(

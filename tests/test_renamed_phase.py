@@ -970,6 +970,23 @@ def test_split_mixed_search_keeps_the_best_matching_measurement(sweep: _Sweep) -
     assert sweep.launches() == before
 
 
+def test_reintroduced_seeded_search_continues_its_matching_draw(sweep: _Sweep) -> None:
+    """A seeded draw under a reused name can continue a checkpoint owned by the renamed search."""
+    original = _range("lr", 1, 9)
+    _, held, *_ = _order(sweep, original)
+    sweep.stop_at(sweep.experiment(original), signal.SIGINT, held)
+    sweep.release()
+    coarse = _range("coarse", 1, 9).model_copy(update={"n_trials": 1})
+    before = sweep.launches()
+    run_experiment(sweep.experiment(coarse))
+    assert sweep.launches() == before
+
+    again = original.model_copy(update={"n_trials": 2})
+    run_experiment(sweep.experiment(again, coarse))
+
+    assert sweep.launches() == [*before, (held, True)]
+
+
 def test_a_crash_that_an_edit_carried_stays_spent_after_the_split(sweep: _Sweep) -> None:
     """``lr`` crashed at a value and was then widened. ``coarse`` continues the widened search beside a new ``lr`` that no longer draws the value, and counts the crash."""
     crashed, *others = _order(sweep, _grid("lr", 1, 2, 3))
