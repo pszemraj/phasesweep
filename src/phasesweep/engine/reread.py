@@ -517,7 +517,6 @@ def kept_attempts(
     left_under: Counter[object] = Counter()
     allocations: dict[object, int] = {}
     independent: dict[object, str] = {}
-    continuous = distinct_trials(phase) is None
     spent: set[object] = set()
     queued: set[object] = set()
     # A search can defer a group until its target grows. Keep the order it established
@@ -528,9 +527,8 @@ def kept_attempts(
         rows = study_rows[other]
         trials = list(rows.values())
         draws = DrawHistory(trials)
-        if continuous:
-            for number, key in draws.draw_keys(repeated_only=True).items():
-                independent.setdefault(rows[number].user_attrs.get(ATTEMPT_ID_ATTR), key)
+        for number, key in draws.draw_keys(repeated_only=True).items():
+            independent.setdefault(rows[number].user_attrs.get(ATTEMPT_ID_ATTR), key)
         if target := _reached_target(other, draws):
             for row in draws.finished:
                 attrs = row.user_attrs
@@ -1079,7 +1077,6 @@ def walk(
         trials = mirror.get_trials(deepcopy=False)
         draws = DrawHistory(trials)
         candidates = still_fitting(phase, offers, draws)
-        at = max(draws.positions.values(), default=-1) + 1
         slot = next_slot(mirror, experiment, phase, launching, draws=draws)
         if slot is None:
             return
@@ -1089,7 +1086,7 @@ def walk(
             draw = configuration_id(slot.rerun.params)
             fits = [kept for kept in candidates if kept.draw == draw]
         else:
-            if cells is not None and at >= cells:
+            if cells is not None and not draws.undrawn(phase):
                 return
             fits = _next_kept(phase, candidates, draws, held)
             if not fits:

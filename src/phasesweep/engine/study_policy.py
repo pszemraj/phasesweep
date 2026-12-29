@@ -984,7 +984,7 @@ def _covering_target(phase: Phase, draws: DrawHistory, done: Collection[int]) ->
     """
     distinct = distinct_trials(phase)
     assert distinct is not None  # The caller names a finite phase.
-    missing = min(distinct, phase.n_trials) - len(done)
+    missing = min(distinct, phase.n_trials) - draws.covered(done)
     return len(draws.finished) + missing if missing > 0 else None
 
 
@@ -1010,7 +1010,9 @@ def _retrying_target(
     assert distinct is not None  # The caller names a finite phase.
     closed = distinct - (covering - len(draws.finished))
     target = max(covering, _lowest_raise(phase, abort))
-    while len(draws.settled(phase.model_copy(update={"n_trials": target})) | done) > closed:
+    while (
+        draws.covered(draws.settled(phase.model_copy(update={"n_trials": target})) | done) > closed
+    ):
         target += 1
     return target
 
@@ -1050,7 +1052,7 @@ def _raised_target(
     finished = len(draws.finished)
     distinct = distinct_trials(phase)
     measured = draws.measured
-    if distinct is not None and len(measured) >= distinct:
+    if distinct is not None and draws.covered(measured) >= distinct:
         return None
     if distinct is None or draws_whole_groups(phase):
         raises = (phase.model_copy(update={"n_trials": n}) for n in itertools.count(lowest))

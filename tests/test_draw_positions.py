@@ -413,6 +413,16 @@ def test_rereading_converged_draws_keeps_each_result(
         assert list(_draw_positions(rows).values()) == [0, 1, 2]
     assert len(launches.read_text().splitlines()) == 3
 
+    # All three draws cover one cell of the new grid. The other still needs a launch.
+    axis = FloatParam(type="float", low=0.0, high=0.5, step=0.5)
+    grid = original.phases[0].model_copy(
+        update={"sampler": Sampler(type="grid"), "search_space": {"x": axis}, "n_trials": 2}
+    )
+    narrowed = original.model_copy(update={"phases": [grid]})
+    assert run_experiment(narrowed)["p"].attempt_id == winner.attempt_id
+    assert [row.value for row in addressed_phase_study(narrowed).trials] == [1, 2, 3, 4]
+    assert len(launches.read_text().splitlines()) == 4
+
 
 def test_a_huge_int_range_is_searched_without_listing_it() -> None:
     """A range of 2^54 values is finite, and counting or drawing from it lists none of them."""

@@ -308,6 +308,24 @@ class DrawHistory:
             len(self.finished) + len(self.pending) - len(self.tries.keys() | set(self.pending))
         )
 
+    @functools.cached_property
+    def _inputs(self) -> dict[int, str]:
+        """Map each draw position in this snapshot to the input it covers."""
+        return {
+            self.positions[row.number]: configuration_id(row.params)
+            for row in self.trials
+            if row.params
+        }
+
+    def covered(self, positions: Iterable[int]) -> int:
+        """Count distinct cells covered by the given draws of a finite search.
+
+        :param Iterable[int] positions: Draw positions, including those kept from a continuous search.
+        :return int: Number of distinct inputs, regardless of how many independent scores each has.
+        """
+        # A slot reserved before the sampler filled its params still counts.
+        return len({self._inputs.get(position, position) for position in positions})
+
     def draw_keys(self, *, repeated_only: bool = False) -> dict[int, str]:
         """Distinguish independent draws of equal parameters while keeping retries together.
 
@@ -323,7 +341,7 @@ class DrawHistory:
         for row in self.trials:
             position = self.positions[row.number]
             if position not in positions:
-                key = configuration_id(row.params)
+                key = self._inputs.get(position) or configuration_id(row.params)
                 positions[position] = (key, counts[key])
                 counts[key] += 1
             key, occurrence = positions[position]
@@ -365,7 +383,7 @@ class DrawHistory:
         :return int: Unallocated draws, or zero when every slot draws.
         """
         cells = self.cells(phase)
-        return 0 if cells is None else max(0, cells - len(set(self.positions.values())))
+        return 0 if cells is None else max(0, cells - self.covered(self.positions.values()))
 
     def reopened(self, phase: Phase) -> set[int]:
         """Find draws a raised target can retry after paying for new values first.
@@ -425,7 +443,7 @@ class DrawHistory:
         cells = self.cells(phase)
         if cells is None or cells > phase.n_trials:
             return max(0, phase.n_trials - len(self.finished))
-        return max(0, cells - len(self.tries))
+        return max(0, cells - self.covered(self.tries))
 
     def target(self, phase: Phase) -> int:
         """Return the finished trials that meet the phase's target: the one completion rule.
@@ -442,7 +460,7 @@ class DrawHistory:
         if cells is None:
             return phase.n_trials
         finished = len(self.finished)
-        ceiling = finished + max(0, cells - len(self.settled(phase)))
+        ceiling = finished + max(0, cells - self.covered(self.settled(phase)))
         if phase.repeats is not None and draws_whole_groups(phase):
             # A target that reaches the next whole group draws it instead of retrying.
             ceiling = min(ceiling, self.retried + cells + len(phase.repeats.values) - 1)
