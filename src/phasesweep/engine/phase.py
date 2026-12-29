@@ -1146,12 +1146,12 @@ def _finish_phase(run: _PhaseExecution, *, phase_fingerprint: str) -> Winner:
 
 
 def _record_target(study: optuna.Study, phase: Phase) -> None:
-    """Record the ``n_trials`` of a run on its study, also when nothing is left to launch: a raise with no use there stays used up in the study a later edit starts.
+    """Keep the highest target this study has seen, so lowering it cannot pay for another retry.
 
     :param optuna.Study study: The phase's live study.
     :param Phase phase: The phase.
     """
-    if phase.n_trials != study.user_attrs.get(TRIAL_TARGET_ATTR):
+    if phase.n_trials > study.user_attrs.get(TRIAL_TARGET_ATTR, 0):
         study.set_user_attr(TRIAL_TARGET_ATTR, phase.n_trials)
 
 

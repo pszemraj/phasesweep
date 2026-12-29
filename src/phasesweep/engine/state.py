@@ -219,7 +219,7 @@ ATTEMPT_ID_ATTR = "phasesweep_attempt_id"
 # beside a payload it does not describe.
 PHASE_IDENTITY_ATTR = "phasesweep_phase_identity"
 STUDY_SCHEMA_ATTR = "phasesweep_study_schema_version"
-# On a study, the ``n_trials`` of its latest run; on a trial, the one it launched under.
+# On a study, the highest target it ran under. On a trial, its launch or first borrowing target.
 TRIAL_TARGET_ATTR = "phasesweep_trial_target"
 # On a trial taken from an earlier study, the highest ``n_trials`` at which a later run left it
 # alone, which used up the raise. Only one above its own target is recorded.

@@ -12,7 +12,7 @@ from phasesweep import run_experiment
 from phasesweep.config.models import Experiment
 from phasesweep.engine.errors import NoFeasibleTrialError
 from phasesweep.runtime.json import JsonObject, JsonValue
-from tests.conftest import parent_child_experiment, write_xy_trainer
+from tests.conftest import parent_child_experiment, write_counting_trainer, write_xy_trainer
 from tests.plan_helpers import most_launches, plan_total
 
 pytestmark = pytest.mark.integration
@@ -106,6 +106,46 @@ def test_lapsed_slot_leaves_later_raise(
     run_experiment(raised)
 
     assert launches.read_text().splitlines() == [*before, "1.0 0.0 0.0"]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_lowering_does_not_restore_spent_raise(tmp_path: Path, reverse: bool) -> None:
+    """A raise spent on new draws stays spent after lowering the target and narrowing the grid."""
+    trainer, log = write_xy_trainer(tmp_path)
+
+    def run(values: list[int], target: int) -> None:
+        parent, _ = _search(*values, n_trials=target)
+        parent["allow_partial_grid"] = True
+        run_experiment(parent_child_experiment(tmp_path, trainer, parent=parent, parent_only=True))
+
+    run([1, 2], 2)
+    run([1, 2, 3, 4], 4)
+    run([4, 3, 2, 1] if reverse else [1, 2, 3, 4], 2)
+    run([1, 2], 3)
+    assert len(log.read_text().splitlines()) == 4
+    run([1, 2], 5)
+    assert len(log.read_text().splitlines()) == 5
+
+
+def test_renamed_borrower_keeps_first_target(tmp_path: Path) -> None:
+    """A raise pays for a rejected borrowed result even when the borrower changes name."""
+    trainer, log = write_counting_trainer(tmp_path)
+
+    def config(name: str, target: int) -> Experiment:
+        child: JsonObject = {
+            "name": name,
+            "search_space": {},
+            "n_trials": target,
+            "gates": [{"type": "required_file", "path": "model.bin"}],
+        }
+        return parent_child_experiment(tmp_path, trainer, child=child)
+
+    with pytest.raises(NoFeasibleTrialError, match="only trial failed"):
+        run_experiment(config("c", 1))
+    (tmp_path / "saves").touch()
+    for _ in range(2):
+        assert run_experiment(config("final", 2))["final"].metric == 0.25
+        assert len(log.read_text().splitlines()) == 4
 
 
 def test_dry_run_counts_restored_gate(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:

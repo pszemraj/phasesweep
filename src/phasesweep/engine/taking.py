@@ -223,6 +223,7 @@ def lend(
         )
     )
     readings = _readings(pool.studies, {_attempt_id(match[0].owner.trial) for match in matches})
+    history = {study.study_name for study in (*mine, *former)}
     lent = (
         _as_lent(
             experiment,
@@ -230,7 +231,7 @@ def lend(
             attempt,
             params,
             readings[_attempt_id(attempt.owner.trial)],
-            {study.study_name for study in mine},
+            history,
             unasked=unasked,
             continued=search.get(_attempt_id(attempt.owner.trial), False)
             or _attempt_id(attempt.owner.trial) in abandoned,
@@ -447,7 +448,7 @@ def _as_lent(
     attempt: ExperimentAttempt,
     params: JsonObject,
     readings: Sequence[_Reading],
-    mine: Collection[str],
+    history: Collection[str],
     *,
     unasked: bool,
     continued: bool,
@@ -460,7 +461,7 @@ def _as_lent(
     :param ExperimentAttempt attempt: The attempt.
     :param JsonObject params: The taking phase's params at its input.
     :param Sequence[_Reading] readings: Every row that holds it.
-    :param Collection[str] mine: The studies the phase ran under its name.
+    :param Collection[str] history: The borrower's studies under all its names.
     :param bool unasked: Whether the phase takes it before its sampler asks.
     :param bool continued: Whether it belongs to the phase's own search (:attr:`LentAttempt.continued`).
     :param bool finishes: Whether a trial of the phase was interrupted at its input, so that the phase has the result as its own.
@@ -472,7 +473,7 @@ def _as_lent(
     held_at = [
         target
         for study, _, row in readings
-        if study.study_name in mine
+        if study.study_name in history
         and isinstance(target := row.user_attrs.get(TRIAL_TARGET_ATTR), int)
     ]
     target = min(held_at, default=phase.n_trials)
