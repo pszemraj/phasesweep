@@ -18,8 +18,6 @@ from phasesweep import run_experiment
 from phasesweep.config.io import load_experiment
 from phasesweep.config.models import Experiment
 from phasesweep.mcp.errors import McpToolError
-from phasesweep.mcp.runs import RunStore
-from phasesweep.mcp.tools import PhaseSweepMCP
 from tests.conftest import console_script, copy_fake_train, wait_for_condition, write_trainer
 from tests.mcp_helpers import (
     cancel_mcp_run_quietly,
@@ -642,16 +640,10 @@ def test_an_id_read_of_a_project_renamed_with_its_journal_names_the_cli_read_unt
     assert app.status("srv")["phases"][0]["finished_trials_total"] == 3
 
 
-_CopiedRun = tuple[PhaseSweepMCP, RunStore, str, Path, Path]
-
-
-@pytest.fixture
-def copied_mcp_run(tmp_path: Path) -> Iterator[_CopiedRun]:
-    """Copy a running project with a separate catalog over the original state directory.
-
-    :param Path tmp_path: Scratch directory holding both projects.
-    :return Iterator[_CopiedRun]: Original server and store, run ID, copy's catalog and trainer hold file.
-    """
+@pytest.mark.integration
+@pytest.mark.parametrize("runner", ["live", "killed"])
+def test_a_copied_catalog_cannot_control_the_originals_run(tmp_path: Path, runner: str) -> None:
+    """A copied catalog cannot list, cancel or recover the original run, even while its trainer outlives the runner."""
     gate = tmp_path / "gate"
     original = tmp_path / "proj"
     config = _project(original, gate)
@@ -670,54 +662,37 @@ def copied_mcp_run(tmp_path: Path) -> Iterator[_CopiedRun]:
         copy_catalog = write_mcp_catalog(
             tmp_path, {"srv": copy / "experiment.yaml"}, allow=allow, filename="copy.yaml"
         )
-        yield app, store, run_id, copy_catalog, hold
+        if runner == "live":
+            copy_app, _, _ = make_mcp_app(copy_catalog)
+            latest = copy_app.latest_run("srv")["run"]
+            with pytest.raises(McpToolError, match="belongs to another copy of this project"):
+                copy_app.cancel(run_id)
+            with pytest.raises(McpToolError, match=run_id):
+                copy_app.launch("srv")
+            assert isinstance(latest, dict) and latest["run_id"] == "srv"
+            hold.unlink()
+            assert (
+                wait_for_mcp_run(app, run_id, timeout=60, until_running_trial=False) == "succeeded"
+            )
+        else:
+            handle = store.get(run_id)
+            assert handle is not None and handle.pid is not None
+            os.kill(handle.pid, signal.SIGKILL)
+            assert wait_for_condition(
+                lambda: app.status(run_id)["run"]["recovery_required"] is True,
+                timeout=60,
+                interval=0.05,
+            ), "the runner died"
+            refused = recover_run_cli(
+                store.log_path(run_id).parent.parent, run_id, confirm=True, catalog=copy_catalog
+            )
+            hold.unlink()
+            assert refused.exit_code != 0, refused.output
+            assert f"a copy of run {run_id}'s tree" in " ".join(refused.output.split())
+            ending = _trainer_ending(original)
+            assert ending["return_code"] == 0, ending
     finally:
         cancel_mcp_run_quietly(app, run_id)
-
-
-@pytest.mark.integration
-def test_a_copied_projects_catalog_neither_lists_nor_cancels_the_originals_live_run(
-    copied_mcp_run: _CopiedRun,
-) -> None:
-    """A copy taken during a live MCP run, served over the same state directory, reads its own tree as its latest and refuses to cancel that run or launch beside it, so the original's trainer finishes."""
-    app, _, run_id, copy_catalog, hold = copied_mcp_run
-    copy, _, _ = make_mcp_app(copy_catalog)
-    latest = copy.latest_run("srv")["run"]
-    with pytest.raises(McpToolError, match="belongs to another copy of this project"):
-        copy.cancel(run_id)
-    with pytest.raises(McpToolError, match=run_id):
-        copy.launch("srv")
-    hold.unlink()
-    ended = wait_for_mcp_run(app, run_id, timeout=60, until_running_trial=False)
-
-    assert isinstance(latest, dict) and latest["run_id"] == "srv"
-    assert ended == "succeeded"
-
-
-@pytest.mark.integration
-def test_recover_run_naming_a_copied_projects_catalog_leaves_the_originals_trainer_alone(
-    tmp_path: Path,
-    copied_mcp_run: _CopiedRun,
-) -> None:
-    """With the original's MCP runner killed and its trainer still training, recover-run naming the copy's catalog is refused and signals nothing, so the trainer finishes its trial."""
-    app, store, run_id, copy_catalog, hold = copied_mcp_run
-    handle = store.get(run_id)
-    assert handle is not None and handle.pid is not None
-    os.kill(handle.pid, signal.SIGKILL)
-    assert wait_for_condition(
-        lambda: app.status(run_id)["run"]["recovery_required"] is True,
-        timeout=60,
-        interval=0.05,
-    ), "the runner died"
-    refused = recover_run_cli(
-        store.log_path(run_id).parent.parent, run_id, confirm=True, catalog=copy_catalog
-    )
-    hold.unlink()
-    ending = _trainer_ending(tmp_path / "proj")
-
-    assert refused.exit_code != 0, refused.output
-    assert f"a copy of run {run_id}'s tree" in " ".join(refused.output.split())
-    assert ending["return_code"] == 0, ending
 
 
 @pytest.mark.integration
