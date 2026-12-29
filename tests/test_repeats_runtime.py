@@ -26,6 +26,7 @@ from tests.conftest import (
     write_experiment_config,
     write_trainer,
 )
+from tests.experiments import repeats_phase
 
 
 def _seed_trainer(tmp_path: Path) -> Path:
@@ -45,19 +46,6 @@ def _seed_trainer(tmp_path: Path) -> Path:
     )
 
 
-def _repeats_phase(**overrides: object) -> Phase:
-    """Return a seeded random phase that runs two configurations three times each."""
-    base: dict[str, object] = {
-        "name": "p",
-        "n_trials": 6,
-        "sampler": Sampler(type="random", seed=0),
-        "search_space": {"x": IntParam(type="int", low=0, high=10)},
-        "repeats": Repeats(key="seed", values=[0, 1, 2]),
-    }
-    base.update(overrides)
-    return Phase.model_validate(base)
-
-
 @pytest.mark.integration
 def test_repeats_phase_runs_children_without_the_repeat_key(tmp_path: Path) -> None:
     """Parallel trials of a group share one configuration, the best group wins with its mean, ``status --trials`` and ``show-winners`` name its members, and a child inherits the configuration without the repeat key."""
@@ -65,7 +53,7 @@ def test_repeats_phase_runs_children_without_the_repeat_key(tmp_path: Path) -> N
         persistent=tmp_path,
         trainer=_seed_trainer(tmp_path),
         phases=[
-            _repeats_phase(n_jobs=3, allow_no_gpu_isolation=True),
+            repeats_phase(n_jobs=3, allow_no_gpu_isolation=True),
             Phase(
                 name="c",
                 n_trials=1,
@@ -141,7 +129,7 @@ def test_child_repeats_a_key_its_parent_searched(tmp_path: Path) -> None:
 def test_status_reports_the_target_the_engine_completes_at(tmp_path: Path) -> None:
     """A target past whole repeat groups trains the whole groups, and status calls the phase finished there."""
     experiment = make_experiment(
-        persistent=tmp_path, trainer=_seed_trainer(tmp_path), phases=[_repeats_phase(n_trials=4)]
+        persistent=tmp_path, trainer=_seed_trainer(tmp_path), phases=[repeats_phase(n_trials=4)]
     )
     run_experiment(experiment)
 

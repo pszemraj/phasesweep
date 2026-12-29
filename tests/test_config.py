@@ -26,6 +26,7 @@ from phasesweep.evidence.models import (
 )
 from phasesweep.runtime.json import JsonObject, JsonValue
 from tests.conftest import make_experiment, write_yaml
+from tests.experiments import repeats_phase
 
 
 def test_persistent_storage_loads_without_provenance(tmp_path: Path) -> None:
@@ -507,39 +508,6 @@ def test_lone_surrogate_escape_is_rejected_at_load(tmp_path: Path, env_line: str
     assert str(config_path) in str(excinfo.value)
 
 
-def _sampler_policy_experiment(
-    *,
-    storage: str | None,
-    sampler: JsonObject | None = None,
-    n_trials: int = 2,
-    search_space: JsonObject | None = None,
-) -> Experiment:
-    """Build a one-phase experiment for the persistent-storage sampler policy.
-
-    The phase is explicit because ``make_experiment`` seeds a default phase's
-    sampler on persistent storage, which would hide the policy under test.
-
-    :param str | None storage: Storage URL to declare, or ``None`` for in-memory.
-    :param JsonObject | None sampler: Sampler mapping, or ``None`` to leave the default.
-    :param int n_trials: Trial budget for the single phase.
-    :param JsonObject | None search_space: Search space; ``None`` means one float ``lr``,
-        and an empty mapping means a fixed configuration.
-    :return Experiment: Validated experiment.
-    """
-    phase: JsonObject = {
-        "name": "lr",
-        "n_trials": n_trials,
-        "search_space": (
-            {"lr": {"type": "float", "low": 0.1, "high": 1.0}}
-            if search_space is None
-            else search_space
-        ),
-    }
-    if sampler is not None:
-        phase["sampler"] = sampler
-    return make_experiment(storage=storage, phases=[phase])
-
-
 @pytest.mark.parametrize(
     ("sampler", "kind"),
     [
@@ -558,11 +526,18 @@ def test_persistent_storage_rejects_unseeded_samplers(
     a durable study resume and grow without drawing a configuration twice.
     """
     storage = f"journal:///{tmp_path}/phases.journal"
+    phase: JsonObject = {
+        "name": "lr",
+        "n_trials": 2,
+        "search_space": {"lr": {"type": "float", "low": 0.1, "high": 1.0}},
+    }
+    if sampler is not None:
+        phase["sampler"] = sampler
     with pytest.raises(
         ValueError,
         match=rf"phases\[lr\]\.sampler\.type {kind} needs sampler\.seed on persistent storage\.",
     ):
-        _sampler_policy_experiment(storage=storage, sampler=sampler)
+        make_experiment(storage=storage, phases=[phase])
 
 
 _LOG_EXTRACTOR: JsonObject = {"type": "log_regex", "pattern": r"m=(?P<value>[0-9.]+)"}
@@ -602,20 +577,7 @@ def test_observe_names_are_distinct_from_metric_and_constraints() -> None:
     assert make_experiment().observe == []
 
 
-_SEEDS: JsonObject = {"key": "seed", "values": [0, 1, 2]}
-
-
-def _repeats_phase(name: str = "p", **fields: JsonValue) -> Phase:
-    """Return a seeded random phase over two configurations x three seeds, with ``fields`` applied."""
-    spec: JsonObject = {
-        "name": name,
-        "n_trials": 6,
-        "sampler": {"type": "random", "seed": 0},
-        "search_space": {"lr": {"type": "categorical", "choices": [0.1, 0.2]}},
-        "repeats": _SEEDS,
-    }
-    spec.update(fields)
-    return Phase.model_validate(spec)
+_LR_SPACE: JsonObject = {"lr": {"type": "categorical", "choices": [0.1, 0.2]}}
 
 
 @pytest.mark.parametrize(
@@ -645,8 +607,13 @@ def _repeats_phase(name: str = "p", **fields: JsonValue) -> Phase:
 )
 def test_repeats_trial_count_covers_every_repeat(fields: JsonObject, match: str) -> None:
     with pytest.raises(ValidationError, match=match):
-        make_experiment(phases=[_repeats_phase(**fields)])
-    assert make_experiment(phases=[_repeats_phase(n_trials=7)]).phases[0].n_trials == 7
+        make_experiment(phases=[repeats_phase(**{"search_space": _LR_SPACE, **fields})])
+    assert (
+        make_experiment(phases=[repeats_phase(search_space=_LR_SPACE, n_trials=7)])
+        .phases[0]
+        .n_trials
+        == 7
+    )
 
 
 def test_repeats_key_overrides_inherited_value_and_is_never_exported() -> None:
@@ -658,7 +625,7 @@ def test_repeats_key_overrides_inherited_value_and_is_never_exported() -> None:
     with pytest.raises(ValidationError, match="'data.shard' from 'a' and 'b', which each set it"):
         make_experiment(phases=[*parents, Phase(name="c", n_trials=1, inherits=["a", "b"])])
     repeats: JsonObject = {"key": "data.shard", "values": [0, 1, 2]}
-    child = _repeats_phase("c", inherits=["a", "b"], repeats=repeats)
+    child = repeats_phase(name="c", search_space=_LR_SPACE, inherits=["a", "b"], repeats=repeats)
     # data.shard is not exported, so its prefix is free below the repeats phase.
     grandchild = Phase(name="d", n_trials=1, inherits=["c"], fixed_overrides={"data": "full"})
     experiment = make_experiment(phases=[*parents, child, grandchild])

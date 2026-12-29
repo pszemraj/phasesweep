@@ -6,6 +6,8 @@ from pathlib import Path
 
 import yaml
 
+from phasesweep.config.models import Phase
+
 
 def json_metric(name: str = "x", **extractor_fields: object) -> dict[str, object]:
     """Build a JSON-envelope metric, replacing whole extractor fields."""
@@ -52,9 +54,11 @@ def write_experiment(path: Path, **fields: object) -> Path:
     return path
 
 
-def anchored_phase(high: int = 3) -> dict[str, object]:
-    """Build the search phase used by anchored-path and fingerprint tests."""
-    return phase_payload(search_space={"x": {"type": "int", "low": 0, "high": high}})
+def repeats_phase(**fields: object) -> Phase:
+    """Build a seeded phase with two draws and three repeats per draw."""
+    payload = phase_payload(n_trials=6, repeats={"key": "seed", "values": [0, 1, 2]})
+    payload.update(fields)
+    return Phase.model_validate(payload)
 
 
 def write_anchored_config(path: Path, **fields: object) -> Path:
@@ -63,7 +67,7 @@ def write_anchored_config(path: Path, **fields: object) -> Path:
         "experiment": "anchored",
         "trial_command": "echo x=0.5 {overrides}",
         "metric": {"extractor": {"type": "log_regex", "pattern": r"x=(?P<value>[0-9.eE+-]+)"}},
-        "phases": [anchored_phase()],
+        "phases": [phase_payload(search_space={"x": {"type": "int", "low": 0, "high": 3}})],
         **fields,
     }
     return write_experiment(path, **payload)
