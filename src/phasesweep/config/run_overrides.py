@@ -201,7 +201,7 @@ def _list_position(setting: str, segment: _Segment, prefix: str, items: list[obj
     if matches > 1:
         raise _path_error(
             setting,
-            f"{matches} elements of {prefix!r} are named {segment.name!r}. Use an index.",
+            f"{matches} elements of {prefix!r} are named {segment.name!r}. Use an index",
         )
     if matches:
         return names.index(segment.name)
