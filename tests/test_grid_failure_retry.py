@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import re
 import signal
+from functools import partial
 from pathlib import Path
 from typing import Literal
 
@@ -47,6 +48,7 @@ from phasesweep.engine.state import (
 from phasesweep.engine.study_policy import _load_phase_policy_state
 from phasesweep.errors import PhaseSweepError
 from phasesweep.evidence.models import LogRegexExtractor, RequiredFileGate
+from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.terminal import plural
 from tests.conftest import (
     addressed_phase_study,
@@ -169,8 +171,7 @@ def test_the_target_a_phase_without_a_winner_names_runs_every_result_it_lacks(
     """The live text, the refusal of the next run and MCP name one ``n_trials``. With a trainer that works, a run at it launches one trial for each result the phase was asked for and lacks, so no value is left out of the winner's choice; with none lacking, or with draws that others can replace, it is the lowest that launches."""
     trainer, calls = _scripted_trainer(tmp_path, script)
 
-    def shaped(target: int) -> Experiment:
-        return _shaped(tmp_path, trainer, target, limit=limit, **shape)
+    shaped = partial(_shaped, tmp_path, trainer, limit=limit, **shape)
 
     sentence = (
         f" phases[p].n_trials={named} runs the {plural(launches, 'missing result')}."
@@ -259,22 +260,19 @@ def test_a_value_that_always_crashes_beside_misread_ones_is_retried_once(
 ) -> None:
     """The text offers corrected settings and an ``n_trials`` for the crashed value. Both edits together, or the raise alone, launch that value once and train no finished one again; after the raise alone the text names no further number, because the next retry would go to a finished value."""
     trainer, calls = _scripted_trainer(tmp_path, "F..FFFF")
-    extractor = LogRegexExtractor(type="log_regex", pattern=r"lsos=(?P<value>\S+)")
 
-    def shaped(target: int, *, mistyped: bool) -> Experiment:
-        experiment = _shaped(tmp_path, trainer, target, limit=9, high=3)
-        metric = Metric(extractor=extractor, max=1.0)
-        return experiment.model_copy(update={"metric": metric}) if mistyped else experiment
+    shaped = partial(_shaped, tmp_path, trainer, limit=9, high=3)
 
     with pytest.raises(NoFeasibleTrialError, match=r"phases\[p\]\.n_trials=4 runs the rest"):
-        run_experiment(shaped(3, mistyped=True))
+        run_experiment(shaped(3, metric=_MISTYPED_X))
     if corrected:
-        run_experiment(shaped(4, mistyped=False))
+        run_experiment(shaped(4))
     else:
+        raised = shaped(4, metric=_MISTYPED_X)
         with pytest.raises(NoFeasibleTrialError, match=r"again without retraining\.$"):
-            run_experiment(shaped(4, mistyped=True))
+            run_experiment(raised)
 
-        trials = phase_trials(shaped(4, mistyped=True))
+        trials = phase_trials(raised)
         assert trials[3].params == trials[0].params
     assert len(calls.read_text().splitlines()) == 4
 
@@ -296,24 +294,16 @@ def test_a_raise_by_one_launches_one_trial_after_a_retry_scored(
     """Of four values one scores, one is unreadable and two crash. A raise by three retries those three, and only the unreadable one scores. All seven trials stay spent, so each further trial of the target launches one, whatever else the edit changes."""
     trainer, calls = _scripted_trainer(tmp_path, "FFN.FF.")
 
-    def shaped(target: int, *, edited: bool = False) -> Experiment:
-        high = 5 if edited and edit == "value-added" else 4
-        experiment = _shaped(tmp_path, trainer, target, limit=9, high=high)
-        if edited and edit == "metric":
-            extractor = LogRegexExtractor(type="log_regex", pattern=r"^x=(?P<value>[\d.]+)")
-            return experiment.model_copy(update={"metric": Metric(extractor=extractor, max=1.0)})
-        if edited and edit == "gate":
-            gate = RequiredFileGate(type="required_file", path="stdout.log")
-            phase = experiment.phases[0].model_copy(update={"gates": [gate]})
-            return experiment.model_copy(update={"phases": [phase]})
-        return experiment
-
+    shaped = partial(_shaped, tmp_path, trainer, limit=9, high=4)
     for target in (4, 7):
         run_experiment(shaped(target))
         assert len(calls.read_text().splitlines()) == target
 
+    high = 5 if edit == "value-added" else 4
+    metric = _BOUNDED_X if edit == "metric" else _DEFAULT_X
+    gates = (RequiredFileGate(type="required_file", path="stdout.log"),) if edit == "gate" else ()
     for target in [*targets, targets[-1]]:
-        run_experiment(shaped(target, edited=True))
+        run_experiment(shaped(target, high=high, metric=metric, gates=gates))
         assert len(calls.read_text().splitlines()) == target
 
 
@@ -330,26 +320,19 @@ def test_a_raise_by_one_launches_one_trial_after_a_retry_replaced_a_taken_result
     kept = RequiredFileGate(type="required_file", path="model.bin")
     also = RequiredFileGate(type="required_file", path="stdout.log")
 
-    def shaped(target: int, *, edited: bool = False) -> Experiment:
-        experiment = _shaped(tmp_path, trainer, target, limit=9, high=4)
-        gates = {"no-gate": [], "gate": [kept, also]}.get(edit, [kept]) if edited else [kept]
-        phase = experiment.phases[0].model_copy(update={"gates": gates})
-        space = {"x": IntParam(type="int", low=2, high=2)}
-        lender = phase.model_copy(
-            update={"name": "a", "n_trials": 1, "gates": [], "search_space": space}
-        )
-        experiment = experiment.model_copy(update={"phases": [lender, phase]})
-        if edited and edit == "metric":
-            extractor = LogRegexExtractor(type="log_regex", pattern=r"^x=(?P<value>[\d.]+)")
-            return experiment.model_copy(update={"metric": Metric(extractor=extractor, max=1.0)})
-        return experiment
+    shaped = partial(_shaped, tmp_path, trainer, limit=9, high=4)
+    lender = shaped(1, space={"x": IntParam(type="int", low=2, high=2)}).phase("p")
+    lender = lender.model_copy(update={"name": "a"})
 
-    for target in (4, 7):
-        run_experiment(shaped(target))
-        assert len(calls.read_text().splitlines()) == target
-
-    for target in [*targets, targets[-1]]:
-        run_experiment(shaped(target, edited=True))
+    edited_gates = {"no-gate": (), "gate": (kept, also)}.get(edit, (kept,))
+    edited_metric = _BOUNDED_X if edit == "metric" else _DEFAULT_X
+    for target, gates, metric in [
+        (4, (kept,), _DEFAULT_X),
+        (7, (kept,), _DEFAULT_X),
+        *((target, edited_gates, edited_metric) for target in [*targets, targets[-1]]),
+    ]:
+        experiment = shaped(target, gates=gates, metric=metric)
+        run_experiment(experiment.model_copy(update={"phases": [lender, *experiment.phases]}))
         assert len(calls.read_text().splitlines()) == target
 
 
@@ -368,21 +351,18 @@ def test_a_raise_after_crashes_starts_the_failure_count_anew(
     script = failures + "F" + "." * (retried - 1) + "F" * limit
     trainer, calls = _scripted_trainer(tmp_path, script)
 
-    def shaped(target: int, high: int) -> Experiment:
-        experiment = _shaped(tmp_path, trainer, target, limit=limit, high=high)
-        gates = [RequiredFileGate(type="required_file", path="stdout.log")]
-        phase = experiment.phases[0].model_copy(update={"gates": gates if edit == "gate" else []})
-        return experiment.model_copy(update={"phases": [phase]})
+    shaped = partial(_shaped, tmp_path, trainer, limit=limit)
+    gates = (RequiredFileGate(type="required_file", path="stdout.log"),) if edit == "gate" else ()
 
     with pytest.raises(PhaseSweepError):
-        run_experiment(_shaped(tmp_path, trainer, 4, limit=limit, high=4))
+        run_experiment(shaped(4, high=4))
 
     raised = 4 + retried
-    run_experiment(shaped(raised, values))
+    run_experiment(shaped(raised, high=values, gates=gates))
     assert len(calls.read_text().splitlines()) == raised
 
     with pytest.raises(PhaseSweepError, match=f"{limit} consecutive trials failed"):
-        run_experiment(shaped(raised + limit + 4, values + limit + 4))
+        run_experiment(shaped(raised + limit + 4, high=values + limit + 4, gates=gates))
     assert len(calls.read_text().splitlines()) == raised + limit
 
 
@@ -396,20 +376,27 @@ def test_a_lowered_target_gives_no_trial_back(
     """Two of three values crash twice each, which uses up five trials. An edit that also lowers ``n_trials`` launches nothing, and neither does the return to the earlier target, also when that was above five. The next raise by one launches as many retries as it makes room for."""
     trainer, calls = _scripted_trainer(tmp_path, "FF.FFF")
 
-    def shaped(target: int, *, edited: bool) -> Experiment:
-        partial = sampler == "grid"
-        experiment = _shaped(
-            tmp_path, trainer, target, limit=9, high=3, sampler=sampler, allow_partial_grid=partial
-        )
-        if not edited:
-            return experiment
-        extractor = LogRegexExtractor(type="log_regex", pattern=r"^x=(?P<value>[\d.]+)")
-        return experiment.model_copy(update={"metric": Metric(extractor=extractor, max=1.0)})
-
-    run_experiment(shaped(target, edited=False))
+    shaped = partial(
+        _shaped,
+        tmp_path,
+        trainer,
+        limit=9,
+        high=3,
+        sampler=sampler,
+        allow_partial_grid=sampler == "grid",
+    )
+    run_experiment(shaped(target))
     for n_trials, launched in ((lowered, 5), (target, 5), (target + 1, 5 + retries)):
-        run_experiment(shaped(n_trials, edited=True))
+        run_experiment(shaped(n_trials, metric=_BOUNDED_X))
         assert len(calls.read_text().splitlines()) == launched
+
+
+def _categorical_space(choices: list[int], *, singleton: bool = False) -> dict[str, SearchParam]:
+    """Search the given x values, with the fixed w choice when present in the search space."""
+    space: dict[str, SearchParam] = {"x": CategoricalParam(type="categorical", choices=choices)}
+    if singleton:
+        space["w"] = CategoricalParam(type="categorical", choices=[1])
+    return space
 
 
 @pytest.mark.integration
@@ -434,15 +421,18 @@ def test_the_target_a_stopped_phase_names_after_a_search_edit_launches_what_it_s
     trainer, calls = _scripted_trainer(tmp_path, "F" * 30)
 
     def run(target: int, values: list[int], *, single: bool = False) -> int:
-        experiment = _shaped(tmp_path, trainer, target, limit=99, allow_partial_grid=True)
-        space: dict[str, SearchParam] = {"x": CategoricalParam(type="categorical", choices=values)}
-        if single:
-            space["w"] = CategoricalParam(type="categorical", choices=[1])
-        phase = experiment.phases[0].model_copy(update={"search_space": space})
+        experiment = _shaped(
+            tmp_path,
+            trainer,
+            target,
+            limit=99,
+            allow_partial_grid=True,
+            space=_categorical_space(values, singleton=single),
+            trainer_config={"w": 1},
+        )
         before = count_launches(calls)
-        update = {"trainer_config": {"w": 1}, "phases": [phase]}
         with pytest.raises(NoFeasibleTrialError) as stopped:
-            run_experiment(experiment.model_copy(update=update))
+            run_experiment(experiment)
         texts.append(str(stopped.value))
         return count_launches(calls) - before
 
@@ -520,7 +510,6 @@ def test_the_target_named_after_an_edit_finds_the_best_value_once_the_trainer_wo
 def test_a_retry_without_a_result_owes_nothing_once_a_later_one_crashed(tmp_path: Path) -> None:
     """Two of three values crash. The first one's retry leaves no result, so it runs again and crashes, and the second one's retry crashes too. A corrected metric launches nothing. A raise by one beside an earlier phase that trains the second value launches that training alone: the phase takes it as its next trial and owes the first value no further run."""
     trainer, calls = _scripted_trainer(tmp_path, "FF.NFF")
-    extractor = LogRegexExtractor(type="log_regex", pattern=r"^x=(?P<value>[\d.]+)")
 
     def launched(target: int, *, corrected: bool = True, lent: bool = False) -> int:
         experiment = _shaped(tmp_path, trainer, target, limit=9, high=3)
@@ -529,7 +518,7 @@ def test_a_retry_without_a_result_owes_nothing_once_a_later_one_crashed(tmp_path
         lender = phase.model_copy(update={"name": "a", "n_trials": 1, "search_space": space})
         update: dict[str, object] = {"phases": [lender, phase] if lent else [phase]}
         if corrected:
-            update["metric"] = Metric(extractor=extractor, max=1.0)
+            update["metric"] = _BOUNDED_X
         before = count_launches(calls)
         run_experiment(experiment.model_copy(update=update))
         return count_launches(calls) - before
@@ -544,16 +533,11 @@ def test_a_replaced_value_leaves_the_trials_spent_before_it(tmp_path: Path) -> N
     """Two of three values crash twice each, and a fourth value takes the trial of one retry. Replacing it with a fifth and raising ``n_trials`` by two launches that value and one retry, as adding the fifth at once does."""
     trainer, calls = _scripted_trainer(tmp_path, "FF.FF..FF")
 
-    def shaped(target: int, *choices: int) -> Experiment:
-        experiment = _shaped(tmp_path, trainer, target, limit=9)
-        space = {"x": CategoricalParam(type="categorical", choices=list(choices))}
-        phase = experiment.phases[0].model_copy(update={"search_space": space})
-        return experiment.model_copy(update={"phases": [phase]})
-
-    run_experiment(shaped(5, 1, 2, 3))
-    run_experiment(shaped(5, 1, 2, 3, 4))
+    shaped = partial(_shaped, tmp_path, trainer, limit=9)
+    run_experiment(shaped(5, space=_categorical_space([1, 2, 3])))
+    run_experiment(shaped(5, space=_categorical_space([1, 2, 3, 4])))
     assert len(calls.read_text().splitlines()) == 5 + 1
-    run_experiment(shaped(7, 1, 2, 3, 5))
+    run_experiment(shaped(7, space=_categorical_space([1, 2, 3, 5])))
     assert len(calls.read_text().splitlines()) == 5 + 1 + 2
 
 
@@ -566,26 +550,19 @@ def test_an_edit_undone_leaves_the_trials_spent_under_it(
     """Two of three values crash, and one of them again in a raise by one with an edit that changes no trainer input. Undoing that edit launches nothing, and the next raise by one retries the other value alone, whether they come together or apart."""
     trainer, calls = _scripted_trainer(tmp_path, "FF.F")
 
-    def shaped(target: int, *, edited: bool = False) -> Experiment:
-        experiment = _shaped(tmp_path, trainer, target, limit=9, high=3)
-        choices = [3, 2, 1] if edited and edit == "choices-reversed" else [1, 2, 3]
-        space: dict[str, SearchParam] = {"x": CategoricalParam(type="categorical", choices=choices)}
-        update: dict[str, object] = {"search_space": space}
-        if edited and edit == "singleton-added":
-            space["w"] = CategoricalParam(type="categorical", choices=[1])
-        if edited and edit == "sampler":
-            update["sampler"] = Sampler(type="random", seed=0)
-        phase = experiment.phases[0].model_copy(update=update)
-        experiment = experiment.model_copy(update={"trainer_config": {"w": 1}, "phases": [phase]})
-        if edited and edit == "metric":
-            extractor = LogRegexExtractor(type="log_regex", pattern=r"^x=(?P<value>[\d.]+)")
-            return experiment.model_copy(update={"metric": Metric(extractor=extractor, max=1.0)})
-        return experiment
-
-    run_experiment(shaped(3))
-    run_experiment(shaped(4, edited=True))
+    shaped = partial(_shaped, tmp_path, trainer, limit=9, trainer_config={"w": 1})
+    space = _categorical_space([1, 2, 3])
+    choices = [3, 2, 1] if edit == "choices-reversed" else [1, 2, 3]
+    edited = shaped(
+        4,
+        space=_categorical_space(choices, singleton=edit == "singleton-added"),
+        sampler="random" if edit == "sampler" else "grid",
+        metric=_BOUNDED_X if edit == "metric" else _DEFAULT_X,
+    )
+    run_experiment(shaped(3, space=space))
+    run_experiment(edited)
     for target in targets:
-        run_experiment(shaped(target))
+        run_experiment(shaped(target, space=space))
         assert len(calls.read_text().splitlines()) == target
 
 
@@ -619,10 +596,7 @@ def test_the_dry_run_counts_no_more_launches_than_the_target_leaves(
     """Two of four values crashed, and a doubled target comes with another metric. Whatever the re-reads and launches give, the run cannot launch more trials than are left."""
     trainer, _ = _scripted_trainer(tmp_path, "FF")
     run_experiment(_shaped(tmp_path, trainer, 4, limit=9, high=4))
-    extractor = LogRegexExtractor(type="log_regex", pattern=r"^x=(?P<value>[\d.]+)")
-    edited = _shaped(tmp_path, trainer, 8, limit=9, high=4).model_copy(
-        update={"metric": Metric(extractor=extractor, max=1.0)}
-    )
+    edited = _shaped(tmp_path, trainer, 8, limit=9, high=4, metric=_BOUNDED_X)
 
     with caplog.at_level(logging.INFO):
         run_experiment(edited, dry_run=True)
@@ -635,15 +609,13 @@ def test_a_corrected_metric_keeps_the_streak_that_stopped_a_phase(tmp_path: Path
     """A retry completes the first repeat group, and both members of the next one crash, which stops the phase. The corrected metric reads the trials in the order they ran, so the phase stays stopped instead of training more."""
     trainer, calls = _scripted_trainer(tmp_path, ".F.FF")
 
-    def shaped(target: int) -> Experiment:
-        return _shaped(tmp_path, trainer, target, limit=2, sampler="random", high=None, repeats=2)
+    shaped = partial(_shaped, tmp_path, trainer, limit=2, sampler="random", high=None, repeats=2)
 
     with pytest.raises(NoFeasibleTrialError):
         run_experiment(shaped(2))
     with pytest.raises(PhaseSweepError, match="2 consecutive trials failed"):
         run_experiment(shaped(7))
-    extractor = LogRegexExtractor(type="log_regex", pattern=r"^x=(?P<value>[\d.]+)")
-    corrected = shaped(7).model_copy(update={"metric": Metric(extractor=extractor, max=1.0)})
+    corrected = shaped(7, metric=_BOUNDED_X)
     with pytest.raises(PhaseSweepError, match="2 consecutive trials failed"):
         run_experiment(corrected)
 
@@ -690,6 +662,16 @@ def _ordered_trainer(
     )
     return trainer, calls
 
+
+_DEFAULT_X = bounded_metric(max=1.0)
+_BOUNDED_X = Metric(
+    extractor=LogRegexExtractor(type="log_regex", pattern=r"^x=(?P<value>[\d.]+)"),
+    max=1.0,
+)
+_MISTYPED_X = Metric(
+    extractor=LogRegexExtractor(type="log_regex", pattern=r"lsos=(?P<value>\S+)"),
+    max=1.0,
+)
 
 #: Two more patterns for the value those trainers print. The first reads it under the name ``y`` too.
 _EITHER_NAME, _ANY_VALUE = (
@@ -771,11 +753,10 @@ def test_a_changed_metric_counts_failures_in_the_order_the_trials_ended(
     trainer, calls = _ordered_trainer(tmp_path, order, workers=workers)
     cells = len(order)
 
-    def grid(target: int, metric: Metric) -> Experiment:
-        return _grid(tmp_path, trainer, target, cells=cells, n_jobs=workers, metric=metric)
+    grid = partial(_grid, tmp_path, trainer, cells=cells, n_jobs=workers)
 
-    run_experiment(grid(cells, _EITHER_NAME))
-    run_experiment(grid(cells + 2, _ANY_VALUE))
+    run_experiment(grid(cells, metric=_EITHER_NAME))
+    run_experiment(grid(cells + 2, metric=_ANY_VALUE))
 
     assert count_launches(calls) == cells + launched
 
@@ -876,13 +857,10 @@ def test_a_raise_measures_on_past_results_outside_the_bounds(
     """Two trials end outside the bounds, which hits the failure limit, or an edit moves the bounds past both. Either way a raised ``n_trials`` goes on until two more in a row end outside."""
     trainer, calls = _scripted_trainer(tmp_path, "IIIIII")
 
-    def shaped(target: int, high: float = 1.0) -> Experiment:
-        return _shaped(
-            tmp_path, trainer, target, limit=2, sampler="tpe", high=None, metric_max=high
-        )
+    shaped = partial(_shaped, tmp_path, trainer, limit=2, sampler="tpe", high=None)
 
     if tightened:
-        run_experiment(shaped(2, 1000.0))
+        run_experiment(shaped(2, metric=bounded_metric(max=1000.0)))
     with pytest.raises(NoFeasibleTrialError, match="corrected bound judges them again"):
         run_experiment(shaped(2))
     assert count_launches(calls) == 2
@@ -910,8 +888,7 @@ def test_a_value_interrupted_twice_trains_before_the_queued_retries(tmp_path: Pa
         """,
     )
 
-    def shaped(target: int) -> Experiment:
-        return _shaped(tmp_path, trainer, target, limit=9, high=3)
+    shaped = partial(_shaped, tmp_path, trainer, limit=9, high=3)
 
     config = write_experiment_config(tmp_path / "experiment.yaml", shaped(5))
     for _ in range(2):
@@ -966,8 +943,7 @@ def test_trials_whose_result_was_misread_are_offered_corrected_settings_not_more
     """Under a pattern that matches nothing, the live text and the next run's refusal say that corrected settings read the finished trainers again, and name an ``n_trials`` only beside a trainer that crashed. The corrected pattern then publishes with each finished trainer's result, launching only trials that never ran or crashed."""
     trainer, calls = _scripted_trainer(tmp_path, script)
     corrected = _shaped(tmp_path, trainer, configured, limit=limit, **shape)
-    extractor = LogRegexExtractor(type="log_regex", pattern=r"lsos=(?P<value>\S+)")
-    mistyped = corrected.model_copy(update={"metric": Metric(extractor=extractor, max=1.0)})
+    mistyped = corrected.model_copy(update={"metric": _MISTYPED_X})
 
     with pytest.raises(NoFeasibleTrialError) as live:
         run_experiment(mistyped)
@@ -1036,7 +1012,11 @@ def test_results_outside_the_bounds_of_a_random_search_are_offered_a_corrected_b
     with pytest.raises(NoFeasibleTrialError, match=f"corrected bound judges {judged} .*n_trials"):
         run_experiment(_shaped(tmp_path, trainer, 2, limit=9, sampler="tpe", high=9))
 
-    run_experiment(_shaped(tmp_path, trainer, 2, limit=9, sampler="tpe", high=9, metric_max=1000.0))
+    run_experiment(
+        _shaped(
+            tmp_path, trainer, 2, limit=9, sampler="tpe", high=9, metric=bounded_metric(max=1000.0)
+        )
+    )
 
     assert len(calls.read_text().splitlines()) == 2
 
@@ -1046,17 +1026,16 @@ def test_repeat_groups_the_bounds_leave_incomplete_name_the_bound(tmp_path: Path
     """With every member measured and one of each group outside the bounds, a raised ``n_trials`` launches nothing, so the live text and the next run's refusal say that a corrected bound judges the trials again, and it then publishes without training."""
     trainer, calls = _scripted_trainer(tmp_path, "IOOI")
 
-    def bounded(metric_max: float) -> Experiment:
-        return _shaped(tmp_path, trainer, 4, limit=9, repeats=2, metric_max=metric_max)
+    shaped = partial(_shaped, tmp_path, trainer, 4, limit=9, repeats=2)
 
     for _ in range(2):
         with pytest.raises(NoFeasibleTrialError) as refused:
-            run_experiment(bounded(1.0))
+            run_experiment(shaped())
         assert str(refused.value) == (
             "Phase 'p' has no winner: no repeat group is complete; each needs all 2 trials inside "
             "the bounds. A corrected bound judges them again without retraining."
         )
-    run_experiment(bounded(1000.0))
+    run_experiment(shaped(metric=bounded_metric(max=1000.0)))
     assert len(calls.read_text().splitlines()) == 4
 
 
@@ -1068,8 +1047,7 @@ def test_a_fully_measured_grid_names_no_target_and_a_corrected_bound_settles_it(
     """No raised target runs a cell of a grid measured in full, so the text says what a corrected bound does, and that bound publishes without a launch. A cell added to the grid is still trained."""
     trainer, calls = _scripted_trainer(tmp_path, "II")
 
-    def attempt(target: int, *, high: int = 2, metric_max: float = 1.0) -> Experiment:
-        return _shaped(tmp_path, trainer, target, limit=limit, high=high, metric_max=metric_max)
+    attempt = partial(_shaped, tmp_path, trainer, limit=limit)
 
     with pytest.raises(PhaseTrialsInfeasibleError) as live:
         run_experiment(attempt(2))
@@ -1081,7 +1059,7 @@ def test_a_fully_measured_grid_names_no_target_and_a_corrected_bound_settles_it(
             assert "n_trials" not in str(error)
     assert len(calls.read_text().splitlines()) == 2
 
-    assert run_experiment(attempt(2, metric_max=1000.0))["p"].metric == 100.0
+    assert run_experiment(attempt(2, metric=bounded_metric(max=1000.0)))["p"].metric == 100.0
     assert len(calls.read_text().splitlines()) == 2
     assert run_experiment(attempt(3, high=3))["p"].metric == 0.5
     assert len(calls.read_text().splitlines()) == 3
@@ -1430,29 +1408,52 @@ def _shaped(
     limit: int,
     sampler: Literal["random", "grid", "tpe"] = "grid",
     high: int | None = 2,
-    space: bool = True,
+    space: dict[str, SearchParam] | bool = True,
     repeats: int = 0,
     allow_partial_grid: bool = False,
-    metric_max: float = 1.0,
+    metric: Metric = _DEFAULT_X,
+    gates: tuple[RequiredFileGate, ...] = (),
+    trainer_config: JsonObject | None = None,
 ) -> Experiment:
-    """Build a persistent phase over ``x`` from 1 to ``high``, an endless float range for ``None``, or over one fixed configuration without ``space``, in groups of ``repeats`` members when given."""
-    x: SearchParam = (
-        FloatParam(type="float", low=1.0, high=2.0)
-        if high is None
-        else IntParam(type="int", low=1, high=high)
-    )
+    """Build a persistent phase with an explicit search space, or with the range from 1 to ``high`` when ``space`` is true.
+
+    :param Path tmp_path: Directory for the study and artifacts.
+    :param Path trainer: Trainer the phase launches.
+    :param int target: Configured number of trials.
+    :param int limit: Consecutive failure limit.
+    :param str sampler: Seeded sampler type.
+    :param int | None high: Inclusive integer upper bound, or None for an endless float range.
+    :param dict[str, SearchParam] | bool space: Explicit space, True for the default range, or False for one fixed configuration.
+    :param int repeats: Number of members per group, or zero for no repeats.
+    :param bool allow_partial_grid: Whether the grid may stop before drawing every cell.
+    :param Metric metric: How to read and bound the trainer's result.
+    :param tuple[RequiredFileGate, ...] gates: Files each trial must produce.
+    :param JsonObject | None trainer_config: Fixed inputs supplied to the trainer.
+    :return Experiment: Experiment with one shaped phase.
+    """
+    if space is True:
+        space = {
+            "x": FloatParam(type="float", low=1.0, high=2.0)
+            if high is None
+            else IntParam(type="int", low=1, high=high)
+        }
     phase = Phase(
         name="p",
         n_trials=target,
         max_consecutive_failures=limit,
         sampler=Sampler(type=sampler, seed=0),
-        search_space={"x": x} if space else {},
-        fixed_overrides={} if space else {"x": 1},
+        search_space={} if space is False else space,
+        fixed_overrides={"x": 1} if space is False else {},
+        gates=[*gates],
         repeats=Repeats(key="seed", values=list(range(1, repeats + 1))) if repeats else None,
         allow_partial_grid=allow_partial_grid,
     )
     return make_experiment(
-        persistent=tmp_path, trainer=trainer, phases=[phase], metric=bounded_metric(max=metric_max)
+        persistent=tmp_path,
+        trainer=trainer,
+        phases=[phase],
+        metric=metric,
+        trainer_config=trainer_config,
     )
 
 
@@ -1461,8 +1462,7 @@ def test_a_lowered_target_still_names_the_trials_a_raise_launches(tmp_path: Path
     """A raise has to pass the target the abort stopped at, so after a lowered ``n_trials`` it also draws values that one no longer asked for, and the text counts them."""
     trainer, calls = _scripted_trainer(tmp_path, "IIF")
 
-    def shaped(target: int) -> Experiment:
-        return _shaped(tmp_path, trainer, target, limit=3, sampler="random", high=6)
+    shaped = partial(_shaped, tmp_path, trainer, limit=3, sampler="random", high=6)
 
     with pytest.raises(NoFeasibleTrialError):
         run_experiment(shaped(5))
@@ -1478,18 +1478,17 @@ def test_raised_failure_limit_runs_the_members_a_streak_left_unrun(tmp_path: Pat
     """A streak outside the bounds that trips with trials still left stops at that count, and a higher limit runs exactly those trials."""
     trainer, calls = _scripted_trainer(tmp_path, "III")
 
-    def attempt(limit: int) -> Experiment:
-        return _shaped(tmp_path, trainer, 6, limit=limit, sampler="random", high=9, repeats=3)
+    attempt = partial(_shaped, tmp_path, trainer, 6, sampler="random", high=9, repeats=3)
 
     with pytest.raises(PhaseTrialsInfeasibleError) as aborted:
-        run_experiment(attempt(3))
+        run_experiment(attempt(limit=3))
     assert str(aborted.value) == (
         "Phase 'p' stopped after 3 of 6 trials: 3 consecutive trials failed or were outside the "
         f"bounds (max_consecutive_failures=3). {_ALL_OUTSIDE}"
     )
     assert len(calls.read_text().splitlines()) == 3
 
-    assert run_experiment(attempt(4))["p"].metric == 0.5
+    assert run_experiment(attempt(limit=4))["p"].metric == 0.5
     assert len(calls.read_text().splitlines()) == 6
 
 
@@ -1501,17 +1500,7 @@ def test_a_measured_repeat_group_of_one_configuration_names_no_target(
     """A repeat group over an empty search space, measured in full outside the bounds, is never trained again: no raised target runs anything, and a corrected bound judges it without a launch."""
     trainer, calls = _scripted_trainer(tmp_path, "III")
 
-    def attempt(target: int, *, metric_max: float = 1.0) -> Experiment:
-        return _shaped(
-            tmp_path,
-            trainer,
-            target,
-            limit=3,
-            sampler=sampler,
-            space=False,
-            repeats=3,
-            metric_max=metric_max,
-        )
+    attempt = partial(_shaped, tmp_path, trainer, limit=3, sampler=sampler, space=False, repeats=3)
 
     with pytest.raises(PhaseTrialsInfeasibleError) as aborted:
         run_experiment(attempt(3))
@@ -1522,7 +1511,7 @@ def test_a_measured_repeat_group_of_one_configuration_names_no_target(
         assert str(refused.value).endswith(_ALL_OUTSIDE)
     assert len(calls.read_text().splitlines()) == 3
 
-    assert run_experiment(attempt(3, metric_max=1000.0))["p"].metric == 100.0
+    assert run_experiment(attempt(3, metric=bounded_metric(max=1000.0)))["p"].metric == 100.0
     assert len(calls.read_text().splitlines()) == 3
 
 
@@ -1587,13 +1576,12 @@ def test_raised_failure_limit_runs_only_the_cells_an_infeasible_streak_left_unru
     caplog.set_level(logging.INFO)
     trainer, calls = _write_cell_trainer(tmp_path)
 
-    def config(limit: int) -> Path:
-        return _untried_cells_config(tmp_path, trainer, limit=limit)
+    config = partial(_untried_cells_config, tmp_path, trainer)
 
     def ran() -> list[str]:
         return sorted(calls.read_text().splitlines())
 
-    assert invoke_cli_boundary(["run", str(config(2))], monkeypatch) != 0
+    assert invoke_cli_boundary(["run", str(config(limit=2))], monkeypatch) != 0
     aborted = capsys.readouterr().err
     cause = (
         "after 2 of 4 trials: 2 consecutive trials failed or were outside the bounds "
@@ -1606,21 +1594,21 @@ def test_raised_failure_limit_runs_only_the_cells_an_infeasible_streak_left_unru
     # A limit that is no higher than the recorded streak leaves the abort in place.
     for limit in (1, 2):
         for argv in (["run"], ["run", "--dry-run"]):
-            assert invoke_cli_boundary([*argv, str(config(limit))], monkeypatch) != 0
+            assert invoke_cli_boundary([*argv, str(config(limit=limit))], monkeypatch) != 0
             refused = capsys.readouterr().err
             assert f"Phase 'p' stopped in an earlier run {cause}" in refused
     assert ran() == measured
 
     # The dry run predicts the recovery: it launches the two unrun cells, and writes nothing.
     caplog.clear()
-    assert invoke_cli_boundary(["run", str(config(3)), "--dry-run"], monkeypatch) == 0
-    study = study_name(load_experiment(config(3)))
+    assert invoke_cli_boundary(["run", str(config(limit=3)), "--dry-run"], monkeypatch) == 0
+    study = study_name(load_experiment(config(limit=3)))
     lines = plan_lines(caplog)
     assert "p  would launch 2 trials (2 already finished)" in lines
     assert f"p  study: {study}" in lines
     assert ran() == measured
 
-    recovered = config(3)
+    recovered = config(limit=3)
     assert invoke_cli_boundary(["run", str(recovered)], monkeypatch) == 0
     assert list((tmp_path / "runs").rglob("winner.yaml"))
     # Each cell ran exactly once: the completed ones were not repeated.
@@ -1634,7 +1622,7 @@ def test_raised_failure_limit_runs_only_the_cells_an_infeasible_streak_left_unru
 
     # The recovery spent no further work, and a later lower limit never reinterprets its outcomes.
     for limit in (3, 2):
-        assert invoke_cli_boundary(["run", str(config(limit))], monkeypatch) == 0
+        assert invoke_cli_boundary(["run", str(config(limit=limit))], monkeypatch) == 0
     assert ran() == ["1", "2", "3", "4"]
     capsys.readouterr()
     assert invoke_cli_boundary(["show-winners", str(recovered)], monkeypatch) == 0

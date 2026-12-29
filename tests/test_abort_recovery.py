@@ -252,18 +252,17 @@ def test_a_raise_that_already_launched_trials_answers_no_later_stop(tmp_path: Pa
     """``n_trials`` goes from three to eight and the search trains on until Ctrl-C. A tighter bound then rules every result out, which stops the phase at the same ``n_trials``, and one more raise continues it."""
     trainer, launches = _scripted_trainer(tmp_path, "XFXXXH")
 
-    def search(n_trials: int, high: float | None = None) -> Experiment:
-        return _search(tmp_path, trainer, n_trials, _ONLY_X, limit=3, high=high)
+    search = partial(_search, tmp_path, trainer, pattern=_ONLY_X, limit=3)
 
     run_experiment(search(3))
     with held_run(tmp_path, write_experiment_config(tmp_path / "experiment.yaml", search(8))):
         pass
     with pytest.raises(PhaseAbortRefusedError, match="5 consecutive trials"):
-        run_experiment(search(8, 0.1))
+        run_experiment(search(8, high=0.1))
     assert count_launches(launches) == 6
 
     with pytest.raises(PhaseSweepError, match="3 consecutive trials"):
-        run_experiment(search(9, 0.1))
+        run_experiment(search(9, high=0.1))
     assert count_launches(launches) == 9
 
 
