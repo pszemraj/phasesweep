@@ -81,7 +81,7 @@ from phasesweep.engine.reread import (
     Deadline,
     adopt_kept_attempts,
     launch_batch,
-    next_slot,
+    needs_results,
     reusable_studies,
     study_start_note,
 )
@@ -1171,7 +1171,7 @@ def _run_phase(
             environment,
             first=winning_attempts(inherited_winners.values()),
         )
-        if next_slot(study, experiment, phase) is not None
+        if needs_results(study, experiment, phase)
         else NOTHING_LENT
     )
     plan = None

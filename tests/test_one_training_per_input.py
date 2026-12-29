@@ -1475,8 +1475,9 @@ def test_cmaes_searches_beside_a_finished_phase_as_it_does_alone(tmp_path: Path)
 
 @pytest.mark.integration
 @pytest.mark.parametrize("repeated", [False, True])
+@pytest.mark.parametrize("key", ["loss", "loss2"])
 def test_a_kept_draw_takes_another_phases_measurement_after_a_crash(
-    tmp_path: Path, repeated: bool
+    tmp_path: Path, repeated: bool, key: str
 ) -> None:
     """A partial search keeps its draws, including the one only a later grid measured."""
     _, log = write_launching_trainer(
@@ -1499,10 +1500,10 @@ def test_a_kept_draw_takes_another_phases_measurement_after_a_crash(
     assert original["p"].params != original["q"].params
     before = log.read_text()
 
-    reread = run_experiment(_experiment(tmp_path, Step(phases, 0, key="loss2")))
+    reread = run_experiment(_experiment(tmp_path, Step(phases, 0, key=key)))
 
     assert reread["p"].params == original["q"].params
-    assert reread["p"].metric == 2 * original["q"].metric
+    assert reread["p"].metric == (2 if key == "loss2" else 1) * original["q"].metric
     assert log.read_text() == before
 
 

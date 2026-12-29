@@ -536,6 +536,27 @@ class Slot(NamedTuple):
 _FILLED = "a kept attempt of the phase finished this rerun"
 
 
+def needs_results(
+    study: optuna.Study,
+    experiment: Experiment,
+    phase: Phase,
+    draws: DrawHistory | None = None,
+) -> bool:
+    """Say whether the phase can take a result for a new draw or a draw still without a score.
+
+    :param optuna.Study study: The addressed study.
+    :param Experiment experiment: Config whose bounds decide whether an accepted result stands.
+    :param Phase phase: Phase whose target applies.
+    :param DrawHistory | None draws: Current study snapshot, read from the study if omitted.
+    :return bool: Whether to consult other phases' training.
+    """
+    if draws is None:
+        draws = DrawHistory(study.get_trials(deepcopy=False))
+    return (
+        len(draws.finished) < draws.target(phase) or not draws.tries.keys() <= draws.measured
+    ) and accepted_partial(study, experiment, phase) is None
+
+
 def next_slot(
     study: optuna.Study,
     experiment: Experiment,

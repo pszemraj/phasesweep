@@ -84,7 +84,7 @@ from phasesweep.engine.optuna import (
 from phasesweep.engine.paths import _experiment_dir, _phase_dir
 from phasesweep.engine.planned import PlannedTrainings
 from phasesweep.engine.reread import (
-    next_slot,
+    needs_results,
     reusable_studies,
     study_start_note,
 )
@@ -321,7 +321,7 @@ def _addressed_study(
     _, environment = reusable_studies(experiment, phase, inherited, study, siblings)
     assert environment is not None  # This shell's launch decides where no trial does.
     lending, open_takes = NOTHING_LENT, 0
-    if study is None or next_slot(study, experiment, phase, draws=draws) is not None:
+    if study is None or needs_results(study, experiment, phase, draws):
         lending, open_takes = recorded.trainings.lend_to(
             experiment, phase, inherited_winners, environment
         )

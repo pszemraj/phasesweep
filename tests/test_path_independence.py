@@ -12,7 +12,12 @@ from phasesweep import run_experiment
 from phasesweep.config.models import Experiment
 from phasesweep.engine.errors import NoFeasibleTrialError
 from phasesweep.runtime.json import JsonObject, JsonValue
-from tests.conftest import parent_child_experiment, write_counting_trainer, write_xy_trainer
+from tests.conftest import (
+    parent_child_experiment,
+    write_counting_trainer,
+    write_launching_trainer,
+    write_xy_trainer,
+)
 from tests.plan_helpers import most_launches, plan_total
 
 pytestmark = pytest.mark.integration
@@ -165,6 +170,40 @@ def test_renamed_borrower_keeps_first_target(tmp_path: Path) -> None:
     for _ in range(2):
         assert run_experiment(config("final", 2))["final"].metric == 0.25
         assert len(log.read_text().splitlines()) == 4
+
+
+def test_expanded_groups_take_measured_members_before_ranking(tmp_path: Path) -> None:
+    """Both triples are already measured. The added repeat reverses the ranking."""
+    trainer, log = write_launching_trainer(
+        tmp_path,
+        """
+        import sys
+        flags = dict(arg.split("=", 1) for arg in sys.argv[3:])
+        x = int(flags["--x"])
+        loss = 0.6 - x * 0.01 if flags.get("--seed") == "2" else 0.5 + x * 0.001
+        out.write_text(json.dumps({"loss": loss}))
+        """,
+    )
+    search: JsonObject = {
+        "sampler": {"type": "random", "seed": 0},
+        "search_space": {"x": {"type": "int", "low": 1, "high": 10}},
+        "n_trials": 4,
+    }
+    extra: JsonObject = {
+        "inherits": [],
+        "search_space": {"x": {"type": "categorical", "choices": [5, 10]}},
+        "fixed_overrides": {"seed": 2},
+    }
+
+    def config(*seeds: int) -> Experiment:
+        search["repeats"] = {"key": "seed", "values": [*seeds]}
+        return parent_child_experiment(tmp_path, trainer, parent=search, child=extra)
+
+    assert run_experiment(config(0, 1))["p"].params == {"x": 5}
+    after = run_experiment(config(0, 1, 2))["p"]
+    assert after.params == {"x": 10}
+    assert after.metric == pytest.approx((0.51 + 0.51 + 0.5) / 3)
+    assert len(log.read_text().splitlines()) == 6
 
 
 def test_dry_run_counts_restored_gate(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:

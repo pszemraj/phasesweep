@@ -157,7 +157,26 @@ def phase_history(
         if draw not in measured
         and (own := [kept for kept in each if kept.counted or not kept.lent])
     }
-    for draw in _without_room(experiment, phase, rows, tries, read):
+    # A later measurement can settle a draw that used its slot without scoring.
+    # Resolve those draws before deciding which groups still need training.
+    history = DrawHistory(rows)
+    attempted = {configuration_id(row.params) for row in history.finished}
+    axis = repeat_axis(phase.repeats) if draws_whole_groups(phase) else None
+    opened = history.begun(phase) if axis is not None else set()
+    groups = opened.copy()
+    if axis is not None:
+        groups.update(group_key(each[0].owner.trial.params, axis) for each in tries.values())
+    for draw, each in at_draw.items():
+        if draw in measured or draw in tries:
+            continue
+        if draw in attempted or (
+            axis is not None and group_key(each[0].owner.trial.params, axis) in groups
+        ):
+            for kept in each:
+                if kept.measured and read(kept).state == _COMPLETE:
+                    tries[draw] = [kept]
+                    break
+    for draw in _without_room(experiment, phase, opened, tries, read):
         del tries[draw]
     # Each trial it spent takes a row, and an attempt that spent none can take one more.
     order = [
@@ -199,7 +218,7 @@ def phase_history(
 def _without_room(
     experiment: Experiment,
     phase: Phase,
-    rows: Sequence[optuna.trial.FrozenTrial],
+    opened: set[str],
     tries: Mapping[str, Sequence[_Candidate]],
     read: Reader,
 ) -> list[str]:
@@ -209,7 +228,7 @@ def _without_room(
 
     :param Experiment experiment: Current config, whose goal and bounds rank the attempts.
     :param Phase phase: The phase.
-    :param Sequence[optuna.trial.FrozenTrial] rows: The rows the study holds.
+    :param set[str] opened: The groups the study already holds.
     :param Mapping[str, Sequence[_Candidate]] tries: The attempts that the study is missing, by draw.
     :param Reader read: Gives an attempt's content under the current settings.
     :return list[str]: The draws.
@@ -221,7 +240,6 @@ def _without_room(
     groups: dict[str, list[str]] = {}
     for draw, each in tries.items():
         groups.setdefault(group_key(each[0].owner.trial.params, axis), []).append(draw)
-    opened = DrawHistory(rows).begun(phase)
     unfinished = [
         group
         for group, draws in groups.items()
