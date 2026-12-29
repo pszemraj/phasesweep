@@ -120,25 +120,9 @@ def _experiment(
     *,
     persistent: bool = True,
     goal: str = "minimize",
-    n_values: int | None = None,
     **fields: JsonValue,
 ) -> Experiment:
-    """Build an experiment of one phase of the given shape, recorded or with ``storage: null``.
-
-    :param Path tmp_path: Working directory for the run.
-    :param Path trainer: Trainer script.
-    :param str shape: Base phase settings.
-    :param int n_trials: Trial target.
-    :param bool persistent: Record the study on disk, defaults to True.
-    :param str goal: Objective direction, defaults to minimizing loss.
-    :param int | None n_values: Search x from one to this value, or keep the shape's search.
-    :param JsonValue fields: Additional phase settings.
-    :return Experiment: The single-phase sweep.
-    """
-    if n_values is not None:
-        fields["search_space"] = {
-            "x": {"type": "categorical", "choices": list(range(1, n_values + 1))}
-        }
+    """Build an experiment of one phase of the given shape, recorded or with ``storage: null``."""
     phase = Phase.model_validate(
         {"name": "p", "gpu_policy": "none", "n_trials": n_trials, **_SHAPES[shape], **fields}
     )
@@ -258,7 +242,10 @@ def test_a_dry_run_counts_launches_between_kept_trials_apart_from_possible_retri
     run_experiment(_experiment(tmp_path, trainer, "grid", 1, **partial))
     run_experiment(_experiment(tmp_path, trainer, "grid", 2, goal="maximize", **partial))
     assert len(_launched(launches)) == 2
-    experiment = _experiment(tmp_path, trainer, "grid", 9, n_values=4)
+    grown: JsonObject = {
+        "search_space": {"x": {"type": "categorical", "choices": [1, 2, 3, 4]}},
+    }
+    experiment = _experiment(tmp_path, trainer, "grid", 9, **grown)
     caplog.set_level(logging.INFO)
 
     run_experiment(experiment, dry_run=True)
@@ -367,14 +354,22 @@ def test_a_value_added_later_trains_before_the_retries_an_earlier_run_left(
     failing = [f"{x} 0 0" for x in (4, 5, 6, 7)]
     trainer, launches = _trainer(tmp_path, *failing, always=True)
 
-    # Try all seven before applying the failure limit, whatever order the grid draws them in.
-    run_experiment(_experiment(tmp_path, trainer, "grid", 7, n_values=7))
-    run_experiment(
-        _experiment(tmp_path, trainer, "grid", 30, max_consecutive_failures=3, n_values=7)
+    def grid(*choices: int) -> Experiment:
+        space = {"x": {"type": "categorical", "choices": list(choices)}}
+        return _experiment(
+            tmp_path, trainer, "grid", 30, max_consecutive_failures=3, search_space=space
+        )
+
+    # The limit must not fall before every value was tried, whatever order the grid draws them in.
+    experiment = grid(1, 2, 3, 4, 5, 6, 7)
+    first = _experiment(
+        tmp_path, trainer, "grid", 7, search_space=experiment.phases[0].search_space
     )
+    run_experiment(first)
+    run_experiment(experiment)
     before = len(_launched(launches))
 
-    grown = _experiment(tmp_path, trainer, "grid", 30, max_consecutive_failures=3, n_values=8)
+    grown = grid(1, 2, 3, 4, 5, 6, 7, 8)
     (tmp_path / "slow").write_text("8 0 0")
     limited = grown.phases[0].model_copy(update={"timeout_seconds_per_phase": 60.0})
     cut = cut_trial_at_phase_deadline(monkeypatch, started=tmp_path / "started")
@@ -401,7 +396,8 @@ def test_a_value_added_after_an_accepted_timeout_trains(
         "allow_incomplete_on_timeout": True,
         "max_consecutive_failures": 9,
     }
-    initial = _experiment(tmp_path, trainer, "grid", 30, n_values=2, **limits)
+    space: JsonObject = {"x": {"type": "categorical", "choices": [1, 2]}}
+    initial = _experiment(tmp_path, trainer, "grid", 30, search_space=space, **limits)
     for _ in range(2):
         winner = run_experiment(initial)["p"]
         assert (winner.params, winner.completion["incomplete"]) == ({"x": 2}, True)
@@ -434,7 +430,8 @@ def test_a_failure_streak_that_ends_on_the_last_trial_publishes_the_winner(
         out.write_text(json.dumps({{"loss": seen}}))
         """,
     )
-    experiment = _experiment(tmp_path, trainer, "grid", 6, n_values=6)
+    space = {"x": {"type": "categorical", "choices": [1, 2, 3, 4, 5, 6]}}
+    experiment = _experiment(tmp_path, trainer, "grid", 6, search_space=space)
     metric = experiment.metric.model_copy(update={"max": 0.5})
     experiment = experiment.model_copy(update={"metric": metric})
 
@@ -520,9 +517,13 @@ def test_a_changed_goal_keeps_the_retries_that_completed_a_groups_members(
 def test_lowered_target_with_all_repeats_measured(tmp_path: Path) -> None:
     """Every repeat of both values finished, then the target is lowered to one group and a bound leaves out both. No raise launches a trial, so the refusals of the dry run and the run name none, and ``status`` reads on."""
     trainer, launches = _trainer(tmp_path)
-    sampler: JsonObject = {"type": "random", "seed": 0}
-    run_experiment(_experiment(tmp_path, trainer, "repeat-grid", 4, sampler=sampler))
-    lowered = _experiment(tmp_path, trainer, "repeat-grid", 2, sampler=sampler)
+    shape = {
+        "sampler": {"type": "random", "seed": 0},
+        "repeats": {"key": "seed", "values": [1, 2]},
+        "search_space": {"x": {"type": "categorical", "choices": [1, 2]}},
+    }
+    run_experiment(_experiment(tmp_path, trainer, "grid", 4, **shape))
+    lowered = _experiment(tmp_path, trainer, "grid", 2, **shape)
     bounded = lowered.model_copy(update={"metric": lowered.metric.model_copy(update={"max": 0.5})})
 
     for dry_run in (True, False):
@@ -568,13 +569,14 @@ def test_restored_key_keeps_repeat_retry_spent(
 def test_a_changed_reading_launches_nothing_for_a_crash_its_retry_made_good(tmp_path: Path) -> None:
     """Both values crashed and one was retried, which spent ``n_trials``. A gate added afterwards leaves no trial to retry the other one with."""
     trainer, launches = _trainer(tmp_path, "1 0 0", "2 0 0")
-    first = _experiment(tmp_path, trainer, "grid", 3, n_values=2)
+    space: JsonObject = {"x": {"type": "categorical", "choices": [1, 2]}}
+    first = _experiment(tmp_path, trainer, "grid", 3, search_space=space)
     winner = run_experiment(first)["p"]
     before = _launched(launches)
     assert len(before) == 3
 
     gate: JsonObject = {"type": "required_file", "path": "r.json"}
-    gated = _experiment(tmp_path, trainer, "grid", 3, n_values=2, gates=[gate])
+    gated = _experiment(tmp_path, trainer, "grid", 3, search_space=space, gates=[gate])
 
     assert run_experiment(gated)["p"].attempt_id == winner.attempt_id
     assert _launched(launches) == before
