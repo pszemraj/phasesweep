@@ -21,6 +21,7 @@ from phasesweep.config.search import (
     SearchParam,
 )
 from phasesweep.engine.attempts import _record_stale_trial_outcome
+from phasesweep.engine.errors import NoFeasibleTrialError
 from phasesweep.engine.optuna import (
     _build_sampler,
     _DistinctSampler,
@@ -386,15 +387,18 @@ def test_an_endless_search_goes_on_after_its_sampler_converged() -> None:
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("crashes", [False, True])
 def test_rereading_converged_draws_keeps_each_result(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, crashes: bool
 ) -> None:
     """Equal proposals at independent positions keep their scores and checkpoints."""
     monkeypatch.setattr(
         "phasesweep.engine.optuna._proposing_sampler", lambda *a, **kw: _Converged()
     )
     trainer, launches = write_launching_trainer(
-        tmp_path, 'out.write_text(json.dumps({"loss": launch, "val": launch}))'
+        tmp_path,
+        ("if launch in (1, 4): raise SystemExit(1)\n" if crashes else "")
+        + 'out.write_text(json.dumps({"loss": launch % 5, "val": launch}))',
     )
     original = make_experiment(
         persistent=tmp_path,
@@ -409,7 +413,7 @@ def test_rereading_converged_draws_keeps_each_result(
     for config in (edited, original):
         assert run_experiment(config)["p"].attempt_id == winner.attempt_id
         rows = addressed_phase_study(config).trials
-        assert [row.value for row in rows] == [1, 2, 3]
+        assert [row.value for row in rows] == [None if crashes else 1, 2, 3]
         assert list(_draw_positions(rows).values()) == [0, 1, 2]
     assert len(launches.read_text().splitlines()) == 3
 
@@ -419,6 +423,17 @@ def test_rereading_converged_draws_keeps_each_result(
         update={"sampler": Sampler(type="grid"), "search_space": {"x": axis}, "n_trials": 2}
     )
     narrowed = original.model_copy(update={"phases": [grid]})
+    if crashes:
+        # The first crash has two measurements at its input. Only x=0 needs retrying.
+        narrowed = narrowed.model_copy(
+            update={"metric": original.metric.model_copy(update={"max": 0.1})}
+        )
+        with pytest.raises(NoFeasibleTrialError, match="n_trials=5"):
+            run_experiment(narrowed)
+        raised = narrowed.model_copy(update={"phases": [grid.model_copy(update={"n_trials": 5})]})
+        assert run_experiment(raised)["p"].params == {"x": 0.0}
+        assert len(launches.read_text().splitlines()) == 5
+        return
     assert run_experiment(narrowed)["p"].attempt_id == winner.attempt_id
     assert [row.value for row in addressed_phase_study(narrowed).trials] == [1, 2, 3, 4]
     assert len(launches.read_text().splitlines()) == 4

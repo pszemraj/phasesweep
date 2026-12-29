@@ -317,14 +317,21 @@ class DrawHistory:
             if row.params
         }
 
+    def cell(self, position: int) -> str | int:
+        """Identify the finite-search input covered by a draw.
+
+        :param int position: Draw position in this study.
+        :return str | int: Input identity or the reserved position until the sampler fills it.
+        """
+        return self._inputs.get(position, position)
+
     def covered(self, positions: Iterable[int]) -> int:
         """Count distinct cells covered by the given draws of a finite search.
 
         :param Iterable[int] positions: Draw positions, including those kept from a continuous search.
         :return int: Number of distinct inputs, regardless of how many independent scores each has.
         """
-        # A slot reserved before the sampler filled its params still counts.
-        return len({self._inputs.get(position, position) for position in positions})
+        return len({self.cell(position) for position in positions})
 
     def draw_keys(self, *, repeated_only: bool = False) -> dict[int, str]:
         """Distinguish independent draws of equal parameters while keeping retries together.

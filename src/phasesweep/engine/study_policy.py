@@ -893,7 +893,7 @@ def _settled_trial_count(study: optuna.Study) -> int:
 
 
 def _failed_draws(phase: Phase, draws: DrawHistory) -> list[optuna.trial.FrozenTrial]:
-    """Return each draw position's standing attempt when it failed, the retries a target owes.
+    """Return one standing failure per grid cell the target owes a retry.
 
     A settled draw (:meth:`phasesweep.engine.optuna.DrawHistory.settled`) is owed none.
 
@@ -905,13 +905,15 @@ def _failed_draws(phase: Phase, draws: DrawHistory) -> list[optuna.trial.FrozenT
     :return list[optuna.trial.FrozenTrial]: The failed standing attempts, in retry order.
     """
     positions = draws.positions
-    settled = draws.settled(phase)
+    settled = {draws.cell(position) for position in draws.settled(phase)}
+    # A grid can inherit independent draws at one input from a continuous search.
+    failed = {
+        draws.cell(positions[trial.number]): trial
+        for trial in standing_repeat_attempts(draws.trials)
+        if _trial_run_state(trial) == "FAIL"
+    }
     return sorted(
-        (
-            trial
-            for trial in standing_repeat_attempts(draws.trials)
-            if _trial_run_state(trial) == "FAIL" and positions[trial.number] not in settled
-        ),
+        (trial for cell, trial in failed.items() if cell not in settled),
         key=lambda trial: (
             draws.tries[positions[trial.number]],
             _trainer_finished(trial),
