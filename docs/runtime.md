@@ -595,7 +595,7 @@ A search can be split and merged. When one search over two optimizers becomes a 
 
 Some edits read in two ways. If `phase1` searched 0 to 1, `phase2` searched 0 to 0.5 and only a `phase1` with 0 to 0.5 is left, either `phase1` was narrowed or `phase2` was renumbered. The phase then goes on from the trials of both, so no result is lost. If its range also moved, only the closer one may count. Their finished trials count toward `n_trials` together, so an interrupted one can wait until you raise it.
 
-The first phase to draw an interrupted trial can [rerun it in its original directory](#interrupted-trials-rerun), even if another phase started the trial. That phase can then take the result. A phase keeps the results it took through later edits under the same rules as trials it trained.
+The first phase to draw an interrupted trial can [rerun it in its original directory](#interrupted-trials-rerun), even if another phase started it. A matching draw can also continue a checkpoint left by a timeout or crash. The original phase still counts the failure and can take the new result. A phase keeps the results it took through later edits under the same rules as trials it trained.
 
 Trainer code changes leave finished trials reusable. The [`code_revision` check](#confound-verdicts) flags rankings that mix versions. See [when to start a fresh experiment](#timeouts-cleanup-and-continuation) after a trainer defect and [`repeats`](config.md#repeats) for measuring variation.
 

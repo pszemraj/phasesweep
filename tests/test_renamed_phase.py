@@ -59,7 +59,7 @@ class _Sweep(PhasesweepRuns):
             root, checkpoint = Path({str(root)!r}), Path(args.out).with_name("checkpoint")
             with open(root / "launches", "a") as handle:
                 handle.write(json.dumps([args.x, checkpoint.exists()]) + "\\n")
-            checkpoint.touch()
+            checkpoint.write_text("step 10")
             if (root / f"crash-{{args.x}}").exists():
                 sys.exit(1)
             while (root / f"hold-{{args.x}}").exists():
@@ -976,15 +976,35 @@ def test_split_repeat_values_keeps_the_checkpoint(sweep: _Sweep) -> None:
     assert sweep.launches()[before:].count((held, True)) == 1
 
 
-@pytest.mark.parametrize("search", ["whole", "draws-checkpoint", "draws-other"])
-def test_inserted_phase_continues_an_input_its_grid_draws(sweep: _Sweep, search: str) -> None:
+@pytest.mark.parametrize(
+    ("search", "stop"),
+    [
+        ("whole", "interrupt"),
+        ("draws-checkpoint", "interrupt"),
+        ("draws-other", "interrupt"),
+        ("whole", "timeout"),
+        ("draws-checkpoint", "crash"),
+    ],
+)
+def test_inserted_phase_continues_an_input_its_grid_draws(
+    sweep: _Sweep, search: str, stop: str
+) -> None:
     """An earlier phase continues a matching checkpoint without taking over the original search."""
     original = _grid("lr", 0, 1, 2, 3, 4)
     probe = _grid("probe", 2, 3)
     first, second = _order(sweep, probe)
     held = second if search == "draws-other" else first
-    sweep.stop_at(sweep.experiment(original), signal.SIGINT, held)
-    sweep.release()
+    if stop == "interrupt":
+        sweep.stop_at(sweep.experiment(original), signal.SIGINT, held)
+        sweep.release()
+    else:
+        marker = "hold" if stop == "timeout" else "crash"
+        flag = sweep.root / f"{marker}-{held}"
+        flag.touch()
+        run_experiment(
+            sweep.experiment(original.model_copy(update={"timeout_seconds_per_trial": 1}))
+        )
+        flag.unlink()
     before = sweep.launches()
     if search != "whole":
         probe = probe.model_copy(update={"n_trials": 1, "allow_partial_grid": True})
@@ -995,6 +1015,11 @@ def test_inserted_phase_continues_an_input_its_grid_draws(sweep: _Sweep, search:
         assert result["probe"].params == {"x": first}
     assert [found for value, found in sweep.launches()[len(before) :] if value == held] == [True]
     assert len(sweep.launches()) == 6
+    if stop != "interrupt":
+        rows = addressed_phase_study(sweep.experiment(original), "lr").trials
+        assert [_trial_run_state(row) for row in rows if row.params["x"] == held][0] == "FAIL"
+        run_experiment(sweep.experiment(probe, original))
+        assert len(sweep.launches()) == 6
 
 
 def test_split_mixed_search_keeps_the_best_matching_measurement(sweep: _Sweep) -> None:

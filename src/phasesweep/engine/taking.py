@@ -2,7 +2,7 @@
 
 :func:`lend` matches every settled attempt of the experiment (:func:`phasesweep.engine.trainings.training_pool`) to the params under which a phase draws the same input. The matches join the phase's own kept attempts as candidates (:func:`phasesweep.engine.reread.kept_attempts`), so one walk decides every draw, and a trial the phase trained to its end goes before another phase's.
 
-A taken row holds the result under the taking phase's own metric, constraints and gates and names the trial that trained it. A study under changed reading settings takes the attempt again from the phase that trained it. A finite or seeded search that draws a matching input can also continue an interrupted attempt from its checkpoint.
+A taken row holds the result under the taking phase's own metric, constraints and gates and names the trial that trained it. A study under changed reading settings takes the attempt again from the phase that trained it. A finite or seeded search that draws a matching input can also continue a checkpoint after an interruption, timeout or crash.
 """
 
 from __future__ import annotations
@@ -40,6 +40,7 @@ from phasesweep.engine.fingerprints import (
     same_extraction,
 )
 from phasesweep.engine.launch_environment import (
+    _left_training,
     environment_changes,
     same_cohort,
 )
@@ -56,10 +57,14 @@ from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     GATES_ATTR,
     TAKEN_FROM_ATTR,
+    TRIAL_OUTCOME_ATTR,
     TRIAL_TARGET_ATTR,
     Winner,
     _finished_trials,
+    _parsed_trial_outcome,
+    _trainer_never_started,
     _trial_interrupted,
+    _trial_outcome_payload,
     _winning_trials,
 )
 from phasesweep.engine.trainings import (
@@ -203,7 +208,9 @@ def lend(
         unnamed = attempt.trained.unnamed
         attempt_id = _attempt_id(attempt.owner.trial)
         unasked = whole or attempt_id in search
-        if not _may_offer(attempt, own_search=search.get(attempt_id, False), checkpoint=may_come):
+        if not _may_offer(
+            experiment, attempt, own_search=search.get(attempt_id, False), checkpoint=may_come
+        ):
             continue
         first_drawn = start is not None and configuration_id(start) == configuration_id(
             {key: params[key] for key in start}
@@ -308,23 +315,38 @@ def possible_takes(
         if endless and not (attempt_id in search or attempt.trained.key in unfinished):
             continue
         if not _may_offer(
-            attempt, own_search=search.get(attempt_id, False), checkpoint=checkpoints
+            experiment, attempt, own_search=search.get(attempt_id, False), checkpoint=checkpoints
         ):
             continue
         if (params := may_draw(payload, phase, attempt.trained, marks)) is not None:
             yield attempt, params
 
 
-def _may_offer(attempt: ExperimentAttempt, *, own_search: bool, checkpoint: bool) -> bool:
+def _may_offer(
+    experiment: Experiment, attempt: ExperimentAttempt, *, own_search: bool, checkpoint: bool
+) -> bool:
     """Tell whether a matching attempt can supply a result or checkpoint.
 
+    :param Experiment experiment: Current location of the training directories.
     :param ExperimentAttempt attempt: A physical attempt in the experiment.
     :param bool own_search: Whether the phase goes on from this attempt as its own.
     :param bool checkpoint: Whether the phase can draw the attempt's exact input again.
     :return bool: Whether to offer the result or checkpoint to the draw.
     """
+    if attempt.finished or own_search:
+        return True
+    if not checkpoint:
+        return False
+    trial = attempt.owner.trial
+    if _trial_interrupted(trial):
+        return True
+    outcome = _parsed_trial_outcome(trial.user_attrs.get(TRIAL_OUTCOME_ATTR))
+    root = _experiment_dir(experiment)
     return (
-        attempt.finished or own_search or (checkpoint and _trial_interrupted(attempt.owner.trial))
+        outcome is not None
+        and outcome.outcome == "failure"
+        and not _trainer_never_started(trial, root)
+        and _left_training(trial, root)
     )
 
 
@@ -513,6 +535,14 @@ def _as_lent(
     if attempt.planned:
         return LentAttempt(owner, (owner.study, owner.trial), unasked, continued=continued)
     if not attempt.finished:
+        if not continued and not _trial_interrupted(owner.trial):
+            # The producer spent its trial. The borrower still owes a launch in that directory.
+            attrs = owner.trial.user_attrs
+            outcome = _parsed_trial_outcome(attrs[TRIAL_OUTCOME_ATTR])
+            assert outcome is not None
+            attrs[TRIAL_OUTCOME_ATTR] = _trial_outcome_payload(
+                outcome.sequence, "interrupted", cause=outcome.cause
+            )
         return LentAttempt(owner, None, unasked, continued=continued)
     measurements = gate_measurements(owner, readings)
     current = reading_settings(experiment, phase)
