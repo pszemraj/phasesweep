@@ -14,6 +14,7 @@ import pytest
 
 from phasesweep import run_experiment
 from phasesweep.config.models import Experiment, Phase, Sampler
+from phasesweep.engine.cleanup import LeftTrials
 from phasesweep.engine.errors import (
     PhaseAbortRefusedError,
     PhaseTrialsFailedError,
@@ -21,7 +22,7 @@ from phasesweep.engine.errors import (
 )
 from phasesweep.engine.ledger import _resolve_storage, validate_ledger
 from phasesweep.engine.optuna import _trial_run_state
-from phasesweep.engine.read import inspect_status
+from phasesweep.engine.read import inspect_status, read_trial_tables
 from phasesweep.engine.reread import launch_batch
 from phasesweep.engine.taking import Lending
 from tests.conftest import (
@@ -166,6 +167,24 @@ def _order(sweep: _Sweep, *phases: Phase) -> list[float]:
     other = _Sweep(root)
     run_experiment(other.experiment(*phases))
     return [value for value, _ in other.launches()]
+
+
+def test_a_borrower_does_not_wait_for_a_retry_it_already_scored(sweep: _Sweep) -> None:
+    """The borrower's free slot is for x=2. Its existing x=1 score makes the live retry redundant."""
+    gate = {"type": "json_scalar_bound", "path": "r.json", "key": "loss", "max": 0}
+    coarse = _grid("coarse", 0, 1, gates=[gate])
+    fine = _grid("fine", 2, 1, n_trials=1, allow_partial_grid=True)
+    first = run_experiment(sweep.experiment(coarse, fine))["fine"]
+    assert first.params == {"x": 1} and len(sweep.launches()) == 2
+    retry = coarse.model_copy(update={"n_trials": 3})
+    sweep.stop_at(sweep.experiment(retry, fine), signal.SIGKILL, 1)
+
+    edited = sweep.experiment(coarse, fine.model_copy(update={"n_trials": 2}))
+    assert read_trial_tables(edited).unsettled_trials == LeftTrials(1, 0)
+    run = sweep.spawn(write_experiment_config(sweep.root / "exp.yaml", edited))
+    assert run.wait(timeout=60) == 0, sweep.log.read_text()
+    assert run_experiment(edited)["fine"].attempt_id == first.attempt_id
+    assert [x for x, _ in sweep.launches()[2:]] == [1, 2]
 
 
 @pytest.mark.parametrize("name", ["lr", "rate"], ids=["same-name", "renamed"])

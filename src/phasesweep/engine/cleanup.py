@@ -16,7 +16,12 @@ from typing import NamedTuple
 import optuna
 
 from phasesweep.config.models import Experiment, Phase
-from phasesweep.config.search import distinct_trials, draws_adaptively, draws_whole_space
+from phasesweep.config.search import (
+    configuration_id,
+    distinct_trials,
+    draws_adaptively,
+    draws_whole_space,
+)
 from phasesweep.engine.artifacts import _refresh_recovered_trials_csv
 from phasesweep.engine.attempts import (
     _attempt_subject,
@@ -697,6 +702,17 @@ def _drawn_running(
         payload = _identity_payload(experiment, phase, layer.values)
         drawn = redrawn_params(experiment, study, payload, phase, layer)
         trials = [trial for trial in trials if trial.number in drawn]
+        if borrowed and not layer.marks and addressed is not None:
+            # A free slot elsewhere in the grid cannot take a second score at this input.
+            measured = {
+                configuration_id(row.params)
+                for row in addressed.get_trials(
+                    deepcopy=False, states=(optuna.trial.TrialState.COMPLETE,)
+                )
+            }
+            trials = [
+                trial for trial in trials if configuration_id(drawn[trial.number]) not in measured
+            ]
     remaining = (
         phase.n_trials
         if addressed is None
