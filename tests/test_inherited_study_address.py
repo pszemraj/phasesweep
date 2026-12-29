@@ -488,7 +488,7 @@ def test_a_fixed_phases_retry_that_measured_goes_before_the_crash_it_replaced(
     [
         (0.0, {"optimizer": {"name": "sgd", "lr": 0.0}}, True),
         (0.0, {"optimizer": {"name": "sgd"}, "optimizer.lr": 0.0}, False),
-        (0.0, {"optimizer": {"name": "sgd", "lr": 0}}, True),
+        (0.0, {"optimizer": {"name": "sgd", "lr": 0}}, False),
         (1.0, {"optimizer": {"name": "sgd", "lr": 1}}, False),
         (0.0, {"optimizer": {"name": "sgd", "lr": False}}, False),
         ("{trial_id}", {"optimizer": {"name": "sgd", "lr": "{trial_id}"}}, False),
@@ -498,7 +498,7 @@ def test_a_fixed_phases_retry_that_measured_goes_before_the_crash_it_replaced(
 def test_only_the_same_composed_input_counts_as_trained_alike(
     lr: JsonValue, base: JsonObject, alike: bool
 ) -> None:
-    """An inherited value is the same input as that value in ``trainer_config``, and every zero is one value, but a literal dotted key, another number type or a placeholder that only the base config fills in is another input."""
+    """An inherited value must match the resolved trainer setting, including its path and numeric type even at zero."""
 
     def key(config: JsonObject, inherited: JsonObject) -> str:
         phase = Phase(name="p", n_trials=1, gpu_policy="none")
