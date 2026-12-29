@@ -76,9 +76,9 @@ Each exported key has an origin. Two paths can carry a key from the same origin.
 
 A local fixed, sampled or repeat value replaces the inherited value and removes it from the study's inherited inputs. A child can search a new key or one it inherits as fixed. It cannot search a key it inherits as sampled, even through several phases. If an intermediate phase fixes that key, it becomes the new origin and its children can search the key again.
 
-To compare a child's search with its parent, include the parent's value from `fixed_overrides` or `trainer_config`. Keep the number type for nonzero values. A draw of `1.0` cannot reuse a measurement made with `1`. When the [finite search space](#search-spaces-and-samplers) includes the parent's configuration, the child draws it first. [Reuse and comparison](runtime.md#reuse-the-parents-result) depend on the full trainer input.
+To compare a child's search with its parent, include the parent's value from `fixed_overrides` or `trainer_config`. Keep the number type even at zero. A draw of `0.0` cannot reuse a measurement made with `0`. When the [finite search space](#search-spaces-and-samplers) includes the parent's configuration, the child draws it first. [Reuse and comparison](runtime.md#reuse-the-parents-result) depend on the full trainer input.
 
-The plan warns about excluded values and mismatched number types in `choices` or a finite space. It skips repeat axes and values that need runtime substitution. If unknown trainer defaults alone prevent reuse, the plan lists the missing keys. Set those defaults explicitly. Nest `lr` under `optimizer` in `trainer_config`. A literal `optimizer.lr` key that a phase also sets is refused.
+The plan warns when a search excludes an inherited value or draws it with a different number type. It skips repeat axes and values that need runtime substitution. If unknown trainer defaults alone prevent reuse, the plan lists the missing keys. Set those defaults explicitly. Nest `lr` under `optimizer` in `trainer_config`. A literal `optimizer.lr` key that a phase also sets is refused.
 
 `phasesweep explain phases` prints the load-time rules on which keys a phase may fix, search or inherit, such as that `optimizer` and `optimizer.lr` cannot coexist, and `phasesweep explain 'phases[].name'` the naming rules.
 
