@@ -135,6 +135,29 @@ def test_lowering_does_not_restore_spent_raise(tmp_path: Path, reverse: bool) ->
     assert len(log.read_text().splitlines()) == 5
 
 
+def test_stopped_raise_keeps_unspent_retries_on_a_gate_edit(tmp_path: Path) -> None:
+    """The target suggested at a streak stop still pays for each missing result after a re-read."""
+    trainer, launches = write_launching_trainer(
+        tmp_path,
+        "if launch in (1, 3, 4): raise SystemExit(1)\n"
+        'out.write_text(json.dumps({"loss": 7 - launch}))',
+    )
+
+    def grid(size: int, target: int, limit: int, *, gated: bool = False) -> Experiment:
+        parent, _ = _search(*range(1, size + 1), n_trials=target, limit=10)
+        parent["max_consecutive_failures"] = limit
+        if not gated:
+            parent["gates"] = []
+        return parent_child_experiment(tmp_path, trainer, parent=parent, parent_only=True)
+
+    run_experiment(grid(2, 3, 9))
+    with pytest.raises(NoFeasibleTrialError, match="n_trials=8 runs the 3 missing results"):
+        run_experiment(grid(4, 7, 1))
+    winner = run_experiment(grid(4, 8, 1, gated=True))["p"]
+    assert (winner.params, winner.metric) == ({"x": 2}, 0)
+    assert len(launches.read_text().splitlines()) == 7
+
+
 def test_tied_borrower_keeps_its_first_draw(tmp_path: Path) -> None:
     """The borrower drew 2 before 3, though the producer trained 3 before 2."""
     trainer, log = write_xy_trainer(tmp_path)

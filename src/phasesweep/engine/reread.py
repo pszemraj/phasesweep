@@ -60,6 +60,7 @@ from phasesweep.engine.fingerprints import (
     _same_value,
     _stamp_identity,
     addressed_by,
+    draw_settings,
     format_changed_keys,
     reading_settings,
     recorded_gates,
@@ -104,7 +105,6 @@ from phasesweep.engine.state import (
     TRIAL_OUTCOME_ATTR,
     TRIAL_TARGET_ATTR,
     PhaseIdentityRecord,
-    _finished_trials,
     _parsed_trial_outcome,
     _ParsedTrialOutcome,
     _recorded_identity,
@@ -373,6 +373,29 @@ def _as_drawn(
     return row
 
 
+def _reached_target(study: optuna.Study, draws: DrawHistory) -> int:
+    """Return the target the study spent or let lapse, zero if it stopped short.
+
+    :param optuna.Study study: Study whose search and target applied before the edit.
+    :param DrawHistory draws: Its draws, including any retries still owed.
+    :return int: The target that can close a retry on a later edit.
+    """
+    target = study.user_attrs.get(TRIAL_TARGET_ATTR)
+    if not isinstance(target, int) or draws.pending or not draws.finished:
+        return 0
+    if len(draws.finished) >= target:
+        return target
+    # A streak stop can leave every allocated row terminal with draws still to make.
+    # Only the original search tells whether those slots lapsed.
+    record = _recorded_identity(study)
+    assert record is not None
+    prior = json_object(record["payload"]["phase"])
+    phase = Phase.model_validate(
+        {"name": prior["name"], "n_trials": target, **draw_settings(prior)}
+    )
+    return 0 if draws.budget(phase).remaining else target
+
+
 def kept_attempts(
     experiment: Experiment,
     phase: Phase,
@@ -504,24 +527,19 @@ def kept_attempts(
         if other not in study_rows:
             study_rows[other] = numbered_trials(other.get_trials(deepcopy=False))
         rows = study_rows[other]
-        trials = rows.values()
-        finished = _finished_trials(trials)
-        rerun = {row.user_attrs.get(RERUN_OF_ATTR) for row in trials if row.state.is_finished()}
-        # An interrupted study leaves the failures it had not reached to the next one.
-        reached = all(row.state.is_finished() for row in trials)
-        if finished and reached and _released_trials(trials) <= rerun:
-            target = other.user_attrs.get(TRIAL_TARGET_ATTR)
-            assert target is None or isinstance(target, int)
-            for row in finished:
+        trials = list(rows.values())
+        draws = DrawHistory(trials)
+        if target := _reached_target(other, draws):
+            for row in draws.finished:
                 attrs = row.user_attrs
                 for attempt in (attrs.get(ATTEMPT_ID_ATTR), *attrs.get(PASSED_OVER_ATTR, ())):
-                    left_under[attempt] = max(left_under[attempt], target or 0)
+                    left_under[attempt] = max(left_under[attempt], target)
         # A loan's launch time belongs to its producer. Only the borrower's row
         # says which draw came first, and a later replay must not move it.
         for row in trials:
             if (attempt := row.user_attrs.get(ATTEMPT_ID_ATTR)) is not None:
                 allocations.setdefault(attempt, len(allocations))
-        spent.update(row.user_attrs.get(ATTEMPT_ID_ATTR) for row in finished)
+        spent.update(row.user_attrs.get(ATTEMPT_ID_ATTR) for row in draws.finished)
         queued.update(
             rows[number].user_attrs.get(ATTEMPT_ID_ATTR)
             for row in trials
