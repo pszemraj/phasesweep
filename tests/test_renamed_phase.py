@@ -887,6 +887,68 @@ def test_a_split_that_also_changes_the_sampler_goes_on_from_the_checkpoint(sweep
     assert sorted(sweep.launches()) == sorted(launched)
 
 
+def test_split_stepped_grid_keeps_the_shared_checkpoint(sweep: _Sweep) -> None:
+    """A denser part of a split grid continues the interrupted point between the coarse grid's ends."""
+
+    def grid(name: str, step: float, count: int) -> Phase:
+        return _grid(
+            name,
+            n_trials=count,
+            search_space={"x": {"type": "float", "low": 0.002, "high": 0.010, "step": step}},
+        )
+
+    sweep.stop_at(sweep.experiment(grid("lr", 0.002, 5)), signal.SIGINT, 0.006)
+    sweep.release()
+    before = sweep.launches()
+
+    run_experiment(sweep.experiment(grid("coarse", 0.008, 2), grid("fine", 0.004, 3)))
+
+    assert [found for value, found in sweep.launches()[len(before) :] if value == 0.006] == [True]
+
+
+def test_split_repeat_values_keeps_the_checkpoint(sweep: _Sweep) -> None:
+    """Each part of a continuous search continues the original repeat values it can run."""
+    original = _range("lr", 1, 9, 0, 1, 2, 3, 4)
+    held = _order(sweep, original)[0]
+    sweep.stop_at(sweep.experiment(original), signal.SIGINT, held)
+    sweep.release()
+    before = len(sweep.launches())
+    other = _range("other", 1, 9, 2, 3, 4)
+    matching = _range("matching", 1, 9, 0, 1)
+
+    run_experiment(sweep.experiment(other, matching))
+
+    assert sweep.launches()[before:].count((held, True)) == 1
+
+
+def test_split_mixed_search_keeps_the_best_matching_measurement(sweep: _Sweep) -> None:
+    """A shared continuous axis cannot make a coarser integer axis cover the finer one."""
+
+    def search(name: str, step: int, target: int) -> Phase:
+        return Phase.model_validate(
+            {
+                "name": name,
+                "n_trials": target,
+                "gpu_policy": "none",
+                "sampler": {"type": "random", "seed": 0},
+                "search_space": {
+                    "x": {"type": "int", "low": 1, "high": 5, "step": step},
+                    "width": {"type": "float", "low": 0, "high": 50},
+                },
+            }
+        )
+
+    best = run_experiment(sweep.experiment(search("lr", 1, 4)))["lr"]
+    assert best.params["x"] == 3
+    before = sweep.launches()
+
+    winners = run_experiment(sweep.experiment(search("coarse", 4, 1), search("fine", 2, 1)))
+
+    assert winners["fine"].params == best.params
+    assert winners["fine"].metric == best.metric
+    assert sweep.launches() == before
+
+
 def test_a_crash_that_an_edit_carried_stays_spent_after_the_split(sweep: _Sweep) -> None:
     """``lr`` crashed at a value and was then widened. ``coarse`` continues the widened search beside a new ``lr`` that no longer draws the value, and counts the crash."""
     crashed, *others = _order(sweep, _grid("lr", 1, 2, 3))

@@ -16,10 +16,14 @@ import optuna
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import (
     CategoricalParam,
+    Repeats,
     SearchParam,
     distinct_trials,
+    lattice_steps,
     respelled_number,
+    sampler_search_space,
     space_contains,
+    space_draws,
 )
 from phasesweep.engine.fingerprints import addressed_by, current_draws, study_address
 from phasesweep.engine.ledger import experiment_studies_for
@@ -710,22 +714,33 @@ class _Fixed(CategoricalParam):
     """A fixed value, as a search with one choice."""
 
 
-def _box(drawing: Mapping[str, JsonObject], name: str) -> dict[str, SearchParam]:
-    """Return the values that a phase can train, by trainer key: those it searches or fixes and those its parents hand it.
+def _box(
+    drawing: Mapping[str, JsonObject], name: str, *, exported: bool = False
+) -> dict[str, SearchParam]:
+    """Return the values a phase can train or export, by trainer key.
 
     :param Mapping[str, JsonObject] drawing: What each phase of its config draws.
     :param str name: The name of the phase.
+    :param bool exported: Whether to exclude the repeat key as a winner does.
     :return dict[str, SearchParam]: The values, without the keys that only the trainer config sets.
     """
     box: dict[str, SearchParam] = {}
     drew = drawing[name]
     for parent in _names(drew["inherits"]):
-        box |= _box(drawing, parent)
+        box |= _box(drawing, parent, exported=True)
     box |= _SEARCH_SPACE.validate_python(drew["search_space"])
-    return box | {
+    box |= {
         key: _Fixed.model_construct(type="categorical", choices=[value])
         for key, value in json_object(drew["fixed_overrides"]).items()
     }
+    repeats = drew["repeats"]
+    if repeats is None:
+        return box
+    axis = Repeats.model_validate(repeats)
+    if exported:
+        box.pop(axis.key, None)
+        return box
+    return sampler_search_space(box, axis)
 
 
 def _holds(param: SearchParam, value: object) -> bool:
@@ -771,6 +786,36 @@ def _share(one: SearchParam, two: SearchParam) -> bool:
     return bool(_common(one, two))
 
 
+def _covers_axis(axis: SearchParam, one: SearchParam, two: SearchParam) -> bool:
+    """Prove that an axis draws the shared values of two searches.
+
+    :param SearchParam axis: The axis that might cover the shared values.
+    :param SearchParam one: One of the other two axes.
+    :param SearchParam two: The second axis.
+    :return bool: Whether the bounds and spacing prove coverage.
+    """
+    common = _common(one, two)
+    if not all(space_draws(axis, value) for value in common):
+        return False
+    if isinstance(one, CategoricalParam) or isinstance(two, CategoricalParam):
+        return True
+    if len(set(common)) <= 1:
+        return True
+    if isinstance(axis, CategoricalParam) or axis.type != one.type or axis.type != two.type:
+        return False
+    step = axis.step
+    if step is None:
+        return True
+    # An enclosing lattice covers the interior only if one of the two lattices is aligned with
+    # it and advances by whole steps of it. The actual trial inputs still decide which carry.
+    return any(
+        other.step is not None
+        and lattice_steps(other.step, 0, step) is not None
+        and lattice_steps(other.low, axis.low, step) is not None
+        for other in (one, two)
+    )
+
+
 def _covers(
     box: Mapping[str, SearchParam], one: Mapping[str, SearchParam], two: Mapping[str, SearchParam]
 ) -> bool:
@@ -788,13 +833,8 @@ def _covers(
         if key not in box:
             if len(theirs) == 2:
                 return False
-        elif theirs:
-            common = _common(theirs[0], theirs[-1])
-            ranges = not any(isinstance(each, CategoricalParam) for each in theirs)
-            if ranges and isinstance(box[key], CategoricalParam) and len({*common}) > 1:
-                return False
-            if not all(_holds(box[key], value) for value in common):
-                return False
+        elif theirs and not _covers_axis(box[key], theirs[0], theirs[-1]):
+            return False
     return True
 
 
