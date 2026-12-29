@@ -655,7 +655,9 @@ def outside_sweep_failure(
         return failure_payload(
             "timeout",
             "execution",
-            f"The sweep reached its time limit; {NEW_RUN_RESUMES}.",
+            "The sweep reached its time limit. A new run keeps finished trials. If none finished, "
+            "rerun only if the trainer can resume from its saved files. Otherwise ask the user to "
+            "raise the limit.",
             retryable=True,
         )
     if outcome == "budget_below_one_trial":

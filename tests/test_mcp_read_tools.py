@@ -671,6 +671,9 @@ def test_a_stopped_cli_sweep_says_how_it_ended(
 
     assert run.state == run_state and run.failure is not None
     assert (run.failure.code, run.failure.retryable) == (code, retryable)
+    if error_class == "PhaseTimeoutError":
+        assert "if the trainer can resume" in run.failure.remediation
+        assert "raise the limit" in run.failure.remediation
 
 
 def test_a_cli_sweep_after_an_mcp_run_is_the_latest_and_the_run_keeps_its_snapshot(
