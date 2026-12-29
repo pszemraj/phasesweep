@@ -127,6 +127,25 @@ def test_lowering_does_not_restore_spent_raise(tmp_path: Path, reverse: bool) ->
     assert len(log.read_text().splitlines()) == 5
 
 
+def test_tied_borrower_keeps_its_first_draw(tmp_path: Path) -> None:
+    """The borrower drew 2 before 3, though the producer trained 3 before 2."""
+    trainer, log = write_xy_trainer(tmp_path)
+    parent, _ = _search(2, 3, n_trials=2)
+
+    def config(*values: int) -> Experiment:
+        child, _ = _search(*values, n_trials=min(2, len(values)))
+        child.update({"inherits": [], "allow_partial_grid": True})
+        return parent_child_experiment(tmp_path, trainer, parent=parent, child=child)
+
+    original = config(4, 3, 2)
+    first = run_experiment(original)
+    assert first["p"].params == {"x": 3}
+    assert first["c"].params == {"x": 2}
+    run_experiment(config(3))
+    assert run_experiment(original)["c"].attempt_id == first["c"].attempt_id
+    assert len(log.read_text().splitlines()) == 2
+
+
 def test_renamed_borrower_keeps_first_target(tmp_path: Path) -> None:
     """A raise pays for a rejected borrowed result even when the borrower changes name."""
     trainer, log = write_counting_trainer(tmp_path)

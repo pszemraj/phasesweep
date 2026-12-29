@@ -54,8 +54,8 @@ class _Candidate(NamedTuple):
     lent: bool = False
     #: The highest ``n_trials`` at which a study that holds it ran to its end.
     left_under: int = 0
-    #: Whether one of the phase's studies spent a trial on it, one that another phase trained included.
-    counted: bool = False
+    #: The first place this phase spent on the attempt, including a result it took from another phase.
+    allocation: int | None = None
     #: Whether seeded random with ``repeats`` had queued a retry of it that never started.
     queued: bool = False
     #: Whether it fills the next draw as part of the phase's search so far. Another attempt waits until the sampler draws its params, since the search may never go there.
@@ -63,6 +63,11 @@ class _Candidate(NamedTuple):
     #: Reading settings of the studies that read its result: of those with the current extraction,
     #: else of all, the launching study's among them.
     readings: Sequence[JsonObject] = ()
+
+    @property
+    def counted(self) -> bool:
+        """Say whether this phase already spent a trial on the attempt."""
+        return self.allocation is not None
 
     @property
     def content(self) -> optuna.trial.FrozenTrial:
@@ -128,7 +133,7 @@ def phase_history(
     pool: Sequence[_Candidate],
     read: Reader,
 ) -> Iterator[Place]:
-    """Give each trial that the phase spent on a value it still searches the row that the study lacks, in the order they were launched.
+    """Give each trial that the phase spent on a value it still searches the row that the study lacks, in the phase's draw order.
 
     So a study that an edit opened goes on where the phase was: its budget, its retries, its failure limit and the texts about them read the same rows as before the edit. ``n_trials`` drops none of them, also when it is lower than their number.
 
@@ -156,7 +161,7 @@ def phase_history(
         del tries[draw]
     # Each trial it spent takes a row, and an attempt that spent none can take one more.
     order = [
-        (_launched_at(kept.owner.trial), draw)
+        ((kept.allocation is None, kept.allocation, _launched_at(kept.owner.trial)), draw)
         for draw, own in tries.items()
         for kept in (*(kept for kept in own if kept.counted), own[-1])
     ]
