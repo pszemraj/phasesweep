@@ -874,7 +874,7 @@ def test_a_crash_spends_a_trial_of_one_new_phase(sweep: _Sweep) -> None:
 
 
 def test_a_crash_is_not_counted_by_a_phase_that_stood_beside_it(sweep: _Sweep) -> None:
-    """``other`` runs the same search as ``lr`` and was in the config when ``lr`` crashed, so an edit of ``lr`` does not make it a new name of ``lr``. It trains the crashed value for itself."""
+    """A sibling present at the crash spends its own trial to finish the matching checkpoint."""
     first, crashed = _order(sweep, _grid("lr", 1, 2))
     between, other = _grid("between", 9), _grid("other", 1, 2)
     (sweep.root / f"crash-{crashed}").touch()
@@ -886,7 +886,7 @@ def test_a_crash_is_not_counted_by_a_phase_that_stood_beside_it(sweep: _Sweep) -
     run_experiment(sweep.experiment(_grid("lr", 1, 2, 3), between, other))
 
     assert before == [(first, False), (crashed, False), (9, False)]
-    assert sweep.launches() == [*before, (3, False), (9, True), (crashed, False)]
+    assert sweep.launches() == [*before, (3, False), (9, True), (crashed, True)]
 
 
 def test_a_widened_phase_waits_for_its_trainer_beside_one_with_its_old_search(
