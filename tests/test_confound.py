@@ -310,29 +310,26 @@ def test_evaluation_point_is_not_checked_without_every_position(
 
 
 def _assess_groups(
-    trials: list[optuna.trial.FrozenTrial], groups: list[list[int]], *, reduce: ReduceName = "mean"
+    *scores: tuple[float, ...], reduce: ReduceName = "mean"
 ) -> tuple[ConfoundBlock, list[RankedGroup]]:
-    """Return the confound verdict and the groups that determined it for numbered grid trials."""
-    ranked_groups = [
-        ranked_group(
-            [(number, float(trials[number].value)) for number in members],
-            {"x": trials[members[0]].params["x"]},
-            reduce,
-        )
-        for members in groups
-    ]
-    best = min(ranked_groups, key=lambda group: (group.aggregate, group.numbers[0]))
-    ranked = [trials[number] for members in groups for number in members]
+    """Assess one row of scores per configuration, in seed order."""
+    specs: list[tuple[optuna.trial.TrialState, float, int, int]] = []
+    groups = []
+    for x, values in enumerate(scores, start=1):
+        groups.append(ranked_group(list(enumerate(values, start=len(specs))), {"x": x}, reduce))
+        specs.extend((_COMPLETE, value, x, seed) for seed, value in enumerate(values))
+    trials = _trials(*specs)
+    best = min(groups, key=lambda group: (group.aggregate, group.numbers[0]))
     block = _assess_population(
         trials,
-        ranked,
+        trials,
         trials[best.representative],
-        provenance={trial.number: log_regex_provenance() for trial in ranked},
+        provenance={trial.number: log_regex_provenance() for trial in trials},
         code_sources={},
         axis=RepeatAxis(key="seed", values=(0, 1, 2), reduce=reduce),
-        groups=ranked_groups,
+        groups=groups,
     )
-    return block, ranked_groups
+    return block, groups
 
 
 def test_repeats_tie_pools_the_spread_of_every_ranked_group() -> None:
@@ -343,18 +340,8 @@ def test_repeats_tie_pools_the_spread_of_every_ranked_group() -> None:
     two-seed means is pooled_sd * sqrt(1/2 + 1/2), so the threshold is 0.389768: the 0.1 gap to
     group 3 is within noise and the 0.55 gap to group 5 is not.
     """
-    trials = _trials(
-        (_COMPLETE, 1.0, 1, 0),
-        (_COMPLETE, 1.2, 1, 1),
-        (_COMPLETE, 1.1, 2, 0),
-        (_COMPLETE, 1.3, 2, 1),
-        (_COMPLETE, 1.6, 3, 0),
-        (_COMPLETE, 1.7, 3, 1),
-    )
-    groups = [[0, 1], [2, 3], [4, 5]]
-    block, ranked = _assess_groups(trials, groups)
-
-    assert block["ranked_groups"] == groups
+    block, ranked = _assess_groups((1.0, 1.2), (1.1, 1.3), (1.6, 1.7))
+    assert block["ranked_groups"] == [[0, 1], [2, 3], [4, 5]]
     tie = block["checks"]["tie"]
     assert tie["verdict"] == "heterogeneous"
     assert tie["detail"] == {
@@ -379,17 +366,7 @@ def test_repeats_tie_pools_the_spread_of_every_ranked_group() -> None:
 
 def test_repeats_median_reducer_flags_only_an_exact_tie_and_judges_no_noise() -> None:
     """A median's sampling spread is unknown at a few seeds, so median groups get no band: equal medians are an exact tie, and without one the check is n/a, never ok."""
-    trials = _trials(
-        (_COMPLETE, 1.0, 1, 0),
-        (_COMPLETE, 1.0, 1, 1),
-        (_COMPLETE, 1.0, 1, 2),
-        (_COMPLETE, 1.0, 2, 0),
-        (_COMPLETE, 1.0, 2, 1),
-        (_COMPLETE, 3.0, 2, 2),
-    )
-    groups = [[0, 1, 2], [3, 4, 5]]
-
-    median, _ = _assess_groups(trials, groups, reduce="median")
+    median, _ = _assess_groups((1.0, 1.0, 1.0), (1.0, 1.0, 3.0), reduce="median")
     assert median["checks"]["tie"] == {
         "verdict": "heterogeneous",
         "detail": {
@@ -399,15 +376,7 @@ def test_repeats_median_reducer_flags_only_an_exact_tie_and_judges_no_noise() ->
             "df": None,
         },
     }
-    apart = _trials(
-        (_COMPLETE, 1.0, 1, 0),
-        (_COMPLETE, 1.0, 1, 1),
-        (_COMPLETE, 1.0, 1, 2),
-        (_COMPLETE, 1.0, 2, 0),
-        (_COMPLETE, 2.0, 2, 1),
-        (_COMPLETE, 3.0, 2, 2),
-    )
-    separated, _ = _assess_groups(apart, groups, reduce="median")
+    separated, _ = _assess_groups((1.0, 1.0, 1.0), (1.0, 2.0, 3.0), reduce="median")
     assert separated["checks"]["tie"]["verdict"] == "n/a"
 
 
