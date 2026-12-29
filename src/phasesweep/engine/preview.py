@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import itertools
 import logging
 from collections import Counter
@@ -55,9 +56,7 @@ from phasesweep.engine.fingerprints import (
     _phase_fingerprint,
     _recorded_inheritance,
     _verify_recorded_identity,
-    addressed_by,
     reading_settings,
-    study_address,
 )
 from phasesweep.engine.guards import _checked_studies, _raise_collected_errors
 from phasesweep.engine.launch_environment import (
@@ -115,8 +114,8 @@ from phasesweep.engine.study_policy import (
     _validate_study_direction,
     validate_adopted_environment,
 )
-from phasesweep.engine.taking import NOTHING_LENT, Lending, counted_takes
-from phasesweep.engine.trainings import NO_PARENT, ParentLayer, training_pool
+from phasesweep.engine.taking import NOTHING_LENT, Lending, counted_takes, lend
+from phasesweep.engine.trainings import NO_PARENT, ParentLayer, TrainingPool, training_pool
 from phasesweep.engine.trial import EnvironmentIdentity, _environment_identity
 from phasesweep.errors import PhaseSweepError
 from phasesweep.plan_report import PhaseOutlook
@@ -923,7 +922,15 @@ def _replay_phases(
             ]
             if stand_ins:
                 found = recorded.own(experiment, phase)
-                outside += _ruled_out(experiment, phase, found, layers[phase.name], selected)
+                outside += _ruled_out(
+                    experiment,
+                    phase,
+                    found,
+                    layers[phase.name],
+                    selected,
+                    recorded.trainings.pool,
+                    any_shell=any_shell,
+                )
             trainings.ruled_out.update({str(mark): outside for mark in selected.values()})
     return StudyAddresses(addresses, unresolved, winners, layers, recorded, refusals)
 
@@ -934,6 +941,9 @@ def _ruled_out(
     studies: Sequence[optuna.Study],
     layer: ParentLayer,
     selected: JsonObject,
+    pool: TrainingPool,
+    *,
+    any_shell: bool,
 ) -> Iterator[JsonObject]:
     """List the selections a phase can no longer make while its parents have yet to select: each pairs the parent values one of its studies ran under with what that study measured outside the bounds.
 
@@ -942,20 +952,54 @@ def _ruled_out(
     :param Sequence[optuna.Study] studies: Its studies.
     :param ParentLayer layer: What it inherits, a mark in place of each open value.
     :param JsonObject selected: The mark of each key it searches.
+    :param TrainingPool pool: The experiment's projected training attempts.
+    :param bool any_shell: Whether the next launch can use another shell.
     :return Iterator[JsonObject]: The values by mark.
     """
     marks = {key: str(mark) for key, mark in layer.values.items() if mark in [*layer.marks]}
+    checked: set[str] = set()
     for study in studies:
         record = _recorded_identity(study)
         ran = {} if record is None else _recorded_inheritance(record)
-        # Under other draws or reading settings the phase measures the value anew.
-        if not (
-            marks.keys() <= ran.keys()
-            and addressed_by(study.study_name, study_address(experiment, phase, ran))
+        if not marks.keys() <= ran.keys() or not any(
+            _trial_count_state(row, experiment) == "INFEASIBLE"
+            for row in study.get_trials(deepcopy=False)
         ):
             continue
-        for row in study.get_trials(deepcopy=False):
-            if _trial_count_state(row, experiment) == "INFEASIBLE":
+        inherited = layer.supposing(ran)
+        name = phase_study_name(experiment, phase, inherited, pool.studies)
+        if name in checked:
+            continue
+        checked.add(name)
+        addressed = study_named(studies, name)
+        # Ask the same adoption walk whether the old infeasible result survives this edit.
+        # A possible selection that would actually be re-read under new settings rules out nothing.
+        with contextlib.suppress(PhaseSweepError):
+            _, environment = reusable_studies(
+                experiment, phase, inherited, addressed, studies, any_shell=any_shell
+            )
+            if environment is None:
+                continue
+            lending = lend(experiment, phase, inherited, pool, environment)
+            plan = plan_adoption(
+                experiment,
+                phase,
+                inherited,
+                addressed,
+                studies,
+                study_name=name,
+                lending=lending,
+                any_shell=any_shell,
+            )
+            rows = () if addressed is None else addressed.get_trials(deepcopy=False)
+            if plan is not None:
+                rows = [*plan.complete.get_trials(deepcopy=False), *plan.later]
+            for row in rows:
+                if (
+                    ASSUMED_ATTR in row.user_attrs
+                    or _trial_count_state(row, experiment) != "INFEASIBLE"
+                ):
+                    continue
                 yield {
                     **{mark: ran[key] for key, mark in marks.items()},
                     **{str(mark): json_value(row.params[key]) for key, mark in selected.items()},

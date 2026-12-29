@@ -842,9 +842,8 @@ def test_a_childs_trainer_is_judged_by_what_its_parent_selects_now(
     assert _launches(harness) == before + launches
 
 
-def test_ruled_out_parent_stops_grandchild_trainer(
-    harness: RerunHarness,
-) -> None:
+@pytest.mark.parametrize("reordered", [False, True], ids=["unchanged", "reordered"])
+def test_ruled_out_parent_stops_grandchild_trainer(harness: RerunHarness, reordered: bool) -> None:
     """The run was killed in the last phase of a chain. The first phase gets another value, so it has yet to select, and a bound leaves out the trial that the second had selected. Whatever the first selects, the second cannot select that trial again, so the run stops the trainer and trains the last phase under the other."""
 
     def chain(*rates: float) -> list[Phase]:
@@ -871,7 +870,13 @@ def test_ruled_out_parent_stops_grandchild_trainer(
     harness.interrupt(harness.config(killed), 3, signal.SIGKILL)
     before = _launches(harness)
     metric = killed.metric.model_copy(update={"min": 0.35})
-    edited = killed.model_copy(update={"phases": chain(3e-4, 1e-4, 1e-5), "metric": metric})
+    phases = chain(3e-4, 1e-4, 1e-5)
+    if reordered:
+        decays = CategoricalParam(type="categorical", choices=[0.25, 0.05])
+        phases[1] = phases[1].model_copy(
+            update={"search_space": {"optimizer.weight_decay": decays}}
+        )
+    edited = killed.model_copy(update={"phases": phases, "metric": metric})
     assert read_trial_tables(edited).unsettled_trials == LeftTrials(running=1, wanted=0)
 
     harness.complete(harness.config(edited))
