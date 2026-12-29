@@ -56,7 +56,7 @@ from tests.conftest import (
     JOURNAL_CREATE_STUDY,
     add_synthetic_trial,
     make_experiment,
-    mark_current_format,
+    new_phase_study,
     phase_study,
     read_status,
     requires_nonroot,
@@ -67,6 +67,7 @@ from tests.ledger_fixtures import (
     append_journal_tail,
     materialize,
 )
+from tests.recovery_helpers import stamp_artifact_root
 
 
 def _experiment(tmp_path: Path, *, storage: str | None) -> Experiment:
@@ -363,12 +364,9 @@ def _bound_tree_with_foreign_study(tmp_path: Path) -> Experiment:
     """
     storage = f"journal:///{tmp_path / 'current.journal'}"
     experiment = _experiment(tmp_path, storage=storage)
-    study = optuna.create_study(
-        study_name=study_name(experiment), storage=_resolve_storage(storage)
-    )
+    study = new_phase_study(experiment, "p")
     add_synthetic_trial(study, value=0.5, state=optuna.trial.TrialState.COMPLETE)
-    study.set_user_attr(ARTIFACT_ROOT_ATTR, str(_experiment_dir(experiment).resolve()))
-    mark_current_format(experiment, study)
+    stamp_artifact_root(study, experiment)
     other = optuna.create_study(study_name="legacy::p", storage=_resolve_storage(storage))
     add_synthetic_trial(other, value=0.5, state=optuna.trial.TrialState.COMPLETE)
     return experiment
