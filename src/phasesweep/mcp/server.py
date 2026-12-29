@@ -381,12 +381,15 @@ class PhaseStatusPayload(_ToolPayload):
     remaining_trials: int | None = Field(
         ge=0,
         description=(
-            "Trials still needed to reach target_finished_trials, reruns included; null when "
-            "unavailable."
+            "Trials short of target_finished_trials, including reruns. An accepted partial "
+            "winner can leave a gap even when a replay launches nothing. Null when unavailable."
         ),
     )
     target_already_satisfied: bool | None = Field(
-        description="Whether the phase needed no training in this run; null when unavailable."
+        description=(
+            "Whether earlier finished trials and trials taken from other phases met the "
+            "target without training in this run. Null when unavailable."
+        )
     )
     interrupted_reruns: int | None = Field(
         ge=0,
