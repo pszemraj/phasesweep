@@ -61,7 +61,7 @@ The generated `trainer_config.yaml` or `overrides.json` holds the trainer base w
 
 MLflow stores each native attempt's run binding and creation intent under `tracking/<generation-id>/attempts/<attempt-id>/`. Its [delivery and recovery records](mlflow.md#result-delivery-and-recovery) live under `tracking/<generation-id>/delivery/` and `tracking/<generation-id>/cleanup-receipts/`.
 
-W&B readers and MLflow workers remove their temporary directories after each operation. See [environment variables](#environment-variables) for the worker scratch location. A worker that fails before its deadline keeps its stderr as `wandb-worker.stderr.log` or `mlflow-worker.stderr.log` in the attempt's records directory, or, for a re-read or an MLflow operation outside a trial, in `tracking/<generation-id>/operations/<operation-id>/`; look there after a tracker failure.
+W&B readers and MLflow workers remove their temporary directories after each operation. See [environment variables](#environment-variables) for the worker scratch location. A worker that fails before its deadline keeps its stderr in the attempt records shown above. For a re-read or an MLflow operation outside a trial, look in `tracking/<generation-id>/operations/<operation-id>/`.
 
 ### Trainer code state
 
@@ -146,7 +146,7 @@ The parent directories of `config.snapshot.yaml` and `environment.json` keep ord
 
 `run.log` holds every progress line, warning, error and diagnostic message with its timestamp and logger name, including what the console leaves out, such as the trainer command of each trial and GPU and storage notes. Optuna logs only errors, and only on the console. `run --verbose` records PhaseSweep's debug messages and the traceback of a failure in `run.log` and leaves the console as it is.
 
-`run --dry-run` and `validate` each print one [plan report](#validate-and-preview) on stdout, so a pipe or redirect captures it. Refusals and other diagnostics stay on stderr. Neither includes the live run's timestamps or closing summary.
+`run --dry-run` and `validate` put the [plan report](#validate-and-preview) on stdout and diagnostics on stderr. The live run's timestamps and closing summary apply only to `run`.
 
 A shutdown signal prints one line naming it and what it stops, before the resume hint: `Interrupted (SIGINT): stopping 1 trial and waiting for it to exit.` while a trainer runs, or `Interrupted (SIGINT): no trial of this run is running.` when it lands between trials or during a [wait for an earlier run's trainer](#interrupted-trials-rerun), with any worker still running named after a semicolon, as in `Interrupted (SIGINT): no trial is running; stopping 1 MLflow request.`; the cleanup that follows is confirmed in `run.log` and prints an error on the console only when it is uncertain.
 
@@ -196,7 +196,7 @@ Next: phasesweep status starter.yaml --trials
 log: /home/you/project/runs/phasesweep_starter/run.log
 ```
 
-The summary counts finished trials including those from previous runs and shows interruptions awaiting reruns separately. The total includes [taken trials](#reuse-the-parents-result), which have their own counts, such as `2 complete, 1 failed, 1 of the 3 taken from depth`. The count from previous runs excludes takes. Each winner line is followed by its trial directory or, for a repeat group, every member's directory. Skipped phases omit those paths.
+The summary counts finished trials and lists interruptions awaiting reruns separately. The total includes [taken trials](#reuse-the-parents-result), which have their own counts, such as `2 complete, 1 failed, 1 of the 3 taken from depth`. The count from previous runs excludes takes. Each winner line is followed by its trial directory or, for a repeat group, every member's directory. Skipped phases omit those paths.
 
 The summary lists fresh or replayed [advisories](#confound-verdicts) under `note:`. When no trial or publication is needed, a short completion line names the existing publication.
 
@@ -363,9 +363,8 @@ optuna-dashboard /tmp/<experiment>.journal
 
 ## Environment variables
 
-No environment variable sets a config key, and the YAML has no `${VAR}` interpolation. PhaseSweep reads these from its own environment:
+No environment variable sets a config key, and the YAML has no `${VAR}` interpolation. See the [trainer contract](config.md#trainer-contract) for which ambient variables reach the trainer. PhaseSweep also reads the following variables from its own environment.
 
-- The ambient environment is the base of the trainer environment, filtered by `execution.inherit_env` and `execution.passthrough_env` ([trainer contract](config.md#trainer-contract)).
 - `CUDA_VISIBLE_DEVICES` takes part in [GPU pool discovery](#gpu-isolation), even when `execution.inherit_env` keeps it from the trainer.
 - `PATH` is the base of the trainer's `PATH`, and the controller's own `PATH` finds `nvidia-smi` for GPU discovery and `git` for the [trainer code state](#trainer-code-state).
 - `HOME` expands a leading `~` in config paths and determines the default W&B and MLflow scratch path, `~/.cache/phasesweep/<backend>/workers/`, and, with neither `PHASESWEEP_HOME` nor an absolute `XDG_STATE_HOME` set, the `~/.local/state` base of the `state_dir` that `phasesweep mcp init-catalog` writes. The default home comes from `Path.home()`.
@@ -385,7 +384,7 @@ W&B can report a run as `finished` before its summary and history agree. A close
 
 After the required evidence settles, a second W&B read locates the evaluation position within a fresh `timeout_seconds` and the remaining phase or run budget. It waits only while the history index is behind the summary's `_step`; a history without the axis, or rows that carry no position, settle it at once with none. An empty, failed or timed-out position lookup leaves the accepted objective intact and the position unrecorded, including during a re-read. Uncertain worker cleanup stops the phase.
 
-PhaseSweep keeps accepted captures locally, so selection and replay can verify a score after the remote run changes or disappears, without contacting the tracker. [MLflow metric selection](mlflow.md#select-metrics-and-require-evidence) explains how the captured point and step are chosen. [MLflow delivery](mlflow.md#result-delivery-and-recovery) describes the separate upload pass, which can leave pending records after success.
+PhaseSweep keeps accepted captures locally, so selection and replay can verify a score after the remote run changes or disappears, without contacting the tracker. See [MLflow metric selection](mlflow.md#select-metrics-and-require-evidence) for the captured point and step and [MLflow delivery](mlflow.md#result-delivery-and-recovery) for the subsequent upload.
 
 When a tracker gives no answer about finished training, persistent runs keep the trial `RUNNING` with no outcome. This can follow unavailable credentials, a missing SDK at extraction, an unreadable worker response after launch or a poll that timed out without a reply. If saving a worker's diagnostic log fails, PhaseSweep warns and keeps the worker's outcome. The run stops adding work, drains active workers and exits 75 with `TrackingTargetUnavailableError` (MCP code `tracking_unavailable`). Run the same config again once the tracker is reachable to extract the result before new work. An MLflow store that lacks the sweep's runs leaves the trial pending too, but the refusal exits 1 and names the step. With `storage: null`, the trial fails and the phase can continue. A definite failure, such as a settled run that lacks a required key, fails the trial under either storage mode. If the tracker's records cannot be restored, a reading change that needs them cannot be applied, so run without it. A finished trial whose only result was in an MLflow store given up with [`--new-store`](mlflow.md#replace-a-lost-tracking-store) trains again; otherwise a fresh study gives such training up.
 
@@ -393,7 +392,7 @@ If PhaseSweep cannot confirm that an evidence worker stopped, the cleanup error 
 
 A local worker-cache preparation failure during MLflow setup or a required evidence read stops the run with exit 1 and `WorkerPreparationError` (MCP code `launch_environment_invalid`). The request was never sent. The diagnostic names the [cache directory](#environment-variables) and OS error. Make it writable or set `XDG_CACHE_HOME` to an absolute writable directory, then rerun with the same config and options. Persistent storage retries an unlaunched draw or keeps finished training for extraction. With `storage: null`, the next invocation starts over. For a cache failure limited to [MLflow result delivery](mlflow.md#result-delivery-and-recovery), repair the cache and run the printed `sync-tracking` command. If only the advisory W&B position lookup could not start, the score is kept and its position stays unrecorded.
 
-PhaseSweep runs W&B reads and all controller MLflow operations in supervised workers so the deadline can end blocked SDK calls. Workers receive the composed trainer environment with the controller's [worker environment variables](#environment-variables). See the [trainer contract](config.md#trainer-contract) for configuring credentials and transport settings.
+PhaseSweep runs W&B reads and all controller MLflow operations in supervised workers so the deadline can end blocked SDK calls. See [environment variables](#environment-variables) for the worker environment and the [trainer contract](config.md#trainer-contract) for credentials and transport settings.
 
 ## GPU isolation
 
@@ -435,7 +434,7 @@ The run, preview, `status` and MCP give the same recovery advice for an aborted 
 
 If a trainer defect invalidated recorded results, change `experiment` to start fresh.
 
-When no feasible trial remains at the target, `NoFeasibleTrialError` counts the trials that failed and those outside the bounds, with the metric bounds and the best value measured, or the constraint that rules that trial out. `status --trials` lists each violated bound and measured value under the trial's `reason:`. Selection, status, the CSV and the failure streak use the [current bounds](config.md#objective-evidence-constraints-and-gates). If the trainer wrote the wrong output, fix it and follow the [retry rules](#retry-fixed-configurations-and-grids). If the extractor's path, key or objective name is wrong, [correct the reading](#correct-a-reading-setting).
+When no feasible trial remains at the target, `NoFeasibleTrialError` counts the trials that failed and those outside the bounds, with the metric bounds and the best value measured, or the constraint that rules that trial out. `status --trials` lists each violated bound and measured value under the trial's `reason:`. Selection, status, the CSV and the failure streak use the [current bounds](config.md#objective-evidence-constraints-and-gates). If the output is wrong, [retry the trainer](#retry-fixed-configurations-and-grids). For an incorrect path, key or objective name, [correct the reading](#correct-a-reading-setting).
 
 If every configuration was measured and none is inside the bounds, correct the bounds, or add values to the search space and raise `n_trials` to cover them. For a measured fixed configuration that is not feasible, change `fixed_overrides`.
 
@@ -450,13 +449,13 @@ An accepted partial result counts as success. The winner line shows `INCOMPLETE`
 
 You can lower a persistent phase's `n_trials` at any time. At or below the trials it already finished, the phase keeps every result and selects from all of them, also after the failure limit stopped it. It then launches only [a value or repeat that no trial tried and that `n_trials` covers](#retry-fixed-configurations-and-grids).
 
-Before it continues a study, PhaseSweep checks the artifact-root and ledger binding, reconciles stale attempts and then verifies the recorded evidence.
+Continuation [checks the binding and ledger](#storage-and-locks), [reconciles stale attempts](#interrupted-trials-rerun) and then verifies the recorded evidence.
 
 A run writes a generation when it launches a trial or needs a new publication. A refusal before the first launch leaves both pointers unchanged. When the publication already matches the winners and config, replay restores it as current if an intervening run failed.
 
 A run can publish without training. This happens if there is no publication, the winners changed, or the recorded experiment fingerprint changed. For example, editing a bound or `repeats.reduce` can leave the winner unchanged, and editing `metric.name` or a phase `comment` changes its label. The summary prints `No trial launched; generation <id> publishes these winners under the current config.` The new publication becomes current for `status` and `show-winners`.
 
-Before a claim, failure performs no post-failure study reconciliation and MCP reports stage `preflight` ([status responses](mcp.md#reading-status-responses)). After trials launch, an interrupted or failed generation retains its inspection record without advancing the last-success pointer. Signals are absorbed across the final publication commit.
+Before a claim, failure performs no post-failure study reconciliation and MCP reports stage `preflight` ([status responses](mcp.md#reading-status-responses)). After launch, an interrupted or failed generation retains its inspection record without advancing the last-success pointer. Signals are absorbed across the final publication commit.
 
 ### Start from a later phase
 
@@ -511,8 +510,6 @@ Every re-read consumes run budget and keeps the rows it commits before interrupt
 
 **Continue after re-reading.** The run schedules work still owed. [CMA-ES refits its batches](invariants.md#29-a-seeded-phase-draws-by-position-so-an-interruption-never-repeats-or-skips-a-draw) before drawing again. [Retire a standing abort](#timeouts-cleanup-and-continuation) before attempting new work.
 
-**Prune after the run.** See [when to run before pruning](#pruning-trial-directories), including when disk space is tight.
-
 **Check the result.** The run log records each read as it starts, and the run prints one line per phase that reused finished trials, such as `p  reading settings changed (metric.extractor.key: "eval_los" -> "eval_loss"): re-read 3 finished trials (3 changed outcome)`. If the re-read trials were read under several earlier settings, it names the changed keys without values and counts no changed outcomes. It also counts none after a constraint was removed, because the ledger does not record the bound that constraint had.
 
 When a changed extractor, constraint or gate makes it re-read trials, it lists those settings and not a changed goal. A change of goal alone reorders recorded scores and reads again only the trials an earlier re-read failed. The parentheses also count re-read trials that an added or changed artifact gate fails because their directories are gone, such as `3 could not pass required_file model.bin: their trial directories are gone`. The line counts the finished trials a goal-only change keeps as recorded, and the launch count names planned reruns separately.
@@ -538,8 +535,6 @@ An earlier study stays in the ledger and its trials stay on disk; when a later w
 ### Retry fixed configurations and grids
 
 A [finite search](config.md#search-spaces-and-samplers), a [fixed configuration](config.md#phase-composition) or seeded `random` with `repeats` can use spare `n_trials` slots to retry failures. A trainer that failed gets one retry from the spare slots, and another only after you raise `n_trials`. A trainer that finished but failed a reading needs corrected settings or a raised target. Unused slots lapse. The plan warns when the target exceeds the phase's distinct trials, and `status` and MCP `get_run_status` show the effective target.
-
-[Correcting the reading](#correct-a-reading-setting) reuses finished training after a read failure, such as an unreadable value or a missed gate.
 
 When `n_trials` covers the whole search, a value you add always gets its first trial, even if retries already used `n_trials` up, so a phase can finish more trials than `n_trials`. New values also use an increase in `n_trials` first, and what is left of it can retry each remaining failure once, including a failed read after a trainer fix. To retry every failure of a search that has drawn all its configurations, raise `n_trials` above its current value, to at least the finished trials plus the results still missing. The trials of a value you remove no longer count, which can leave room for the one retry of a trainer that failed. A changed constraint alone retries nothing.
 
@@ -593,9 +588,9 @@ Some edits read in two ways. If `phase1` searched 0 to 1, `phase2` searched 0 to
 
 The first phase to draw an interrupted trial continues it from the checkpoint. This includes a finite or seeded search that draws the same input even if another phase ran the interrupted trial. The phase that originally ran it can take the result. A phase keeps the results it took through later edits, like the trials it trained.
 
-Trainer code is not part of the input: an edit leaves finished trials reusable, and the [`code_revision` check](#confound-verdicts) flags a ranking that mixes versions. After a fix that invalidates recorded results, set a new [`experiment` name](#storage-and-locks). To measure variation, use [`repeats`](config.md#repeats).
+Trainer code changes leave finished trials reusable. The [`code_revision` check](#confound-verdicts) flags rankings that mix versions. See [when to start a fresh experiment](#timeouts-cleanup-and-continuation) after a trainer defect and [`repeats`](config.md#repeats) for measuring variation.
 
-The dry run reports how many trials it expects to reuse, and [status](#inspection-commands) how many the phase reused. `status --trials` and the `taken_from` column of the phase's `trials.csv` name the trial that trained each one, by the number its own phase's table gives it, such as `depth trial 0`. For rows the phase trained itself, the table shows `-` and the CSV leaves the cell empty. They say `depth (earlier study)` when that phase's current study no longer holds the trial or the config no longer names the phase. With `storage: null`, use `trials.csv`; only phases of the same invocation share results there. A take creates no new [MLflow run](mlflow.md#result-delivery-and-recovery).
+The dry run reports how many trials it expects to reuse, and [status](#inspection-commands) how many the phase reused. `status --trials` and the `taken_from` column of the phase's `trials.csv` name the trial that trained each one, by the number its own phase's table gives it, such as `depth trial 0`. For rows the phase trained itself, the table shows `-` and the CSV leaves the cell empty. They say `depth (earlier study)` when that phase's current study no longer holds the trial or the config no longer names the phase. With `storage: null`, use `trials.csv`. Only phases of the same invocation share results in memory. See [MLflow delivery](mlflow.md#result-delivery-and-recovery) for tracking reused results.
 
 **Did the search improve on the parent?** A child with a nonempty `search_space` can start from a [configuration its parent measured](config.md#phase-composition). Fixed runs and repeat-only audits skip this comparison. If the child fails to beat that score under `metric.goal`, selection names the inherited settings, their score and the parent trial, as in `no trial beat the inherited optimizer.lr=0.0001 (eval_loss 0.413822, depth trial 0)`. A key that neither a parent nor `trainer_config` sets appears as the trainer's default. When the child's winner is the cell it took, the winner's record names the original trial's directory. If every other configuration failed after its trainer finished, such as on a gate or a missing metric, the warning says instead `no new configuration was measured, 2 configurations failed`, and [corrected settings](#correct-a-reading-setting) read them again without retraining.
 
@@ -634,15 +629,13 @@ The trial's recorded cause distinguishes a run stopped by a signal (`stopped by 
 
 An interrupted trial reads `INTERRUPTED` in `status --trials` and `trials.csv`. It spends no `n_trials` slot and leaves the failure streak unchanged. Its rerun keeps the interrupted trial's parameters and gets a new trial number and attempt ID, linked by `rerun_of`. Interrupted trials rerun before new draws, oldest first, each rerun taking one trial of the remaining target. In a finite search, an interrupted retry of a failure waits until every configuration the target has room for was tried. After `n_trials` is lowered below the reruns owed, the run launches those that fit, and the rest stay queued, with their directories, until a raised `n_trials` reaches them; the dry run, the launch line and the `RERUN` lines count only the reruns that launch. A draw stopped before its trainer started, even after allocating a directory or while waiting for a GPU, gets an ordinary replacement. The reports omit the `RERUN` line and `rerun of` value, exclude it from rerun counts and end the stopped trial's `status --trials` reason with `never launched, replaced by trial N`. See [accepted partial results](#timeouts-cleanup-and-continuation) for when continuation fills unused slots.
 
-Once cleanup is confirmed, a rerun reuses `{trial_dir}`, `{trial_id}` and `{run_name}` when the directory is available. Under another [tracked environment](#resolve-a-changed-study-or-trainer-environment) a trial that was stopped refuses the run instead if its trainer left a file with content there, and otherwise starts over in a fresh directory, as one whose trainer failed by itself does. PhaseSweep looks nowhere else, so save checkpoints under `{trial_dir}`: training kept outside it is not protected from a changed variable. The trainer must find and load its checkpoint there. Keep a shared name such as `last.ckpt` for resuming. Save models you want to keep under an attempt-specific name such as `checkpoints/<PHASESWEEP_ATTEMPT_ID>/best.ckpt`, using the environment variable's value.
-
-No later attempt trains in the directory of one whose trainer finished, so a winner's checkpoint stays its own.
+Once cleanup is confirmed, a rerun reuses `{trial_dir}`, `{trial_id}` and `{run_name}` when the directory is available. See [changed trainer environments](#resolve-a-changed-study-or-trainer-environment) for when a changed variable blocks a rerun or sends it to a fresh directory. PhaseSweep looks nowhere else, so save checkpoints under `{trial_dir}`. Training kept outside it is vulnerable to a changed variable. The trainer must find and load its checkpoint there. Keep a shared name such as `last.ckpt` for resuming. Save models you want to keep under an attempt-specific name such as `checkpoints/<PHASESWEEP_ATTEMPT_ID>/best.ckpt`, using the environment variable's value.
 
 Captured logs, W&B and MLflow history and the code revision check include earlier launches in that directory across readings.
 
 If the directory is missing, its symlink is unusable, or the MLflow run of an earlier attempt there no longer exists in the study's own store (after [`--new-store`](mlflow.md#replace-a-lost-tracking-store) gave up the store that held it), PhaseSweep warns and starts the same configuration at step 0 in a fresh directory. PhaseSweep leaves the old path and any symlink target alone. Later reruns use the new directory. Mount a missing checkpoint volume before resuming if you want to continue from its checkpoint.
 
-A failed trial's retry follows the same rules, unless its trainer finished: its last checkpoint has no steps left, so the retry starts at step 0 in a fresh directory.
+A failed trial's retry follows the same rules, unless its trainer finished. Then the retry starts at step 0 in a fresh directory, preserving the finished attempt's checkpoint.
 
 An in-place rerun that exits successfully can be scored from [a result an earlier attempt wrote](config.md#objective-evidence-constraints-and-gates), such as when the trainer detects its final checkpoint and exits. Its `reason:` line identifies the earlier result. See the [MLflow](mlflow.md#select-metrics-and-require-evidence) and [W&B](config.md#wb-evidence) evidence rules for tracker results. If a successful in-place rerun leaves nothing to score after the study has measured another trial, the trial is interrupted and reruns from step 0 in a fresh directory without earlier tracker history. If you stop that rerun and correct the settings instead, for example by removing a gate, the finished attempt is read again. Before the study has measured any, the settings may be what found nothing, so the trial fails, and corrected settings read it again. Once the study measures another trial, that failure no longer spends an `n_trials` slot or contributes to a failure streak. If an empty rerun tripped the failure limit during a parallel batch, the phase resumes when the batch ends if the streak falls below the limit. The trial reruns as an interrupted one would. `status --trials` and `trials.csv` show `INTERRUPTED` once the slot is released. That also holds when the first measurement comes from a [re-read](#correct-a-reading-setting) under corrected settings that still find nothing for this trial. Evidence that a re-read misses for any other trial fails that trial on the spot and trains nothing.
 
@@ -652,7 +645,7 @@ Every trial has a draw position. A trial that is not a rerun takes the next one,
 
 A service manager can keep a persistent sweep going through a reboot, a killed runner or a tracker outage by rerunning the same command. A finished sweep replays its published result and exits 0. For training to resume from a checkpoint, the trainer must save checkpoints in its trial directory and load the latest available one ([interrupted trials](#interrupted-trials-rerun)).
 
-Restart on retryable status 75 or a signal death, such as SIGKILL from the kernel's out-of-memory killer. The next run recovers stale trials. For statuses 1, 2 and 70, read the error or traceback before restarting. See [exit statuses](#following-a-run).
+The unit below restarts on retryable refusals or a signal death, such as SIGKILL from the kernel's out-of-memory killer. See [exit statuses](#following-a-run).
 
 Save the following systemd user unit as `~/.config/systemd/user/phasesweep-sweep.service`.
 
@@ -685,9 +678,9 @@ journalctl --user -u phasesweep-sweep.service -f
 
 `enable-linger` keeps the user's service manager running without a login, so the unit starts at boot. Without lingering the service manager stops when the user's last session ends and stops the unit with it, so the sweep ends at the last logout; `loginctl show-user "$USER" --property=Linger` prints `Linger=yes` when lingering is on. `enable --now` links the unit, reloads the manager and starts it. The journal holds the console output. See [Following a run](#following-a-run) for the full log.
 
-To wait longer for a tracker without restarting, raise [`mlflow.timeout_seconds`](mlflow.md#configure-the-source-experiment) or W&B's [`metric.extractor.timeout_seconds`](config.md#wb-evidence). See the [configuration reference](../src/phasesweep/config_reference.yaml) for defaults. Both keep the study. If a request for required evidence or an MLflow run creation still has no answer at the tracker deadline, the unit restarts on status 75 and the next run checks the [pending evidence](#trial-execution-and-evidence) and launches the values left. A tracker refusal such as rejected credentials repeats every `RestartSec` with training kept until the cause is resolved. For repeated failures, read the error in the journal. A local worker-cache failure during a required read exits 1. Repair the cache and restart the unit to read the finished training.
+To wait longer for a tracker without restarting, raise [`mlflow.timeout_seconds`](mlflow.md#configure-the-source-experiment) or W&B's [`metric.extractor.timeout_seconds`](config.md#wb-evidence). Both keep the study. For repeated failures, read the error in the journal and follow the [tracker and worker-cache recovery steps](#trial-execution-and-evidence).
 
-The [sweep guard](#storage-and-locks) also returns 75, so two units using the default policy queue. The second restarts every `RestartSec` until the first finishes. A unit and a sandboxed agent see each other's sweeps only if they use the same lock directory.
+The [sweep guard](#storage-and-locks) returns 75, so two units using the default policy queue. The second restarts every `RestartSec` until the first finishes.
 
 ## Inspection commands
 
@@ -756,7 +749,7 @@ An MLflow experiment adds its pending and delivered [upload](mlflow.md#result-de
 - **Outcomes and directories.** The table displays Optuna trial states, with `INFEASIBLE` for a measurement outside current bounds and `INTERRUPTED` for an interruption. Reasons appear below their rows as `reason:`. The `code` column labels each state `c1`, `c2` and so on, in order of its first trial, with `-` for a trial that recorded none; under the rows, `code c1: commit ID` names each label's short commit, and a state with uncommitted changes gives its patch path on the next line. Under those, each winning member's directory appears as `winner trial N directory:` relative to the working directory, else under `~`, else in full. Long paths get an unwrapped line of their own. A [repeat group summary](#repeat-groups) follows the rows under the same marks, parameters and sort.
 - **Time and precision.** `time` uses the recorded trainer duration through root exit or cancellation, excluding helper cleanup. It shows `-` when no duration was recorded. The table uses six significant digits for measurements, four for float params (full notation from 10000), and one decimal place with `s` for time under a minute, then `2m05s` or `1h02m05s`. `trials.csv` and `winner.yaml` keep the exact measurements.
 
-Tables keep their natural width. Prose wraps using `COLUMNS`, then the terminal size, then 80 columns. On a terminal the winner row is bold with a green `winner` marker. Redirection or a nonempty `NO_COLOR`, `0` included, disables styling. With `storage: null`, each phase heading says there is no ledger and points to its last `trials.csv` once written. Both status formats print the available trial data before reporting a corrupt or unreadable publication and exiting with an error. Check the exit status as well as the output when scripting a status read. For plots and the dashboard, see [Inspect the ledger with Optuna](#inspect-the-ledger-with-optuna).
+Tables keep their natural width and [prose follows the report width](#environment-variables). On a terminal the winner row is bold with a green `winner` marker. Redirection disables styling. With `storage: null`, each phase heading says there is no ledger and points to its last `trials.csv` once written. Both status formats print the available trial data before reporting a corrupt or unreadable publication and exiting with an error. Check the exit status as well as the output when scripting a status read. For plots and the dashboard, see [Inspect the ledger with Optuna](#inspect-the-ledger-with-optuna).
 
 ### Read winners
 

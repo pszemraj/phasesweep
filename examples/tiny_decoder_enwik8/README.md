@@ -67,7 +67,7 @@ The last command replays the finished study under `/tmp/phasesweep-tiny-decoder-
 
 Replaying a finished sweep does not train its winner further. To continue one model, choose a member from `show-winners` and pass `trainer/final.pt` under that member's `trial_dir` to the upstream trainer's `--resume` option. The sweep's `run_trial.py` starts training from the supplied config on each attempt.
 
-Run this from the PhaseSweep repository root, replacing the checkpoint path with the chosen member's file. The recipe reads the checkpoint's own trainer config and requests five additional optimizer updates. A step-80 checkpoint therefore finishes at step 85. The pinned trainer interprets `num_batches` as additional updates when resuming; setting it to 85 would instead finish at 165.
+Replace the checkpoint path with the chosen member's file. The recipe reads the checkpoint's own trainer config and requests five additional optimizer updates. A step-80 checkpoint therefore finishes at step 85. The pinned trainer interprets `num_batches` as additional updates when resuming; setting it to 85 would instead finish at 165.
 
 ```bash
 python - /absolute/path/to/selected-member/trainer/final.pt /tmp/phasesweep-decoder-continued <<'PY'
@@ -94,11 +94,11 @@ subprocess.run(
 PY
 ```
 
-The subprocess runs from the upstream checkout so the saved relative `data_path` still resolves. The continued checkpoint is `/tmp/phasesweep-decoder-continued/trainer/final.pt`. This standalone continuation restores model and optimizer state; the pinned trainer does not restore RNG or data-loader state, so it does not reproduce an uninterrupted stochastic trajectory. It leaves the sweep's saved validation scores intact.
+The continued checkpoint is `/tmp/phasesweep-decoder-continued/trainer/final.pt`. This standalone continuation restores model and optimizer state; the pinned trainer does not restore RNG or data-loader state, so it does not reproduce an uninterrupted stochastic trajectory. It leaves the sweep's saved validation scores intact.
 
 ## Native MLflow GPU smoke
 
-The [MLflow smoke configuration](mlflow_gpu_smoke.yaml) uses the same two learning rates, model, and ten-batch budget as the [CLI smoke](#cli-smoke-sweep). It runs one trial at a time on CUDA device `0`. Complete the trainer setup above, then [install MLflow and start the local tracking server](../../docs/mlflow.md#run-the-cpu-example-locally). In another terminal at the PhaseSweep repo root, provision the GPU smoke's experiment and run the sweep:
+The [MLflow smoke configuration](mlflow_gpu_smoke.yaml) uses the same two learning rates, model, and ten-batch budget as the [CLI smoke](#cli-smoke-sweep). It runs one trial at a time on CUDA device `0`. [Install MLflow and start the local tracking server](../../docs/mlflow.md#run-the-cpu-example-locally). In another terminal at the PhaseSweep repo root, provision the GPU smoke's experiment and run the sweep:
 
 ```bash
 python -c 'from mlflow import MlflowClient; c = MlflowClient(tracking_uri="http://127.0.0.1:5000"); c.get_experiment_by_name("phasesweep-tiny-decoder") or c.create_experiment("phasesweep-tiny-decoder")'
@@ -116,7 +116,7 @@ The smoke [reuses completed trials](../../docs/runtime.md#timeouts-cleanup-and-c
 
 ## MCP smoke
 
-To run the two-trial smoke through MCP, give it [persistent storage](../../docs/mcp.md#the-catalog) and a scratch directory. From the repo root:
+To run the two-trial smoke through MCP, give it [persistent storage](../../docs/mcp.md#the-catalog) and a scratch directory.
 
 ```bash
 mkdir -p /tmp/phasesweep-tiny-decoder-mcp-smoke
@@ -141,7 +141,7 @@ phasesweep validate /tmp/phasesweep-tiny-decoder-mcp-smoke/experiment.yaml
 phasesweep mcp init-catalog --from /tmp/phasesweep-tiny-decoder-mcp-smoke/experiment.yaml -o /tmp/phasesweep-tiny-decoder-mcp-smoke/catalog.yaml
 ```
 
-Review the generated catalog, enable `allow.launch`, and set `visible_params: all` if the agent should report the winning learning rate. Follow the [MCP client setup](../../docs/mcp_setup.md), authorize the two-trial smoke, then use the [status response workflow](../../docs/mcp.md#reading-status-responses). A completed persistent smoke is reused on a later launch; choose a new experiment name and scratch directory when you want two fresh trials.
+Review the generated catalog, enable `allow.launch`, and set `visible_params: all` if the agent should report the winning learning rate. Follow the [MCP client setup](../../docs/mcp_setup.md), authorize the two-trial smoke, then use the [status response workflow](../../docs/mcp.md#reading-status-responses). For two fresh trials, choose a new experiment name and scratch directory.
 
 ## MCP full sweep
 

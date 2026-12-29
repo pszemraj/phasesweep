@@ -8,7 +8,7 @@ ledger/study.journal   journal ledger, beside the experiment lock file the claim
 artifact_root/t/...    the artifact tree that claimed that ledger
 ```
 
-Use `golden_publication` for a temporary copy of the published tree and its generation ID, or `materialize` to configure a read mode and snapshot bytes before the read. Both helpers are in [`ledger_fixtures.py`](../../ledger_fixtures.py). See the [read-path matrix](../../test_ledger_read_paths.py).
+Use [`golden_publication`](../../ledger_fixtures.py) for a temporary copy and its generation ID, or `materialize` to choose a read mode and snapshot the fixture before a read.
 
 ## Inventory
 
@@ -18,7 +18,7 @@ Use `golden_publication` for a temporary copy of the published tree and its gene
 
 `tree` reads the artifact root after relocating its bindings. Its generation has a schema 6 `reproducibility.json` with `visible_params_at_launch: null`. `ledger-only` points the same journal at a workdir that has never existed. The format scan passes. The journal's studies still belong to their original artifact root, so the matrix expects dry runs and MCP recovery preflight to refuse them. The table shows the verdicts before these path-specific expectations.
 
-The matrix compares files and modes before and after each read and checks the [read-path invariant](../../../docs/invariants.md#6-read-paths-construct-and-write-nothing). Dry runs may create an in-memory study for the example command, and recovery preflight may open existing studies while leaving the fixture and MCP state untouched.
+The [read-path matrix](../../test_ledger_read_paths.py) checks the [read-path invariant](../../../docs/invariants.md#6-read-paths-construct-and-write-nothing) and verifies that recovery preflight leaves the fixture and MCP state untouched.
 
 The manifest records the generating toolchain: PhaseSweep Git revision, Optuna, SQLite library version, Python, and working directory.
 
@@ -30,7 +30,7 @@ The fixture is regenerated, never hand-edited. From the repository root:
 python -m tests.fixtures.make_ledger_fixtures
 ```
 
-`--out DIR` selects the output directory, `--notes TEXT` replaces the manifest notes, and `-v` raises log verbosity. Before packing the archive, the generator checks the binding and journal schema stamps against the expected format verdicts. The read-path matrix exercises the actual readers.
+`--out DIR` selects the output directory, `--notes TEXT` replaces the manifest notes and `-v` raises log verbosity.
 
 When the front-door stamps change under the [persisted-format rules](../../../AGENTS.md#compatibility-and-persisted-formats), match `TARGET_STUDY_SCHEMA_VERSION` and `TARGET_BINDING_SCHEMA_VERSION` in [`make_ledger_fixtures.py`](../make_ledger_fixtures.py) to `STUDY_SCHEMA_VERSION` and `ARTIFACT_ROOT_BINDING_SCHEMA_VERSION` in [`formats.py`](../../../src/phasesweep/formats.py). Update the inventory when its schema values change and regenerate the fixture after every layout change, even when the stamps stay the same.
 
