@@ -10,11 +10,7 @@ from typing import NamedTuple
 import optuna
 
 from phasesweep.config.models import Experiment, Phase
-from phasesweep.config.search import (
-    configuration_id,
-    draws_whole_groups,
-    retries_failures,
-)
+from phasesweep.config.search import configuration_id, draws_whole_groups
 from phasesweep.engine.attempts import GateMeasurement
 from phasesweep.engine.optuna import DrawHistory
 from phasesweep.engine.repeats import group_key, reduce_values, repeat_axis
@@ -91,7 +87,7 @@ class _Candidate(NamedTuple):
 Reader = Callable[[_Candidate], optuna.trial.FrozenTrial]
 
 
-def _by_fit(candidates: list[_Candidate], *, by_result: bool) -> list[_Candidate]:
+def _by_fit(candidates: Sequence[_Candidate]) -> list[_Candidate]:
     """Order the attempts that trained one draw, the first to read first.
 
     Finished ones go first, the phase's own before lent ones. Of its own, one with a score on
@@ -99,12 +95,9 @@ def _by_fit(candidates: list[_Candidate], *, by_result: bool) -> list[_Candidate
     first, whatever each scored under earlier settings: :func:`_read_one` finds what it scores
     now. Keep the lender's order and the allocation order of attempts that never finished.
 
-    :param list[_Candidate] candidates: Lent attempts followed by the phase's own in allocation order.
-    :param bool by_result: Whether an attempt whose trainer finished goes first.
+    :param Sequence[_Candidate] candidates: Lent attempts followed by the phase's own in allocation order.
     :return list[_Candidate]: The attempts.
     """
-    if not by_result:
-        return sorted(candidates, key=lambda candidate: candidate.lent)
     own = sorted(
         (kept for kept in reversed(candidates) if kept.measured and not kept.lent),
         key=lambda kept: kept.recorded is None or kept.recorded[1].state != _COMPLETE,
@@ -182,7 +175,6 @@ def phase_history(
         for draw, own in tries.items()
         for kept in (*own, own[-1])
     ]
-    by_result = retries_failures(phase)
     filling: dict[str, Iterator[Place]] = {}
     for _, draw in sorted(order, key=itemgetter(0)):
         if draw not in filling:
@@ -190,7 +182,7 @@ def phase_history(
             scorer = None
             # A result that another phase trained counts where the phase's own do not score.
             if ended := [kept for kept in at_draw[draw] if kept.terminal]:
-                match, content = _read_one(_by_fit(ended, by_result=by_result), read)
+                match, content = _read_one(ended, read)
                 scorer = match if content.state == _COMPLETE else None
             fill = [kept for kept in own if kept.counted and kept is not scorer]
             if scorer is not None:
@@ -254,7 +246,7 @@ def _without_room(
         needs, values = [4] * (size - len(groups[group])), []
         for draw in groups[group]:
             ended = [kept for kept in tries[draw] if kept.terminal] or tries[draw]
-            match, content = _read_one(_by_fit(list(ended), by_result=True), read)
+            match, content = _read_one(ended, read)
             if content.value is not None:
                 values.append(content.value)
                 needs.append(0 if _ranked_value(content, experiment) is not None else 1)
@@ -342,13 +334,14 @@ def _read_one(
 ) -> tuple[_Candidate, optuna.trial.FrozenTrial]:
     """Read the attempt that takes a slot: the first finished one that scores now, else the best fit.
 
-    One attempt speaks for the draw whatever the others read as, so no reading can change how many
-    trials the study holds or launches.
+    The attempts already happened. Whether the current sampler can retry a failure has no
+    bearing on which attempt scores a draw.
 
-    :param Sequence[_Candidate] fits: The attempts that can fill the slot, in order.
+    :param Sequence[_Candidate] fits: The attempts that can fill the slot.
     :param Reader read: Gives an attempt's content under the current settings.
     :return tuple[_Candidate, optuna.trial.FrozenTrial]: The attempt and its content.
     """
+    fits = _by_fit(fits)
     best = (fits[0], read(fits[0]))
     if fits[0].measured and best[1].state != _COMPLETE:
         others = ((other, read(other)) for other in fits[1:] if other.measured)

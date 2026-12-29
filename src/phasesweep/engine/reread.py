@@ -23,7 +23,6 @@ from phasesweep.config.search import (
     distinct_trials,
     draws_by_result,
     draws_whole_groups,
-    retries_failures,
     sampler_search_space,
 )
 from phasesweep.engine.attempts import (
@@ -39,7 +38,6 @@ from phasesweep.engine.attempts import (
 from phasesweep.engine.bounds import recorded_constraints
 from phasesweep.engine.candidates import (
     Reader,
-    _by_fit,
     _Candidate,
     _next_kept,
     _read_one,
@@ -1050,7 +1048,6 @@ def walk(
         _record_recovery_boundary(mirror, phase)
     cells = distinct_trials(phase)
     held = {configuration_id(row.params) for row in mirror.get_trials(deepcopy=False)}
-    by_result = retries_failures(phase)
     while offers or through_target:
         trials = mirror.get_trials(deepcopy=False)
         draws = DrawHistory(trials)
@@ -1097,7 +1094,7 @@ def walk(
                 origin_attr = {RERUN_OF_ATTR: rerun.number}
                 mirror.add_trial(_assumed_row(experiment, phase, mirror, rerun, origin_attr))
             continue
-        match, content = _read_one(_by_fit(fits, by_result=by_result), read)
+        match, content = _read_one(fits, read)
         # One result speaks for the draw. The others stay with the phases that trained them.
         passed = [kept for kept in offers if kept.draw == match.draw and kept is not match]
         row = _add_adopted(

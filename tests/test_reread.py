@@ -356,6 +356,31 @@ def test_reread_scores_a_retried_value_once_and_keeps_the_retry_budget(tmp_path:
 
 
 @pytest.mark.integration
+def test_removing_a_float_step_keeps_the_scored_retry(tmp_path: Path) -> None:
+    """A continuous search keeps the retry that scored, even when a corrected key also scores the first attempt."""
+    trainer, launches = write_launching_trainer(
+        tmp_path,
+        """
+        loss = (0, 10, 100)[launch - 1]
+        out.write_text(json.dumps({"loss": loss, **({"old": loss} if launch > 1 else {})}))
+        """,
+    )
+    stepped = FloatParam(type="float", low=1.0, high=4.0, step=3.0)
+    continuous = stepped.model_copy(update={"step": None})
+
+    def config(axis: FloatParam, target: int, key: str) -> Experiment:
+        phase = _random_phase("p", target).model_copy(update={"search_space": {"x": axis}})
+        return _experiment(tmp_path, trainer, _metric(key), phases=[phase])
+
+    initial = run_experiment(config(stepped, 2, "old"))["p"]
+    run_experiment(config(stepped, 3, "old"))
+    for axis in (stepped, continuous, stepped):
+        winner = run_experiment(config(axis, 3, "loss"))["p"]
+        assert (winner.attempt_id, winner.metric) == (initial.attempt_id, 10)
+    assert _launches(launches) == 3
+
+
+@pytest.mark.integration
 def test_a_crashed_retry_leaves_the_finished_attempts_result_readable_after_a_prune(
     tmp_path: Path,
 ) -> None:
