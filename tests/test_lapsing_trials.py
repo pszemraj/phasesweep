@@ -391,26 +391,22 @@ def test_a_value_added_after_an_accepted_timeout_trains(
     (tmp_path / "slow").write_text("1 0 0")
     cut = cut_trial_at_phase_deadline(monkeypatch, started=tmp_path / "started")
 
-    def grid(*choices: int) -> Experiment:
-        space = {"x": {"type": "categorical", "choices": list(choices)}}
-        spec = _experiment(tmp_path, trainer, "grid", 30, search_space=space)
-        limits = {"timeout_seconds_per_phase": 60.0, "allow_incomplete_on_timeout": True}
-        return spec.model_copy(
-            update={
-                "phases": [
-                    spec.phases[0].model_copy(update={**limits, "max_consecutive_failures": 9})
-                ]
-            }
-        )
-
+    limits: JsonObject = {
+        "timeout_seconds_per_phase": 60.0,
+        "allow_incomplete_on_timeout": True,
+        "max_consecutive_failures": 9,
+    }
+    space: JsonObject = {"x": {"type": "categorical", "choices": [1, 2]}}
+    initial = _experiment(tmp_path, trainer, "grid", 30, search_space=space, **limits)
     for _ in range(2):
-        winner = run_experiment(grid(1, 2))["p"]
+        winner = run_experiment(initial)["p"]
         assert (winner.params, winner.completion["incomplete"]) == ({"x": 2}, True)
         assert killed_while_training(cut)
     (tmp_path / "slow").unlink()
     before = len(_launched(launches))
 
-    assert run_experiment(grid(1, 2, 3))["p"].params == {"x": 3}
+    grown = _experiment(tmp_path, trainer, "grid", 30, **limits)
+    assert run_experiment(grown)["p"].params == {"x": 3}
 
     assert _launched(launches)[before] == "3 0 0"
 

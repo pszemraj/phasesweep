@@ -594,12 +594,7 @@ def test_the_last_result_is_read_from_another_shell(
     )
     choices = [1e-4, 1e-3, 1e-2]
 
-    def grid(values: list[float]) -> Phase:
-        space = {"optimizer.lr": CategoricalParam(type="categorical", choices=list(values))}
-        update = {"sampler": Sampler(type="grid"), "search_space": space, "n_trials": len(values)}
-        return _PHASE.model_copy(update=update)
-
-    phases = {"child": [_PHASE, inheriting], "narrowed": [grid(choices)]}.get(case, [_PHASE])
+    phases = {"child": [_PHASE, inheriting], "narrowed": [_rates(*choices)]}.get(case, [_PHASE])
     experiment = harness.experiment("killed", _PHASE).model_copy(
         update={"execution": ExecutionContext(inherit_env=["MODE"]), "phases": phases}
     )
@@ -609,7 +604,7 @@ def test_the_last_result_is_read_from_another_shell(
     monkeypatch.setenv("MODE", "b")
     if case == "narrowed":
         choices.remove(phase_trials(experiment)[0].params["optimizer.lr"])
-        experiment = experiment.model_copy(update={"phases": [grid(choices)]})
+        experiment = experiment.model_copy(update={"phases": [_rates(*choices)]})
     caplog.set_level(logging.INFO)
     run_experiment(experiment, dry_run=True)
     assert not any("would rerun" in line for line in plan_lines(caplog))
@@ -795,14 +790,6 @@ def test_a_childs_trainer_is_judged_by_what_its_parent_selects_now(
 ) -> None:
     """The run waits for a child's trainer after the child drops an override its parent selects anyway, since the input is the same. It stops the trainer at once if a bound now rejects the value it inherited, also while the parent has a value to train, or if that parent no longer searches it. The trainer stays if the parent can still select the value or has to read its result again, or if the child fixes that value itself and inherits another key. ``status`` says which."""
 
-    def rates(*choices: float) -> Phase:
-        space = {"optimizer.lr": CategoricalParam(type="categorical", choices=list(choices))}
-        if edit == "wider-bound-fixed":
-            decay = CategoricalParam(type="categorical", choices=[0.05])
-            space["optimizer.weight_decay"] = decay
-        grid = {"sampler": Sampler(type="grid"), "n_trials": len(choices), "search_space": space}
-        return _PHASE.model_copy(update=grid)
-
     child = _PHASE.model_copy(
         update={
             "name": "q",
@@ -815,7 +802,12 @@ def test_a_childs_trainer_is_judged_by_what_its_parent_selects_now(
     before_edit = fixed if edit in ("override", "wider-bound-fixed") else child
     if edit == "wider-bound-fixed":
         child = fixed
-    parent = rates(3e-4) if edit == "search" else rates(3e-4, 1e-4)
+    parent = _rates(3e-4) if edit == "search" else _rates(3e-4, 1e-4)
+    if edit == "wider-bound-fixed":
+        decay = CategoricalParam(type="categorical", choices=[0.05])
+        parent = parent.model_copy(
+            update={"search_space": {**parent.search_space, "optimizer.weight_decay": decay}}
+        )
     killed = harness.experiment("killed", parent)
     started = killed.model_copy(update={"phases": [parent, before_edit]})
     # The wider parent launches three trials, none of which the hold may catch.
@@ -823,9 +815,12 @@ def test_a_childs_trainer_is_judged_by_what_its_parent_selects_now(
     before = _launches(harness)
 
     if edit == "search":
-        parent = rates(1e-4)
+        parent = _rates(1e-4)
     elif "wider" in edit:
-        parent = rates(3e-4, 1e-4, 1e-5)
+        widened = _rates(3e-4, 1e-4, 1e-5)
+        parent = widened.model_copy(
+            update={"search_space": {**parent.search_space, **widened.search_space}}
+        )
     metric = killed.metric.model_copy(update={"min": 0.35 if "bound" in edit else None})
     if "reread" in edit:
         extractor = metric.extractor.model_copy(update={"expected_step": 100})

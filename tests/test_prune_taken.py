@@ -737,22 +737,15 @@ def test_prune_keeps_what_a_raise_lets_a_full_phase_take(tmp_path: Path) -> None
     trainer, launches = _write_saving_trainer(tmp_path)
 
     def sweep(target: int) -> Experiment:
-        def search(name: str, trials: int, **extra: object) -> Phase:
-            space = {"x": {"type": "categorical", "choices": [1, 2, 3, 4]}}
-            fields = {"name": name, "n_trials": trials, "search_space": space, **extra}
-            return Phase.model_validate({**fields, "gpu_policy": "none"})
-
-        gate = {"type": "required_file", "path": "best.ckpt"}
+        space = {"x": [1, 2, 3, 4]}
         return make_experiment(
             persistent=tmp_path,
             trial_command=f"python {trainer} --out {{trial_dir}}/r.json {{overrides}}",
             metric=json_key_metric("loss"),
             trainer_config={"mode": 0},
             phases=[
-                search("all", 4, sampler={"type": "grid"}),
-                search(
-                    "some", target, sampler={"type": "grid"}, allow_partial_grid=True, gates=[gate]
-                ),
+                _phase("all", space),
+                _phase("some", space, n_trials=target, allow_partial_grid=True, gates=_CHECKPOINT),
             ],
         )
 
