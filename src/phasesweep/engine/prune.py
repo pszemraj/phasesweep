@@ -649,13 +649,17 @@ def _trial_directories(phase_dir: Path) -> Iterator[tuple[Path, int]]:
 
 
 def _list_directories(
-    experiment: Experiment, rows: Mapping[str, _PhaseRows], kept: dict[str, str]
+    experiment: Experiment,
+    rows: Mapping[str, _PhaseRows],
+    kept: dict[str, str],
+    successors: Mapping[str, str],
 ) -> dict[str, list[tuple[Path, int]]]:
     """List every configured phase's trial directories, and keep each one on disk that prune cannot judge by its trials.
 
     :param Experiment experiment: Current config.
     :param Mapping[str, _PhaseRows] rows: What each phase's rows say, by phase name.
     :param dict[str, str] kept: Why each directory is kept, by reference, extended in place.
+    :param Mapping[str, str] successors: Current phase reporting each directory under a former name.
     :return dict[str, list[tuple[Path, int]]]: Each configured phase's entries (:func:`_trial_directories`).
     """
     listed: dict[str, list[tuple[Path, int]]] = {phase.name: [] for phase in experiment.phases}
@@ -664,16 +668,16 @@ def _list_directories(
     except FileNotFoundError:
         return listed
     for phase_dir in phase_dirs:
-        name = phase_dir.name
         for path, opener in _trial_directories(phase_dir):
             try:
                 mode = path.lstat().st_mode
             except FileNotFoundError:
                 # This reading holds no lock, so a confirmed prune may remove an entry it listed.
                 continue
+            reference = _trial_dir_reference(path)
+            name = successors.get(reference, phase_dir.name)
             if name in listed:
                 listed[name].append((path, opener))
-            reference = _trial_dir_reference(path)
             if S_ISLNK(mode):
                 kept[reference] = "a symlink, which prune never deletes"
             elif reference in kept:
@@ -1080,13 +1084,28 @@ def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
     }
     pool = training_pool(judge, [study for every in recovered.values() for study in every])
     _keep_pending_takes(judge, recovered, replayed, pool, rows)
-    # Removed phases keep their trials, including ones trained in another phase's directory.
-    # Without the child's config we cannot tell which of those rows it will select.
+    # Only a successor that actually holds the directory can judge it. A loan
+    # alone says nothing about what a removed phase would select.
+    lineage = StudyLineage(judge, pool.studies)
+    successors: dict[str, str] = {}
+    former = {
+        phase.name: {study.study_name for study in lineage.former(phase)}
+        for phase in experiment.phases
+    }
     for name in sorted(studies.keys() - rows.keys()):
-        rows[name] = _PhaseRows(attempts={})
+        rows[name] = _PhaseRows(producing_attempts(studies[name], root=_experiment_dir(experiment)))
         for study in studies[name]:
+            current = [key for key, past in former.items() if study.study_name in past]
             for trial in study.get_trials(deepcopy=False):
-                rows[name].keep(rows[name].record(trial), "phase omitted from the config")
+                reference = rows[name].record(trial)
+                if reference is None:
+                    continue
+                for key in current:
+                    if reference.startswith(f"{name}/") and reference in rows[key].rows:
+                        successors.setdefault(reference, key)
+                        break
+                else:
+                    rows[name].keep(reference, "phase omitted from the config")
     # The bounds are the experiment's, so the one corrected for a phase that waits for it judges
     # the trials of every phase again, and a parent with a winner can select another of its own.
     if any(found.awaits_bound for found in rows.values()):
@@ -1099,11 +1118,16 @@ def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
     # A phase that takes a trial reads its own gates' files in the directory of the phase that trained it.
     saved_values = frozenset(path.relative for path in gate_paths if path.kind == "value")
     kept = _kept_directories(rows, winners)
-    listed = _list_directories(experiment, rows, kept)
+    listed = _list_directories(experiment, rows, kept, successors)
     leftovers = {
         phase.name: _stopped_prune(_phase_dir(experiment, phase.name), rows[phase.name])
         for phase in experiment.phases
     }
+    for name in sorted({ref.partition("/")[0] for ref in successors}):
+        directory = _phase_dir(experiment, name)
+        for path, size in _stopped_prune(directory, rows[name]):
+            if owner := successors.get(_trial_dir_reference(directory / path.name)):
+                leftovers[owner] += ((path, size),)
     kept_sizes = _keep_reached(experiment, kept, rows, listed, leftovers, pool.attempts, gate_paths)
     launched = {key: each for found in rows.values() for key, each in found.attempts.items()}
     plan = PrunePlan(
@@ -1313,17 +1337,20 @@ def prune_trial_directories(
         record_moves(validate_ledger(experiment))
         plan = plan_prune(experiment)
         planned(plan)
+        staging: set[Path] = set()
         for phase in plan.phases:
             for path, size in phase.leftovers:
+                staging.add(path.parent)
                 _remove_tree(path)
                 deleted(path, size)
         producing_config = cache(partial(_load_generation_experiment, _experiment_dir(experiment)))
         for phase in plan.phases:
-            pruning = _phase_dir(experiment, phase.phase.name) / PRUNING_DIR
             for entry in phase.entries:
                 if entry.kept is not None:
                     continue
                 _retain_results(entry, producing_config)
+                pruning = entry.path.parent / PRUNING_DIR
+                staging.add(pruning)
                 pruning.mkdir(exist_ok=True)
                 moved = pruning / entry.path.name
                 entry.path.rename(moved)
@@ -1331,6 +1358,7 @@ def prune_trial_directories(
                 fsync_directory(pruning)
                 _remove_tree(moved)
                 deleted(entry.path, entry.size)
+        for pruning in staging:
             # Only an empty one goes: a leftover that could not be removed stays for the next pass.
             with contextlib.suppress(FileNotFoundError, OSError):
                 pruning.rmdir()

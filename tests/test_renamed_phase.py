@@ -815,22 +815,30 @@ def test_renamed_narrowed_phase_waits_for_trainer(sweep: _Sweep, n_trials: int) 
     assert [value for value, _ in sweep.launches()] == [*finished, held]
 
 
-def test_prune_deletes_losers_of_former_name(sweep: _Sweep) -> None:
-    """``first`` was stopped in its last value, and ``second`` went on from it. Then ``first`` came back beside it, with the trials it had. ``prune`` deletes the losers of both and keeps the winner, as it does if ``first`` never left, and the next run still trains nothing."""
+@pytest.mark.parametrize("restore", [False, True])
+def test_prune_deletes_losers_of_former_name(sweep: _Sweep, restore: bool) -> None:
+    """The renamed phase can prune its losers and replay its winner whether the former name returns or stays absent."""
     loser, _, held = _order(sweep, _grid("first", 1, 2, 3))
     sweep.stop_at(sweep.experiment(_grid("first", 1, 2, 3)), signal.SIGINT, held)
     sweep.release()
-    run_experiment(sweep.experiment(_grid("second", 1, 2, 3, 4)))
-    both = sweep.experiment(_grid("first", 1, 2, 3), _grid("second", 1, 2, 3, 4))
-    run_experiment(both)
+    second = _grid("second", 1, 2, 3, 4)
+    edited = sweep.experiment(second)
+    winner = run_experiment(edited)["second"]
+    if restore:
+        edited = sweep.experiment(_grid("first", 1, 2, 3), second)
+        run_experiment(edited)
     launched = sweep.launches()
-    config = str(write_experiment_config(sweep.root / "exp.yaml", both))
+    config = str(write_experiment_config(sweep.root / "exp.yaml", edited))
+    if not restore:
+        preview = invoke_cli(["prune", config]).output
+        assert "second: delete 3 of 4 trial directories" in preview
+        assert str(winner.trial_dir) in preview
 
     pruned = invoke_cli(["prune", config, "--confirm"]).output
 
     assert "Deleted 3 trial directories" in pruned
     assert f"COMPLETE x={loser}" in pruned
-    run_experiment(both)
+    assert run_experiment(edited)["second"].attempt_id == winner.attempt_id
     assert sweep.launches() == launched
 
 

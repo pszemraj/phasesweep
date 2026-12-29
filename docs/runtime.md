@@ -81,7 +81,7 @@ Run `phasesweep prune CONFIG` with the run's `--set` overrides to preview direct
 
 ![The winner's folder and that of a stopped trial that still has to finish are kept. Folders of finished trials that did not win are deleted, but their scores, logs and the files their metric and JSON gates read stay.](images/prune-directories.svg)
 
-Each row names a directory by its `trial_NNNNN` prefix. If a rerun scored in another trial's directory, the delete row gives the rerun's trial number and state from `status --trials`. The report prints full paths on delete rows and on keep rows with ambiguous prefixes. Retained copies and hard links can reduce the space reclaimed.
+Each row names a directory by its `trial_NNNNN` prefix. If a rerun scored in another trial's directory, the delete row gives the rerun's trial number and state from `status --trials`. The report prints full paths on delete rows and on keep rows with ambiguous prefixes or a former phase name. Retained copies and hard links can reduce the space reclaimed.
 
 Confirmation takes the experiment lock and exits 75 if a run holds it. Preview applies the same [copy restrictions](#copies-and-backups).
 
@@ -92,7 +92,7 @@ Prune keeps a directory while any study still needs it:
 - **Work that could resume,** such as an interrupted trial or a failed one that no current score replaces.
 - **A trial that another phase [reuses](#reuse-the-parents-result),** while that phase can still take it, also after a raise of its `n_trials`, or selects it as a winner. For a possible match in a seeded continuous search, a stored result permits pruning unless the taking phase still needs to read an artifact gate. The keep row gives the reason of the phase that trained it when it has one, such as `current winner`, and otherwise starts with `for phase <name>:`.
 - **Another finished attempt at a kept trial's [input](#reuse-the-parents-result),** whatever keeps that trial, a link or symlink included. A retry can win without a file that the attempt it replaced saved, and a phase whose gate requires that file takes the earlier attempt.
-- **Every trial of a phase you omit from the config,** including directories it took from another phase before an interruption. Include the phase when pruning so that PhaseSweep can tell which it can release.
+- **Trials of an omitted phase,** including directories it took from another phase before an interruption. After a rename, run the new config first. Prune lists the directories the renamed phase took over under its current name and keeps their original paths.
 - **What kept links and artifact gates reach.** [Links and artifact gates](invariants.md#37-a-finished-trials-value-outlives-its-directory) can protect more directories even if the reading never published. Prune also checks the links inside a trial directory that moved behind a symlink.
 
 Symlinks and directories missing from the ledger stay in place. An unreadable directory or winner record blocks pruning. If an interruption leaves directories under `<phase>/.pruning/`, run `prune --confirm` again to finish removing them.

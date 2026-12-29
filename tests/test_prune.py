@@ -1861,13 +1861,19 @@ def test_the_size_counts_a_hard_linked_file_once(tmp_path: Path) -> None:
     )
 
 
+@pytest.mark.parametrize("rename", [False, True])
 def test_a_prune_stopped_after_its_rename_reads_as_pruned_and_the_next_finishes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rename: bool
 ) -> None:
     """The rename is the commit point: every reader sees the trial pruned, and the next prune
     removes what the stopped one left in ``.pruning/``."""
     experiment = _experiment(tmp_path)
-    loser = _losers(experiment)[0]
+    losers = _losers(experiment)
+    loser = losers[0]
+    if rename:
+        phase = experiment.phases[0].model_copy(update={"name": "renamed"})
+        experiment = experiment.model_copy(update={"phases": [phase]})
+        run_experiment(experiment)
 
     def stopped(path: Path) -> None:
         raise KeyboardInterrupt
@@ -1882,11 +1888,11 @@ def test_a_prune_stopped_after_its_rename_reads_as_pruned_and_the_next_finishes(
     assert inspect_status(experiment, validate_ledger(experiment)).refusals == {}
     (phase,) = prune_ops.plan_prune(experiment).phases
     assert [path for path, _ in phase.leftovers] == [leftover]
-    assert len(_rows(experiment)) == 4
+    assert len(addressed_phase_study(experiment, experiment.phases[0].name).trials) == 4
 
     plan = _prune(experiment)
 
     assert not leftover.parent.exists()
     assert _directory(loser) not in {entry.path for entry in plan.deletions}
-    assert not any(_directory(trial).exists() for trial in _losers(experiment))
+    assert not any(_directory(trial).exists() for trial in losers)
     assert inspect_status(experiment, validate_ledger(experiment)).refusals == {}

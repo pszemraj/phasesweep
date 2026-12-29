@@ -100,7 +100,12 @@ def _render_prune_plan(
             action, label = "delete", " ".join([state, *param_facts(entry.params)]).strip()
             if entry.kept is not None:
                 action, label = "keep", entry.kept
-            shown = entry.path if entry.kept is None or trial_counts[directory] > 1 else None
+            show = (
+                entry.kept is None
+                or trial_counts[directory] > 1
+                or entry.path.parent.name != phase.phase.name
+            )
+            shown = entry.path if show else None
             rows.append((action, directory, _size_text(entry.size), label, shown))
         deleted = sum(entry.kept is None for entry in phase.entries)
         heading = f"{phase.phase.name}: no trial directories"
