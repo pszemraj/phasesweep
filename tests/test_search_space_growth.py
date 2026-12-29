@@ -21,6 +21,7 @@ from phasesweep.evidence.models import RequiredFileGate
 from phasesweep.runtime.json import JsonObject, JsonValue
 from tests.conftest import (
     addressed_phase_study,
+    count_launches,
     make_experiment,
     parent_child_experiment,
     write_flaky_trainer,
@@ -253,10 +254,10 @@ def test_a_value_added_without_a_raise_trains_alone(tmp_path: Path) -> None:
     trainer, calls = write_flaky_trainer(tmp_path, failures=3)
 
     def launched(values: list[float], n_trials: int) -> int:
-        before = len(calls.read_text().splitlines()) if calls.exists() else 0
+        before = count_launches(calls)
         phase = _phase(values, "x", n_trials=n_trials, max_consecutive_failures=9)
         run_experiment(make_experiment(persistent=tmp_path, trainer=trainer, phases=[phase]))
-        return len(calls.read_text().splitlines()) - before
+        return count_launches(calls) - before
 
     assert launched(_ORIGINAL[:3], 5) == 5
     assert launched(_ORIGINAL, 5) == 1
@@ -271,11 +272,11 @@ def test_a_value_removed_again_leaves_the_retry_that_made_room_for_it_spent(tmp_
     gate = RequiredFileGate(type="required_file", path="stdout.log")
 
     def launched(values: list[float], n_trials: int, *gates: RequiredFileGate) -> int:
-        before = len(calls.read_text().splitlines()) if calls.exists() else 0
+        before = count_launches(calls)
         phase = _phase(values, "x", n_trials=n_trials, max_consecutive_failures=9)
         phase = phase.model_copy(update={"gates": [*gates]})
         run_experiment(make_experiment(persistent=tmp_path, trainer=trainer, phases=[phase]))
-        return len(calls.read_text().splitlines()) - before
+        return count_launches(calls) - before
 
     assert launched(_ORIGINAL[:3], 3) == 3
     assert launched(_ORIGINAL[:3], 4) == 1

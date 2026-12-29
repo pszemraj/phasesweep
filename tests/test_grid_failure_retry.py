@@ -223,12 +223,12 @@ def test_the_named_target_counts_the_trials_that_values_added_since_use_up(tmp_p
         run_experiment(_shaped(tmp_path, trainer, 3, limit=1, high=3))
     with pytest.raises(NoFeasibleTrialError, match=r"1 of 2 trainers finished; .*=5 runs the rest"):
         run_experiment(_shaped(tmp_path, trainer, 4, limit=1, high=4))
-    assert len(calls.read_text().splitlines()) == 2
+    assert count_launches(calls) == 2
 
     named = _shaped(tmp_path, trainer, 5, limit=1, high=4)
     run_experiment(named)
 
-    assert len(calls.read_text().splitlines()) == 2 + 3
+    assert count_launches(calls) == 2 + 3
     diverged, *others = [trial.params["x"] for trial in addressed_phase_study(named).trials]
     assert diverged not in others
 
@@ -242,12 +242,12 @@ def test_spare_trials_do_not_train_a_diverged_value_again_until_the_target_is_ra
     trainer, calls = _scripted_trainer(tmp_path, "N.")
     for _ in range(2):
         run_experiment(_shaped(tmp_path, trainer, 6, limit=9, high=2, sampler=sampler))
-        assert len(calls.read_text().splitlines()) == 2
+        assert count_launches(calls) == 2
 
     raised = _shaped(tmp_path, trainer, 7, limit=9, high=2, sampler=sampler)
     for _ in range(2):
         run_experiment(raised)
-        assert len(calls.read_text().splitlines()) == 3
+        assert count_launches(calls) == 3
     trials = phase_trials(raised)
     assert trials[2].params == trials[0].params
 
@@ -439,12 +439,12 @@ def test_the_target_a_stopped_phase_names_after_a_search_edit_launches_what_it_s
         if single:
             space["w"] = CategoricalParam(type="categorical", choices=[1])
         phase = experiment.phases[0].model_copy(update={"search_space": space})
-        before = len(calls.read_text().splitlines()) if calls.exists() else 0
+        before = count_launches(calls)
         update = {"trainer_config": {"w": 1}, "phases": [phase]}
         with pytest.raises(NoFeasibleTrialError) as stopped:
             run_experiment(experiment.model_copy(update=update))
         texts.append(str(stopped.value))
-        return len(calls.read_text().splitlines()) - before
+        return count_launches(calls) - before
 
     texts: list[str] = []
     for target in targets:
@@ -530,9 +530,9 @@ def test_a_retry_without_a_result_owes_nothing_once_a_later_one_crashed(tmp_path
         update: dict[str, object] = {"phases": [lender, phase] if lent else [phase]}
         if corrected:
             update["metric"] = Metric(extractor=extractor, max=1.0)
-        before = len(calls.read_text().splitlines()) if calls.exists() else 0
+        before = count_launches(calls)
         run_experiment(experiment.model_copy(update=update))
-        return len(calls.read_text().splitlines()) - before
+        return count_launches(calls) - before
 
     assert launched(5, corrected=False) == 6
     assert launched(5) == 0
