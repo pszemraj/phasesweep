@@ -26,7 +26,6 @@ from phasesweep.engine.attempts import (
     _stale_trial_settlement,
     _trial_requires_cleanup_recovery,
 )
-from phasesweep.engine.bounds import bound_violations
 from phasesweep.engine.code_state import CodeStateReader, record_launch
 from phasesweep.engine.errors import (
     ActiveAttemptPersistenceError,
@@ -108,6 +107,7 @@ from phasesweep.engine.state import (
     TRAINER_ENV_DIGEST_ATTR,
     TRAINER_INPUT_ATTR,
     TRIAL_DIR_ATTR,
+    TRIAL_OUTCOME_ABORT_KEY,
     TRIAL_OUTCOME_ATTR,
     TRIAL_TARGET_ATTR,
     Winner,
@@ -115,15 +115,12 @@ from phasesweep.engine.state import (
     _finished_trials,
     _parsed_trial_outcome,
     _trial_lifecycle,
-    _trial_outcome_payload,
 )
 from phasesweep.engine.study_policy import (
-    _abort_decision,
     _checked_adoption,
     _load_phase_policy_state,
-    _next_consecutive_failures,
+    _outcome_with_abort,
     _pending_reruns,
-    _PhasePolicyState,
     _record_accepted_partial_decision,
     _record_allocation_context,
     _record_recovery_boundary,
@@ -175,7 +172,6 @@ from phasesweep.errors import (
 from phasesweep.formats import STUDY_SCHEMA_VERSION
 from phasesweep.run_report import phase_start, progress_line, report
 from phasesweep.runtime.gpu import GpuLeaseCancelledError, GpuLeaseTimeoutError, GpuPool
-from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.process import write_attempt_lifecycle
 from phasesweep.runtime.remote_worker import WorkerPreparationError
 from phasesweep.runtime.shutdown import (
@@ -282,13 +278,8 @@ class _PhaseExecution:
     other_studies: Sequence[optuna.Study] = ()
     # Records the trainer code each trial launches under; None records nothing.
     code_state: CodeStateReader | None = None
-    completion_sequence: int = 0
-    consecutive_failures: int = 0
     recorded_outcomes: dict[int, str] = field(default_factory=dict)
-    finished_trials: int = 0
     aborted: bool = False
-    # Set once an outcome carrying this execution's abort record is durable.
-    abort_recorded: bool = False
     # An outcome write could not be verified, so the next completion sequence is unknown.
     unconfirmed_outcome: StudyStorageUnavailableError | None = None
     deadline_exhausted: bool = False
@@ -297,24 +288,6 @@ class _PhaseExecution:
     outcome_lock: threading.Lock = field(default_factory=threading.Lock)
     fatal_lock: threading.Lock = field(default_factory=threading.Lock)
     workers: _WorkerTrials = field(default_factory=_WorkerTrials)
-
-    def resume_from(self, policy_state: _PhasePolicyState) -> None:
-        """Continue the completion order the durable outcome ledger replays.
-
-        :param _PhasePolicyState policy_state: Replayed durable policy state.
-        """
-        self.completion_sequence = policy_state.max_sequence
-        self.consecutive_failures = policy_state.consecutive_failures
-
-    def advance(self, trial_number: int, outcome: str) -> None:
-        """Apply one durably recorded outcome in completion order.
-
-        :param int trial_number: Trial whose outcome was recorded.
-        :param str outcome: The recorded terminal outcome.
-        """
-        self.completion_sequence += 1
-        self.recorded_outcomes[trial_number] = outcome
-        self.consecutive_failures = _next_consecutive_failures(self.consecutive_failures, outcome)
 
     def finished_within_budget(self) -> bool:
         """Say whether this run finished a trial on the budget that sets the deadline.
@@ -460,22 +433,18 @@ def _record_outcome(
     metric: float | None = None,
     cause: str | None = None,
     fatal_policy: str | None = None,
-    within_bounds: bool = True,
 ) -> None:
     """Persist an outcome and its abort decision before the trial becomes terminal.
 
-    :param _PhaseExecution run: Phase execution whose counters advance after the write.
+    :param _PhaseExecution run: Phase execution whose ledger orders completion.
     :param optuna.Trial trial: Trial receiving the outcome record.
     :param str outcome: ``success``, ``failure``, ``interrupted``, or ``fatal``.
     :param float | None metric: Measured objective of a ``success``, also when out of bounds.
     :param str | None cause: Optional explanation stored in the outcome.
     :param str | None fatal_policy: Optional policy stored in the outcome and fatal abort.
-    :param bool within_bounds: Whether a ``success`` is inside the bounds, defaults to True.
     :raises _TrialLeftRunning: Retries exhausted or an outcome remains unconfirmed.
     """
     write_error: Exception | None = None
-    abort_record: JsonObject | None = None
-    counted = outcome if within_bounds else "failure"
     for attempt_index in range(_OUTCOME_WRITE_ATTEMPTS):
         if attempt_index:
             time.sleep(_OUTCOME_WRITE_RETRY_DELAYS[attempt_index - 1])
@@ -484,23 +453,15 @@ def _record_outcome(
                 return
             if run.unconfirmed_outcome is not None:
                 raise _TrialLeftRunning(run.unconfirmed_outcome)
-            abort_record = _abort_decision(
+            payload = _outcome_with_abort(
                 run.phase,
-                trial.number,
-                counted,
-                completion_sequence=run.completion_sequence,
-                consecutive_failures=run.consecutive_failures,
-                abort_recorded=run.abort_recorded,
-                cause=cause,
-                fatal_policy=fatal_policy,
-            )
-            payload = _trial_outcome_payload(
-                run.completion_sequence + 1,
+                run.experiment,
+                run.study,
+                run.study._storage.get_trial(trial._trial_id),
                 outcome,
                 metric=metric,
                 cause=cause,
-                policy=fatal_policy,
-                abort=abort_record,
+                fatal_policy=fatal_policy,
             )
             try:
                 trial.set_user_attr(TRIAL_OUTCOME_ATTR, payload)
@@ -526,10 +487,9 @@ def _record_outcome(
                     raise unconfirmed from exc
 
             write_error = None
-            run.advance(trial.number, counted)
-            if abort_record is None:
+            run.recorded_outcomes[trial.number] = outcome
+            if TRIAL_OUTCOME_ABORT_KEY not in payload:
                 return
-            run.abort_recorded = True
             run.stop_launches()
             break
     if write_error is not None:
@@ -879,13 +839,7 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
         raise TrialExecutionError(verdict.cause)
 
     assert verdict.metric is not None
-    _record_outcome(
-        run,
-        trial,
-        "success",
-        metric=verdict.metric,
-        within_bounds=not bound_violations(verdict.metric, result.constraints, experiment),
-    )
+    _record_outcome(run, trial, "success", metric=verdict.metric)
 
     return verdict.metric
 
@@ -1339,21 +1293,16 @@ def _run_phase(
         timeout_source=None if deadline is None else deadline.scope,
         trained_before=deadline is not None and deadline.finished,
         other_studies=producer_studies_for((study, *siblings))[1:],
-        finished_trials=finished,
     )
-    run.resume_from(resume.policy_state)
     raised = streak_target(phase, study, resume.policy_state) < phase.n_trials
     if resume.recovery_abort is not None or raised:
         _record_recovery_boundary(study, phase)
-        run.resume_from(_load_phase_policy_state(study, experiment))
     _record_target(study, phase)
     _retire_partial_decision(study)
     try:
         try:
             _record_allocation_context(study, generation_id=generation_id)
             recorded_reruns = _record_reruns(study, phase)
-            # A retry settled there holds the next completion sequence.
-            run.resume_from(_load_phase_policy_state(study, experiment))
             explain_reruns = True
             timeout = (
                 None
@@ -1384,8 +1333,16 @@ def _run_phase(
                             catch=(TrialExecutionError,),
                         )
                     draws = DrawHistory(study.get_trials(deepcopy=False))
-                    run.finished_trials = len(draws.finished)
-                    remaining = draws.target(phase) - run.finished_trials
+                    remaining = draws.target(phase) - len(draws.finished)
+                    released_abort = (
+                        run.aborted
+                        and run.fatal_error is None
+                        and _load_phase_policy_state(study, experiment).abort is None
+                    )
+                    if released_abort:
+                        # A peer measured while this batch drained and released the empty rerun.
+                        run.aborted = False
+                        run.gpu_pool.resume_waiters()
                     if (
                         remaining <= 0
                         or _settled_trial_count(study) == settled_before
@@ -1413,22 +1370,19 @@ def _run_phase(
                         if between.total or between.taken:
                             _validate_selection_evidence(experiment, {phase.name: study})
                             state = _load_phase_policy_state(study, experiment)
-                            run.resume_from(state)
                             draws = DrawHistory(study.get_trials(deepcopy=False))
-                            run.finished_trials = len(draws.finished)
                             abort, retired = _standing_abort(phase, study, state)
                             if abort is not None and not retired:
-                                run.abort_recorded = True
                                 run.stop_launches()
                                 break
-                            remaining = draws.target(phase) - run.finished_trials
+                            remaining = draws.target(phase) - len(draws.finished)
                             if remaining <= 0:
                                 break
                         if optimize_deadline is not None:
                             timeout = max(0.0, optimize_deadline - time.monotonic())
                     recorded_reruns = _record_reruns(study, phase)
                     explain_reruns = False
-                    if not recorded_reruns and not bounded:
+                    if not recorded_reruns and not bounded and not released_abort:
                         break
             except BaseException as exc:
                 if phase.n_jobs > 1:

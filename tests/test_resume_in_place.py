@@ -18,18 +18,24 @@ import pytest
 from phasesweep import run_experiment
 from phasesweep.config.models import CategoricalParam, Constraint, Experiment, Metric, Sampler
 from phasesweep.config.search import FloatParam
-from phasesweep.engine.errors import NoFeasibleTrialError, PhaseTrialsFailedError
+from phasesweep.engine.errors import (
+    NoFeasibleTrialError,
+    PhaseAbortRefusedError,
+    PhaseTrialsFailedError,
+)
 from phasesweep.engine.paths import _attempt_dir, _experiment_dir, _trials_csv_path
 from phasesweep.engine.prune import prune_trial_directories
 from phasesweep.engine.read import read_result, read_trial_tables
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     EARLIER_ATTEMPT_RESULT_ATTR,
+    LEFT_NOTHING_TO_SCORE_ATTR,
     RERUN_OF_ATTR,
     TRIAL_DIR_ATTR,
     TRIAL_OUTCOME_ATTR,
     _parsed_trial_outcome,
 )
+from phasesweep.engine.study_policy import _load_phase_policy_state
 from phasesweep.engine.trial_dirs import (
     directory_history,
     directory_launches,
@@ -653,6 +659,104 @@ def test_a_failure_before_the_first_measurement_reruns_after_it(tmp_path: Path) 
     winner = run_experiment(experiment)["p"]
     assert (winner.trial_number, winner.metric) == (3, 0.5)
     assert len(phase_trials(experiment)) == 4
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("order", ["empty first", "measure first", "genuine failure"])
+def test_parallel_empty_rerun_releases_only_its_own_abort(tmp_path: Path, order: str) -> None:
+    """A sibling's measurement releases an empty checkpoint rerun and its abort but keeps any genuine stop."""
+    values = [1, 2, 3] if order == "genuine failure" else [1, 2]
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        rf"""
+        import argparse, json, re, time
+        from pathlib import Path
+
+        args = argparse.ArgumentParser()
+        args.add_argument("--out", type=Path, required=True)
+        args.add_argument("--x", type=int, required=True)
+        trial = args.parse_args()
+        root = Path(__file__).parent
+        log = root / "runs" / "t" / "run.log"
+        order = {order!r}
+        checkpoint = trial.out.parent / "checkpoint"
+
+        def wait_for(x, state):
+            pattern = rf"\btrial \d+\s+{{state}}[^\n]+ x={{x}}\b"
+            deadline = time.monotonic() + 10
+            while not re.search(pattern, log.read_text(encoding="utf-8")):
+                assert time.monotonic() < deadline
+                time.sleep(0.02)
+
+        if not (root / "resume").exists():
+            if trial.x == 2:
+                checkpoint.touch()
+            (root / f"started-{{trial.x}}").touch()
+            if len(list(root.glob("started-*"))) == {len(values)}:
+                (root / "started").touch()
+            time.sleep(60)
+        (root / f"resumed-{{trial.x}}").touch()
+        deadline = time.monotonic() + 10
+        while len(list(root.glob("resumed-*"))) < {len(values)}:
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        if checkpoint.exists():
+            if order == "measure first":
+                wait_for(1, "COMPLETE")
+            raise SystemExit(0)
+        if trial.x == 3:
+            wait_for(2, "FAIL")
+            raise SystemExit(1)
+        if trial.x == 1 and order != "measure first":
+            wait_for(3 if order == "genuine failure" else 2, "FAIL")
+        trial.out.write_text(json.dumps({{"loss": 0.5 if trial.x == 2 else 9.0}}))
+        """,
+    )
+    experiment = make_experiment(
+        persistent=tmp_path,
+        trainer=trainer,
+        metric=_JSON_METRIC,
+        n_trials=len(values),
+        n_jobs=len(values),
+        gpu_policy="none",
+        allow_no_gpu_isolation=True,
+        max_consecutive_failures=1,
+        sampler={"type": "grid", "seed": 0},
+        search_space={"x": CategoricalParam(type="categorical", choices=values)},
+    )
+    config = write_experiment_config(tmp_path / "experiment.yaml", experiment)
+    with runner_once(config, tmp_path / "started", stop=signal.SIGINT):
+        pass
+    (tmp_path / "resume").touch()
+
+    if order == "genuine failure":
+        with pytest.raises(PhaseTrialsFailedError, match="stopped after"):
+            run_experiment(experiment)
+        with pytest.raises(PhaseAbortRefusedError, match="stopped in an earlier run"):
+            run_experiment(experiment, dry_run=True)
+    else:
+        assert run_experiment(experiment)["p"].metric == 0.5
+        assert run_experiment(experiment)["p"].metric == 0.5
+
+    trials = phase_trials(experiment)
+    assert len(trials) == (6 if order == "genuine failure" else 5)
+    (empty,) = [trial for trial in trials if trial.user_attrs.get(LEFT_NOTHING_TO_SCORE_ATTR)]
+    outcome = _parsed_trial_outcome(empty.user_attrs[TRIAL_OUTCOME_ATTR])
+    assert outcome is not None
+    assert outcome.outcome == ("interrupted" if order == "measure first" else "failure")
+    assert (outcome.abort is not None) == (order != "measure first")
+    by_number = {trial.number: trial for trial in trials}
+    source = by_number[int(empty.user_attrs[RERUN_OF_ATTR])]
+    assert empty.user_attrs[TRIAL_DIR_ATTR] == source.user_attrs[TRIAL_DIR_ATTR]
+    if order == "genuine failure":
+        policy = _load_phase_policy_state(addressed_phase_study(experiment), experiment)
+        (crash,) = [
+            trial.number for trial in trials if trial.params.get("x") == 3 and trial.number >= 3
+        ]
+        assert policy.streak == (crash,)
+    else:
+        assert trials[-1].user_attrs[RERUN_OF_ATTR] == empty.number
+        assert trials[-1].user_attrs[TRIAL_DIR_ATTR] != empty.user_attrs[TRIAL_DIR_ATTR]
 
 
 @pytest.mark.integration

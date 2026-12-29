@@ -377,6 +377,10 @@ class GpuPool:
         self._cancelled.set()
         self.wake_waiters()
 
+    def resume_waiters(self) -> None:
+        """Permit new lease waits after the batch that canceled them has drained."""
+        self._cancelled.clear()
+
     def wake_waiters(self) -> None:
         """Wake local-slot waiters so each re-checks cancellation and shutdown."""
         with self._condition:

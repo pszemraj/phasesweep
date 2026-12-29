@@ -46,6 +46,7 @@ from phasesweep.engine.bounds import bound_violations, recorded_constraints, tri
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     GENERATION_ID_ATTR,
+    LEFT_NOTHING_TO_SCORE_ATTR,
     LEFT_UNDER_ATTR,
     RERUN_OF_ATTR,
     SPENT_ONLY_ATTR,
@@ -165,7 +166,12 @@ def _count_states(
 
 
 def _counted_outcome(
-    outcome: str, metric: float | None, trial: optuna.trial.FrozenTrial, experiment: Experiment
+    outcome: str,
+    metric: float | None,
+    trial: optuna.trial.FrozenTrial,
+    experiment: Experiment,
+    *,
+    measured: bool = False,
 ) -> str:
     """Return the outcome the failure streak counts for a recorded one.
 
@@ -173,9 +179,14 @@ def _counted_outcome(
     :param float | None metric: The metric a ``success`` recorded.
     :param optuna.trial.FrozenTrial trial: The trial, whose constraint values are read.
     :param Experiment experiment: Config supplying the current bounds.
-    :return str: ``"failure"`` for a success outside the bounds, ``"interrupted"``, which leaves the streak as it is, for a trial that only keeps its slot, otherwise ``outcome``.
+    :param bool measured: Whether the study has a measurement that releases empty reruns.
+    :return str: ``"failure"`` outside the bounds, ``"interrupted"`` for a released attempt or spent slot, otherwise ``outcome``.
     """
-    if trial.user_attrs.get(SPENT_ONLY_ATTR) is True:
+    if trial.user_attrs.get(SPENT_ONLY_ATTR) is True or (
+        measured
+        and outcome == "failure"
+        and trial.user_attrs.get(LEFT_NOTHING_TO_SCORE_ATTR) is True
+    ):
         return "interrupted"
     if outcome != "success" or metric is None:
         return outcome

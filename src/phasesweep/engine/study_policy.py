@@ -61,6 +61,7 @@ from phasesweep.engine.state import (
     _ParsedTrialOutcome,
     _rerun_source,
     _stopped_before_launch,
+    _trial_outcome_payload,
     _unique_trial_outcomes,
     _unreplaced_attempts,
 )
@@ -483,6 +484,37 @@ def _load_phase_policy_state(study: optuna.Study, experiment: Experiment) -> _Ph
     :raises StudySchemaMismatchError: A record is malformed, or sequences collide or run past.
     """
     events, recovery_boundary = _recorded_outcome_events(study)
+    return _replay_outcome_events(
+        events, recovery_boundary, experiment, measured=_has_measurement(events)
+    )
+
+
+def _has_measurement(
+    events: Sequence[tuple[_ParsedTrialOutcome, optuna.trial.FrozenTrial]],
+) -> bool:
+    """Detect a measurement as soon as its outcome is durable, before Optuna tells it COMPLETE.
+
+    :param Sequence[tuple[_ParsedTrialOutcome, optuna.trial.FrozenTrial]] events: Ordered outcomes.
+    :return bool: Whether an outcome measured a value, including one outside the bounds.
+    """
+    return any(parsed.outcome == "success" for parsed, _ in events)
+
+
+def _replay_outcome_events(
+    events: Sequence[tuple[_ParsedTrialOutcome, optuna.trial.FrozenTrial]],
+    recovery_boundary: int,
+    experiment: Experiment,
+    *,
+    measured: bool,
+) -> _PhasePolicyState:
+    """Replay failure decisions after accounting for released checkpoint reruns.
+
+    :param Sequence[tuple[_ParsedTrialOutcome, optuna.trial.FrozenTrial]] events: Ordered outcomes.
+    :param int recovery_boundary: The last sequence excluded by a recovery decision.
+    :param Experiment experiment: Config supplying the current bounds.
+    :param bool measured: Whether a measurement has released empty reruns.
+    :return _PhasePolicyState: Failure count and the first abort whose streak still holds.
+    """
     max_sequence = events[-1][0].sequence if events else 0
 
     consecutive_failures = 0
@@ -494,7 +526,8 @@ def _load_phase_policy_state(study: optuna.Study, experiment: Experiment) -> _Ph
             continue
         previous = consecutive_failures
         consecutive_failures = _next_consecutive_failures(
-            previous, _counted_outcome(parsed.outcome, parsed.metric, trial, experiment)
+            previous,
+            _counted_outcome(parsed.outcome, parsed.metric, trial, experiment, measured=measured),
         )
         if consecutive_failures > previous:
             streak.append(trial.number)
@@ -515,6 +548,58 @@ def _load_phase_policy_state(study: optuna.Study, experiment: Experiment) -> _Ph
         consecutive_failures=consecutive_failures,
         abort=abort,
         streak=tuple(streak) if abort is None else abort_streak,
+    )
+
+
+def _outcome_with_abort(
+    phase: Phase,
+    experiment: Experiment,
+    study: optuna.Study,
+    trial: optuna.trial.FrozenTrial,
+    outcome: str,
+    *,
+    metric: float | None = None,
+    cause: str | None = None,
+    fatal_policy: str | None = None,
+) -> JsonObject:
+    """Allocate a completion sequence and attach the abort this outcome trips.
+
+    :param Phase phase: Phase whose failure limit applies.
+    :param Experiment experiment: Config supplying the bounds under which the outcome was read.
+    :param optuna.Study study: Study whose outcomes precede this one.
+    :param optuna.trial.FrozenTrial trial: Settling trial, with its evidence attributes.
+    :param str outcome: Terminal outcome.
+    :param float | None metric: Measured value for a success.
+    :param str | None cause: Failure explanation, when present.
+    :param str | None fatal_policy: Fatal error policy, when present.
+    :return JsonObject: The outcome and any abort to write together.
+    """
+    events, recovery_boundary = _recorded_outcome_events(study)
+    measured = outcome == "success" or _has_measurement(events)
+    state = _replay_outcome_events(events, recovery_boundary, experiment, measured=measured)
+    if not measured and state.abort is not None:
+        # A parallel worker can trip a streak on its own while an empty rerun holds the stop.
+        # Record that abort too, so it survives if another worker releases the empty rerun.
+        measured = True
+        state = _replay_outcome_events(events, recovery_boundary, experiment, measured=True)
+    counted = _counted_outcome(outcome, metric, trial, experiment, measured=measured)
+    abort = _abort_decision(
+        phase,
+        trial.number,
+        counted,
+        completion_sequence=state.max_sequence,
+        consecutive_failures=state.consecutive_failures,
+        abort_recorded=state.abort is not None,
+        cause=cause,
+        fatal_policy=fatal_policy,
+    )
+    return _trial_outcome_payload(
+        state.max_sequence + 1,
+        outcome,
+        metric=metric,
+        cause=cause,
+        policy=fatal_policy,
+        abort=abort,
     )
 
 

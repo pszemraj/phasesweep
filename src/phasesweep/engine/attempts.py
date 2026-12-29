@@ -26,7 +26,6 @@ from phasesweep.engine.errors import (
 from phasesweep.engine.ledger import open_registry_study
 from phasesweep.engine.optuna import (
     DrawHistory,
-    _counted_outcome,
     _study_phase,
     tpe_feasibility,
 )
@@ -523,36 +522,27 @@ def _record_stale_trial_outcome(
     :raises StudyStorageUnavailableError: Recovery could not read or commit the decision.
     """
     from phasesweep.engine.study_policy import (
-        _abort_decision,
-        _load_phase_policy_state,
+        _outcome_with_abort,
         _recorded_outcome_sequence,
     )
 
     try:
-        # Validating the completion order first refuses a duplicate sequence even when this
-        # trial already holds its verdict.
-        max_sequence = _recorded_outcome_sequence(study)
         # The stored trial holds the constraint values the caller recorded after ``trial``.
         stored = study._storage.get_trial(trial._trial_id)
         if _parsed_trial_outcome(stored.user_attrs.get(TRIAL_OUTCOME_ATTR)) is not None:
+            _recorded_outcome_sequence(study)
             return
-        abort = None
-        if policy is not None:
-            policy_phase, producing = policy
-            state = _load_phase_policy_state(study, producing)
-            abort = _abort_decision(
-                policy_phase,
-                trial.number,
-                _counted_outcome(outcome, metric, stored, producing),
-                completion_sequence=max_sequence,
-                consecutive_failures=state.consecutive_failures,
-                abort_recorded=state.abort is not None,
-            )
         if outcome == "interrupted" and cause is None:
             cause = "the run ended while this trial was running"
-        payload = _trial_outcome_payload(
-            max_sequence + 1, outcome, metric=metric, cause=cause, abort=abort
-        )
+        if policy is not None:
+            policy_phase, producing = policy
+            payload = _outcome_with_abort(
+                policy_phase, producing, study, stored, outcome, metric=metric, cause=cause
+            )
+        else:
+            payload = _trial_outcome_payload(
+                _recorded_outcome_sequence(study) + 1, outcome, metric=metric, cause=cause
+            )
         optuna.Trial(study, trial._trial_id).set_user_attr(TRIAL_OUTCOME_ATTR, payload)
     except StudySchemaMismatchError:
         raise
