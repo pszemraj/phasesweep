@@ -9,8 +9,7 @@ import shutil
 import signal
 import subprocess
 import sys
-import time
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -21,7 +20,7 @@ from phasesweep.config.models import Experiment
 from phasesweep.mcp.errors import McpToolError
 from phasesweep.mcp.runs import RunStore
 from phasesweep.mcp.tools import PhaseSweepMCP
-from tests.conftest import console_script, copy_fake_train, write_trainer
+from tests.conftest import console_script, copy_fake_train, wait_for_condition, write_trainer
 from tests.mcp_helpers import (
     cancel_mcp_run_quietly,
     make_mcp_app,
@@ -205,14 +204,6 @@ def _copy_refusal(copy: Path, original: Path, shared: str) -> str:
     )
 
 
-def _wait(condition: Callable[[], bool], what: str) -> None:
-    """Poll ``condition`` for up to a minute, failing with ``what`` it waited for."""
-    deadline = time.monotonic() + 60
-    while not condition():
-        assert time.monotonic() < deadline, what
-        time.sleep(0.05)
-
-
 def _trainer_ending(project: Path) -> dict[str, object]:
     """Wait for the project's one unrecorded trainer to exit and return its lifecycle record."""
     (entry,) = (project / "runs" / "t" / "attempts").glob("*.json")
@@ -225,7 +216,7 @@ def _trainer_ending(project: Path) -> dict[str, object]:
         record.update(json.loads(lifecycle.read_text(encoding="utf-8")))
         return record["state"] == "exited"
 
-    _wait(exited, "the trainer exited")
+    assert wait_for_condition(exited, timeout=60, interval=0.05), "the trainer exited"
     return record
 
 
@@ -260,7 +251,9 @@ def _train_trial_1(runs: PhasesweepRuns, config: Path, gate: Path) -> subprocess
     """Start ``config`` and return its controller once trial 1 trains, held by ``gate/hold-1``."""
     (gate / "hold-1").touch()
     live = runs.spawn(config)
-    _wait(lambda: (gate / "reached-1").exists() or live.poll() is not None, "trial 1 started")
+    assert wait_for_condition(
+        lambda: (gate / "reached-1").exists() or live.poll() is not None, timeout=60, interval=0.05
+    ), "trial 1 started"
     assert live.poll() is None, runs.log.read_text()
     return live
 
@@ -670,7 +663,9 @@ def _copy_during_mcp_run(tmp_path: Path, gate: Path) -> tuple[PhaseSweepMCP, Run
     app, _, store = make_mcp_app(write_mcp_catalog(tmp_path, {"srv": config}, allow=allow))
     run_id = app.launch("srv")["run_id"]
     assert isinstance(run_id, str)
-    _wait((gate / "reached-0").exists, "trial 0 started")
+    assert wait_for_condition((gate / "reached-0").exists, timeout=60, interval=0.05), (
+        "trial 0 started"
+    )
     copy = tmp_path / "copy"
     shutil.copytree(original, copy)
     copy_catalog = write_mcp_catalog(
@@ -713,7 +708,11 @@ def test_recover_run_naming_a_copied_projects_catalog_leaves_the_originals_train
         handle = store.get(run_id)
         assert handle is not None and handle.pid is not None
         os.kill(handle.pid, signal.SIGKILL)
-        _wait(lambda: app.status(run_id)["run"]["recovery_required"] is True, "the runner died")
+        assert wait_for_condition(
+            lambda: app.status(run_id)["run"]["recovery_required"] is True,
+            timeout=60,
+            interval=0.05,
+        ), "the runner died"
         refused = recover_run_cli(
             store.log_path(run_id).parent.parent, run_id, confirm=True, catalog=copy_catalog
         )

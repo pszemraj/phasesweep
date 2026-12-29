@@ -54,6 +54,7 @@ from phasesweep.runtime.shutdown import PhaseSweepShutdown
 from phasesweep.runtime.terminal import REPORT_LOGGER
 from tests.conftest import (
     addressed_phase_study,
+    interrupt_self_after,
     make_experiment,
     phase_trials,
     write_experiment_config,
@@ -120,13 +121,9 @@ def test_a_shutdown_waits_for_parallel_workers_to_record_their_own_trials(
 
     monkeypatch.setattr(phase_module, "_record_outcome", slow_interruption)
 
-    def interrupt_once_both_trainers_run() -> None:
-        deadline = time.monotonic() + 30.0
-        while len(list(reached.iterdir())) < 2 and time.monotonic() < deadline:
-            time.sleep(0.05)
-        os.kill(os.getpid(), signal.SIGINT)
-
-    sender = threading.Thread(target=interrupt_once_both_trainers_run, daemon=True)
+    sender = threading.Thread(
+        target=interrupt_self_after, args=(lambda: len(list(reached.iterdir())) >= 2,), daemon=True
+    )
     sender.start()
     with pytest.raises(PhaseSweepShutdown) as stopped:
         run_experiment(exp)

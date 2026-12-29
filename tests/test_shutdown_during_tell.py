@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import csv
-import os
 import signal
 import subprocess
 import sys
 import threading
-import time
 from pathlib import Path
 
 import pytest
@@ -21,6 +19,7 @@ from phasesweep.runtime.shutdown import (
 )
 from tests.conftest import (
     console_script,
+    interrupt_self_after,
     make_experiment,
     phase_trials,
     write_experiment_config,
@@ -114,13 +113,7 @@ def test_sigint_during_an_in_memory_trial_leaves_trials_csv_with_its_settled_tri
     )
     experiment = make_experiment(workdir=tmp_path / "runs", trainer=trainer, n_trials=1)
 
-    def interrupt_once_the_trainer_runs() -> None:
-        deadline = time.monotonic() + 30.0
-        while not started.exists() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        os.kill(os.getpid(), signal.SIGINT)
-
-    sender = threading.Thread(target=interrupt_once_the_trainer_runs, daemon=True)
+    sender = threading.Thread(target=interrupt_self_after, args=(started.exists,), daemon=True)
     sender.start()
     with pytest.raises(PhaseSweepShutdown):
         run_experiment(experiment)

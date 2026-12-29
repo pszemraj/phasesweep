@@ -1336,6 +1336,31 @@ def write_trainer(path: Path, body: str) -> Path:
     return path
 
 
+def wait_for_condition(condition: Callable[[], bool], *, timeout: float, interval: float) -> bool:
+    """Poll a condition against a monotonic deadline.
+
+    :param Callable[[], bool] condition: Check repeated until it holds or time runs out.
+    :param float timeout: Polling deadline in seconds from the first check.
+    :param float interval: Seconds between checks.
+    :return bool: Whether the condition held.
+    """
+    deadline = time.monotonic() + timeout
+    while not condition():
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(interval)
+    return True
+
+
+def interrupt_self_after(condition: Callable[[], bool]) -> None:
+    """Send SIGINT to this test process once the condition holds or 30 seconds expire.
+
+    :param Callable[[], bool] condition: Check for the trainer or trainers to have started.
+    """
+    wait_for_condition(condition, timeout=30.0, interval=0.05)
+    os.kill(os.getpid(), signal.SIGINT)
+
+
 def assert_descendant_dies(pid: int, *, on_timeout_msg: str) -> None:
     """Poll until ``pid`` is gone; if it outlives the deadline, SIGKILL it and fail.
 
