@@ -150,7 +150,7 @@ def test_a_parent_change_to_a_key_the_child_replaces_keeps_the_child_study() -> 
 
 
 @pytest.mark.integration
-def test_a_changed_parent_winner_runs_the_child_in_a_new_study_and_a_reverted_one_trains_nothing(
+def test_reverted_parent_winner_trains_nothing(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A grown parent with a new winner runs the child again in a second study and says so, keeps the first study's trials, and a renamed parent whose winner is the first one again gives it a third study from the trials of the first, which launches nothing."""

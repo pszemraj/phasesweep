@@ -519,7 +519,7 @@ def test_a_changed_goal_keeps_the_retries_that_completed_a_groups_members(
     assert winner.params["x"] in {trial.params["x"] for trial in kept}
 
 
-def test_a_lowered_target_names_no_raise_once_every_repeat_was_measured(tmp_path: Path) -> None:
+def test_lowered_target_with_all_repeats_measured(tmp_path: Path) -> None:
     """Every repeat of both values finished, then the target is lowered to one group and a bound leaves out both. No raise launches a trial, so the refusals of the dry run and the run name none, and ``status`` reads on."""
     trainer, launches = _trainer(tmp_path)
     shape = {
@@ -540,7 +540,7 @@ def test_a_lowered_target_names_no_raise_once_every_repeat_was_measured(tmp_path
     assert len(_launched(launches)) == 4
 
 
-def test_a_key_restored_after_a_repeats_retry_gives_the_trial_back_to_no_member(
+def test_restored_key_keeps_repeat_retry_spent(
     tmp_path: Path,
 ) -> None:
     """One of two repeat groups left out the key that the config read for a while, which retried that member. Back at the first key five trials are spent, and the sixth holds no whole group."""

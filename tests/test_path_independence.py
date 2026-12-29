@@ -45,7 +45,7 @@ def _search(
         ),
     ],
 )
-def test_a_detour_costs_the_trials_it_trained_and_no_others(
+def test_detour_costs_only_its_own_trials(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
     detours: list[tuple[JsonObject, str]],
@@ -83,7 +83,7 @@ def test_a_detour_costs_the_trials_it_trained_and_no_others(
 
 
 @pytest.mark.parametrize("respelled", [False, True], ids=["unchanged", "in-another-order"])
-def test_a_slot_that_lapsed_takes_nothing_from_a_later_raise(
+def test_lapsed_slot_leaves_later_raise(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, respelled: bool
 ) -> None:
     """Two values had three trials, one more than they needed, though x=1 failed. Three values that join them under five trials use it. The next raise by one retries x=1, whether or not the edit opens a new study."""
@@ -108,9 +108,7 @@ def test_a_slot_that_lapsed_takes_nothing_from_a_later_raise(
     assert launches.read_text().splitlines() == [*before, "1.0 0.0 0.0"]
 
 
-def test_a_dry_run_counts_the_launches_of_a_gate_put_back(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
+def test_dry_run_counts_restored_gate(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     """A gate that refuses x=1 is added, dropped, and put back with one more trial. The gate already refused that result once, so the dry run names the one retry instead of leaving it open."""
     trainer, launches = write_xy_trainer(tmp_path)
 
