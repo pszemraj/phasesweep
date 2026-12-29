@@ -206,7 +206,7 @@ Within `phasesweep.engine`, responsibilities map to modules as follows:
 | Typed engine failures | `errors` |
 | Resume selection and continuation preflight | `resume`, `study_policy`, `guards` |
 | The trainer environment a study's trials share, and the launch checks on it, the trainer directory and the trial program | `launch_environment` |
-| Ledger storage: the only module that constructs Optuna storage | `ledger` |
+| Ledger storage and read-only ledger inspection | `ledger` |
 | Locks and stale-attempt cleanup | `locking`, `attempts`, `cleanup` |
 | Root ownership and retained evidence checks | `artifact_roots`, `evidence` |
 | Paths, state records, and fingerprints | `paths`, `state`, `fingerprints` |
@@ -222,15 +222,19 @@ Within `phasesweep.engine`, responsibilities map to modules as follows:
 
 `mcp.recovery.recover_run` implements [operator recovery](mcp.md#run-state-and-recovery); the CLI owns its arguments and rendering.
 
-The ordinary control flow is:
+A run [claims the ledger](invariants.md#lock-and-ledger-order) before it [checks for surviving trainers](invariants.md#54-a-run-waits-for-a-killed-runs-trainers-before-recovery).
 
 ```mermaid
 flowchart TD
     cli["CLI or detached MCP runner"] --> run["run.run_experiment"]
     run --> locks["take experiment lock and check the host sweep guard"]
-    locks --> preflight["check and bind the artifact root and ledger, recover interrupted attempts and check continuation"]
+    locks --> ledger["validate and claim the ledger"]
+    ledger --> left{"registered attempts?"}
+    left -->|yes| wait["check refusals and await trainers the run still needs"]
+    wait --> preflight["recover attempts and check continuation"]
+    left -->|no| preflight
     preflight --> phase["phase._run_phase"]
-    phase --> retained["re-read kept attempts of the phase's other studies when available"]
+    phase --> retained["reuse matching trials and re-read retained evidence as needed"]
     retained --> work{"trials to launch?"}
     work -->|yes| claim["pass launch checks and claim the generation once"]
     work -->|no| select
@@ -241,7 +245,7 @@ flowchart TD
     select --> next{"more phases?"}
     next -->|yes| phase
     next -->|no| changed{"claimed, or no matching publication?"}
-    changed -->|yes| generation["write immutable generation"]
+    changed -->|yes| generation["claim if needed and write immutable generation"]
     changed -->|no| replay["reuse the matching publication and restore it as current if needed"]
     generation --> prepare["prepare an MCP snapshot when applicable"]
     prepare --> pointer["commit last-successful pointer"]

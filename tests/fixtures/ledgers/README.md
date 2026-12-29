@@ -12,11 +12,11 @@ Use [`golden_publication`](../../ledger_fixtures.py) for a temporary copy and it
 
 ## Inventory
 
-| Fixture | Backend | Study schema | Binding schema | `tree` verdict | `ledger-only` verdict |
+| Fixture | Backend | Study schema | Binding schema | `tree` format check | `ledger-only` format check |
 | --- | --- | --- | --- | --- | --- |
 | `current-journal` | journal | 31 | 39 | ok | ok |
 
-`tree` reads the artifact root after relocating its bindings. Its generation has a schema 6 `reproducibility.json` with `visible_params_at_launch: null`. `ledger-only` points the same journal at a workdir that has never existed. The format scan passes. The journal's studies still belong to their original artifact root, so the matrix expects dry runs and MCP recovery preflight to refuse them. The table shows the verdicts before these path-specific expectations.
+`tree` extracts both the artifact root and the journal, then relocates their bindings before taking the snapshot. Its generation has a schema 6 `reproducibility.json` with `visible_params_at_launch: null`. `ledger-only` extracts the journal and its lock files and points the config at a workdir that has never existed. The journal passes the format scan in both modes. In `ledger-only`, `run --dry-run` and `mcp recover-run` without `--confirm` refuse because the studies still belong to the original artifact root.
 
 The [read-path matrix](../../test_ledger_read_paths.py) checks the [read-path invariant](../../../docs/invariants.md#6-read-paths-construct-and-write-nothing) and verifies that recovery preflight leaves the fixture and MCP state untouched.
 
@@ -24,10 +24,11 @@ The manifest records the generating toolchain: PhaseSweep Git revision, Optuna, 
 
 ## Regeneration
 
-The fixture is regenerated, never hand-edited. From the repository root:
+Regenerate the fixture from the repository root, then run its read-path tests.
 
 ```bash
 python -m tests.fixtures.make_ledger_fixtures
+pytest tests/test_ledger_read_paths.py
 ```
 
 `--out DIR` selects the output directory, `--notes TEXT` replaces the manifest notes and `-v` raises log verbosity.

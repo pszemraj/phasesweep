@@ -340,22 +340,25 @@ The host lock directory holds [GPU leases](#gpu-isolation) and sweep markers nam
 
 ### Inspect the ledger with Optuna
 
-The ledger is an ordinary Optuna journal. It names each study `<experiment>::<phase>::<digest>`, with `::2` and so on added for a search, a setting or a name you came back to, and `optuna studies` lists them all. `phasesweep status <config>` prints its real path, with symlinks resolved, as `ledger_path` (`null` for `storage: null`). Optuna's CLI reads the journal in place without writing to it, so these commands are safe while a sweep runs:
+For a persistent sweep, copy `ledger_path` from `phasesweep status CONFIG` and choose the full study name from `optuna studies`. Returning to an earlier search, reading setting or phase name can add a suffix such as `::2`. These commands read the journal in place while a sweep runs.
 
 ```bash
-optuna studies --storage <ledger_path> --storage-class JournalFileBackend
-optuna trials --study-name '<experiment>::<phase>::<digest>' --storage <ledger_path> --storage-class JournalFileBackend
-optuna best-trial --study-name '<experiment>::<phase>::<digest>' --storage <ledger_path> --storage-class JournalFileBackend
+ledger_path='/path/from/status/study.journal'
+optuna studies --storage "$ledger_path" --storage-class JournalFileBackend
+study_name='<experiment>::<phase>::<digest>'
+optuna trials --study-name "$study_name" --storage "$ledger_path" --storage-class JournalFileBackend
+optuna best-trial --study-name "$study_name" --storage "$ledger_path" --storage-class JournalFileBackend
 ```
 
-Copy `ledger_path` exactly: Optuna creates an empty journal at a path that does not exist yet. Optuna lists an `INFEASIBLE` trial as `COMPLETE` and an `INTERRUPTED` one as `FAIL`.
+Copy `ledger_path` exactly because Optuna creates an empty journal at a path that does not exist yet. Optuna lists an `INFEASIBLE` trial as `COMPLETE` and an `INTERRUPTED` one as `FAIL`. Its `best-trial` selects an individual trial. Use [`show-winners`](#read-winners) for PhaseSweep's selection, which applies its bounds and ranks complete repeat groups.
 
-For the web dashboard, install `optuna-dashboard` and serve a copy of the ledger:
+For the web dashboard, serve a copy of the ledger.
 
 ```bash
 pip install optuna-dashboard
-cp <ledger_path> /tmp/<experiment>.journal
-optuna-dashboard /tmp/<experiment>.journal
+snapshot_dir=$(mktemp -d)
+cp "$ledger_path" "$snapshot_dir/study.journal"
+optuna-dashboard "$snapshot_dir/study.journal"
 ```
 
 > [!WARNING]
@@ -506,7 +509,7 @@ Reading settings determine how a finished trainer's output becomes a result. The
 
 **Re-read kept attempts.** Before and between launch batches, the addressed study looks for work that other studies of the same phase trained with matching trainer inputs. A study from before you inserted, removed or replaced an earlier phase counts only if its trials ran under the same [tracked environment](#resolve-a-changed-study-or-trainer-environment) as the phase's own or, when it has none, as the launch. It adds that work in the order it was launched, before it launches anything itself. A kept result can fill a queued rerun without starting the trainer. A goal-only change can reuse the recorded score directly. A re-read can also recover evidence restored after an earlier read failed. A trainer that crashed, timed out or left processes the guardian had to terminate keeps its failure. A trial [taken from another phase](#reuse-the-parents-result) stays in the study that took it, and the addressed study takes the result again from the phase that trained it. See [the re-read invariant](invariants.md#36-a-changed-reading-setting-re-reads-kept-evidence-and-never-retrains) for how each sampler matches attempts.
 
-Every re-read consumes run budget and keeps the rows it commits before interruption. Missing evidence fails the read. See [what survives pruning](#pruning-trial-directories) for retained files and gate verdicts, and [tracker recovery](#trial-execution-and-evidence) for evidence that stays pending. With `allow_incomplete_on_timeout`, a partial result that the phase accepted at this `n_trials` still stands after a re-read, without a launch, as long as one of its trials can win.
+Every re-read consumes run budget and keeps the rows it commits before interruption. Missing evidence fails the read. See [what survives pruning](#pruning-trial-directories) for retained files and gate verdicts, and [tracker recovery](#trial-execution-and-evidence) for evidence that stays pending. At the same `n_trials`, a re-read keeps an [accepted partial result](#timeouts-cleanup-and-continuation) if it still meets the partial-winner requirements.
 
 **Continue after re-reading.** The run schedules work still owed. [CMA-ES refits its batches](invariants.md#29-a-seeded-phase-draws-by-position-so-an-interruption-never-repeats-or-skips-a-draw) before drawing again. [Retire a standing abort](#timeouts-cleanup-and-continuation) before attempting new work.
 
@@ -564,7 +567,7 @@ The warning is not stored; a run that replays the phase logs it again, and `show
 
 ![Phase depth trains n_layers 8 and 6 at lr 0.0001, and n_layers 8 wins. Phase learning_rate keeps n_layers 8 and tries lr 0.0001 and 0.0003. It reuses the depth winner's result for lr 0.0001 and trains only lr 0.0003.](images/reuse-parent-result.svg)
 
-Within one `experiment`, a trainer input is trained once. A phase with a [finite search space](config.md#search-spaces-and-samplers) or a [fixed configuration](config.md#phase-composition) reuses a matching input that another phase finished training, including a phase you removed. So does a continuous search with a sampler `seed` when one of its draws comes to that input, as it can after an edit. The phase reads the result under its own metric, constraints and gates. The reused trial keeps the original directory and evidence and counts toward `n_trials`.
+Within one experiment, a [finite search](config.md#search-spaces-and-samplers) or [fixed configuration](config.md#phase-composition) can reuse a finished trial from another phase, even one you removed. A continuous search with a sampler `seed` can reuse a trial when it draws the same input. The phase reads the result under its own metric, constraints and gates. The reused trial keeps the original directory and evidence and counts toward `n_trials`.
 
 A child with a finite search space draws the configuration it inherits first under any sampler, when the space holds every value its parents ran at: the inherited value, or else the one in `trainer_config`. With `repeats`, the whole first group is that configuration.
 
@@ -578,7 +581,7 @@ Two trials have the same input when all of these match:
 
 A sampler still decides what it tries. When `n_trials` covers the whole search space, a phase takes every result there is before it launches anything. Below that, it takes a result once its sampler draws that configuration.
 
-An independent [continuous search](config.md#search-spaces-and-samplers) keeps trials from its own earlier studies. Under the same [tracked environment](#resolve-a-changed-study-or-trainer-environment), a renamed phase goes on from everything its old name left: finished results, failures, the checkpoint of an interrupted trial, which continues in its directory under the old name, and a trainer that outlived a killed run.
+An independent [continuous search](config.md#search-spaces-and-samplers) keeps trials from its own earlier studies. Under the same [tracked environment](#resolve-a-changed-study-or-trainer-environment), a renamed phase goes on from everything its old name left: finished results, failures, the directory of an interrupted trial under the old name, and a trainer that outlived a killed run.
 
 PhaseSweep tells a renamed phase by comparing the config with the one before it, and reads the edit in the way that needs the fewest changes. `lr` can become `rate`, also with a wider range or another sampler. It can become `lr_coarse` while `lr` searches a narrower range, which keeps the trials that lie in it, or `lr_adam` while `lr` becomes a phase for another optimizer. Numbered phases can shift: when `phase1` is dropped and `phase2` and `phase3` move up, each keeps its own trials, also if `phase1` is put back later. A phase can sit out a run: comment out the branch of one optimizer, and once it is back it goes on from its trials and checkpoints. A phase that no edit touched counts none of the trials of a dropped neighbour. A phase added beside others is a new search, also over the same values with another sampler, over a part of them or over a wider range. It goes on from an earlier search only if it runs that very search, or for values that no other phase searches any more.
 
@@ -586,7 +589,7 @@ A search can be split and merged. When one search over two optimizers becomes a 
 
 Some edits read in two ways. If `phase1` searched 0 to 1, `phase2` searched 0 to 0.5 and only a `phase1` with 0 to 0.5 is left, either `phase1` was narrowed or `phase2` was renumbered. The phase then goes on from the trials of both, so no result is lost. If its range also moved, only the closer one may count. Their finished trials count toward `n_trials` together, so an interrupted one can wait until you raise it.
 
-The first phase to draw an interrupted trial continues it from the checkpoint. This includes a finite or seeded search that draws the same input even if another phase ran the interrupted trial. The phase that originally ran it can take the result. A phase keeps the results it took through later edits, like the trials it trained.
+The first phase to draw an interrupted trial can [rerun it in its original directory](#interrupted-trials-rerun), even if another phase started the trial. That phase can then take the result. A phase keeps the results it took through later edits under the same rules as trials it trained.
 
 Trainer code changes leave finished trials reusable. The [`code_revision` check](#confound-verdicts) flags rankings that mix versions. See [when to start a fresh experiment](#timeouts-cleanup-and-continuation) after a trainer defect and [`repeats`](config.md#repeats) for measuring variation.
 
@@ -710,7 +713,7 @@ For readable, settled studies, the dry run applies the run's checks and messages
 
 Several refused studies produce one combined refusal. Before phase previews, the dry run compares each reached study's config with the recorded one. For phases that would launch, it checks the [trainer's environment cohort, directory and program](config.md#trainer-contract) just as a run does before allocating trials. The cohort includes recorded `RUNNING` trials. An inheriting phase uses the study its known inherited values address. If a phase with recorded studies still has placeholder values, the preview gives a sample command and leaves launch checks to the run.
 
-The dry run accounts for [kept attempts in other reading studies](#correct-a-reading-setting) that would fill the study's next trials, by walking those trials the way a run does, once assuming every re-read measures within the current bounds and once assuming every one fails. For adaptive samplers it counts only attempts inside the target search space. Each projection reads the target after its re-reads, so a draw whose re-read would fail counts the retry the target's remainder owes it. The preview leaves the launch count conditional when the two disagree, and [starts it at 0](#correct-a-reading-setting) when either is refused. When both are refused, the dry run refuses too (exit 1). Both run modes check the trainer before reading when a launch is inevitable. A live run checks whether it can launch any remaining work once the readings are known.
+The dry run accounts for [kept attempts in other reading studies](#correct-a-reading-setting) that would fill the study's next trials, by walking those trials the way a run does, once assuming every re-read measures within the current bounds and once assuming every one fails. For adaptive samplers it counts only attempts inside the target search space. Each projection reads the target after its re-reads, so a draw whose re-read would fail counts the retry the target's remainder owes it. The preview leaves the launch count conditional if the projections disagree or the sampler needs a re-read score to choose a draw. The upper bound includes the work that mixed outcomes could leave. When a projection is refused the range [starts at 0](#correct-a-reading-setting). When both are refused, the dry run refuses too (exit 1). Both run modes check the trainer before reading when a launch is inevitable. A live run checks whether it can launch any remaining work once the readings are known.
 
 When the ledger cannot be read, the dry run ends with the error and exit status a run gives. For a stale `RUNNING` trial with a recorded outcome or trainer exit, the dry run projects recovery and checks whether kept attempts cover the remaining work, including queued reruns.
 
@@ -755,7 +758,7 @@ Tables keep their natural width and [prose follows the report width](#environmen
 
 `show-winners CONFIG` reads each phase's usable winner from the current generation, falling back to its validated published winner when that generation has none. It does not search older unpublished generations. A `# winner generation:` line says which generation holds a winner, and whether it is published, only when that generation or the one that trained the winning trial differs from the generation shown. Both published and unpublished results keep their producing metric, phase plan, annotations and, with `override_format: argparse`, `trainer_config` base; a comment marks a generation or phase that no longer matches the current config. Config-agreement labels compare the producing phase plan with the corresponding prefix of the loaded configuration: appended pending phases preserve agreement, while changes to producing phases or metric semantics do not. With `execution.cwd` unset, the labels from `show-winners` and `status` judge the trainer directory the generation recorded, so a read from another directory still matches; `run` and `run --dry-run` compare the directory they start in, where the trainer would run.
 
-Each phase prints its comment, objective, params, effective overrides, completion flags, observations, repeat spread and confound summary, or `(no winner yet)`. A winner whose trial recorded its code state adds `# winner code:` with the full commit its trial launched under, from the trial's own [code state](#trainer-code-state), so a winner carried from an earlier generation shows the code that produced it; uncommitted changes add the path of their patch. Under `storage: null` no ledger keeps the trial, so the commit comes from the state the winner's `code_revision` check lists for it, and a winner whose check is `n/a`, as with a single ranked trial, gets no line.
+Each phase prints its comment, objective, params, effective overrides, completion flags, observations, repeat spread and confound summary, or `(no winner yet)`. A winner whose trial recorded its code state adds `# winner code:` with the full commit its trial launched under, from the trial's own [code state](#trainer-code-state), so a winner carried from an earlier generation shows the code that produced it. Uncommitted changes add the path of their patch. When the ledger cannot supply the trial, as with `storage: null`, the command uses the winner's `code_revision` check if it identifies exactly one state for that trial. The line is omitted if the check is `n/a` or lists multiple states for the trial, as can happen after an in-place rerun under changed code.
 
 `tie_groups` lists repeat configurations within the [noise band](#confound-verdicts) with their params, gap, pooled standard error of the difference and threshold. For `reduce: median`, it lists exact ties at gap 0 with a null standard error and threshold. A null `tie_groups` means the retained trial details are unavailable. `cost_advisory_status` distinguishes `not_configured`, `unavailable`, `no_cheaper_configuration` and `available`. See [search advisories](#a-winner-at-the-edge-of-the-search) for `edge_advisory`, `edge_advisory_status` and `inherited_advisory`.
 
