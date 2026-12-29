@@ -76,6 +76,7 @@ from phasesweep.evidence.models import (
     JsonEnvelopeExtractor,
     JsonExtractor,
     LogRegexExtractor,
+    ObjectiveExtractor,
     WandbExtractor,
     WandbQuery,
     WandbSummaryRequiredGate,
@@ -1622,6 +1623,44 @@ def manual_clock(monkeypatch: pytest.MonkeyPatch) -> ClockFactory:
     :return ClockFactory: Clock installer bound to the fixture's patch scope.
     """
     return partial(install_manual_clock, monkeypatch)
+
+
+def cut_first_evidence_read(
+    monkeypatch: pytest.MonkeyPatch, manual_clock: ClockFactory
+) -> list[float | None]:
+    """Make the first evidence read outlast the phase deadline, without waiting it out.
+
+    Before the read starts, the clock of the phase loop, the trial's extraction and the
+    evidence reader jumps past every deadline, as a read that slow would leave it; the real
+    reader's own deadline check then refuses it. The trainer before it ran on the real clock,
+    and a later run in the test gets a whole budget on the shifted one.
+
+    :param pytest.MonkeyPatch monkeypatch: Fixture that restores the patched evidence reader.
+    :param ClockFactory manual_clock: Factory for clock shared by phase, trial and evidence reader.
+    :return list[float | None]: Filled with the deadline the slowed read was given.
+    """
+    import phasesweep.engine.phase as phase_mod
+    import phasesweep.engine.trial as trial_mod
+    import phasesweep.evidence.evaluation as evaluation_mod
+
+    clock = manual_clock(phase_mod, trial_mod, evaluation_mod, base="real", sleep="noop")
+    real_extractor = trial_mod.run_extractor
+    read_under: list[float | None] = []
+
+    def slow_once(
+        ctx: TrialContext,
+        cfg: ObjectiveExtractor,
+        *,
+        deadline: float | None = None,
+        provenance: JsonObject | None = None,
+    ) -> float:
+        if not read_under:
+            read_under.append(deadline)
+            clock.now = 10_000.0
+        return real_extractor(ctx, cfg, deadline=deadline, provenance=provenance)
+
+    monkeypatch.setattr(trial_mod, "run_extractor", slow_once)
+    return read_under
 
 
 def announce_start(started: Path) -> str:

@@ -5,7 +5,6 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
-import optuna
 import pytest
 
 from phasesweep import run_experiment
@@ -21,27 +20,19 @@ from phasesweep.engine.fingerprints import (
     study_address,
 )
 from phasesweep.engine.locking import _experiment_lock
-from phasesweep.engine.paths import _attempt_dir, _trial_dir_for
-from phasesweep.engine.state import (
-    ATTEMPT_ID_ATTR,
-    GENERATION_ID_ATTR,
-    TRIAL_DIR_ATTR,
-)
 from phasesweep.errors import OperatorAction, PhaseSweepError
-from phasesweep.evidence.baseline import write_evidence_baseline
 from phasesweep.mcp import failures as mcp_failures
 from phasesweep.runtime.json import JsonObject
-from phasesweep.runtime.process import write_attempt_lifecycle
 from tests.conftest import (
-    add_synthetic_trial,
+    ClockFactory,
     bounded_metric,
     count_launches,
+    cut_first_evidence_read,
     invoke_cli,
     invoke_cli_boundary,
     json_key_metric,
     make_experiment,
     parent_child_experiment,
-    phase_study,
     phase_trials,
     write_experiment_config,
     write_flaky_trainer,
@@ -415,47 +406,28 @@ def test_the_dry_run_plans_the_launches_ahead_of_a_phase_that_ended_without_a_wi
     assert "    y  launch count unresolved until 'x' selects x" in planned
 
 
-def _add_pending_evidence(experiment: Experiment, phase: str) -> None:
-    """Add a RUNNING trial whose trainer exited cleanly, so its evidence awaits extraction."""
-    study = phase_study(experiment, phase)
-    directory = _trial_dir_for(experiment, phase, len(study.trials), attempt_id="pending")
-    directory.mkdir(parents=True)
-    attempt_dir = _attempt_dir(directory.parent, "pending")
-    attempt_dir.mkdir(parents=True)
-    write_attempt_lifecycle(
-        attempt_dir,
-        attempt_id="pending",
-        state="exited",
-        ended_by="trainer",
-        return_code=0,
-        duration_seconds=1.0,
-    )
-    write_evidence_baseline(experiment, experiment.phase(phase), directory, attempt_dir)
-    add_synthetic_trial(
-        study,
-        state=optuna.trial.TrialState.RUNNING,
-        user_attrs={
-            ATTEMPT_ID_ATTR: "pending",
-            GENERATION_ID_ATTR: "pending-generation",
-            TRIAL_DIR_ATTR: str(directory),
-        },
-    )
-
-
-def test_a_dry_run_does_not_count_over_a_result_no_run_has_read(tmp_path: Path) -> None:
+@pytest.mark.integration
+def test_a_dry_run_does_not_count_over_a_result_no_run_has_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, manual_clock: ClockFactory
+) -> None:
     """A finished trainer awaits its reading, so the dry run cannot count the grid. While another run holds the lock it asks to retry, and otherwise MCP names the recovery that settles it."""
+
+    trainer, calls = write_flaky_trainer(tmp_path, failures=1)
 
     def grid(n_trials: int) -> Experiment:
         phase = _phase("g", n_trials).model_copy(
             update={
+                "timeout_seconds_per_phase": 60.0,
                 "sampler": Sampler(type="grid", seed=0),
                 "search_space": {"g_x": IntParam(type="int", low=0, high=1)},
             }
         )
-        return _persistent(tmp_path, phase)
+        return _persistent(tmp_path, phase, trainer=trainer)
 
     run_experiment(grid(2))
-    _add_pending_evidence(grid(2), "g")
+    cut_first_evidence_read(monkeypatch, manual_clock)
+    with pytest.raises(TimeoutError, match="while reading the result of trial 2"):
+        run_experiment(grid(3))
 
     with _experiment_lock(grid(3)), pytest.raises(PhaseSweepError) as live:
         run_experiment(grid(3), dry_run=True)
@@ -466,3 +438,5 @@ def test_a_dry_run_does_not_count_over_a_result_no_run_has_read(tmp_path: Path) 
         idle.value, run_id="r0", stage="preflight", cleanup_confirmed=True
     )
     assert "mcp recover-run" in failure["remediation"]
+    run_experiment(grid(3))
+    assert count_launches(calls) == 3

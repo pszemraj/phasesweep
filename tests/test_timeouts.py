@@ -29,8 +29,7 @@ from phasesweep.engine.state import (
 )
 from phasesweep.engine.trial import ExecutedTrial, extract_trial_result
 from phasesweep.errors import PhaseSweepError
-from phasesweep.evidence.evaluation import TrialContext
-from phasesweep.evidence.models import ObjectiveExtractor, compile_wandb_query
+from phasesweep.evidence.models import compile_wandb_query
 from phasesweep.mcp.failures import terminal_failure_payload
 from phasesweep.runtime.json import JsonObject, JsonValue
 from phasesweep.runtime.process import ProcessResult, read_attempt_lifecycle
@@ -38,6 +37,7 @@ from tests.conftest import (
     ClockFactory,
     announce_start,
     count_launches,
+    cut_first_evidence_read,
     cut_trial_at_phase_deadline,
     invoke_cli,
     json_key_metric,
@@ -55,44 +55,6 @@ from tests.conftest import (
     write_trial_zero_trainer,
     write_xy_trainer,
 )
-
-
-def _evidence_read_outlasts_the_deadline(
-    monkeypatch: pytest.MonkeyPatch, manual_clock: ClockFactory
-) -> list[float | None]:
-    """Make the first evidence read outlast the phase deadline, without waiting it out.
-
-    Before the read starts, the clock of the phase loop, the trial's extraction and the
-    evidence reader jumps past every deadline, as a read that slow would leave it; the real
-    reader's own deadline check then refuses it. The trainer before it ran on the real clock,
-    and a later run in the test gets a whole budget on the shifted one.
-
-    :param pytest.MonkeyPatch monkeypatch: Fixture that restores the patched evidence reader.
-    :param ClockFactory manual_clock: Factory for clock shared by phase, trial and evidence reader.
-    :return list[float | None]: Filled with the deadline the slowed read was given.
-    """
-    import phasesweep.engine.phase as phase_mod
-    import phasesweep.engine.trial as trial_mod
-    import phasesweep.evidence.evaluation as evaluation_mod
-
-    clock = manual_clock(phase_mod, trial_mod, evaluation_mod, base="real", sleep="noop")
-    real_extractor = trial_mod.run_extractor
-    read_under: list[float | None] = []
-
-    def slow_once(
-        ctx: TrialContext,
-        cfg: ObjectiveExtractor,
-        *,
-        deadline: float | None = None,
-        provenance: JsonObject | None = None,
-    ) -> float:
-        if not read_under:
-            read_under.append(deadline)
-            clock.now = 10_000.0
-        return real_extractor(ctx, cfg, deadline=deadline, provenance=provenance)
-
-    monkeypatch.setattr(trial_mod, "run_extractor", slow_once)
-    return read_under
 
 
 def _executed_trial(tmp_path: Path, process: ProcessResult) -> ExecutedTrial:
@@ -642,7 +604,7 @@ def test_a_deadline_during_a_finished_trainers_evidence_read_keeps_its_training(
             search_space={"x": IntParam(type="int", low=0, high=10)},
         )
 
-    read_under = _evidence_read_outlasts_the_deadline(monkeypatch, manual_clock)
+    read_under = cut_first_evidence_read(monkeypatch, manual_clock)
     short = make_experiment(persistent=tmp_path, trainer=trainer, phases=[phase(3.0)])
     with pytest.raises(TimeoutError, match="while reading the result of trial 0, which finished"):
         run_experiment(short)
