@@ -241,40 +241,45 @@ def test_a_spent_retry_leaves_the_added_values_their_trials(tmp_path: Path) -> N
 
 
 @pytest.mark.integration
-def test_a_value_added_without_a_raise_trains_alone(tmp_path: Path) -> None:
-    """All three values of a grid crashed, and ``n_trials`` paid for retries of two, which scored. A fourth value trains alone under the same ``n_trials``, which the retries had used up. The third value is retried once ``n_trials`` is above the six trials spent."""
-    trainer, calls = write_flaky_trainer(tmp_path, failures=3)
-
-    def launched(values: list[float], n_trials: int) -> int:
-        before = count_launches(calls)
-        phase = _phase(values, "x", n_trials=n_trials, max_consecutive_failures=9)
-        run_experiment(make_experiment(persistent=tmp_path, trainer=trainer, phases=[phase]))
-        return count_launches(calls) - before
-
-    assert launched(_ORIGINAL[:3], 5) == 5
-    assert launched(_ORIGINAL, 5) == 1
-    assert launched(_ORIGINAL, 6) == 0
-    assert launched(_ORIGINAL, 7) == 1
-
-
-@pytest.mark.integration
-def test_a_value_removed_again_leaves_the_retry_that_made_room_for_it_spent(tmp_path: Path) -> None:
-    """Two of three values crashed, and a raise by one retried the first. A fourth value under the same ``n_trials`` takes the trial of that crash. Once the value is gone again, beside a gate that every trial passes, the crash holds its trial and the second value gets no retry."""
-    trainer, calls = write_flaky_trainer(tmp_path, failures=2)
+@pytest.mark.parametrize(
+    ("failures", "history"),
+    [
+        pytest.param(
+            3,
+            # Three crashes and two retries spend the target before the fourth value arrives.
+            ((3, 5, False, 5), (4, 5, False, 1), (4, 6, False, 0), (4, 7, False, 1)),
+            id="add-without-raising",
+        ),
+        pytest.param(
+            2,
+            # The fourth value takes a failed trial's slot. Removing it and adding a passing
+            # gate do not give that slot back.
+            (
+                (3, 3, False, 3),
+                (3, 4, False, 1),
+                (4, 4, False, 1),
+                (3, 4, True, 0),
+                (3, 5, True, 1),
+            ),
+            id="remove-again-with-gate",
+        ),
+    ],
+)
+def test_search_growth_keeps_spent_retries(
+    tmp_path: Path, failures: int, history: tuple[tuple[int, int, bool, int], ...]
+) -> None:
+    """Adding or removing a value preserves the trials a previously trained grid already spent."""
+    trainer, calls = write_flaky_trainer(tmp_path, failures=failures)
     gate = RequiredFileGate(type="required_file", path="stdout.log")
-
-    def launched(values: list[float], n_trials: int, *gates: RequiredFileGate) -> int:
-        before = count_launches(calls)
-        phase = _phase(values, "x", n_trials=n_trials, max_consecutive_failures=9)
-        phase = phase.model_copy(update={"gates": [*gates]})
+    before = count_launches(calls)
+    for cells, target, gated, launches in history:
+        phase = _phase(_ORIGINAL[:cells], "x", n_trials=target, max_consecutive_failures=9)
+        if gated:
+            phase = phase.model_copy(update={"gates": [gate]})
         run_experiment(make_experiment(persistent=tmp_path, trainer=trainer, phases=[phase]))
-        return count_launches(calls) - before
-
-    assert launched(_ORIGINAL[:3], 3) == 3
-    assert launched(_ORIGINAL[:3], 4) == 1
-    assert launched(_ORIGINAL, 4) == 1
-    assert launched(_ORIGINAL[:3], 4, gate) == 0
-    assert launched(_ORIGINAL[:3], 5, gate) == 1
+        after = count_launches(calls)
+        assert after - before == launches, (cells, target, gated)
+        before = after
 
 
 @pytest.mark.integration
