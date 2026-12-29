@@ -1153,6 +1153,48 @@ def test_a_trainer_past_a_lowered_target_is_stopped(
     assert _launches(harness) == finished + 1
 
 
+@pytest.mark.parametrize("target", [2, 3], ids=["beyond-target", "within-target"])
+@pytest.mark.parametrize(
+    ("sampler", "second", "last"),
+    [(Sampler(type="grid", seed=0), 0.1, 0.0), (Sampler(type="random", seed=0), 0.0, 0.1)],
+    ids=["grid", "random"],
+)
+def test_partial_search_waits_for_a_removed_phase_only_at_its_draw(
+    harness: RerunHarness, target: int, sampler: Sampler, second: float, last: float
+) -> None:
+    """A surviving trainer at the third point only fills a slot when the resumed search reaches it."""
+    continuing = Phase(
+        name="q",
+        n_trials=1,
+        allow_partial_grid=sampler.type == "grid",
+        gpu_policy="none",
+        sampler=sampler,
+        fixed_overrides={"optimizer.lr": 1e-3},
+        search_space={
+            "model.dropout": CategoricalParam(type="categorical", choices=[0.0, 0.1, 0.2])
+        },
+    )
+    first = harness.experiment("killed", continuing)
+    harness.complete(harness.config(first))
+    assert phase_trials(first, "q")[0].params == {"model.dropout": 0.2}
+    removed = _rates(1e-3).model_copy(update={"fixed_overrides": {"model.dropout": last}})
+    interrupted = first.model_copy(update={"phases": [continuing, removed]})
+    harness.interrupt(harness.config(interrupted), 0, signal.SIGKILL)
+
+    phase = continuing.model_copy(update={"n_trials": target})
+    resumed = first.model_copy(update={"phases": [phase]})
+    assert read_trial_tables(resumed).unsettled_trials.wanted == int(target == 3)
+    config = harness.config(resumed)
+    if target == 3:
+        _finish_during_the_wait(harness, config, waiting=1)
+    else:
+        harness.complete(config)
+    assert (_WAITING in harness.log.read_text()) == (target == 3)
+    choices = {row.params["model.dropout"] for row in phase_trials(resumed, "q")}
+    assert choices == ({0.2, second, last} if target == 3 else {0.2, second})
+    assert _launches(harness) == 3
+
+
 @pytest.mark.parametrize("ended", [False, True], ids=["both-live", "one-ended"])
 def test_a_lowered_target_takes_only_the_results_it_has_room_for(
     harness: RerunHarness, ended: bool

@@ -16,6 +16,7 @@ from typing import NamedTuple
 import optuna
 
 from phasesweep.config.models import Experiment, Phase
+from phasesweep.config.search import draws_adaptively, draws_whole_space
 from phasesweep.engine.artifacts import _refresh_recovered_trials_csv
 from phasesweep.engine.attempts import (
     _attempt_subject,
@@ -595,14 +596,21 @@ def _awaited(
         return
     root = _experiment_dir(experiment)
     everything = [*chain(*studies.values())]
-    for phase in continuing_phases(experiment, study, studies, layers) or [
+    continuing = continuing_phases(experiment, study, studies, layers)
+    for phase in continuing or [
         phase
         for phase in experiment.phases
         if phase.name in layers
         and study.study_name in unclaimed_studies(experiment, phase, everything)
     ]:
         drawn, remaining = _drawn_running(
-            experiment, phase, study, studies, layers[phase.name], trials
+            experiment,
+            phase,
+            study,
+            studies,
+            layers[phase.name],
+            trials,
+            borrowed=not continuing,
         )
         trials = [trial for trial in trials if trial not in drawn]
         training: list[optuna.trial.FrozenTrial] = []
@@ -624,6 +632,8 @@ def _drawn_running(
     studies: Mapping[str, Sequence[optuna.Study]],
     layer: ParentLayer,
     trials: list[optuna.trial.FrozenTrial],
+    *,
+    borrowed: bool,
 ) -> tuple[list[optuna.trial.FrozenTrial], int]:
     """Select the RUNNING trials whose input a phase draws, and count the trials it has left for them.
 
@@ -633,6 +643,7 @@ def _drawn_running(
     :param Mapping[str, Sequence[optuna.Study]] studies: Every study of each phase name.
     :param ParentLayer layer: What the phase inherits before the run launches anything. While a parent has yet to select a value, a trial counts if some selection makes the phase draw its input.
     :param list[optuna.trial.FrozenTrial] trials: The trials.
+    :param bool borrowed: Whether the phase uses this study like any other phase's.
     :return tuple[list[optuna.trial.FrozenTrial], int]: The trials, and how many the phase has left.
     """
     record = _recorded_identity(study)
@@ -643,12 +654,36 @@ def _drawn_running(
     siblings = own_studies(experiment, phase, everything)
     name = phase_study_name(experiment, phase, inherited, everything)
     addressed = study_named(siblings, name)
+    if layer.marks or study.study_name != name:
+        # Another study takes a trial by the input it trained, running or finished.
+        payload = _identity_payload(experiment, phase, layer.values)
+        drawn = redrawn_params(experiment, study, payload, phase, layer)
+        trials = [trial for trial in trials if trial.number in drawn]
     remaining = phase.n_trials if addressed is None else trials_left(addressed, experiment, phase)
-    if remaining and study.study_name != name:
-        # The phase goes on in another study, which has as many trials left as its plan launches,
-        # at the most that a changed reading might still need.
+    if trials and remaining and study.study_name != name:
         from phasesweep.engine.adoption_plan import plan_adoption
 
+        predictable = (
+            borrowed
+            and not layer.marks
+            and not draws_whole_space(phase)
+            and not draws_adaptively(phase)
+            and (phase.sampler.type == "grid" or phase.sampler.seed is not None)
+        )
+        if predictable:
+            # Let a partial search place these results as if the trainers already finished.
+            named = _study_phase(study.study_name)
+            assert named is not None
+            live = _live(experiment, named[1], trials)
+            (projected,) = project_stale_trials(
+                experiment,
+                named[1],
+                [study],
+                awaited={(study.study_name, row.number) for row, *_ in live},
+            ).studies
+            everything = [
+                projected if other.study_name == study.study_name else other for other in everything
+            ]
         _, environment = reusable_studies(experiment, phase, inherited, addressed, siblings)
         lending = lend(
             experiment,
@@ -660,13 +695,19 @@ def _drawn_running(
         plan = plan_adoption(
             experiment, phase, inherited, addressed, siblings, study_name=name, lending=lending
         )
-        if plan is not None:
+        if predictable:
+            if plan is None or not plan.unread:
+                rows = (
+                    () if plan is None else (*plan.complete.get_trials(deepcopy=False), *plan.later)
+                )
+                taken = {row.user_attrs.get(ATTEMPT_ID_ATTR) for row in rows}
+                trials = [
+                    trial for trial in trials if trial.user_attrs.get(ATTEMPT_ID_ATTR) in taken
+                ]
+                remaining = len(trials)
+            # If a re-read can change which slots are free, keep the possible matches.
+        elif plan is not None:
             remaining = sum(plan.most_launches)
-    if layer.marks or study.study_name != name:
-        # Another study takes a trial by the input it trained, running or finished.
-        payload = _identity_payload(experiment, phase, layer.values)
-        drawn = redrawn_params(experiment, study, payload, phase, layer)
-        trials = [trial for trial in trials if trial.number in drawn]
     return trials, remaining
 
 
