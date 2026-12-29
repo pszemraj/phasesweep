@@ -22,7 +22,7 @@ from phasesweep.engine.fingerprints import (
     StudyAddress,
     _verify_recorded_identity,
 )
-from phasesweep.engine.lineage import own_studies
+from phasesweep.engine.lineage import StudyLineage
 from phasesweep.engine.optuna import study_named
 from phasesweep.engine.preview import StudyAddresses
 from phasesweep.engine.study_policy import validate_recorded_adoption
@@ -103,7 +103,7 @@ def _pending_study_notices(
                 "again."
             )
         try:
-            studies = own_studies(experiment, phase, pool.studies, every.get(phase.name, []))
+            studies = StudyLineage(experiment, pool.studies).own(phase, every.get(phase.name, []))
             study = study_named(studies, address.name)
             if study is not None and study.get_trials(deepcopy=False):
                 continue

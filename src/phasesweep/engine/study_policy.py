@@ -35,7 +35,7 @@ from phasesweep.engine.launch_environment import (
     _validate_environment_cohort,
 )
 from phasesweep.engine.ledger import refuse_unsupported_schemas
-from phasesweep.engine.lineage import own_studies, phase_study_name
+from phasesweep.engine.lineage import StudyLineage
 from phasesweep.engine.optuna import (
     DrawHistory,
     _counted_outcome,
@@ -1269,7 +1269,7 @@ def _verify_reached_identities(
     experiment: Experiment,
     studies: Mapping[str, Sequence[optuna.Study]],
     *,
-    everything: Sequence[optuna.Study],
+    lineage: StudyLineage,
     from_phase: str | None,
     winners: Mapping[str, Winner],
     unresolved: Collection[str] = (),
@@ -1278,7 +1278,7 @@ def _verify_reached_identities(
 
     :param Experiment experiment: The requested run.
     :param Mapping[str, Sequence[optuna.Study]] studies: Recorded studies by phase.
-    :param Sequence[optuna.Study] everything: Every study of the ledger, those of phases the config no longer names among them.
+    :param StudyLineage lineage: The study owners for this reading of the ledger.
     :param str | None from_phase: First phase the run executes, if specified.
     :param Mapping[str, Winner] winners: The parents' winners known so far, or stand-ins for them.
     :param Collection[str] unresolved: Phases whose study depends on a value one of those stand-ins holds, defaults to none.
@@ -1290,8 +1290,8 @@ def _verify_reached_identities(
         if phase.name in unresolved or any(parent not in winners for parent in phase.inherits):
             continue
         inherited = _inherited_override_payload(phase, winners)
-        found = own_studies(experiment, phase, everything, studies.get(phase.name, ()))
-        study = study_named(found, phase_study_name(experiment, phase, inherited, everything))
+        found = lineage.own(phase, studies.get(phase.name, ()))
+        study = study_named(found, lineage.phase_study_name(phase, inherited))
         if study is None or not study.get_trials(deepcopy=False):
             # A search edit can give the phase an empty address beside incompatible training.
             refuse_changed_training(experiment, phase, inherited, found)
@@ -1328,10 +1328,11 @@ def _reached_study_refusals(
     from phasesweep.engine.selection import effective_budget
 
     try:
+        lineage = StudyLineage(experiment, pool.studies)
         reached = _verify_reached_identities(
             experiment,
             checked,
-            everything=pool.studies,
+            lineage=lineage,
             from_phase=from_phase,
             winners=winners or {},
             unresolved=unresolved,
@@ -1341,14 +1342,14 @@ def _reached_study_refusals(
     errors: list[Exception] = []
     for phase, study in reached:
         try:
-            found = own_studies(experiment, phase, pool.studies, checked[phase.name])
+            found = lineage.own(phase, checked[phase.name])
             inherited = _inherited_override_payload(phase, winners or {})
             if study is None:
                 if winners is None:
                     continue
                 # An edit can open a new address for an existing phase. Before recovery
                 # can stop a trainer, project that phase's launches from its kept work.
-                name = phase_study_name(experiment, phase, inherited, pool.studies)
+                name = lineage.phase_study_name(phase, inherited)
                 study = open_preview_study(experiment, phase, study_name=name)
             plan = validate_recorded_adoption(experiment, phase, inherited, study, found, pool)
             judged = study if plan is None else plan.failed

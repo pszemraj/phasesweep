@@ -58,6 +58,7 @@ from phasesweep.engine.ledger import (
     resolved_ledger_path,
     validate_ledger,
 )
+from phasesweep.engine.lineage import StudyLineage
 from phasesweep.engine.locking import unreachable_launch_path
 from phasesweep.engine.optuna import (
     DrawHistory,
@@ -1114,6 +1115,7 @@ def _addressed_phase_studies(
     pending = _pending_study_notices(
         experiment, studies, replayed.addresses, replayed.unresolved, pool
     )
+    captured = [study for group in studies.values() for study in group]
     left = [
         each
         for name, found in studies.items()
@@ -1121,7 +1123,8 @@ def _addressed_phase_studies(
         and (
             each.surviving
             or any(
-                continuing_phases(experiment, study, studies, replayed.layers) for study in found
+                continuing_phases(StudyLineage(experiment, captured), study, replayed.layers)
+                for study in found
             )
         )
     ]

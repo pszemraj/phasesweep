@@ -42,7 +42,7 @@ from phasesweep.engine.launch_environment import (
     environment_changes,
     same_cohort,
 )
-from phasesweep.engine.lineage import former_studies, own_studies
+from phasesweep.engine.lineage import StudyLineage
 from phasesweep.engine.optuna import (
     DrawHistory,
     TakenFrom,
@@ -135,7 +135,7 @@ def lend(
 ) -> Lending:
     """Find what the experiment's other phases trained that this phase draws.
 
-    A draw is certain when ``n_trials`` covers the whole search space, when an earlier study of the phase took its result, or when the phase goes on from the study that holds it (:func:`former_studies`). Any other result waits until the sampler draws its configuration (:func:`phasesweep.config.search.draws_known_points`): counted before that, it would be a trial the sampler never asked for.
+    A draw is certain when ``n_trials`` covers the whole search space, when an earlier study of the phase took its result, or when the phase goes on from the study that holds it (:meth:`StudyLineage.former`). Any other result waits until the sampler draws its configuration (:func:`phasesweep.config.search.draws_known_points`): counted before that, it would be a trial the sampler never asked for.
 
     :param Experiment experiment: The config.
     :param Phase phase: The phase.
@@ -146,8 +146,9 @@ def lend(
     :return Lending: The attempts, and what a changed variable or the phase's name in the input leaves out.
     """
     payload = _identity_payload(experiment, phase, inherited)
-    former = former_studies(experiment, phase, pool.studies)
-    mine = own_studies(experiment, phase, pool.studies)
+    lineage = StudyLineage(experiment, pool.studies)
+    former = lineage.former(phase)
+    mine = lineage.own(phase)
     search = _own_search(former, mine)
     drawn = [
         (attempt, params)
@@ -258,7 +259,7 @@ def possible_takes(
 ) -> Iterator[tuple[ExperimentAttempt, JsonObject]]:
     """Find what the phase could take from others if the values its parents have yet to select turn out right.
 
-    Of an endless search these are the trials it goes on from (:func:`former_studies`), those it took before and results at the input of a trial it left unfinished. That one of its draws lands on another phase's input is too rare to plan for.
+    Of an endless search these are the trials it goes on from (:meth:`StudyLineage.former`), those it took before and results at the input of a trial it left unfinished. That one of its draws lands on another phase's input is too rare to plan for.
 
     :param Experiment experiment: The config.
     :param Phase phase: The phase.
@@ -270,10 +271,8 @@ def possible_takes(
     """
     endless = distinct_trials(phase) is None
     checkpoints = draws_known_points(phase)
-    search = _own_search(
-        former_studies(experiment, phase, studies),
-        own_studies(experiment, phase, studies),
-    )
+    lineage = StudyLineage(experiment, studies)
+    search = _own_search(lineage.former(phase), lineage.own(phase))
     unfinished = _unfinished_inputs(payload, phase, attempts, search)
     for attempt in attempts:
         if attempt.ran_as(phase):
@@ -340,8 +339,8 @@ def _unfinished_inputs(
 def _own_search(former: Sequence[optuna.Study], mine: Sequence[optuna.Study]) -> dict[object, bool]:
     """Collect the attempts of other phase names that belong to a phase's search: those of the studies it goes on from, and those that its own studies took.
 
-    :param Sequence[optuna.Study] former: The studies it goes on from (:func:`former_studies`).
-    :param Sequence[optuna.Study] mine: The studies it ran under its name (:func:`own_studies`).
+    :param Sequence[optuna.Study] former: The studies it goes on from (:meth:`StudyLineage.former`).
+    :param Sequence[optuna.Study] mine: The studies it ran under its name (:meth:`StudyLineage.own`).
     :return dict[object, bool]: By attempt ID, whether the phase ran it itself, so that it goes on from an interrupted one and a crash has spent a trial.
     """
 

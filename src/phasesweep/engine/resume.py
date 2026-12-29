@@ -31,6 +31,7 @@ from phasesweep.engine.errors import (
 from phasesweep.engine.fingerprints import _inherited_override_payload
 from phasesweep.engine.launch_environment import _launch_preflight
 from phasesweep.engine.ledger import every_study
+from phasesweep.engine.lineage import StudyLineage
 from phasesweep.engine.optuna import (
     DrawHistory,
     _measured_trial_count,
@@ -368,7 +369,11 @@ def _preflight_resume(
         experiment, from_phase=from_phase, run_deadline=run_deadline, studies=studies
     )
     _verify_reached_identities(
-        experiment, studies, everything=every_study(studies), from_phase=from_phase, winners=winners
+        experiment,
+        studies,
+        lineage=StudyLineage(experiment, every_study(studies)),
+        from_phase=from_phase,
+        winners=winners,
     )
     return winners
 

@@ -16,7 +16,7 @@ from typing import NamedTuple
 import optuna
 
 from phasesweep.config.models import Experiment, Phase
-from phasesweep.config.search import draws_adaptively, draws_whole_space
+from phasesweep.config.search import distinct_trials, draws_adaptively, draws_whole_space
 from phasesweep.engine.artifacts import _refresh_recovered_trials_csv
 from phasesweep.engine.attempts import (
     _attempt_subject,
@@ -40,12 +40,7 @@ from phasesweep.engine.fingerprints import (
     _recorded_inheritance,
 )
 from phasesweep.engine.ledger import copy_studies_for_recovery
-from phasesweep.engine.lineage import (
-    former_studies,
-    own_studies,
-    phase_study_name,
-    unclaimed_studies,
-)
+from phasesweep.engine.lineage import StudyLineage
 from phasesweep.engine.optuna import _study_phase, study_named
 from phasesweep.engine.paths import _experiment_dir, _trial_dir_for
 from phasesweep.engine.progress import _configuration_tail, trial_name
@@ -134,12 +129,13 @@ def left_trials(
         # A damaged study has a refusal of its own.
         with contextlib.suppress(PhaseSweepError):
             held = 0
-            for each in _awaited(experiment, study, studies, layers):
+            lineage = StudyLineage(experiment, [*chain(*studies.values())])
+            for each in _awaited(experiment, study, studies, layers, lineage=lineage):
                 held += min(len(each.training), each.slots) + len(each.ended)
                 live = _live(experiment, phase_name, each.training)
                 surviving[each.phase.name] += min(len(live), each.slots)
                 trials = [trial for trial in trials if trial not in (*each.training, *each.ended)]
-            if not continuing_phases(experiment, study, studies, layers):
+            if not continuing_phases(lineage, study, layers):
                 # The run reads what a trainer of a dropped phase finished, for whichever phase takes it.
                 states = [_stale_trial_settlement(trial, None, root).state for trial in trials]
                 held += states.count("EVIDENCE_PENDING")
@@ -545,25 +541,26 @@ class _Awaited(NamedTuple):
 
 
 def continuing_phases(
-    experiment: Experiment,
+    lineage: StudyLineage,
     study: optuna.Study,
-    studies: Mapping[str, Sequence[optuna.Study]],
     layers: Mapping[str, ParentLayer],
 ) -> list[Phase]:
     """Find the phases that go on from a study: those that ran it under another name, then the one of its name, unless another phase had that name then.
 
-    :param Experiment experiment: Current config.
+    :param StudyLineage lineage: Study ownership before any settlement.
     :param optuna.Study study: The study.
-    :param Mapping[str, Sequence[optuna.Study]] studies: Every study of each phase name.
     :param Mapping[str, ParentLayer] layers: What the phases inherit; one left out goes on from none.
     :return list[Phase]: The phases.
     """
-    everything = [*chain(*studies.values())]
+    experiment = lineage.experiment
+    place = lineage.ran.get(study.study_name)
     found = [
         phase
         for phase in experiment.phases
         if phase.name in layers
-        and study_named(former_studies(experiment, phase, everything), study.study_name)
+        and place is not None
+        and place[1] != phase.name
+        and place in lineage.configs[-1][phase.name].line
     ]
     named = _study_phase(study.study_name)
     return found + [
@@ -571,7 +568,7 @@ def continuing_phases(
         for phase in experiment.phases
         if phase.name in layers
         and named == (experiment.experiment, phase.name)
-        and own_studies(experiment, phase, everything, [study])
+        and study.study_name not in lineage.others
     ]
 
 
@@ -580,34 +577,42 @@ def _awaited(
     study: optuna.Study,
     studies: Mapping[str, Sequence[optuna.Study]],
     layers: Mapping[str, ParentLayer],
+    *,
+    lineage: StudyLineage | None = None,
 ) -> Iterator[_Awaited]:
     """Find the RUNNING trials of one study that the next run waits for if their trainers still run.
 
-    Each belongs to the first phase that goes on from the study and draws its input. If none goes on from it, that is the first phase that may finish the trial (:func:`unclaimed_studies`).
+    Each belongs to the first phase that goes on from the study and draws its input. If none goes on from it, that is the first phase that may finish the trial from a finite search, provided no phase owns it.
 
     :param Experiment experiment: Experiment supplying the artifact root.
     :param optuna.Study study: Study whose RUNNING trials are inspected.
     :param Mapping[str, Sequence[optuna.Study]] studies: Every study of each phase name.
     :param Mapping[str, ParentLayer] layers: What the phases inherit before the run launches anything; one left out waits for nothing.
+    :param StudyLineage | None lineage: Ownership for these studies, resolved if needed when omitted.
     :return Iterator[_Awaited]: What each such phase waits for or reads.
     """
     trials = study.get_trials(deepcopy=False, states=(_RUNNING,))
     if not trials:
         return
     root = _experiment_dir(experiment)
-    everything = [*chain(*studies.values())]
-    continuing = continuing_phases(experiment, study, studies, layers)
+    if lineage is None:
+        lineage = StudyLineage(experiment, [*chain(*studies.values())])
+    continuing = continuing_phases(lineage, study, layers)
+    place = lineage.ran.get(study.study_name)
+    if not continuing and (
+        place is None or any(place in past.line for past in lineage.configs[-1].values())
+    ):
+        return
     for phase in continuing or [
         phase
         for phase in experiment.phases
-        if phase.name in layers
-        and study.study_name in unclaimed_studies(experiment, phase, everything)
+        if phase.name in layers and distinct_trials(phase) is not None
     ]:
         drawn, remaining = _drawn_running(
             experiment,
             phase,
             study,
-            studies,
+            lineage,
             layers[phase.name],
             trials,
             borrowed=not continuing,
@@ -629,7 +634,7 @@ def _drawn_running(
     experiment: Experiment,
     phase: Phase,
     study: optuna.Study,
-    studies: Mapping[str, Sequence[optuna.Study]],
+    lineage: StudyLineage,
     layer: ParentLayer,
     trials: list[optuna.trial.FrozenTrial],
     *,
@@ -640,7 +645,7 @@ def _drawn_running(
     :param Experiment experiment: The config.
     :param Phase phase: Phase that goes on from ``study``.
     :param optuna.Study study: Study that holds the trials.
-    :param Mapping[str, Sequence[optuna.Study]] studies: Every study of each phase name.
+    :param StudyLineage lineage: Ownership in the same reading as the running trials.
     :param ParentLayer layer: What the phase inherits before the run launches anything. While a parent has yet to select a value, a trial counts if some selection makes the phase draw its input.
     :param list[optuna.trial.FrozenTrial] trials: The trials.
     :param bool borrowed: Whether the phase uses this study like any other phase's.
@@ -650,9 +655,9 @@ def _drawn_running(
     if record is None:
         return trials, len(trials)
     inherited = layer.supposing(_recorded_inheritance(record))
-    everything = [*chain(*studies.values())]
-    siblings = own_studies(experiment, phase, everything)
-    name = phase_study_name(experiment, phase, inherited, everything)
+    everything = lineage.studies
+    siblings = lineage.own(phase)
+    name = lineage.phase_study_name(phase, inherited)
     addressed = study_named(siblings, name)
     if layer.marks or study.study_name != name:
         # Another study takes a trial by the input it trained, running or finished.

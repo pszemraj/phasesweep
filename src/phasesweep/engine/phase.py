@@ -57,7 +57,7 @@ from phasesweep.engine.ledger import (
     open_phase_study,
     producer_studies_for,
 )
-from phasesweep.engine.lineage import own_studies, phase_study_name, record_config
+from phasesweep.engine.lineage import StudyLineage, record_config
 from phasesweep.engine.optuna import (
     DrawHistory,
     _measured_trial_count,
@@ -1144,9 +1144,9 @@ def _run_phase(
     deadline = _phase_deadline(phase, run_deadline, trained=generation.claimed)
     inherited = _inherited_override_payload(phase, inherited_winners)
     recorded = ledger.studies.get(phase.name, ())
-    everything = every_study({phase.name: recorded})
-    study_name = phase_study_name(experiment, phase, inherited, everything)
-    own = own_studies(experiment, phase, everything, recorded)
+    lineage = StudyLineage(experiment, every_study({phase.name: recorded}))
+    study_name = lineage.phase_study_name(phase, inherited)
+    own = lineage.own(phase, recorded)
     siblings = [other for other in own if other.study_name != study_name]
     study = open_phase_study(ledger, phase, study_name)
     _validate_study_direction(study, experiment.metric.goal)

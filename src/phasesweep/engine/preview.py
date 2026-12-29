@@ -71,7 +71,7 @@ from phasesweep.engine.ledger import (
     read_every_phase_study,
     validate_ledger,
 )
-from phasesweep.engine.lineage import own_studies, phase_study_name
+from phasesweep.engine.lineage import StudyLineage
 from phasesweep.engine.optuna import (
     DrawHistory,
     _phase_namespace,
@@ -151,7 +151,7 @@ class RecordedStudies:
         :return list[optuna.Study]: The studies, oldest first.
         """
         found = self.studies.get(phase.name, ())
-        return own_studies(experiment, phase, self.trainings.pool.studies, found)
+        return StudyLineage(experiment, self.trainings.pool.studies).own(phase, found)
 
 
 @dataclass(frozen=True, slots=True)
@@ -292,7 +292,8 @@ def _addressed_study(
     :param RecordedStudies recorded: Single read-only snapshot of the recorded studies.
     :return _AddressedStudy: The study and what it takes, or the selection its launch count waits for.
     """
-    siblings = recorded.own(experiment, phase)
+    lineage = StudyLineage(experiment, recorded.trainings.pool.studies)
+    siblings = lineage.own(phase, recorded.studies.get(phase.name, ()))
     stand_ins = _inherited_placeholder_keys(phase, inherited_winners)
     unnamed = _phase_namespace(experiment.experiment, phase.name)
     if stand_ins and siblings:
@@ -301,11 +302,7 @@ def _addressed_study(
 
     inherited = _inherited_override_payload(phase, inherited_winners)
     # No study is addressed while a value that names it is still to be selected.
-    name = (
-        unnamed
-        if stand_ins
-        else phase_study_name(experiment, phase, inherited, recorded.trainings.pool.studies)
-    )
+    name = unnamed if stand_ins else lineage.phase_study_name(phase, inherited)
     study = study_named(siblings, name)
     if study is not None:
         _validate_study_direction(study, experiment.metric.goal)
@@ -860,8 +857,8 @@ def _replay_phases(
             unresolved[phase.name] = tuple(stand_ins)
         if not missing_values:
             inherited = _inherited_override_payload(phase, inherited_winners)
-            name = phase_study_name(
-                experiment, phase, inherited, [*itertools.chain(*studies.values())]
+            name = StudyLineage(experiment, [*itertools.chain(*studies.values())]).phase_study_name(
+                phase, inherited
             )
             addresses[phase.name] = StudyAddress(name, inherited)
         observed = latest.get(phase.name, {})
@@ -963,7 +960,7 @@ def _ruled_out(
         ):
             continue
         inherited = layer.supposing(ran)
-        name = phase_study_name(experiment, phase, inherited, pool.studies)
+        name = StudyLineage(experiment, pool.studies).phase_study_name(phase, inherited)
         if name in checked:
             continue
         checked.add(name)
