@@ -21,6 +21,7 @@ from phasesweep.runtime.files import journal_file_path
 from phasesweep.runtime.terminal import (
     GAP,
     INDENT,
+    INPUT_DIGITS,
     MIN_TEXT_WIDTH,
     REPORT_LOGGER,
     ReportBlock,
@@ -210,7 +211,7 @@ def winner_facts(winner: Winner, metric_name: str) -> tuple[list[str], list[str]
             f"INCOMPLETE {completion['finished_trials']}/{completion['requested_trials']} "
             f"finished ({completion['timeout_scope']} timeout)"
         )
-    tail = param_facts(winner.params)
+    tail = param_facts(winner.params, INPUT_DIGITS)
     group = winner.repeats
     if group is not None:
         spread = group["spread"]

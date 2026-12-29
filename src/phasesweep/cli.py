@@ -121,6 +121,7 @@ from phasesweep.runtime.shutdown import (
 )
 from phasesweep.runtime.terminal import (
     INDENT,
+    INPUT_DIGITS,
     MIN_TEXT_WIDTH,
     command_line,
     display_path,
@@ -1046,7 +1047,7 @@ class _WinnerDumper(yaml.SafeDumper):
         :param float value: Stored value, left unchanged outside the display.
         :return yaml.ScalarNode: Safe YAML float scalar.
         """
-        return super().represent_float(float(f"{value:.12g}"))
+        return super().represent_float(float(f"{value:.{INPUT_DIGITS}g}"))
 
 
 _WinnerDumper.add_representer(float, _WinnerDumper.represent_float)

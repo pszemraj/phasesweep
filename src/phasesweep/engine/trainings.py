@@ -52,6 +52,7 @@ from phasesweep.runtime.json import (
     json_value,
     strict_json_loads,
 )
+from phasesweep.runtime.terminal import INPUT_DIGITS
 
 #: The shell variables that carry what ``{phase}`` and ``{trial_id}`` do.
 _IDENTITY_VARIABLE = re.compile(r"\bPHASESWEEP_(?:PHASE|TRIAL_ID)\b")
@@ -162,7 +163,7 @@ def _comparable(value: JsonValue) -> JsonValue:
         return value
     if value == 0:
         return 0
-    return float(f"{value:.12g}") if isinstance(value, float) else value
+    return float(f"{value:.{INPUT_DIGITS}g}") if isinstance(value, float) else value
 
 
 def drawn_params(
