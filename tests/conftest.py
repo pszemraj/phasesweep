@@ -911,16 +911,8 @@ def write_xy_trainer(
     trainer = write_trainer(
         tmp_path / "trainer.py",
         f"""
-        import argparse, json, sys, time
-        from pathlib import Path
-        ap = argparse.ArgumentParser()
-        ap.add_argument("--out", required=True)
-        ap.add_argument("--x", type=float, default=1.0)
-        ap.add_argument("--y", type=float, default=0.0)
-        ap.add_argument("--seed", type=float, default=0.0)
-        args, _ = ap.parse_known_args()
-        with open({str(launches)!r}, "a") as handle:
-            handle.write(f"{{args.x}} {{args.y}} {{args.seed}}\\n")
+        import json, sys, time
+
         if args.x == {fail_x!r} or args.y == {fail_y!r}:
             sys.exit(1)
         held = args.x == {hold_x!r} or args.y == {hold_y!r}
@@ -930,6 +922,14 @@ def write_xy_trainer(
         loss = (args.x - 2.5) ** 2 + args.y + 0.01 * args.seed
         Path(args.out).write_text(json.dumps({{"loss": loss, "loss2": 2 * loss}}))
         """,
+        launch_log=(launches, "{args.x} {args.y} {args.seed}"),
+        arguments=(
+            '"--out", required=True',
+            '"--x", type=float, default=1.0',
+            '"--y", type=float, default=0.0',
+            '"--seed", type=float, default=0.0',
+        ),
+        parse_known=True,
     )
     return trainer, launches
 
@@ -938,20 +938,19 @@ def write_launching_trainer(tmp_path: Path, body: str) -> tuple[Path, Path]:
     """Drop a trainer that logs each launch, then runs ``body`` with ``args.y``, the objective file ``out``, the 1-based ``launch`` and whether the ``saves`` file exists."""
     launches = tmp_path / "launches.txt"
     head = f"""
-import argparse, json, os, time
-from pathlib import Path
-ap = argparse.ArgumentParser()
-ap.add_argument("--out", required=True)
-ap.add_argument("--y", type=float, default=0.0)
-args, _ = ap.parse_known_args()
-with open({str(launches)!r}, "a+") as handle:
-    handle.write("launch\\n")
-    handle.seek(0)
-    launch = len(handle.readlines())
+import json, os, time
+launch = len(Path({str(launches)!r}).read_text().splitlines())
 out = Path(args.out)
 saves = Path({str(tmp_path / "saves")!r}).exists()
 """
-    return write_trainer(tmp_path / "trainer.py", head + textwrap.dedent(body)), launches
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        head + textwrap.dedent(body),
+        launch_log=(launches, "launch"),
+        arguments=('"--out", required=True', '"--y", type=float, default=0.0'),
+        parse_known=True,
+    )
+    return trainer, launches
 
 
 def write_counting_trainer(tmp_path: Path) -> tuple[Path, Path]:
@@ -1318,16 +1317,37 @@ def write_linked_checkpoint_trainer(tmp_path: Path) -> Path:
     )
 
 
-def write_trainer(path: Path, body: str) -> Path:
-    """Write an executable Python trainer script to ``path``.
+def write_trainer(
+    path: Path,
+    body: str,
+    *,
+    arguments: tuple[str, ...] = (),
+    parse_known: bool = False,
+    launch_log: tuple[Path, str] | None = None,
+) -> Path:
+    """Write an executable Python trainer script.
 
-    ``path`` may be a directory (the trainer is placed at ``path/trainer.py``)
-    or a file path. Returns the resolved file path. Body is dedented and
-    given a ``#!/usr/bin/env python3`` shebang.
+    :param Path path: A file path or an existing directory to hold ``trainer.py``.
+    :param str body: Dedented Python source to run after any argument parsing.
+    :param tuple[str, ...] arguments: Argument declarations as ``add_argument`` expressions. When supplied, the script makes ``args`` and ``Path`` available to the body.
+    :param bool parse_known: Whether to ignore undeclared arguments, defaults to False.
+    :param tuple[Path, str] | None launch_log: File and format string for one line per invocation, with fields such as ``{args.x}``.
+    :return Path: The script path.
     """
     if path.is_dir():
         path = path / "trainer.py"
-    path.write_text("#!/usr/bin/env python3\n" + textwrap.dedent(body))
+    source = "#!/usr/bin/env python3\n"
+    if arguments:
+        source += "import argparse\nfrom pathlib import Path\nap = argparse.ArgumentParser()\n"
+        source += "".join(f"ap.add_argument({declaration})\n" for declaration in arguments)
+        source += "args, _ = ap.parse_known_args()\n" if parse_known else "args = ap.parse_args()\n"
+    if launch_log is not None:
+        log, line = launch_log
+        source += (
+            f'with open({str(log)!r}, "a", encoding="utf-8") as handle:\n'
+            f"    print(f{line!r}, file=handle)\n"
+        )
+    path.write_text(source + textwrap.dedent(body))
     path.chmod(0o755)
     return path
 

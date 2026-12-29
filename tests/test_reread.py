@@ -61,20 +61,20 @@ def _counting_trainer(tmp_path: Path) -> tuple[Path, Path]:
     launches = tmp_path / "launches.txt"
     trainer = write_trainer(
         tmp_path / "trainer.py",
-        f"""
-        import argparse, json
-        from pathlib import Path
-        ap = argparse.ArgumentParser()
-        ap.add_argument("--out", required=True)
-        ap.add_argument("--x", type=float, default=1.0)
-        ap.add_argument("--y", type=float, default=0.0)
-        args, _ = ap.parse_known_args()
-        with open({str(launches)!r}, "a") as handle:
-            handle.write("launch\\n")
+        """
+        import json
+
         loss = (args.x - 3) ** 2 + args.y
-        Path(args.out).write_text(json.dumps({{"loss": loss, "acc": args.x, "mem": 10 * args.x}}))
-        print(f"loss={{loss}}")
+        Path(args.out).write_text(json.dumps({"loss": loss, "acc": args.x, "mem": 10 * args.x}))
+        print(f"loss={loss}")
         """,
+        launch_log=(launches, "launch"),
+        arguments=(
+            '"--out", required=True',
+            '"--x", type=float, default=1.0',
+            '"--y", type=float, default=0.0',
+        ),
+        parse_known=True,
     )
     return trainer, launches
 

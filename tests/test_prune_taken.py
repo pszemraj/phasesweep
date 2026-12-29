@@ -71,17 +71,8 @@ def _write_saving_trainer(tmp_path: Path) -> tuple[Path, Path]:
     trainer = write_trainer(
         tmp_path / "trainer.py",
         f"""
-        import argparse, json
-        from pathlib import Path
+        import json
 
-        parser = argparse.ArgumentParser()
-        parser.add_argument("--out", type=Path, required=True)
-        parser.add_argument("--x", type=int, required=True)
-        parser.add_argument("--y", type=int, default=0)
-        parser.add_argument("--mode", type=int, required=True)
-        args = parser.parse_args()
-        with Path({str(launches)!r}).open("a", encoding="utf-8") as log:
-            log.write(f"{{args.x}}\\n")
         broken = Path({str(tmp_path / "broken")!r})
         if broken.exists() and eval(broken.read_text(), vars(args)):
             raise SystemExit(1)
@@ -89,6 +80,13 @@ def _write_saving_trainer(tmp_path: Path) -> tuple[Path, Path]:
         args.out.write_text(json.dumps({{"loss": loss}}), encoding="utf-8")
         (args.out.parent / "best.ckpt").write_bytes(bytes([args.x]))
         """,
+        launch_log=(launches, "{args.x}"),
+        arguments=(
+            '"--out", type=Path, required=True',
+            '"--x", type=int, required=True',
+            '"--y", type=int, default=0',
+            '"--mode", type=int, required=True',
+        ),
     )
     return trainer, launches
 

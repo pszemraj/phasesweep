@@ -39,18 +39,18 @@ def _trainer(tmp_path: Path, *failing: float) -> tuple[Path, Path]:
     trainer = write_trainer(
         tmp_path / "trainer.py",
         f"""
-        import argparse, sys
-        from pathlib import Path
-        ap = argparse.ArgumentParser()
-        ap.add_argument("--out")
-        ap.add_argument("--lr", type=float)
-        args, _ = ap.parse_known_args()
-        with Path({str(calls)!r}).open("a") as log:
-            log.write(repr(args.lr) + "\\n")
+        import sys
+
         if args.lr in {failing!r}:
             sys.exit(1)
         print(f"x={{args.lr}}")
         """,
+        launch_log=(calls, "{args.lr!r}"),
+        arguments=(
+            '"--out"',
+            '"--lr", type=float',
+        ),
+        parse_known=True,
     )
     return trainer, calls
 

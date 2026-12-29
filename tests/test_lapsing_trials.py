@@ -82,14 +82,8 @@ def _trainer(
     trainer = write_trainer(
         tmp_path / "trainer.py",
         f"""
-        import argparse, json, sys, time
-        from pathlib import Path
+        import json, sys, time
 
-        parser = argparse.ArgumentParser()
-        parser.add_argument("--out", type=Path)
-        for name in ("x", "y", "seed"):
-            parser.add_argument(f"--{{name}}", type=float, default=0)
-        args = parser.parse_args()
         launch = f"{{args.x:g}} {{args.y:g}} {{args.seed:g}}"
         log = Path({str(launches)!r})
         seen = log.read_text().splitlines() if log.exists() else []
@@ -103,6 +97,12 @@ def _trainer(
             sys.exit(1)
         args.out.write_text(json.dumps({{"loss": (args.x - 3) ** 2 + args.y}}))
         """,
+        arguments=(
+            '"--out", type=Path',
+            '"--x", type=float, default=0',
+            '"--y", type=float, default=0',
+            '"--seed", type=float, default=0',
+        ),
     )
     return trainer, launches
 

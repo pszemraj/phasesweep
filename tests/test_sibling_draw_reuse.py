@@ -63,20 +63,19 @@ def _trainer(tmp_path: Path) -> tuple[Path, Path]:
     trainer = write_trainer(
         tmp_path / "trainer.py",
         f"""
-        import argparse, json, sys
-        from pathlib import Path
-        ap = argparse.ArgumentParser()
-        ap.add_argument("--out", required=True)
-        ap.add_argument("--x", type=float, default=1)
-        ap.add_argument("--y", type=float, default=0)
-        args = ap.parse_args()
-        with Path({str(launches)!r}).open("a") as handle:
-            print(args.x, file=handle)
+        import json, sys
+
         if args.x == 2 and Path({str(tmp_path / "fail")!r}).exists():
             sys.exit(7)
         loss = (args.x - 3) ** 2 + args.y
         Path(args.out).write_text(json.dumps({{"loss": loss, "acc": 100 + loss}}))
         """,
+        launch_log=(launches, "{args.x}"),
+        arguments=(
+            '"--out", required=True',
+            '"--x", type=float, default=1',
+            '"--y", type=float, default=0',
+        ),
     )
     return trainer, launches
 

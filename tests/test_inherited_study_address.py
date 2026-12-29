@@ -48,18 +48,16 @@ def _trainer(tmp_path: Path) -> tuple[Path, Path]:
     calls = tmp_path / "calls.log"
     trainer = write_trainer(
         tmp_path / "trainer.py",
-        f"""
-        import argparse
-        from pathlib import Path
-        ap = argparse.ArgumentParser()
-        ap.add_argument("--out")
-        ap.add_argument("--x", type=int, default=0)
-        ap.add_argument("--y", type=int, default=0)
-        args, _ = ap.parse_known_args()
-        with Path({str(calls)!r}).open("a") as log:
-            log.write(f"{{args.x}},{{args.y}}\\n")
-        print(f"x={{args.x + args.y}}")
+        """
+        print(f"x={args.x + args.y}")
         """,
+        launch_log=(calls, "{args.x},{args.y}"),
+        arguments=(
+            '"--out"',
+            '"--x", type=int, default=0',
+            '"--y", type=int, default=0',
+        ),
+        parse_known=True,
     )
     return trainer, calls
 
