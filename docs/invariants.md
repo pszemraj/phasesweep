@@ -390,7 +390,7 @@ Registry, stale `RUNNING` and cleanup-uncertain terminal attempts use one reaper
 
 **Held by** `runtime.darwin.read_process_info`, `runtime.darwin.read_boot_session_uuid`, `runtime.reaper._stale_group_decision`, `runtime.reaper.identity_from_earlier_boot`, `runtime.reaper.same_pid_namespace`, `runtime.reaper.recorded_process_blockers` and `runtime.reaper._may_be_recorded_process`, `mcp.runs.RunStore.runner_view`, `runtime.reaper.is_same_live_process`, `runtime.reaper.stale_trial_process_decision` and `runtime.reaper.cleanup_stale_trial_process`, whose only caller is `engine.attempts._resolve_attempt`, which `engine.attempts._settle_stale_attempt` calls for both scans
 
-**Tests** `tests/test_mcp_runs.py::test_state_reserves_recovery_on_pid_reuse_mismatch`, `tests/test_pid_namespace.py::test_a_hidden_candidate_born_at_another_time_never_blocks_the_proof`, `tests/test_pid_namespace.py::test_a_hidden_group_leader_born_at_another_time_never_blocks_the_proof`, `tests/test_attempt_endings.py::test_a_reboot_leaves_its_launching_attempt_interrupted`
+**Tests** `tests/test_mcp_runs.py::test_state_reserves_recovery_on_pid_reuse_mismatch`, `tests/test_pid_namespace.py::test_a_hidden_candidate_born_at_another_time_never_blocks_the_proof`, `tests/test_pid_namespace.py::test_an_unreadable_group_leader_blocks_only_for_a_possible_match`, `tests/test_attempt_endings.py::test_a_reboot_leaves_its_launching_attempt_interrupted`
 
 #### 23. A dead runner stays live until recovery decides
 

@@ -130,19 +130,14 @@ def _fake_proc(
     return proc
 
 
-def _identity(
-    *,
-    pid_namespace: str,
-    boot_id: str | None = "boot",
-    proc_starttime: int | None = 111,
-) -> StaleProcessIdentity:
+def _identity(*, pid_namespace: str) -> StaleProcessIdentity:
     return StaleProcessIdentity(
         schema_version=PROCESS_IDENTITY_SCHEMA_VERSION,
         attempt_id="ns-attempt",
         pid=4242,
         pgid=4242,
-        proc_starttime=proc_starttime,
-        boot_id=boot_id,
+        proc_starttime=111,
+        boot_id="boot",
         pid_namespace=pid_namespace,
         guardian_pid=reaped_pid(),
         guardian_starttime=1,
@@ -212,19 +207,6 @@ def test_absence_proof_needs_the_initial_namespace(
     assert recorded_process_blockers(other_clock, processes={7: None}, pgids=(7,)) == ()
 
 
-def test_an_unreadable_candidate_blocks_only_for_its_exact_numbers(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A non-dumpable process in another sandbox that collides on a number blocks that number alone."""
-    proc = _fake_proc(tmp_path, monkeypatch)
-    _write_process(proc, 503, nspid=[503, 7], namespace=None)
-    _hide_namespace(proc, 503)
-
-    for processes, pgids in (({7: None}, (7,)), ({7: None}, (8,)), ({8: None}, (7,))):
-        assert recorded_process_blockers(RECORDED, processes=processes, pgids=pgids) == (503,)
-    assert recorded_process_blockers(RECORDED, processes={8: None}, pgids=(8,)) is None
-
-
 def test_a_hidden_candidate_born_at_another_time_never_blocks_the_proof(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -247,23 +229,35 @@ def test_a_hidden_candidate_born_at_another_time_never_blocks_the_proof(
     assert recorded_process_blockers(RECORDED, processes={8: 111}, pgids=(9,)) == (504,)
 
 
-def test_a_hidden_group_leader_born_at_another_time_never_blocks_the_proof(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("pid", "starttime", "pgid", "expected"),
+    [
+        pytest.param(7, None, 7, (503,), id="unknown-starttime-pid-and-group"),
+        pytest.param(7, None, 8, (503,), id="unknown-starttime-pid-alone"),
+        pytest.param(8, None, 7, (503,), id="unknown-starttime-group-alone"),
+        pytest.param(8, None, 8, None, id="no-collision"),
+        pytest.param(7, 111, 7, None, id="different-birth-with-matching-group"),
+        pytest.param(7, 5, 7, (503,), id="same-birth-with-matching-group"),
+        pytest.param(8, 111, 7, (503,), id="different-pid-with-matching-group"),
+    ],
+)
+def test_an_unreadable_group_leader_blocks_only_for_a_possible_match(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pid: int,
+    starttime: int | None,
+    pgid: int,
+    expected: tuple[int, ...] | None,
 ) -> None:
-    """A sandboxed process that leads its own group is judged by its start time, not its group.
-
-    A trainer root is recorded as both a process and the group it leads, so the group number
-    equals the process number; a leader born at another time leads a different group.
-    """
+    """A hidden leader born at a different time leads a different group."""
     proc = _fake_proc(tmp_path, monkeypatch)
+    # This process started at tick 5 and leads group 7 in its namespace.
     _write_process(proc, 503, nspid=[503, 7], namespace=None)
     _hide_namespace(proc, 503)
 
-    # The fake entry started at tick 5 and leads group 7 in its namespace.
-    assert recorded_process_blockers(RECORDED, processes={7: 111}, pgids=(7,)) is None
-    assert recorded_process_blockers(RECORDED, processes={7: 5}, pgids=(7,)) == (503,)
-    # With no recorded process of that number, the group alone still blocks.
-    assert recorded_process_blockers(RECORDED, processes={8: 111}, pgids=(7,)) == (503,)
+    assert (
+        recorded_process_blockers(RECORDED, processes={pid: starttime}, pgids=(pgid,)) == expected
+    )
 
 
 @pytest.mark.parametrize("case", ["unreadable_status", "missing_link"])
@@ -623,7 +617,6 @@ def _stage_absent_run(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
-    allow_cancel: bool = False,
     cleanup_uncertain: bool = False,
 ) -> tuple[PhaseSweepMCP, Registry, RunStore, RunHandle, Path]:
     """Serve a foreign run whose runner exited from the host's initial namespace, where none of its processes remains.
@@ -633,7 +626,6 @@ def _stage_absent_run(
     app, registry, store, handle = _stage_foreign_run(
         tmp_path,
         monkeypatch,
-        allow_cancel=allow_cancel,
         cleanup_uncertain=cleanup_uncertain,
         reader=INITIAL_READER,
     )
