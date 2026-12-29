@@ -35,7 +35,7 @@ from phasesweep.engine.fingerprints import (
     study_recorded_root,
 )
 from phasesweep.engine.launch_environment import _trainer_finished
-from phasesweep.engine.lineage import studies_of_others
+from phasesweep.engine.lineage import study_lineage
 from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.state import ASSUMED_ATTR, Winner, _recorded_identity
 from phasesweep.engine.trial_dirs import ProducingAttempt, producing_attempts
@@ -288,7 +288,7 @@ def training_pool(experiment: Experiment, studies: Sequence[optuna.Study]) -> Tr
     :return TrainingPool: The attempts and the studies.
     """
     payloads = {study.study_name: _payload_today(experiment, study) for study in studies}
-    others = studies_of_others(experiment, studies)
+    others = study_lineage(experiment, studies).others
     attempts = []
     for owner in producing_attempts(studies, root=_experiment_dir(experiment)).values():
         payload = payloads[owner.study.study_name]
