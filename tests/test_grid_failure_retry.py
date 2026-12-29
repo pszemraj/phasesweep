@@ -129,6 +129,7 @@ def test_partly_failed_grid_retries_the_failed_cell_only(tmp_path: Path, repeats
     ("shape", "script", "limit", "configured", "named", "covers", "launches"),
     [
         pytest.param({}, "FF", 9, 2, 4, True, 2, id="failed-grid"),
+        pytest.param({"high": 3}, "NNN", 9, 3, 6, True, 3, id="fixed-trainer-output"),
         pytest.param({"high": 8}, "FFFFF", 5, 8, 13, True, 8, id="failed-grid-streak"),
         pytest.param({"high": 3}, "FF", 2, 9, 10, True, 3, id="streak-under-a-spare-target"),
         # A raise to 5 would launch one member and complete no group.
@@ -937,7 +938,7 @@ def test_a_target_raised_one_at_a_time_takes_turns_between_the_failures(tmp_path
     ],
     ids=["target-met", "streak", "beside-a-crash", "fixed-configuration"],
 )
-def test_trials_whose_result_was_misread_are_offered_corrected_settings_not_more_training(
+def test_correcting_a_read_needs_no_retraining_even_when_a_trainer_fix_would(
     tmp_path: Path,
     shape: dict[str, object],
     script: str,
@@ -948,7 +949,7 @@ def test_trials_whose_result_was_misread_are_offered_corrected_settings_not_more
     raised: int | None,
     left: int,
 ) -> None:
-    """Under a pattern that matches nothing, the live text and the next run's refusal say that corrected settings read the finished trainers again, and name an ``n_trials`` only beside a trainer that crashed. The corrected pattern then publishes with each finished trainer's result, launching only trials that never ran or crashed."""
+    """A corrected pattern publishes finished results for free. Only a trainer fix needs the extra trials named in the advice."""
     trainer, calls = _scripted_trainer(tmp_path, script)
     corrected = _shaped(tmp_path, trainer, configured, limit=limit, **shape)
     mistyped = corrected.model_copy(update={"metric": _MISTYPED_X})
@@ -968,9 +969,13 @@ def test_trials_whose_result_was_misread_are_offered_corrected_settings_not_more
         closing += (
             " If the settings are right, phases[p].max_consecutive_failures above 2 runs the rest."
         )
+    else:
+        closing += (
+            f" If you fixed the trainer's output, phases[p].n_trials={configured * 2} "
+            f"runs the {plural(configured, 'missing result')}."
+        )
     for error in (live.value, refused.value):
         assert str(error).endswith(closing), error
-        assert (raised is None) == ("n_trials" not in str(error))
     assert len(calls.read_text().splitlines()) == len(script)
 
     followed = _shaped(tmp_path, trainer, raised or configured, limit=limit, **shape)

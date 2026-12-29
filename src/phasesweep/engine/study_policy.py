@@ -1196,8 +1196,7 @@ def with_next_launch(
             )
         elif any(map(_trainer_finished, failed)):
             text = f"{text} {_unread_results(ended)}"
-            # Corrected settings read what finished, so a raise is named only for configurations
-            # that do not fit the target, and only if it launches and trains no finished one again.
+            # Prefer a target that only trains configurations a corrected read cannot recover.
             positions = draws.positions
             read = {positions[trial.number] for trial in finished if _trainer_finished(trial)}
             covering = _covering_target(phase, draws, read) if raised.missing else None
@@ -1212,9 +1211,15 @@ def with_next_launch(
             if streak is not None:
                 return f"{text} If the settings are right, {limit}"
             if any(trial.user_attrs.get(LEFT_NOTHING_TO_SCORE_ATTR) is not True for trial in ended):
-                return text
-            # Trained in a fresh directory, such a trial has a result; a NaN would only repeat.
-            text = f"{text} If the settings are right, there is no result to read."
+                if (
+                    not raised.missing
+                    or len(failed) != len(ended)
+                    or not all(map(_trainer_finished, failed))
+                ):
+                    return text
+                text = f"{text} If you fixed the trainer's output,"
+            else:
+                text = f"{text} If the settings are right, there is no result to read."
         else:
             outside = sum(_trial_count_state(trial, experiment) == "INFEASIBLE" for trial in ended)
             if outside:
