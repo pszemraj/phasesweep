@@ -68,6 +68,22 @@ def test_gpu_pool_fails_on_missing_gpus_parallel(monkeypatch):
     assert refused.value.remediation is None
 
 
+def _record_blocked_acquire(
+    pool: GpuPool, result: list[BaseException], expected_block: str
+) -> None:
+    """Capture a blocked acquisition's result for the thread that started it.
+
+    :param GpuPool pool: Pool whose acquisition should be cancelled.
+    :param list[BaseException] result: Result list read after joining the worker.
+    :param str expected_block: Reason acquisition should not succeed.
+    """
+    try:
+        with pool.acquire():
+            result.append(AssertionError(expected_block))
+    except BaseException as exc:
+        result.append(exc)
+
+
 def test_whole_node_policy_cancels_while_waiting_for_host_lock(tmp_path, monkeypatch) -> None:
     """An abort wakes a whole-node request after it releases partial leases."""
     monkeypatch.setattr("phasesweep.runtime.gpu.lock_dir", lambda: tmp_path)
@@ -87,14 +103,10 @@ def test_whole_node_policy_cancels_while_waiting_for_host_lock(tmp_path, monkeyp
         monkeypatch.setattr("phasesweep.runtime.gpu._try_host_gpu_lease", signal_locked_attempt)
         pool = GpuPool.for_phase(make_experiment(gpu_ids=[0, 1], gpu_policy="whole_node").phases[0])
 
-        def acquire() -> None:
-            try:
-                with pool.acquire():
-                    pytest.fail("the held host lock should prevent acquisition")
-            except BaseException as exc:
-                result.append(exc)
-
-        worker = threading.Thread(target=acquire)
+        worker = threading.Thread(
+            target=_record_blocked_acquire,
+            args=(pool, result, "the held host lock should prevent acquisition"),
+        )
         worker.start()
         try:
             assert attempted_locked_device.wait(timeout=1.0)
@@ -126,15 +138,10 @@ def test_shutdown_wakes_a_lease_wait_blocked_on_a_busy_local_slot(tmp_path, monk
 
     pool._condition = _ObservedCondition()
 
-    def wait_for_the_slot() -> None:
-        try:
-            with pool.acquire():
-                result.append(AssertionError("acquired a slot during a shutdown"))
-        except BaseException as exc:
-            result.append(exc)
-
     with pool.acquire():
-        waiter = threading.Thread(target=wait_for_the_slot)
+        waiter = threading.Thread(
+            target=_record_blocked_acquire, args=(pool, result, "acquired a slot during a shutdown")
+        )
         waiter.start()
         assert blocked.wait(5.0)
         with pytest.raises(PhaseSweepShutdown):
