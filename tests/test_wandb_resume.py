@@ -647,17 +647,36 @@ def _fake_wandb(install_sdk: Callable[[str], None], root: Path) -> SimpleNamespa
     return files
 
 
-def _log_run(runs: Path, key: str = "x") -> str:
+_FAKE_OBJECTIVE = WandbExtractor(
+    type="wandb",
+    base_url=_BASE_URL,
+    entity="e",
+    project="p",
+    metric_key="x",
+    poll_seconds=0.05,
+    timeout_seconds=30,
+)
+_SUMMARY_GATE = WandbSummaryRequiredGate(
+    type="wandb_summary_required",
+    base_url=_BASE_URL,
+    entity="e",
+    project="p",
+    keys=["x"],
+    poll_seconds=0.05,
+    timeout_seconds=30,
+)
+
+
+def _log_run(runs: Path) -> str:
     """Return a trainer line defining ``log_run(state, x)``, which logs the attempt's run to ``runs``.
 
     :param Path runs: The fake W&B server's run file.
-    :param str key: Summary key the run holds its value under.
     :return str: One line of Python that needs ``json``, ``os`` and ``Path``.
     """
     served = (
         f"(json.loads(Path({str(runs)!r}).read_text()) if Path({str(runs)!r}).exists() else {{}})"
     )
-    entry = f'{{"state": state, "summary": {{{key!r}: x}}}}'
+    entry = '{"state": state, "summary": {"x": x}}'
     return (
         f"log_run = lambda state, x: Path({str(runs)!r}).write_text(json.dumps("
         f'{{**{served}, os.environ["WANDB_RUN_ID"]: {entry}}}))'
@@ -687,7 +706,7 @@ def _interrupted_wandb_trial(
         f"""
         import json, os, time
         from pathlib import Path
-        {_log_run(tracker.runs, "x")}
+        {_log_run(tracker.runs)}
         names =["WANDB_RUN_ID", "WANDB_RESUME", "PHASESWEEP_ATTEMPT_ID"]
         with Path({str(tmp_path / "envs")!r}).open("a") as envs:
             envs.write(json.dumps([os.environ.get(name) for name in names]) + "\\n")
@@ -700,15 +719,8 @@ def _interrupted_wandb_trial(
             log_run("finished", 1.0)
         """,
     )
-    extractor = WandbExtractor(
-        type="wandb",
-        base_url=_BASE_URL,
-        entity="e",
-        project="p",
-        metric_key="x",
-        merge_attempts=False,
-        poll_seconds=0.05,
-        timeout_seconds=2 if not rerun_logs else 30,
+    extractor = (
+        _FAKE_OBJECTIVE if rerun_logs else _FAKE_OBJECTIVE.model_copy(update={"timeout_seconds": 2})
     )
     experiment = make_experiment(
         persistent=tmp_path, trainer=trainer, metric=Metric(extractor=extractor), n_trials=1
@@ -821,17 +833,8 @@ def test_recovery_stops_the_reader_of_a_killed_reread(
         log_run("finished", 1.0)
         """,
     )
-    extractor = WandbExtractor(
-        type="wandb",
-        base_url=_BASE_URL,
-        entity="e",
-        project="p",
-        metric_key="x",
-        poll_seconds=0.05,
-        timeout_seconds=30,
-    )
     original = make_experiment(
-        persistent=tmp_path, trainer=trainer, metric=Metric(extractor=extractor), n_trials=1
+        persistent=tmp_path, trainer=trainer, metric=Metric(extractor=_FAKE_OBJECTIVE), n_trials=1
     )
     run_experiment(original)
     (trial,) = phase_trials(original)
@@ -841,16 +844,7 @@ def test_recovery_stops_the_reader_of_a_killed_reread(
         source_slot, expected_attempt_id=trial.user_attrs[ATTEMPT_ID_ATTR]
     )
     # A new gate changes what the kept trial's evidence reads as, so the next run re-reads it.
-    gate = WandbSummaryRequiredGate(
-        type="wandb_summary_required",
-        base_url=_BASE_URL,
-        entity="e",
-        project="p",
-        keys=["x"],
-        poll_seconds=0.05,
-        timeout_seconds=30,
-    )
-    gated = original.phases[0].model_copy(update={"gates": [gate]})
+    gated = original.phases[0].model_copy(update={"gates": [_SUMMARY_GATE]})
     changed = original.model_copy(update={"phases": [gated]})
     config = write_experiment_config(tmp_path / "changed.yaml", changed)
     tracker.hang.touch()
@@ -913,30 +907,12 @@ def test_a_child_without_its_parents_wandb_gate_takes_and_verifies_the_parents_c
             log_run("finished", loss)
         """,
     )
-    gate = WandbSummaryRequiredGate(
-        type="wandb_summary_required",
-        base_url=_BASE_URL,
-        entity="e",
-        project="p",
-        keys=["x"],
-        poll_seconds=0.05,
-        timeout_seconds=30,
-    )
-    extractor = WandbExtractor(
-        type="wandb",
-        base_url=_BASE_URL,
-        entity="e",
-        project="p",
-        metric_key="x",
-        poll_seconds=0.05,
-        timeout_seconds=30,
-    )
     experiment = make_experiment(
         persistent=tmp_path,
         trial_command=f"python {trainer} --out {{trial_dir}}/r.json {{overrides}}",
-        metric=Metric(extractor=extractor) if objective == "wandb" else json_key_metric("x"),
+        metric=Metric(extractor=_FAKE_OBJECTIVE) if objective == "wandb" else json_key_metric("x"),
         trainer_config={"y": 0},
-        phases=parent_child_phases({"gates": [gate.model_dump(mode="json")]}, None),
+        phases=parent_child_phases({"gates": [_SUMMARY_GATE.model_dump(mode="json")]}, None),
     )
 
     winners = run_experiment(experiment)
