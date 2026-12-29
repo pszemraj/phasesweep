@@ -535,9 +535,7 @@ class RunnerKilled(BaseException):
     """Stands in for the orchestrator dying, which no handler of the run may observe."""
 
 
-def killed_sweep(
-    tmp_path, monkeypatch, *, n_jobs, generation_id=None, in_flight=True, persistent=True
-):
+def killed_sweep(tmp_path, monkeypatch, *, n_jobs, generation_id=None, in_flight=True):
     """Kill a sweep of ``n_jobs`` managed attempts outright, by default with all of them in flight.
 
     Each attempt's managed run and the generation's summary run exist. With the attempts in
@@ -549,13 +547,10 @@ def killed_sweep(
     :param bool in_flight: Kill the run with its trials in flight; ``False`` lets every trial
         finish, its accepted outcome sent, and kills the run before it publishes, so no trial is
         left for recovery to settle.
-    :param bool persistent: Record the trials in a journal; ``False`` keeps them in memory, so
-        they are gone with the killed run and only their bound attempt directories remain.
     :return tuple[Experiment, list, list[str]]: The experiment, the upload log, and the attempt ids.
     """
     config, uploads = remote_mlflow_example(tmp_path, monkeypatch)
-    if persistent:
-        config["storage"] = f"journal:///{tmp_path}/study.journal"
+    config["storage"] = f"journal:///{tmp_path}/study.journal"
     config["phases"] = config["phases"][:1]
     config["phases"][0].update(
         n_trials=n_jobs,
@@ -593,10 +588,6 @@ def killed_sweep(
         with pytest.raises(RunnerKilled):
             run_experiment(experiment, generation_id=generation_id)
     assert not any(session.tracking_root(experiment).glob("*/delivery/generation.json"))
-    if not persistent:
-        bindings = session.attempt_tracking_records(experiment, session.BINDING_FILE, generation_id)
-        assert len(bindings) == n_jobs
-        return experiment, uploads, [session.read_binding(b.parent)["attempt_id"] for b in bindings]
     trials = addressed_phase_study(experiment, "depth").get_trials(deepcopy=False)
     state = TrialState.RUNNING if in_flight else TrialState.COMPLETE
     assert [trial.state for trial in trials] == [state] * n_jobs
@@ -770,7 +761,6 @@ def wandb_objective_experiment(
     n_jobs: int = 1,
     switch_at_launch: tuple[SwitchableWandb, int, str] | None = None,
     max_consecutive_failures: int = 5,
-    metric_max: float | None = None,
     timeout_seconds: float = 30,
 ) -> tuple[Experiment, Path]:
     """Build a persistent sweep whose objective W&B reports once its trainer exits cleanly.
@@ -785,7 +775,6 @@ def wandb_objective_experiment(
         launch number and a mode: that launch's trainer switches the server to the mode, so
         its own evidence and every later lookup see it.
     :param int max_consecutive_failures: The phase's failure limit.
-    :param float | None metric_max: Upper bound above which the objective is infeasible.
     :param float timeout_seconds: One W&B capture's polling budget, defaults to 30.
     :return tuple[Experiment, Path]: The experiment and its trainer launch log.
     """
@@ -827,7 +816,7 @@ def wandb_objective_experiment(
     experiment = make_experiment(
         persistent=tmp_path,
         trainer=trainer,
-        metric=Metric(extractor=remote, max=metric_max),
+        metric=Metric(extractor=remote, max=None),
         n_trials=n_trials,
         n_jobs=n_jobs,
         max_consecutive_failures=max_consecutive_failures,
