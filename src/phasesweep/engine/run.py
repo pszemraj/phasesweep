@@ -365,6 +365,7 @@ def run_experiment(
                     replayed.layers,
                     cleanup,
                     run_deadline=run_deadline,
+                    reached={phase.name for _, phase in experiment.phases_from(from_phase)},
                 )
             existing_studies = guard_ops._preflight_existing_studies(
                 claimed,

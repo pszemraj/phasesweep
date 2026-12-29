@@ -390,7 +390,13 @@ def _preview_ledger(
             raise unread_result_refusal(name, "the dry run cannot count its trials", active=active)
     # An active run may still own them.
     left = {
-        name: left_trials(experiment, name, captured, replayed.layers)
+        name: left_trials(
+            experiment,
+            name,
+            captured,
+            replayed.layers,
+            reached={phase.name for _, phase in experiment.phases_from(from_phase)},
+        )
         for name, each in recovered.items()
         if each.running and not active
     }
@@ -770,7 +776,8 @@ def replay_addresses(
         if (named := _study_phase(study.study_name)) is not None:
             captured.setdefault(named[1], []).append(study)
     studies: Mapping[str, Sequence[optuna.Study]] = {
-        name: project_left_trials(experiment, name, captured, roots) for name in captured
+        name: project_left_trials(experiment, name, captured, roots, reached=reached)
+        for name in captured
     }
     counted: set[object] = _assumed_attempts(studies)
     while True:
@@ -842,7 +849,9 @@ def _replay_phases(
         inherited_winners = {parent: winners[parent] for parent in phase.inherits}
         layers[phase.name] = trainings.layer(phase, inherited_winners)
         for name, found in captured.items() if phase.inherits else ():
-            studies[name] = project_left_trials(experiment, name, captured, {**roots, **layers})
+            studies[name] = project_left_trials(
+                experiment, name, captured, {**roots, **layers}, reached=reached
+            )
             if studies[name] is not found:
                 everything = [*itertools.chain(*studies.values())]
                 trainings.pool = training_pool(experiment, everything)

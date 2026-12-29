@@ -108,6 +108,8 @@ def left_trials(
     phase_name: str,
     studies: Mapping[str, Sequence[optuna.Study]],
     layers: Mapping[str, ParentLayer],
+    *,
+    reached: Collection[str] | None = None,
 ) -> LeftTrials:
     """Count the RUNNING trials of one phase name's studies, and those the next run waits for or reads.
 
@@ -115,6 +117,7 @@ def left_trials(
     :param str phase_name: The name, in the config or not.
     :param Mapping[str, Sequence[optuna.Study]] studies: Every study of each phase name, as recorded.
     :param Mapping[str, ParentLayer] layers: What each phase inherits before the run launches anything.
+    :param Collection[str] | None reached: Phase names that can take a result, including all by default.
     :return LeftTrials: The counts over all of them.
     """
     running = wanted = 0
@@ -130,7 +133,9 @@ def left_trials(
         with contextlib.suppress(PhaseSweepError):
             held = 0
             lineage = StudyLineage(experiment, [*chain(*studies.values())])
-            for each in _awaited(experiment, study, studies, layers, lineage=lineage):
+            for each in _awaited(
+                experiment, study, studies, layers, lineage=lineage, reached=reached
+            ):
                 held += min(len(each.training), each.slots) + len(each.ended)
                 live = _live(experiment, phase_name, each.training)
                 surviving[each.phase.name] += min(len(live), each.slots)
@@ -243,6 +248,8 @@ def project_left_trials(
     phase_name: str,
     studies: Mapping[str, Sequence[optuna.Study]],
     layers: Mapping[str, ParentLayer],
+    *,
+    reached: Collection[str] | None = None,
 ) -> Sequence[optuna.Study]:
     """Settle a phase's RUNNING trials as the next run does if every trainer it waits for measures.
 
@@ -250,13 +257,14 @@ def project_left_trials(
     :param str phase_name: The phase, in the config or not.
     :param Mapping[str, Sequence[optuna.Study]] studies: Every study of each phase name, as recorded.
     :param Mapping[str, ParentLayer] layers: What the phases inherit before the run launches anything; a trainer that a phase left out waits for counts as stopped.
+    :param Collection[str] | None reached: Phase names that can take a result, including all by default.
     :return Sequence[optuna.Study]: The settled studies, or those recorded when no trial is RUNNING or a record is damaged, which recovery refuses in its own words.
     """
     found = studies[phase_name]
     awaited: set[tuple[str, int]] = set()
     try:
         for study in found:
-            for each in _awaited(experiment, study, studies, layers):
+            for each in _awaited(experiment, study, studies, layers, reached=reached):
                 live = _live(experiment, phase_name, each.training)[: each.slots]
                 awaited |= {(study.study_name, trial.number) for trial, *_ in live}
         return project_stale_trials(experiment, phase_name, found, awaited=awaited).studies
@@ -482,6 +490,7 @@ def await_left_trainers(
     cleanup_report: _PreflightCleanupReport,
     *,
     run_deadline: float | None,
+    reached: Collection[str] | None = None,
 ) -> None:
     """Wait for the trainers a killed run left running, so that recovery reads their results.
 
@@ -493,6 +502,7 @@ def await_left_trainers(
     :param Mapping[str, ParentLayer] layers: What each phase inherits before the run launches anything.
     :param _PreflightCleanupReport cleanup_report: The run's cleanup evidence.
     :param float | None run_deadline: Deadline of the whole run, if configured.
+    :param Collection[str] | None reached: Phase names that can take a result, including all by default.
     :raises PhaseSweepShutdown: A shutdown signal ended the wait, and the trainers were stopped.
     """
     deadline = math.inf if run_deadline is None else run_deadline
@@ -500,7 +510,9 @@ def await_left_trainers(
     try:
         for ran_as, siblings in studies.items():
             for phase, training, _, slots in [
-                each for study in siblings for each in _awaited(experiment, study, studies, layers)
+                each
+                for study in siblings
+                for each in _awaited(experiment, study, studies, layers, reached=reached)
             ]:
                 timeout = phase.timeout_seconds_per_trial
                 left = _live(experiment, ran_as, training)
@@ -579,16 +591,18 @@ def _awaited(
     layers: Mapping[str, ParentLayer],
     *,
     lineage: StudyLineage | None = None,
+    reached: Collection[str] | None = None,
 ) -> Iterator[_Awaited]:
     """Find the RUNNING trials of one study that the next run waits for if their trainers still run.
 
-    Each belongs to the first phase that goes on from the study and draws its input. If none goes on from it, that is the first phase that may finish the trial from a finite search, provided no phase owns it.
+    Continuing phases claim the trainers they still have room for. Other finite searches can use the rest, including those beyond a lowered target.
 
     :param Experiment experiment: Experiment supplying the artifact root.
     :param optuna.Study study: Study whose RUNNING trials are inspected.
     :param Mapping[str, Sequence[optuna.Study]] studies: Every study of each phase name.
     :param Mapping[str, ParentLayer] layers: What the phases inherit before the run launches anything; one left out waits for nothing.
     :param StudyLineage | None lineage: Ownership for these studies, resolved if needed when omitted.
+    :param Collection[str] | None reached: Phase names that can take a result, including all by default.
     :return Iterator[_Awaited]: What each such phase waits for or reads.
     """
     trials = study.get_trials(deepcopy=False, states=(_RUNNING,))
@@ -603,31 +617,43 @@ def _awaited(
         place is None or any(place in past.line for past in lineage.configs[-1].values())
     ):
         return
-    for phase in continuing or [
-        phase
+    # Try every eligible consumer before stopping a live trainer that exceeds a target.
+    excess: set[int] = set()
+    consumers = [(phase, False) for phase in continuing]
+    consumers.extend(
+        (phase, True)
         for phase in experiment.phases
-        if phase.name in layers and distinct_trials(phase) is not None
-    ]:
+        if phase not in continuing
+        and phase.name in layers
+        and (reached is None or phase.name in reached)
+        and distinct_trials(phase) is not None
+    )
+    for phase, borrowed in consumers:
+        if not trials:
+            break
         drawn, remaining = _drawn_running(
-            experiment,
-            phase,
-            study,
-            lineage,
-            layers[phase.name],
-            trials,
-            borrowed=not continuing,
+            experiment, phase, study, lineage, layers[phase.name], trials, borrowed=borrowed
         )
-        trials = [trial for trial in trials if trial not in drawn]
         training: list[optuna.trial.FrozenTrial] = []
         ended: list[optuna.trial.FrozenTrial] = []
         for trial in drawn:
             # Recovery words the refusal of a record that cannot be used.
             with contextlib.suppress(ValueError, ProcessCleanupUncertainError):
-                # Asked first: the slot of a finished trainer can hold the reader of its evidence,
-                # which recovery restarts.
                 state = _stale_trial_settlement(trial, None, root).state
                 (training if state == "INTERRUPTED" else ended).append(trial)
-        yield _Awaited(phase, training, ended, max(0, remaining - len(ended)))
+        slots = max(0, remaining - len(ended))
+        if len(training) > slots:
+            named = _study_phase(study.study_name)
+            assert named is not None
+            overflow = {row.number for row, *_ in _live(experiment, named[1], training)[slots:]}
+            excess.update(overflow)
+            training = [trial for trial in training if trial.number not in overflow]
+        claimed = {trial.number for trial in (*training, *ended)}
+        trials = [trial for trial in trials if trial.number not in claimed]
+        excess.difference_update(claimed)
+        yield _Awaited(phase, training, ended, slots)
+    if excess:
+        yield _Awaited(phase, [trial for trial in trials if trial.number in excess], [], 0)
 
 
 def _drawn_running(

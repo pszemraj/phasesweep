@@ -1151,6 +1151,29 @@ def test_a_trainer_past_a_lowered_target_is_stopped(
     assert _launches(harness) == finished + 1
 
 
+def test_survivor_past_lowered_target_finishes_for_another_phase(
+    harness: RerunHarness, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A smaller coarse search leaves a trainer that the fine search still needs."""
+    rates = (1e-4, 3e-4, 1e-3)
+    coarse = _rates(*rates)
+    fine = _rates(*rates, name="fine")
+    original = harness.experiment("killed", coarse).model_copy(update={"phases": [coarse, fine]})
+    harness.interrupt(harness.config(original), 2, signal.SIGKILL)
+    last = phase_trials(original)[2]
+    lowered = original.model_copy(update={"phases": [_rates(*rates, n_trials=2), fine]})
+
+    assert read_trial_tables(lowered).unsettled_trials == LeftTrials(1, 1)
+    with caplog.at_level(logging.INFO):
+        run_experiment(lowered, dry_run=True)
+    assert all(_STOPS not in line for line in plan_lines(caplog))
+    _finish_during_the_wait(harness, harness.config(lowered), waiting=1)
+    assert _launches(harness) == 3
+    assert last.user_attrs[ATTEMPT_ID_ATTR] in {
+        trial.user_attrs[ATTEMPT_ID_ATTR] for trial in phase_trials(lowered, "fine")
+    }
+
+
 @pytest.mark.parametrize("target", [2, 3], ids=["beyond-target", "within-target"])
 @pytest.mark.parametrize(
     ("sampler", "second", "last"),
