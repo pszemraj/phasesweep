@@ -477,7 +477,7 @@ The study identity strips the values an override replaces, and the trainer input
 
 **Held by** `config.common.unshared`, applied by the `config.common.TrainerValues` field type of `Experiment.trainer_config` and `Phase.fixed_overrides` and by `config.io.load_yaml_document`; `config.composition.without_replaced`, `runtime.commands.compose_trainer_input` and `config.run_overrides.apply_set` edit copies or the parsed mapping on that basis
 
-**Tests** `tests/test_fingerprint.py::test_a_mapping_at_two_trainer_config_positions_is_held_as_two_copies`, `tests/test_run_overrides.py::test_set_edits_only_the_addressed_phase_with_an_aliased_mapping`, `tests/test_run_overrides.py::test_set_edits_only_the_addressed_phase_with_an_aliased_list`, `tests/test_overrides.py::test_validate_refuses_a_recursive_yaml_trainer_config`
+**Tests** `tests/test_fingerprint.py::test_a_mapping_at_two_trainer_config_positions_is_held_as_two_copies`, `tests/test_run_overrides.py::test_set_edits_only_the_addressed_phase_of_an_alias`, `tests/test_overrides.py::test_validate_refuses_a_recursive_yaml_trainer_config`
 
 ### Budget and reruns
 

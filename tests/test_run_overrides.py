@@ -557,24 +557,47 @@ def test_set_addresses_a_phase_by_dotted_index_bracket_index_or_name(
     assert [phase.name for phase in experiment.phases] == ["lr", "wd"]
 
 
-def test_set_edits_only_the_addressed_phase_with_an_aliased_mapping() -> None:
-    """An assignment through one phase leaves the other phase's anchored map alone."""
+@pytest.mark.parametrize(
+    ("warm", "fine", "assignment", "changed", "original"),
+    [
+        pytest.param(
+            "&rates {learning_rate: 0.001}",
+            "*rates",
+            "learning_rate=0.004",
+            {"learning_rate": 0.004},
+            {"learning_rate": 0.001},
+            id="mapping",
+        ),
+        pytest.param(
+            "{schedule: &stages [[1, 2], [3, 4]]}",
+            "{schedule: *stages}",
+            "schedule[0][1]=9",
+            {"schedule": [[1, 9], [3, 4]]},
+            {"schedule": [[1, 2], [3, 4]]},
+            id="nested-list",
+        ),
+    ],
+)
+def test_set_edits_only_the_addressed_phase_of_an_alias(
+    warm: str, fine: str, assignment: str, changed: dict[str, object], original: dict[str, object]
+) -> None:
+    """An assignment through one phase leaves its sibling's aliased values alone."""
     payload = load_yaml_mapping(
-        """
+        f"""
         phases:
           - name: warm
-            fixed_overrides: &rates {learning_rate: 0.001}
+            fixed_overrides: {warm}
           - name: fine
-            fixed_overrides: *rates
+            fixed_overrides: {fine}
         """,
         "sweep.yaml",
     )
 
-    apply_set(payload, "phases[warm].fixed_overrides.learning_rate=0.004")
+    apply_set(payload, f"phases[warm].fixed_overrides.{assignment}")
 
     assert payload["phases"] == [
-        {"name": "warm", "fixed_overrides": {"learning_rate": 0.004}},
-        {"name": "fine", "fixed_overrides": {"learning_rate": 0.001}},
+        {"name": "warm", "fixed_overrides": changed},
+        {"name": "fine", "fixed_overrides": original},
     ]
 
 
@@ -598,27 +621,6 @@ def test_set_refuses_a_temporarily_ambiguous_name(
     )
     assert code == 2
     assert "2 elements of 'phases' are named 'lr'" in capsys.readouterr().err
-
-
-def test_set_edits_only_the_addressed_phase_with_an_aliased_list() -> None:
-    """An indexed assignment changes only the selected nested list under one phase."""
-    payload = load_yaml_mapping(
-        """
-        phases:
-          - name: warm
-            fixed_overrides: {schedule: &stages [[1, 2], [3, 4]]}
-          - name: fine
-            fixed_overrides: {schedule: *stages}
-        """,
-        "sweep.yaml",
-    )
-
-    apply_set(payload, "phases[warm].fixed_overrides.schedule[0][1]=9")
-
-    assert payload["phases"] == [
-        {"name": "warm", "fixed_overrides": {"schedule": [[1, 9], [3, 4]]}},
-        {"name": "fine", "fixed_overrides": {"schedule": [[1, 2], [3, 4]]}},
-    ]
 
 
 def test_dry_run_renders_distinct_commands_after_setting_aliased_override(tmp_path: Path) -> None:
