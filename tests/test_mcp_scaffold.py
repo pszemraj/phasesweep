@@ -13,13 +13,7 @@ from phasesweep.cli import cli as cli_main
 from phasesweep.mcp.registry import Registry
 from phasesweep.mcp.scaffold import derive_experiment_id
 from tests.conftest import invoke_cli
-from tests.mcp_helpers import mcp_experiment_config_text
-
-
-def _write_config(tmp_path: Path, filename: str, *, name: str = "srv") -> Path:
-    config = tmp_path / filename
-    config.write_text(mcp_experiment_config_text(tmp_path, name=name))
-    return config
+from tests.mcp_helpers import write_srv_config
 
 
 def _init_catalog(config: Path, output: Path) -> Result:
@@ -31,7 +25,7 @@ def _init_catalog(config: Path, output: Path) -> Result:
 
 def test_init_catalog_writes_read_only_catalog(tmp_path: Path) -> None:
     """The scaffold loads as written, permits nothing but reads, and keeps its state in a private directory of its own."""
-    config = _write_config(tmp_path, "srv.yaml")
+    config = write_srv_config(tmp_path)
     output = tmp_path / "catalog.yaml"
     result = _init_catalog(config, output)
     assert result.exit_code == 0, result.output
@@ -75,7 +69,7 @@ def test_init_catalog_leaves_cwd_to_each_config_outside_the_catalog_directory(
     configs = []
     for project in projects:
         project.mkdir(parents=True)
-        configs.append(_write_config(project, f"{project.name}.yaml", name=project.name))
+        configs.append(write_srv_config(project, name=project.name))
     catalogs = tmp_path / "catalogs"
     catalogs.mkdir()
     output = catalogs / "catalog.yaml"
@@ -102,7 +96,7 @@ def test_init_catalog_quotes_config_paths_and_implicit_yaml_scalar_ids(
     tmp_path: Path, filename: str
 ) -> None:
     """A path with YAML punctuation and an id that reads as a number survive the round trip."""
-    config = _write_config(tmp_path, filename)
+    config = write_srv_config(tmp_path, filename=filename)
     output = tmp_path / "catalog.yaml"
 
     result = _init_catalog(config, output)
@@ -116,7 +110,7 @@ def test_init_catalog_quotes_config_paths_and_implicit_yaml_scalar_ids(
 
 def test_init_catalog_never_overwrites_a_catalog(tmp_path: Path) -> None:
     """An existing catalog, whose permissions a human edited, is left as it is."""
-    config = _write_config(tmp_path, "srv.yaml")
+    config = write_srv_config(tmp_path)
     output = tmp_path / "catalog.yaml"
     output.write_text("edited by hand\n")
 

@@ -34,6 +34,8 @@ from phasesweep.runtime.files import open_private_text
 from phasesweep.runtime.shutdown import PhaseSweepShutdown
 from phasesweep.runtime.time import utc_now_iso
 from tests.conftest import (
+    REPO,
+    bounded_metric,
     invoke_cli_boundary,
     make_experiment,
     write_constant_trainer,
@@ -49,31 +51,32 @@ from tests.mcp_helpers import (
     make_mcp_app,
     run_claimed_runner,
     runner_argv,
+    slow_mcp_config_text,
     wait_for_mcp_run,
     write_mcp_catalog,
-    write_slow_mcp_config,
     write_srv_catalog,
+    write_srv_config,
 )
 from tests.recovery_helpers import recover_run_cli
 
 
-def _constant_trial_config(tmp_path: Path, name: str) -> tuple[Path, str]:
+def _constant_trial_config(tmp_path: Path, name: str) -> Path:
     """Write a one-trial experiment the detached runner can complete in-process.
 
     :param Path tmp_path: Directory receiving the trainer, config, and workdir.
     :param str name: Experiment name, also the catalog id used by the runner.
-    :return tuple[Path, str]: Config path and its SHA-256, as the server pins it.
+    :return Path: Config file.
     """
-    experiment = make_experiment(
-        experiment=name,
-        workdir=tmp_path / "runs",
-        trainer=write_constant_trainer(tmp_path),
-        n_trials=1,
-        search_space={},
+    trainer = write_constant_trainer(tmp_path)
+    return write_srv_config(
+        tmp_path,
+        name=name,
+        with_storage=False,
+        workdir=str(tmp_path / "runs"),
+        trial_command=f"python {trainer} --out {{trial_dir}}/r.json {{overrides}}",
+        metric=bounded_metric().model_dump(mode="json"),
+        phases=[{"name": "p", "n_trials": 1}],
     )
-    config_path = tmp_path / f"{name}.yaml"
-    write_experiment_config(config_path, experiment)
-    return config_path, hashlib.sha256(config_path.read_bytes()).hexdigest()
 
 
 def _claim(store: RunStore, run_id: str, config: Path, experiment_id: str) -> None:
@@ -243,7 +246,7 @@ def test_shutdown_during_terminal_snapshot_capture_keeps_the_published_result(
     # Resets the pending-shutdown marker at teardown, so a failure before the
     # runner services the signal cannot leak the absorbed shutdown into a later test.
     monkeypatch.setattr(runtime_shutdown, "_deferred_shutdown_signum", None)
-    config_path, config_sha256 = _constant_trial_config(tmp_path, "cancel_at_capture")
+    config_path = _constant_trial_config(tmp_path, "cancel_at_capture")
     real_capture = mcp_runner.capture_result_snapshot
 
     def capture_under_shutdown(*args: object, **kwargs: object) -> dict:
@@ -260,7 +263,6 @@ def test_shutdown_during_terminal_snapshot_capture_keeps_the_published_result(
             run_id,
             config_path,
             experiment_id="cancel_at_capture",
-            config_sha256=config_sha256,
             cwd=tmp_path,
         )
 
@@ -279,7 +281,7 @@ def test_recover_run_reconciles_hard_exit_around_publication_pointer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, crash_boundary: str
 ) -> None:
     """A hard exit cannot separate a publication from its frozen MCP result."""
-    config_path, _config_sha256 = _constant_trial_config(tmp_path, crash_boundary)
+    config_path = _constant_trial_config(tmp_path, crash_boundary)
     raw_config = yaml.safe_load(config_path.read_text())
     raw_config["storage"] = "auto"
     raw_config["provenance"] = {"revision": "test-fixture-v1"}
@@ -366,7 +368,14 @@ def test_recover_run_reconciles_hard_exit_around_publication_pointer(
 @pytest.mark.integration
 def test_runner_cancelled_before_first_trial_still_records_cancelled(tmp_path: Path) -> None:
     """A cancel arriving while the runner still loads its config is recorded as a confirmed cancellation."""
-    config = write_slow_mcp_config(tmp_path)
+    config = tmp_path / "exp.yaml"
+    config.write_text(
+        slow_mcp_config_text(
+            tmp_path,
+            trainer=REPO / "src" / "phasesweep" / "examples" / "fake_train.py",
+            name="cancel_me",
+        )
+    )
     store = RunStore(tmp_path / "state")
     run_id = "r2"
     log_path = store.log_path(run_id)
@@ -426,7 +435,7 @@ def test_startup_shutdown_survives_config_validation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry_point: str
 ) -> None:
     """A signal during config validation exits as cancelled before the engine starts."""
-    config, _ = _constant_trial_config(tmp_path, "cancel_during_validation")
+    config = _constant_trial_config(tmp_path, "cancel_during_validation")
     start_engine = Mock()
 
     if entry_point == "cli":

@@ -19,7 +19,6 @@ from typing import IO, Required, TypedDict, Unpack
 
 import optuna
 import pytest
-import yaml
 
 import phasesweep.engine.ledger as engine_ledger
 from phasesweep.config.io import load_experiment
@@ -46,7 +45,6 @@ from phasesweep.runtime.files import open_lock_file, try_flock
 from phasesweep.runtime.reaper import read_boot_id, read_pid_namespace, read_proc_starttime
 from phasesweep.runtime.time import utc_now_iso
 from tests.conftest import (
-    REPO,
     make_experiment,
     mark_current_format,
     reaped_pid,
@@ -161,18 +159,27 @@ def mcp_experiment_config_text(
     tmp_path: Path,
     *,
     name: str = "srv",
-    phases: str | None = None,
     with_storage: bool = True,
+    **overrides: object,
 ) -> str:
+    """Build MCP experiment YAML with caller-supplied config fields.
+
+    :param Path tmp_path: Directory for the ledger and the run tree.
+    :param str name: Experiment name.
+    :param bool with_storage: Give the config a journal ledger.
+    :param object overrides: Config fields that replace the defaults.
+    :return str: Serialized experiment.
+    """
     fields: dict[str, object] = {
         "experiment": name,
         "workdir": str(tmp_path / "runs" / name),
         "trial_command": "python train.py --out {trial_dir}/r.json {overrides}",
         "metric": {"name": "loss", "goal": "minimize", **json_metric("loss", path="r.json")},
-        "phases": [_mcp_phase()] if phases is None else yaml.safe_load(phases),
+        "phases": [_mcp_phase()],
     }
     if with_storage:
         fields["storage"] = f"journal:///{tmp_path}/{name}.journal"
+    fields.update(overrides)
     return experiment_yaml(**fields)
 
 
@@ -181,39 +188,17 @@ def slow_mcp_config_text(
     *,
     trainer: Path,
     name: str = "slow",
-    sleep: float = 30.0,
 ) -> str:
-    return experiment_yaml(
-        experiment=name,
-        storage=f"journal:///{tmp_path}/{name}.journal",
-        workdir=str(tmp_path / "runs" / name),
-        trial_command=f"{sys.executable} {trainer} --sleep {sleep} {{overrides}}",
+    return mcp_experiment_config_text(
+        tmp_path,
+        name=name,
+        trial_command=f"{sys.executable} {trainer} --sleep 30.0 {{overrides}}",
         metric={
             "name": "eval_loss",
             "goal": "minimize",
             **json_metric("eval_loss", path="result.json", split="validation", policy="synthetic"),
         },
-        phases=[_mcp_phase()],
     )
-
-
-def write_slow_mcp_config(tmp_path: Path, *, sleep: float = 30.0) -> Path:
-    """Write the slow ``cancel_me`` experiment, driven by the bundled fake trainer.
-
-    :param Path tmp_path: Directory receiving the config, journal, and workdir.
-    :param float sleep: Seconds each trial sleeps.
-    :return Path: The written ``exp.yaml``.
-    """
-    config = tmp_path / "exp.yaml"
-    config.write_text(
-        slow_mcp_config_text(
-            tmp_path,
-            trainer=REPO / "src" / "phasesweep" / "examples" / "fake_train.py",
-            name="cancel_me",
-            sleep=sleep,
-        )
-    )
-    return config
 
 
 def make_mcp_app(catalog: Path) -> tuple[PhaseSweepMCP, Registry, RunStore]:
@@ -751,9 +736,23 @@ def record_runner_cleanup(
 ALLOW_SIDE_EFFECTS = {"launch": True, "cancel": True, "from_phase": True}
 
 
-def write_srv_config(tmp_path: Path, *, name: str = "srv", phases: str | None = None) -> Path:
-    path = tmp_path / f"{name}.yaml"
-    path.write_text(mcp_experiment_config_text(tmp_path, name=name, phases=phases))
+def write_srv_config(
+    tmp_path: Path,
+    *,
+    name: str = "srv",
+    filename: str | None = None,
+    **config_fields: object,
+) -> Path:
+    """Write an MCP experiment config.
+
+    :param Path tmp_path: Directory receiving the config.
+    :param str name: Experiment name and default filename stem.
+    :param str | None filename: Replace the default filename.
+    :param object config_fields: Overrides passed to the MCP config builder.
+    :return Path: The config file.
+    """
+    path = tmp_path / (filename if filename is not None else f"{name}.yaml")
+    path.write_text(mcp_experiment_config_text(tmp_path, name=name, **config_fields))
     return path
 
 

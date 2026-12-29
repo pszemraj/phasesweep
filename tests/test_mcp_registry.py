@@ -11,6 +11,7 @@ from phasesweep.mcp.registry import RegisteredExperiment, Registry
 from phasesweep.mcp.runs import RunStore
 from phasesweep.tracking.records import WINNER_GENERATION_TAG_PREFIX
 from tests.conftest import REPO
+from tests.experiments import phase_payload
 from tests.mcp_helpers import mcp_experiment_config_text, write_mcp_catalog
 
 
@@ -20,19 +21,20 @@ def _write(path: Path, body: str) -> Path:
 
 
 def _experiment_yaml(tmp_path: Path) -> str:
-    phases = """\
-  - name: warmup
-    n_trials: 2
-    sampler: { type: random, seed: 0 }
-    search_space:
-      lr: { type: float, low: 1.0e-5, high: 1.0e-2, log: true }
-  - name: tune
-    inherits: [warmup]
-    n_trials: 3
-    sampler: { type: random, seed: 1 }
-    search_space:
-      wd: { type: float, low: 0.0, high: 0.3 }
-"""
+    phases = [
+        phase_payload(
+            name="warmup",
+            n_trials=2,
+            search_space={"lr": {"type": "float", "low": 1.0e-5, "high": 1.0e-2, "log": True}},
+        ),
+        phase_payload(
+            name="tune",
+            inherits=["warmup"],
+            n_trials=3,
+            sampler={"type": "random", "seed": 1},
+            search_space={"wd": {"type": "float", "low": 0.0, "high": 0.3}},
+        ),
+    ]
     return mcp_experiment_config_text(tmp_path, name="reg_ok", phases=phases)
 
 
