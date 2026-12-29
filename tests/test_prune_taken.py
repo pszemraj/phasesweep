@@ -58,17 +58,6 @@ def _plan(experiment: Experiment) -> dict[str, str | None]:
     }
 
 
-def _confirm_prune(tmp_path: Path, experiment: Experiment) -> str:
-    """Write the edited config and prune its trial directories through the CLI.
-
-    :param Path tmp_path: Directory for the config.
-    :param Experiment experiment: Settings the next run will use.
-    :return str: The CLI's report for the confirmed prune.
-    """
-    config = write_experiment_config(tmp_path / "exp.yaml", experiment)
-    return invoke_cli(["prune", str(config), "--confirm"]).output
-
-
 def _parent_reference(experiment: Experiment, x: float) -> str:
     """Name the directory of the parent's trial at ``x``."""
     (row,) = [row for row in addressed_phase_study(experiment).trials if row.params["x"] == x]
@@ -202,8 +191,9 @@ def test_prune_keeps_a_seeded_draws_unread_artifact(tmp_path: Path, gated: bool)
         }
     )
     sweep = experiment.model_copy(update={"phases": [renamed, entrant]})
+    config = write_experiment_config(tmp_path / "exp.yaml", sweep)
 
-    _confirm_prune(tmp_path, sweep)
+    invoke_cli(["prune", str(config), "--confirm"])
 
     assert checkpoint.exists() is gated
     winner = run_experiment(sweep)["continuous"]
@@ -248,7 +238,8 @@ def test_prune_keeps_a_parents_loser_that_a_fixed_value_makes_the_childs_draw(
 
     # A settled parent's y is known, and one with a trial left can still select either.
     assert kept == {selected, (1, 0)} | (set() if settled else {(1, 1)})
-    _confirm_prune(tmp_path, added)
+    config = write_experiment_config(tmp_path / "exp.yaml", added)
+    invoke_cli(["prune", str(config), "--confirm"])
     winners = run_experiment(added)
     assert winners["p"].params == {"x": 3, "y": 0}
     assert winners["c"].trial_dir == rows[1, 0]
@@ -286,7 +277,8 @@ def test_prune_keeps_what_a_phase_without_a_winner_continues_from(
     broken.unlink()
     before = count_launches(launches)
 
-    _confirm_prune(tmp_path, first)
+    config = write_experiment_config(tmp_path / "exp.yaml", first)
+    invoke_cli(["prune", str(config), "--confirm"])
     raised = {"n_trials": 5} if took else {"max_consecutive_failures": 9}
     grown = Phase.model_validate({**phase.model_dump(), **raised})
     edited = first.model_copy(update={"phases": [other, grown, child]})
@@ -337,7 +329,8 @@ def test_prune_keeps_what_a_child_draws_from_a_search_its_parent_left(tmp_path: 
 
     assert plan[earlier[4]] == "winner under other settings"
     assert {x for x, reference in earlier.items() if plan[reference] is not None} == {1, 2, 4}
-    _confirm_prune(tmp_path, changed)
+    config = write_experiment_config(tmp_path / "exp.yaml", changed)
+    invoke_cli(["prune", str(config), "--confirm"])
     assert run_experiment(changed)["c"].trial_dir == earlier[2]
     assert count_launches(launches) == 4 + 2
 
@@ -429,8 +422,11 @@ def test_prune_keeps_every_attempt_at_the_winners_input(tmp_path: Path, pruned_a
         _trial_dir_reference(Path(str(row.user_attrs[TRIAL_DIR_ATTR])))
         for row in phase_trials(retried)
     ]
+    config = write_experiment_config(
+        tmp_path / "exp.yaml", retried if pruned_at == 5 else borrowing
+    )
 
-    shown = _confirm_prune(tmp_path, retried if pruned_at == 5 else borrowing)
+    shown = invoke_cli(["prune", str(config), "--confirm"]).output
 
     root = _experiment_dir(borrowing)
     assert "same input as p/trial_00004, which is kept" in shown
@@ -470,8 +466,9 @@ def test_prune_keeps_every_attempt_at_the_input_of_a_loser_it_keeps(
         holder = best if kept_for == "a link" else root / str(winners["q"].trial_dir)
         (holder / "init.json").symlink_to(retry / "r.json")
     (first / "init.ckpt").symlink_to(linked / "best.ckpt")
+    config = write_experiment_config(tmp_path / "exp.yaml", retried)
 
-    _confirm_prune(tmp_path, retried)
+    invoke_cli(["prune", str(config), "--confirm"])
 
     assert {path for path in (first, best, linked, loser, retry) if not path.exists()} == {loser}
     at_first = {"x": phase_trials(retried)[0].params["x"]}
@@ -500,10 +497,11 @@ def test_prune_keeps_what_a_child_may_take_from_outside_its_parents(tmp_path: Pa
         {**rates.model_dump(), **_TWO_CELLS, "name": "last", "inherits": [shifts.name]}
     )
     added = before.model_copy(update={"phases": [rates, shifts, last]})
+    config = write_experiment_config(tmp_path / "exp.yaml", added)
     root = _experiment_dir(added)
     kept = [root / _parent_reference(added, x) for x in (1.0, 2.0)]
 
-    _confirm_prune(tmp_path, added)
+    invoke_cli(["prune", str(config), "--confirm"])
 
     assert all(directory.is_dir() for directory in kept)
     trained = count_launches(launches)
@@ -528,7 +526,7 @@ def test_prune_keeps_the_search_a_phase_moved_from_a_reused_name(tmp_path: Path)
         tmp_path, trainer, parent=_THREE_CELLS, child=draws, trainer_config={"x": 2.5, "y": 0}
     )
 
-    _confirm_prune(tmp_path, after)
+    invoke_cli(["prune", str(write_experiment_config(tmp_path / "exp.yaml", after)), "--confirm"])
 
     assert all(directory.is_dir() for directory in kept)
     run_experiment(after)
@@ -565,8 +563,9 @@ def test_prune_keeps_what_a_refined_search_took_before(tmp_path: Path) -> None:
 
     run_experiment(split(2, 1.0))
     assert _took(split(2, 1.0), "coarse") == 3
+    grown = write_experiment_config(tmp_path / "exp.yaml", split(3, 0.75))
 
-    _confirm_prune(tmp_path, split(3, 0.75))
+    invoke_cli(["prune", str(grown), "--confirm"])
 
     assert all(directory.is_dir() for directory in fitting)
 
@@ -675,7 +674,8 @@ def test_prune_keeps_a_gate_file_only_the_borrower_measured(tmp_path: Path) -> N
     raised = sweep(4, "ok")
     run_experiment(raised)
     assert count_launches(launches) == 4
-    _confirm_prune(tmp_path, raised)
+    config = write_experiment_config(tmp_path / "exp.yaml", raised)
+    invoke_cli(["prune", str(config), "--confirm"])
     assert not (_experiment_dir(raised) / taken).exists()
 
     assert run_experiment(sweep(4, "first"))["c"].trial_dir == taken
@@ -694,13 +694,17 @@ def test_a_corrected_metric_after_prune_reads_the_gate_file_only_the_child_requi
         """,
     )
     gate: JsonObject = {"type": "json_equals", "path": "quality.json", "key": "ok", "value": True}
-    child: JsonObject = {"gates": [gate]}
-    first = parent_child_experiment(tmp_path, trainer, child=child, key="loss")
+
+    def sweep(key: str) -> Experiment:
+        return parent_child_experiment(tmp_path, trainer, child={"gates": [gate]}, key=key)
+
+    first = sweep("loss")
     run_experiment(first)
     before = count_launches(launches)
-    _confirm_prune(tmp_path, first)
+    config = write_experiment_config(tmp_path / "exp.yaml", first)
+    invoke_cli(["prune", str(config), "--confirm"])
 
-    winners = run_experiment(parent_child_experiment(tmp_path, trainer, child=child, key="other"))
+    winners = run_experiment(sweep("other"))
 
     assert not (_experiment_dir(first) / str(winners["p"].trial_dir)).exists()
     assert count_launches(launches) == before + 1
@@ -715,7 +719,8 @@ def test_prune_keeps_what_a_raise_lets_a_full_phase_take(tmp_path: Path) -> None
 
     run_experiment(first)
     before = count_launches(launches)
-    _confirm_prune(tmp_path, first)
+    config = write_experiment_config(tmp_path / "exp.yaml", first)
+    invoke_cli(["prune", str(config), "--confirm"])
 
     full = first.model_copy(update={"phases": [all_cells, some.model_copy(update={"n_trials": 4})]})
     winner = run_experiment(full)["some"]
