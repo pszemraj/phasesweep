@@ -459,11 +459,12 @@ def pending_reread(
         return None
     others, environment = reusable_studies(experiment, phase, address.inherited, addressed, studies)
     lending = lend(experiment, phase, address.inherited, pool, environment)
-    # The result that a trainer still running will leave is no finished trial.
-    former = [
-        each
-        for each in lending.attempts
-        if each.continued and ASSUMED_ATTR not in each.owner.trial.user_attrs
+    if not others and not lending.former:
+        return None
+    # The run can take another phase's scores as well as the ones under its former name.
+    # A projected result from a trainer still running is not a finished trial.
+    available = [
+        each for each in lending.attempts if ASSUMED_ATTR not in each.owner.trial.user_attrs
     ]
     plan = plan_adoption(
         experiment,
@@ -472,7 +473,7 @@ def pending_reread(
         addressed,
         others,
         study_name=address.name,
-        lending=lending._replace(attempts=former),
+        lending=lending._replace(attempts=available),
     )
     if plan is None:
         return None

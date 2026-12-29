@@ -387,6 +387,17 @@ def test_branch_left_out_for_one_run(sweep: _Sweep) -> None:
     assert len(others) == 1
 
 
+def test_status_counts_taken_and_own_trials_after_a_rename(sweep: _Sweep) -> None:
+    """The new name reuses one borrowed score and both scores the phase trained itself."""
+    coarse = _grid("coarse", 1)
+    run_experiment(sweep.experiment(coarse, _grid("fine", 1, 2, 3)))
+    renamed = sweep.experiment(coarse, _grid("renamed", 1, 2, 3))
+    notice = inspect_status(renamed, validate_ledger(renamed)).refusals["renamed"]
+    assert str(notice).endswith("the next run reuses up to 3 finished trials.")
+    run_experiment(renamed)
+    assert len(sweep.launches()) == 3
+
+
 def test_renamed_finished_branch_keeps_winner(sweep: _Sweep) -> None:
     """``lr_adam`` is the finished ``lr``, a continuous search, so only the new ``lr`` trains."""
     before = run_experiment(sweep.experiment(*_tuned("lr", "adam", continuous=True)))
