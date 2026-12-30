@@ -686,6 +686,40 @@ def test_another_phases_trainer_fills_the_last_draw_from_another_shell(
     assert _launches(harness) == 2
 
 
+@pytest.mark.parametrize("target", [2, 4, 8], ids=["tied", "outnumbered", "both"])
+def test_a_surviving_repeat_must_fit_a_group_the_edit_can_finish(
+    harness: RerunHarness, target: int
+) -> None:
+    """Wait if the survivor can win a tie or both groups fit, but never if it cannot catch up."""
+
+    def search(n_trials: int, seeds: list[JsonValue]) -> Experiment:
+        """Vary the group size and target of the same seeded search."""
+        phase = _PHASE.model_copy(
+            update={"n_trials": n_trials, "repeats": Repeats(key="seed", values=seeds)}
+        )
+        experiment = harness.experiment("killed", phase)
+        # A projected zero loses to every actual score in this maximization.
+        metric = experiment.metric.model_copy(update={"goal": "maximize"})
+        return experiment.model_copy(update={"metric": metric})
+
+    first = search(6, [1, 2, 3])
+    harness.interrupt(harness.config(first), 3, signal.SIGKILL)
+    survivor = addressed_phase_study(first).trials[3]
+    edited = search(target, [1, 4] if target == 2 else [1, 2, 3, 4])
+    assert read_trial_tables(edited).unsettled_trials.wanted == int(target != 4)
+    if target != 4:
+        _finish_during_the_wait(harness, harness.config(edited), waiting=1)
+    else:
+        run_experiment(edited.model_copy(update={"timeout_seconds_per_run": 5.0}))
+    kept = {trial.user_attrs[ATTEMPT_ID_ATTR] for trial in addressed_phase_study(edited).trials}
+    assert len(kept) == target
+    assert (addressed_phase_study(first).trials[3].value is not None) == (target != 4)
+    if target != 2:
+        assert (survivor.user_attrs[ATTEMPT_ID_ATTR] in kept) == (target == 8)
+    run_experiment(edited)
+    assert _launches(harness) == (8 if target == 8 else 5)
+
+
 @pytest.mark.parametrize("restore", [False, True], ids=["new", "restored"])
 def test_a_wider_search_does_not_wait_past_its_lower_target(
     harness: RerunHarness, restore: bool

@@ -21,6 +21,7 @@ from phasesweep.config.search import (
     distinct_trials,
     draws_adaptively,
     draws_known_points,
+    draws_whole_groups,
     draws_whole_space,
 )
 from phasesweep.engine.artifacts import _refresh_recovered_trials_csv
@@ -702,7 +703,7 @@ def _drawn_running(
     addressed = study_named(siblings, name)
     draws = DrawHistory(() if addressed is None else addressed.get_trials(deepcopy=False))
     project_draws = (
-        borrowed
+        (borrowed or draws_whole_groups(phase))
         and not layer.marks
         and (addressed is None or needs_results(addressed, experiment, phase, draws))
     )
@@ -737,8 +738,8 @@ def _drawn_running(
             if not trials:
                 return [], 0
         if project_draws:
-            # A score can replace a failed draw even without a launch slot.
-            # Let adoption find that draw across all the phase's studies.
+            # A borrowed score can fill a failed draw even at a full target.
+            # A surviving repeat must fit a group the edited phase can finish.
             named = _study_phase(study.study_name)
             assert named is not None
             live = _live(experiment, named[1], trials)
@@ -750,6 +751,9 @@ def _drawn_running(
             ).studies
             everything = [
                 projected if other.study_name == study.study_name else other for other in everything
+            ]
+            others = [
+                projected if other.study_name == study.study_name else other for other in others
             ]
         lending = lend(
             experiment,

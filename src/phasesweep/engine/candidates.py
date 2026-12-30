@@ -16,6 +16,7 @@ from phasesweep.engine.optuna import DrawHistory
 from phasesweep.engine.repeats import group_key, reduce_values, repeat_axis
 from phasesweep.engine.selection import _ranked_value
 from phasesweep.engine.state import (
+    ASSUMED_ATTR,
     CONSTRAINT_PREFIX,
     FAILURE_REASON_ATTR,
     GATES_ATTR,
@@ -250,17 +251,21 @@ def _without_room(
         return []
     sign = 1.0 if experiment.metric.goal == "minimize" else -1.0
 
-    def rank(group: str) -> tuple[list[int], float]:
+    def rank(group: str) -> tuple[list[int], bool, float]:
+        pending = False
         needs, values = [4] * (size - len(groups[group])), []
         for draw in groups[group]:
             match, content = result(draw)
             if content.value is not None:
+                pending |= ASSUMED_ATTR in match.owner.trial.user_attrs
                 values.append(content.value)
                 needs.append(0 if _ranked_value(content, experiment) is not None else 1)
             else:
                 needs.append(2 if match.measured else 3 if match.terminal else 4)
         score = reduce_values(values, axis.reduce) if values else 0.0
-        return sorted(needs, reverse=True), sign * score
+        # A survivor's projected score is a placeholder. Wait if its real
+        # score could break a tie, never if another group needs less work.
+        return sorted(needs, reverse=True), not pending, sign * score
 
     # A phase without room reads nothing.
     kept = sorted(unfinished, key=rank)[:room] if room else []
