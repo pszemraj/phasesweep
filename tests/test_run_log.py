@@ -35,6 +35,7 @@ from tests.conftest import (
     make_experiment,
     phase_trials,
     run_log_text,
+    study_name,
     trial_outcome,
     write_trainer,
 )
@@ -182,10 +183,11 @@ def test_only_a_retry_in_the_trials_directory_warns_about_the_runs_it_continues(
     phase = experiment.phases[0]
     identity = _environment_identity(experiment, phase.name, require_wandb_online=False)
     recorded = identity if same_environment else replace(identity, digest="0" * 64, tracked={})
-    study = optuna.create_study(study_name="rerun-directory")
+    study = optuna.create_study(study_name=study_name(experiment))
     add_synthetic_trial(
         study,
         state=optuna.trial.TrialState.FAIL,
+        generation_id="generation-test",
         user_attrs={
             RETURN_CODE_ATTR: 1,
             TRIAL_DIR_ATTR: str(tmp_path / "runs/t/p/trial_00000__a0"),

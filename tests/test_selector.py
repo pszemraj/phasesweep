@@ -17,6 +17,7 @@ from phasesweep.evidence.models import JsonExtractor
 from tests.conftest import (
     add_synthetic_trial,
     make_experiment,
+    study_name,
 )
 
 
@@ -30,8 +31,12 @@ def _make_exp(constraints=None, *, goal: str = "minimize"):
     return exp.model_copy(update={"metric": exp.metric.model_copy(update={"goal": goal})})
 
 
-def _make_study():
-    return optuna.create_study(direction="minimize", sampler=optuna.samplers.RandomSampler(seed=0))
+def _make_study() -> optuna.Study:
+    return optuna.create_study(
+        study_name=study_name(_make_exp()),
+        direction="minimize",
+        sampler=optuna.samplers.RandomSampler(seed=0),
+    )
 
 
 @pytest.mark.parametrize(
