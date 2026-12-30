@@ -57,7 +57,6 @@ from phasesweep.engine.ledger import (
     resolved_ledger_path,
     validate_ledger,
 )
-from phasesweep.engine.lineage import StudyLineage
 from phasesweep.engine.locking import unreachable_launch_path
 from phasesweep.engine.optuna import (
     DrawHistory,
@@ -1037,6 +1036,20 @@ def study_addresses(
     return replay_addresses(experiment, studies, overrides, any_shell=True)
 
 
+def current_studies(experiment: Experiment, study: optuna.Study) -> dict[str, optuna.Study]:
+    """Resolve the studies to report when starting with a live study.
+
+    :param Experiment experiment: The current config.
+    :param optuna.Study study: A study in the experiment's storage.
+    :return dict[str, optuna.Study]: The study each configured phase addresses, where it exists.
+    """
+    studies: dict[str, list[optuna.Study]] = {phase.name: [] for phase in experiment.phases}
+    for other in experiment_studies_for(study):
+        if (owner := _study_phase(other.study_name)) is not None:
+            studies.setdefault(owner[1], []).append(other)
+    return study_addresses(experiment, studies).current()
+
+
 def source_labels(
     experiment: Experiment,
     study: optuna.Study,
@@ -1056,16 +1069,7 @@ def source_labels(
     if not taken:
         return {}
     if current is None:
-        studies: dict[str, list[optuna.Study]] = {phase.name: [] for phase in experiment.phases}
-        for other in experiment_studies_for(study):
-            if (owner := _study_phase(other.study_name)) is not None and owner[1] in studies:
-                studies[owner[1]].append(other)
-        addresses = study_addresses(experiment, studies).addresses
-        current = {
-            name: addressed
-            for name, address in addresses.items()
-            if (addressed := study_named(studies[name], address.name)) is not None
-        }
+        current = current_studies(experiment, study)
     numbers = {
         (name, trial.user_attrs.get(ATTEMPT_ID_ATTR)): trial.number
         for name, addressed in current.items()
@@ -1105,30 +1109,19 @@ def _addressed_phase_studies(
     :return _AddressedPhases: The studies, their notices and the trials a rerun would settle.
     """
     replayed = replay_addresses(experiment, studies, overrides)
-    addressed = {
-        phase: study
-        for phase, address in replayed.addresses.items()
-        if (study := study_named(studies.get(phase, ()), address.name)) is not None
-    }
-    pool = replayed.recorded.trainings.pool
-    pending = _pending_study_notices(
-        experiment, studies, replayed.addresses, replayed.unresolved, pool
-    )
-    captured = [study for group in studies.values() for study in group]
+    captured = replayed.captured
+    pending = _pending_study_notices(experiment, replayed)
     left = [
         each
-        for name, found in studies.items()
-        if (each := left_trials(experiment, name, studies, replayed.layers)).running
+        for name, found in captured.lineage.by_phase.items()
+        if (each := left_trials(captured, name, replayed.layers)).running
         and (
             each.surviving
-            or any(
-                continuing_phases(StudyLineage(experiment, captured), study, replayed.layers)
-                for study in found
-            )
+            or any(continuing_phases(captured.lineage, study, replayed.layers) for study in found)
         )
     ]
     unsettled = LeftTrials(sum(each.running for each in left), sum(each.wanted for each in left))
-    return _AddressedPhases(addressed, pending, unsettled, replayed)
+    return _AddressedPhases(replayed.current(), pending, unsettled, replayed)
 
 
 def _log_storage_read_failure(phase: Phase, exc: BaseException) -> None:

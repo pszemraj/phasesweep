@@ -468,6 +468,9 @@ def test_a_crash_is_no_final_refusal_while_a_later_child_trains_that_value(
     restored = experiment.model_copy(update={"phases": [phase, parent, child]})
 
     assert _only_notices(restored)
+    # The child's possible score keeps the earlier phase viable, but it has no score yet.
+    child_row = read_trial_tables(restored).phases[2].rows[1]
+    assert (child_row["state"], child_row["value"]) == ("RUNNING", None)
     caplog.set_level(logging.INFO)
     run_experiment(restored, dry_run=True)
     assert plan_lines(caplog)[0].startswith("p  launch count unresolved until the results")

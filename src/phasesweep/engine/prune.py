@@ -70,7 +70,6 @@ from phasesweep.engine.ledger import (
     resolved_ledger_path,
     validate_ledger,
 )
-from phasesweep.engine.lineage import StudyLineage
 from phasesweep.engine.locking import _experiment_lock
 from phasesweep.engine.optuna import (
     DrawHistory,
@@ -129,9 +128,7 @@ from phasesweep.engine.study_policy import (
 from phasesweep.engine.taking import NOTHING_LENT, _attempt_id, lend, possible_takes
 from phasesweep.engine.trainings import (
     ExperimentAttempt,
-    TrainingPool,
     may_draw,
-    training_pool,
 )
 from phasesweep.engine.trial_dirs import (
     ProducingAttempt,
@@ -827,9 +824,7 @@ def _recovered_studies(
     return recovered
 
 
-def _refuse_unplaced_trials(
-    experiment: Experiment, studies: Mapping[str, Sequence[optuna.Study]], replayed: StudyAddresses
-) -> None:
+def _refuse_unplaced_trials(experiment: Experiment, replayed: StudyAddresses) -> None:
     """Refuse while the next run still has finished trials to bring into the study it reads.
 
     A changed reading starts a new study, as does another parent whose winner gives the trainer
@@ -838,14 +833,12 @@ def _refuse_unplaced_trials(
     directories the winner needs follow from that placement, so prune waits for the run to make it.
 
     :param Experiment experiment: Current config.
-    :param Mapping[str, Sequence[optuna.Study]] studies: Every study of each phase as the next
-        run's recovery leaves it (:func:`_recovered_studies`).
     :param StudyAddresses replayed: The next run's study addresses and parent selections.
     :raises PruneRefusedError: A phase would re-read finished trials or carry their scores,
         before or after a launch, or its study depends on a parent winner the next run selects
         first while another study of the phase holds finished trials.
     """
-    lineage = StudyLineage(experiment, [study for found in studies.values() for study in found])
+    lineage = replayed.captured.lineage
     for phase in experiment.phases:
         address = replayed.addresses.get(phase.name)
         phase_studies = lineage.own(phase)
@@ -910,23 +903,20 @@ def _refuse_unplaced_trials(
 
 def _keep_pending_takes(
     experiment: Experiment,
-    studies: Mapping[str, Sequence[optuna.Study]],
     replayed: StudyAddresses,
-    pool: TrainingPool,
     rows: Mapping[str, _PhaseRows],
 ) -> None:
     """Keep the producing directories of attempts a phase can still take, under a raised target included.
 
     :param Experiment experiment: The current config, judged in the recorded trainer directory.
-    :param Mapping[str, Sequence[optuna.Study]] studies: The recovered ledger, including unlisted phases.
     :param StudyAddresses replayed: The studies and parent selections the next run would use.
-    :param TrainingPool pool: Every settled attempt in that ledger.
     :param Mapping[str, _PhaseRows] rows: The evidence each phase protects.
     """
     payloads: dict[str, JsonObject] = {}
     exports: dict[str, JsonObject] = {}
     # The searched parameter each mark stands for a value of.
     marks: dict[str, SearchParam] = {}
+    pool = replayed.captured
     lineage = pool.lineage
     above: dict[str, set[str]] = {}
     for phase in experiment.phases:
@@ -1065,7 +1055,7 @@ def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
     recovered = _recovered_studies(experiment, studies, active=active)
     try:
         replayed = study_addresses(judge, recovered, selection=selection)
-        _refuse_unplaced_trials(judge, recovered, replayed)
+        _refuse_unplaced_trials(judge, replayed)
     except (PruneRefusedError, StudyFingerprintMismatchError) as exc:
         if not active:
             raise
@@ -1087,10 +1077,10 @@ def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
         )
         for phase in experiment.phases
     }
-    pool = training_pool(judge, [study for every in recovered.values() for study in every])
-    _keep_pending_takes(judge, recovered, replayed, pool, rows)
+    _keep_pending_takes(judge, replayed, rows)
     # Only a successor that actually holds the directory can judge it. A loan
     # alone says nothing about what a removed phase would select.
+    pool = replayed.captured
     lineage = pool.lineage
     successors: dict[str, str] = {}
     former = {

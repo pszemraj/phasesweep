@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import itertools
 import logging
 from collections import Counter
 from collections.abc import Collection, Iterator, Mapping, Sequence
@@ -65,7 +64,6 @@ from phasesweep.engine.launch_environment import (
     warn_unset_listed,
 )
 from phasesweep.engine.ledger import (
-    experiment_studies_for,
     open_preview_study,
     read_every_phase_study,
     validate_ledger,
@@ -73,7 +71,6 @@ from phasesweep.engine.ledger import (
 from phasesweep.engine.optuna import (
     DrawHistory,
     _phase_namespace,
-    _study_phase,
     _suggest_all,
     _trial_count_state,
     study_named,
@@ -130,8 +127,6 @@ log = logging.getLogger(__name__)
 class RecordedStudies:
     """One read-only study snapshot and what the whole ledger trained."""
 
-    #: The studies under each configured phase's name.
-    studies: Mapping[str, Sequence[optuna.Study]]
     #: What the whole ledger trained, which each previewed phase adds its trials to.
     trainings: PlannedTrainings
     #: The verified winners of the phases a resume skips.
@@ -140,15 +135,6 @@ class RecordedStudies:
     surviving: Mapping[str, int] = field(default_factory=dict)
     #: The phases judged on a result that no run has, in a replay (:func:`replay_addresses`).
     waiting: set[str] = field(default_factory=set)
-
-    def own(self, phase: Phase) -> list[optuna.Study]:
-        """Return the studies a phase itself ran under its name.
-
-        :param Phase phase: The phase.
-        :return list[optuna.Study]: The studies, oldest first.
-        """
-        found = self.studies.get(phase.name, ())
-        return self.trainings.pool.lineage.own(phase, found)
 
 
 @dataclass(frozen=True, slots=True)
@@ -290,7 +276,7 @@ def _addressed_study(
     :return _AddressedStudy: The study and what it takes, or the selection its launch count waits for.
     """
     lineage = recorded.trainings.pool.lineage
-    siblings = recorded.own(phase)
+    siblings = lineage.own(phase)
     stand_ins = _inherited_placeholder_keys(phase, inherited_winners)
     unnamed = _phase_namespace(experiment.experiment, phase.name)
     if stand_ins and siblings:
@@ -388,9 +374,8 @@ def _preview_ledger(
     # An active run may still own them.
     left = {
         name: left_trials(
-            experiment,
+            replayed.captured,
             name,
-            captured,
             replayed.layers,
             reached={phase.name for _, phase in experiment.phases_from(from_phase)},
         )
@@ -406,14 +391,14 @@ def _preview_ledger(
     surviving: Counter[str] = Counter()
     for each in left.values():
         surviving.update(each.surviving)
-    pool = replayed.recorded.trainings.pool
+    pool = replayed.captured
     if any(each.running for each in recovered.values()):
         # A surviving trainer can fail, so count its trial without assuming a measurement.
         pool = training_pool(
             experiment, [study for each in recovered.values() for study in each.studies]
         )
     trainings = PlannedTrainings(pool)
-    return replace(replayed.recorded, studies=studies, trainings=trainings, surviving=surviving)
+    return replace(replayed.projected, trainings=trainings, surviving=surviving)
 
 
 def _preview_phase(
@@ -748,10 +733,24 @@ class StudyAddresses(NamedTuple):
     winners: dict[str, Winner]
     #: What each phase inherits before the run launches anything.
     layers: dict[str, ParentLayer]
-    #: Every phase's studies, and what they trained, if all that is pending turns out as well as it can.
-    recorded: RecordedStudies
+    #: The actual trials. Only the projection below can include hypothetical measurements.
+    captured: TrainingPool
+    #: Every phase's studies and what they trained if all pending work succeeds.
+    projected: RecordedStudies
     #: Why the run refuses a phase even then, which makes the refusal final.
     refusals: dict[str, PhaseSweepError]
+
+    def current(self) -> dict[str, optuna.Study]:
+        """Select the original study at each resolved address for reporting.
+
+        :return dict[str, optuna.Study]: Configured phases whose addressed study exists.
+        """
+        studies = self.captured.lineage.by_phase
+        return {
+            phase: study
+            for phase, address in self.addresses.items()
+            if (study := study_named(studies.get(phase, ()), address.name)) is not None
+        }
 
 
 def replay_addresses(
@@ -770,7 +769,7 @@ def replay_addresses(
     Whether the run waits for a child's trainer depends on what its parents select, and the result can serve any phase, also one before them. So the phases are projected again until that finds no further trainer.
 
     :param Experiment experiment: Config the next run would use.
-    :param Mapping[str, Sequence[optuna.Study]] every: Phase studies from one journal capture.
+    :param Mapping[str, Sequence[optuna.Study]] every: One capture of the experiment, including unlisted phases.
     :param Mapping[str, JsonObject] latest: Parent values from the captured winner files.
     :param Mapping[str, Winner] skipped: Verified winners carried by a run from a later phase.
     :param Collection[str] | None reached: The phases the run executes, defaults to all.
@@ -778,94 +777,83 @@ def replay_addresses(
     :return StudyAddresses: Addresses, the known and pending parent selections behind them, and the refusals.
     """
     roots = {phase.name: NO_PARENT for phase in experiment.phases if not phase.inherits}
-    captured: dict[str, list[optuna.Study]] = {phase.name: [] for phase in experiment.phases}
-    for study in _with_unlisted_studies(every):
-        if (named := _study_phase(study.study_name)) is not None:
-            captured.setdefault(named[1], []).append(study)
-    studies: Mapping[str, Sequence[optuna.Study]] = {
-        name: project_left_trials(experiment, name, captured, roots, reached=reached)
-        for name in captured
-    }
-    counted: set[object] = _assumed_attempts(studies)
+    captured = training_pool(experiment, [study for group in every.values() for study in group])
+    running = [
+        name
+        for name, group in every.items()
+        if any(
+            study.get_trials(deepcopy=False, states=(optuna.trial.TrialState.RUNNING,))
+            for study in group
+        )
+    ]
+
+    def assumed(pool: TrainingPool) -> set[object]:
+        """Only groups with RUNNING trials can gain an assumed result."""
+        return {
+            row.user_attrs.get(ATTEMPT_ID_ATTR)
+            for name in running
+            for study in pool.lineage.by_phase[name]
+            for row in study.get_trials(deepcopy=False)
+            if ASSUMED_ATTR in row.user_attrs
+        }
+
+    pool = project_left_trials(captured, running, roots, reached=reached)
+    counted = assumed(pool)
     while True:
         replayed = _replay_phases(
-            experiment,
             captured,
-            studies,
+            pool,
             latest,
+            running=running,
+            layers=roots.copy(),
             skipped=skipped,
             reached=reached,
             any_shell=any_shell,
         )
-        studies = replayed.recorded.studies
-        found = _assumed_attempts(studies)
+        pool = replayed.projected.trainings.pool
+        found = assumed(pool)
         if found <= counted:
             return replayed
         counted |= found
 
 
-def _assumed_attempts(studies: Mapping[str, Sequence[optuna.Study]]) -> set[object]:
-    """Collect the attempts whose results projected studies assume.
-
-    :param Mapping[str, Sequence[optuna.Study]] studies: The studies by phase name.
-    :return set[object]: The attempt IDs.
-    """
-    return {
-        row.user_attrs.get(ATTEMPT_ID_ATTR)
-        for study in itertools.chain(*studies.values())
-        for row in study.get_trials(deepcopy=False)
-        if ASSUMED_ATTR in row.user_attrs
-    }
-
-
 def _replay_phases(
-    experiment: Experiment,
-    captured: Mapping[str, Sequence[optuna.Study]],
-    projected: Mapping[str, Sequence[optuna.Study]],
+    captured: TrainingPool,
+    pool: TrainingPool,
     latest: Mapping[str, JsonObject],
     *,
+    running: Collection[str],
+    layers: dict[str, ParentLayer],
     skipped: Mapping[str, Winner],
     reached: Collection[str] | None,
     any_shell: bool,
 ) -> StudyAddresses:
     """Project every phase once, in the order they run (:func:`replay_addresses`).
 
-    :param Experiment experiment: Config the next run would use.
-    :param Mapping[str, Sequence[optuna.Study]] captured: Every phase's studies as recorded.
-    :param Mapping[str, Sequence[optuna.Study]] projected: The same with the results that the pass before this one assumed.
+    :param TrainingPool captured: The ledger as recorded.
+    :param TrainingPool pool: The trials assumed by the previous pass.
     :param Mapping[str, JsonObject] latest: Parent values from the captured winner files.
+    :param Collection[str] running: Phase names with unfinished work.
+    :param dict[str, ParentLayer] layers: Starts with every root and receives each child's parent values in turn.
     :param Mapping[str, Winner] skipped: Verified winners carried by a run from a later phase.
     :param Collection[str] | None reached: The phases the run executes, or ``None`` for all.
     :param bool any_shell: Whether the run may start from another shell than this one.
     :return StudyAddresses: What the phases stand on, with the results that this pass assumes.
     """
+    experiment = captured.lineage.experiment
     needed = {parent for phase in experiment.phases for parent in phase.inherits}
-    roots = {phase.name: NO_PARENT for phase in experiment.phases if not phase.inherits}
-    studies = dict(projected)
-    trainings = PlannedTrainings(
-        training_pool(experiment, [*itertools.chain(*studies.values())]), hopeful=True
-    )
-    recorded = RecordedStudies(studies, trainings, dict(skipped))
+    trainings = PlannedTrainings(pool, hopeful=True)
+    recorded = RecordedStudies(trainings, dict(skipped))
     refusals: dict[str, PhaseSweepError] = {}
     winners: dict[str, Winner] = {}
     addresses: dict[str, StudyAddress] = {}
     unresolved: dict[str, tuple[str, ...]] = {}
-    layers: dict[str, ParentLayer] = {}
     missing: dict[str, set[str]] = {}
     for phase in experiment.phases:
         inherited_winners = {parent: winners[parent] for parent in phase.inherits}
         layers[phase.name] = trainings.layer(phase, inherited_winners)
-        if phase.inherits:
-            changed = False
-            for name in captured:
-                projected_trials = project_left_trials(
-                    experiment, name, captured, {**roots, **layers}, reached=reached
-                )
-                if projected_trials is not studies[name]:
-                    studies[name] = projected_trials
-                    changed = True
-            if changed:
-                trainings.pool = training_pool(experiment, [*itertools.chain(*studies.values())])
+        if running and phase.inherits:
+            trainings.pool = project_left_trials(captured, running, layers, reached=reached)
         if phase.name in skipped:
             winners[phase.name] = skipped[phase.name]
             continue
@@ -932,7 +920,7 @@ def _replay_phases(
                 if _trial_count_state(row, experiment) == "INFEASIBLE"
             ]
             if stand_ins:
-                found = recorded.own(phase)
+                found = trainings.pool.lineage.own(phase)
                 outside += _ruled_out(
                     experiment,
                     phase,
@@ -943,7 +931,7 @@ def _replay_phases(
                     any_shell=any_shell,
                 )
             trainings.ruled_out.update({str(mark): outside for mark in selected.values()})
-    return StudyAddresses(addresses, unresolved, winners, layers, recorded, refusals)
+    return StudyAddresses(addresses, unresolved, winners, layers, captured, recorded, refusals)
 
 
 def _ruled_out(
@@ -1040,12 +1028,13 @@ def replay_before_recovery(
     reached = [phase.name for _, phase in experiment.phases_from(from_phase)]
     replayed = replay_addresses(experiment, studies, {}, skipped=skipped, reached=reached)
     errors: list[Exception] = []
-    checked = _checked_studies(experiment, replayed.recorded.studies, errors)
+    pool = replayed.projected.trainings.pool
+    checked = _checked_studies(experiment, pool.lineage.by_phase, errors)
     errors.extend(
         _reached_study_refusals(
             experiment,
             checked,
-            pool=replayed.recorded.trainings.pool,
+            pool=pool,
             from_phase=from_phase,
             winners=replayed.winners,
             unresolved=replayed.unresolved,
@@ -1055,19 +1044,6 @@ def replay_before_recovery(
     if replayed.refusals and work_is_left(experiment, studies):
         raise next(iter(replayed.refusals.values()))
     return replayed
-
-
-def _with_unlisted_studies(every: Mapping[str, Sequence[optuna.Study]]) -> list[optuna.Study]:
-    """Add the studies of phases the config does not name, whose trials its phases can take.
-
-    :param Mapping[str, Sequence[optuna.Study]] every: Phase studies from one journal capture.
-    :return list[optuna.Study]: Those studies, then the others of their ledger.
-    """
-    given = {study.study_name: study for found in every.values() for study in found}
-    if not given:
-        return []
-    stored = experiment_studies_for(next(iter(given.values())))
-    return [*given.values(), *(study for study in stored if study.study_name not in given)]
 
 
 def _settled_winner(
@@ -1107,7 +1083,7 @@ def _settled_winner(
     if winner is None or plan.unread:
         return None
     if any_shell:
-        siblings = recorded.own(phase)
+        siblings = recorded.trainings.pool.lineage.own(phase)
         others = reusable_studies(experiment, phase, inherited, study, siblings, any_shell=True)
         if others.environment is None:
             return None

@@ -360,8 +360,7 @@ def run_experiment(
                     experiment, captured, from_phase=from_phase, run_deadline=run_deadline
                 )
                 await_left_trainers(
-                    experiment,
-                    captured,
+                    replayed.captured,
                     replayed.layers,
                     cleanup,
                     run_deadline=run_deadline,

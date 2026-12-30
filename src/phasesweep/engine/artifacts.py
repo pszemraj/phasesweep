@@ -16,7 +16,7 @@ import phasesweep.engine.paths as path_ops
 from phasesweep.config.models import Experiment
 from phasesweep.engine.fingerprints import capped_listing
 from phasesweep.engine.launch_environment import _environment_entries
-from phasesweep.engine.optuna import _count_states, _study_phase, study_named
+from phasesweep.engine.optuna import _count_states, _study_phase
 from phasesweep.engine.progress import _warn_once
 from phasesweep.engine.repeats import (
     RepeatAxis,
@@ -188,24 +188,16 @@ def _refresh_recovered_trials_csv(
     :param Iterable[optuna.Study] settled: Studies the attempt registry settled a trial in,
         whichever phase they belong to, defaults to none.
     """
-    from phasesweep.engine.read import study_addresses
+    from phasesweep.engine.read import current_studies
 
-    projected: dict[str, optuna.Study] = {}
-    current: Mapping[str, optuna.Study] | None = None
-    if studies:
+    current = None
+    first = next((study for found in studies.values() for study in found), None)
+    if first is not None:
         try:
-            addressed = study_addresses(experiment, studies).addresses
+            current = current_studies(experiment, first)
         except Exception as exc:
             log.warning("Could not refresh trials.csv: %s", exc)
-        else:
-            for phase in experiment.phases:
-                address = addressed.get(phase.name)
-                if address is None:
-                    continue
-                study = study_named(studies.get(phase.name, ()), address.name)
-                if study is not None:
-                    projected[phase.name] = study
-            current = projected.copy()
+    projected = dict(current or {})
     configured = {phase.name: phase for phase in experiment.phases}
     # A configured phase shows the study status addresses; a renamed or removed one shows the
     # study the registry settled a trial in.

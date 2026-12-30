@@ -8,7 +8,6 @@ import time
 from collections import Counter
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from itertools import chain
 from operator import itemgetter
 from types import MappingProxyType
 from typing import NamedTuple
@@ -60,7 +59,13 @@ from phasesweep.engine.state import (
     _unique_trial_outcomes,
 )
 from phasesweep.engine.taking import lend
-from phasesweep.engine.trainings import ParentLayer, redrawn_params, trained_input, training_pool
+from phasesweep.engine.trainings import (
+    ParentLayer,
+    TrainingPool,
+    redrawn_params,
+    trained_input,
+    training_pool,
+)
 from phasesweep.errors import (
     OperatorAction,
     PhaseSweepError,
@@ -111,26 +116,25 @@ class LeftTrials(NamedTuple):
 
 
 def left_trials(
-    experiment: Experiment,
+    captured: TrainingPool,
     phase_name: str,
-    studies: Mapping[str, Sequence[optuna.Study]],
     layers: Mapping[str, ParentLayer],
     *,
     reached: Collection[str] | None = None,
 ) -> LeftTrials:
     """Count the RUNNING trials of one phase name's studies, and those the next run waits for or reads.
 
-    :param Experiment experiment: Current config.
+    :param TrainingPool captured: The ledger before recovery, including removed phases.
     :param str phase_name: The name, in the config or not.
-    :param Mapping[str, Sequence[optuna.Study]] studies: Every study of each phase name, as recorded.
     :param Mapping[str, ParentLayer] layers: What each phase inherits before the run launches anything.
     :param Collection[str] | None reached: Phase names that can take a result, including all by default.
     :return LeftTrials: The counts over all of them.
     """
     running = wanted = 0
     surviving: Counter[str] = Counter()
+    experiment = captured.lineage.experiment
     root = _experiment_dir(experiment)
-    for study in studies[phase_name]:
+    for study in captured.lineage.by_phase.get(phase_name, ()):
         trials = study.get_trials(deepcopy=False, states=(_RUNNING,))
         if not trials:
             continue
@@ -139,15 +143,12 @@ def left_trials(
         # A damaged study has a refusal of its own.
         with contextlib.suppress(PhaseSweepError):
             held = 0
-            lineage = StudyLineage(experiment, [*chain(*studies.values())])
-            for each in _awaited(
-                experiment, study, studies, layers, lineage=lineage, reached=reached
-            ):
+            for each in _awaited(captured, study, layers, reached=reached):
                 held += min(len(each.training), each.slots) + len(each.ended)
                 live = _live(experiment, phase_name, each.training)
                 surviving[each.phase.name] += min(len(live), each.slots)
                 trials = [trial for trial in trials if trial not in (*each.training, *each.ended)]
-            if not continuing_phases(lineage, study, layers):
+            if not continuing_phases(captured.lineage, study, layers):
                 # The run reads what a trainer of a dropped phase finished, for whichever phase takes it.
                 states = [_stale_trial_settlement(trial, None, root).state for trial in trials]
                 held += states.count("EVIDENCE_PENDING")
@@ -251,32 +252,37 @@ def project_stale_trials(
 
 
 def project_left_trials(
-    experiment: Experiment,
-    phase_name: str,
-    studies: Mapping[str, Sequence[optuna.Study]],
+    captured: TrainingPool,
+    running: Collection[str],
     layers: Mapping[str, ParentLayer],
     *,
     reached: Collection[str] | None = None,
-) -> Sequence[optuna.Study]:
-    """Settle a phase's RUNNING trials as the next run does if every trainer it waits for measures.
+) -> TrainingPool:
+    """Assume every trainer the next run waits for measures inside the bounds.
 
-    :param Experiment experiment: Current config.
-    :param str phase_name: The phase, in the config or not.
-    :param Mapping[str, Sequence[optuna.Study]] studies: Every study of each phase name, as recorded.
-    :param Mapping[str, ParentLayer] layers: What the phases inherit before the run launches anything; a trainer that a phase left out waits for counts as stopped.
+    A child's selection can change which phase claims a trainer. Start each projection from the recorded trials and replace only groups with unfinished work. Every phase can still lend results.
+
+    :param TrainingPool captured: The ledger before recovery, including removed phases.
+    :param Collection[str] running: Phase names with RUNNING trials in that capture.
+    :param Mapping[str, ParentLayer] layers: Parent values known so far.
     :param Collection[str] | None reached: Phase names that can take a result, including all by default.
-    :return Sequence[optuna.Study]: The settled studies, or those recorded when no trial is RUNNING or a record is damaged, which recovery refuses in its own words.
+    :return TrainingPool: The projected ledger, or the capture when nothing needs settling.
     """
-    found = studies[phase_name]
-    awaited: set[tuple[str, int]] = set()
-    try:
-        for study in found:
-            for each in _awaited(experiment, study, studies, layers, reached=reached):
-                live = _live(experiment, phase_name, each.training)[: each.slots]
-                awaited |= {(study.study_name, trial.number) for trial, *_ in live}
-        return project_stale_trials(experiment, phase_name, found, awaited=awaited).studies
-    except (ValueError, PhaseSweepError):
-        return found
+    if not running:
+        return captured
+    experiment = captured.lineage.experiment
+    studies: dict[str, Sequence[optuna.Study]] = dict(captured.lineage.by_phase)
+    for name in running:
+        found = studies[name]
+        awaited: set[tuple[str, int]] = set()
+        # Leave a damaged group as recorded. Recovery reports its own refusal.
+        with contextlib.suppress(ValueError, PhaseSweepError):
+            for study in found:
+                for each in _awaited(captured, study, layers, reached=reached):
+                    live = _live(experiment, name, each.training)[: each.slots]
+                    awaited.update((study.study_name, trial.number) for trial, *_ in live)
+            studies[name] = project_stale_trials(experiment, name, found, awaited=awaited).studies
+    return training_pool(experiment, [study for group in studies.values() for study in group])
 
 
 def _recover_study_trials(
@@ -491,8 +497,7 @@ class RecoveryPass:
 
 
 def await_left_trainers(
-    experiment: Experiment,
-    studies: Mapping[str, Sequence[optuna.Study]],
+    captured: TrainingPool,
     layers: Mapping[str, ParentLayer],
     cleanup_report: _PreflightCleanupReport,
     *,
@@ -504,23 +509,23 @@ def await_left_trainers(
     This only delays recovery, which settles their trials. Nothing has applied the per-trial
     timeout since the kill, so the wait applies it, and the run's deadline.
 
-    :param Experiment experiment: Current config.
-    :param Mapping[str, Sequence[optuna.Study]] studies: Every existing study of each phase, those the config no longer names included.
+    :param TrainingPool captured: The ledger before recovery, including removed phases.
     :param Mapping[str, ParentLayer] layers: What each phase inherits before the run launches anything.
     :param _PreflightCleanupReport cleanup_report: The run's cleanup evidence.
     :param float | None run_deadline: Deadline of the whole run, if configured.
     :param Collection[str] | None reached: Phase names that can take a result, including all by default.
     :raises PhaseSweepShutdown: A shutdown signal ended the wait, and the trainers were stopped.
     """
+    experiment = captured.lineage.experiment
     deadline = math.inf if run_deadline is None else run_deadline
     waiting: list[tuple[float, StaleProcessIdentity]] = []
     try:
-        for ran_as, siblings in studies.items():
+        for ran_as, siblings in captured.lineage.by_phase.items():
             for study in siblings:
                 unclaimed = {
                     row.number: row for row in study.get_trials(deepcopy=False, states=(_RUNNING,))
                 }
-                for each in _awaited(experiment, study, studies, layers, reached=reached):
+                for each in _awaited(captured, study, layers, reached=reached):
                     phase = each.phase
                     for row in (*each.training, *each.ended):
                         unclaimed.pop(row.number)
@@ -599,32 +604,28 @@ def continuing_phases(
 
 
 def _awaited(
-    experiment: Experiment,
+    captured: TrainingPool,
     study: optuna.Study,
-    studies: Mapping[str, Sequence[optuna.Study]],
     layers: Mapping[str, ParentLayer],
     *,
-    lineage: StudyLineage | None = None,
     reached: Collection[str] | None = None,
 ) -> Iterator[_Awaited]:
     """Find the RUNNING trials of one study that the next run waits for if their trainers still run.
 
     Continuing phases claim the trainers they still have room for. Other searches that draw the same inputs can use the rest, including those beyond a lowered target.
 
-    :param Experiment experiment: Experiment supplying the artifact root.
+    :param TrainingPool captured: The ledger before recovery, including removed phases.
     :param optuna.Study study: Study whose RUNNING trials are inspected.
-    :param Mapping[str, Sequence[optuna.Study]] studies: Every study of each phase name.
     :param Mapping[str, ParentLayer] layers: What the phases inherit before the run launches anything; one left out waits for nothing.
-    :param StudyLineage | None lineage: Ownership for these studies, resolved if needed when omitted.
     :param Collection[str] | None reached: Phase names that can take a result, including all by default.
     :return Iterator[_Awaited]: What each such phase waits for or reads.
     """
     trials = study.get_trials(deepcopy=False, states=(_RUNNING,))
     if not trials:
         return
+    lineage = captured.lineage
+    experiment = lineage.experiment
     root = _experiment_dir(experiment)
-    if lineage is None:
-        lineage = StudyLineage(experiment, [*chain(*studies.values())])
     continuing = continuing_phases(lineage, study, layers)
     place = lineage.ran.get(study.study_name)
     if not continuing and (
@@ -646,7 +647,7 @@ def _awaited(
             break
         for inherited, group in _selections(study, layers[phase.name], trials):
             drawn, remaining = _drawn_running(
-                experiment, phase, study, lineage, inherited, group, borrowed=borrowed
+                captured, phase, study, inherited, group, borrowed=borrowed
             )
             training: list[optuna.trial.FrozenTrial] = []
             ended: list[optuna.trial.FrozenTrial] = []
@@ -692,10 +693,9 @@ def _selections(
 
 
 def _drawn_running(
-    experiment: Experiment,
+    pool: TrainingPool,
     phase: Phase,
     study: optuna.Study,
-    lineage: StudyLineage,
     inherited: JsonObject,
     trials: list[optuna.trial.FrozenTrial],
     *,
@@ -703,10 +703,9 @@ def _drawn_running(
 ) -> tuple[list[optuna.trial.FrozenTrial], int]:
     """Select the RUNNING trials whose input a phase draws, and count the trials it has left for them.
 
-    :param Experiment experiment: The config.
+    :param TrainingPool pool: The attempts and ownership before recovery.
     :param Phase phase: Phase that goes on from ``study``.
     :param optuna.Study study: Study that holds the trials.
-    :param StudyLineage lineage: Ownership in the same reading as the running trials.
     :param JsonObject inherited: The parent selection under which these trials could be used.
     :param list[optuna.trial.FrozenTrial] trials: The trials.
     :param bool borrowed: Whether the phase uses this study like any other phase's.
@@ -715,7 +714,8 @@ def _drawn_running(
     if _recorded_identity(study) is None:
         return trials, len(trials)
     continuous = distinct_trials(phase) is None
-    everything = lineage.studies
+    lineage = pool.lineage
+    experiment = lineage.experiment
     siblings = lineage.own(phase)
     name = lineage.phase_study_name(phase, inherited)
     addressed = study_named(siblings, name)
@@ -765,19 +765,17 @@ def _drawn_running(
                 [study],
                 awaited={(study.study_name, row.number) for row, *_ in live},
             ).studies
-            everything = [
-                projected if other.study_name == study.study_name else other for other in everything
-            ]
+            pool = training_pool(
+                experiment,
+                [
+                    projected if other.study_name == study.study_name else other
+                    for other in lineage.studies
+                ],
+            )
             others = [
                 projected if other.study_name == study.study_name else other for other in others
             ]
-        lending = lend(
-            experiment,
-            phase,
-            inherited,
-            training_pool(experiment, everything),
-            environment,
-        )
+        lending = lend(experiment, phase, inherited, pool, environment)
         plan = plan_adoption(
             experiment, phase, inherited, addressed, others, study_name=name, lending=lending
         )

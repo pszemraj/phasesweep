@@ -18,10 +18,7 @@ from phasesweep.engine.errors import (
     TrialEvidenceMissingError,
 )
 from phasesweep.engine.evidence import _selection_evidence
-from phasesweep.engine.fingerprints import (
-    StudyAddress,
-    _verify_recorded_identity,
-)
+from phasesweep.engine.fingerprints import _verify_recorded_identity
 from phasesweep.engine.optuna import study_named
 from phasesweep.engine.preview import StudyAddresses
 from phasesweep.engine.study_policy import validate_recorded_adoption
@@ -74,25 +71,19 @@ def _study_diagnostics(
 
 
 def _pending_study_notices(
-    experiment: Experiment,
-    every: Mapping[str, Sequence[optuna.Study]],
-    addresses: Mapping[str, StudyAddress],
-    unresolved: Mapping[str, tuple[str, ...]],
-    pool: TrainingPool,
+    experiment: Experiment, replayed: StudyAddresses
 ) -> dict[str, PhaseRefusal]:
     """Describe pending evidence reads and child studies that depend on a parent's next result.
 
     :param Experiment experiment: Current config.
-    :param Mapping[str, Sequence[optuna.Study]] every: Every study of each phase, oldest first.
-    :param Mapping[str, StudyAddress] addresses: The study each phase addresses.
-    :param Mapping[str, tuple[str, ...]] unresolved: Parents that may change the address.
-    :param TrainingPool pool: What the experiment trained.
+    :param StudyAddresses replayed: Recorded trials and the studies the next run would address.
     :return dict[str, PhaseRefusal]: The notice or study refusal, by phase name.
     """
     pending: dict[str, PhaseRefusal] = {}
+    pool = replayed.projected.trainings.pool
     for phase in experiment.phases:
-        parents = unresolved.get(phase.name, ())
-        address = addresses.get(phase.name)
+        parents = replayed.unresolved.get(phase.name, ())
+        address = replayed.addresses.get(phase.name)
         if address is None:
             continue
         if parents:
@@ -102,7 +93,7 @@ def _pending_study_notices(
                 "again."
             )
         try:
-            studies = pool.lineage.own(phase, every.get(phase.name, []))
+            studies = replayed.captured.lineage.own(phase)
             study = study_named(studies, address.name)
             if study is not None and study.get_trials(deepcopy=False):
                 continue
@@ -136,10 +127,11 @@ def _phase_refusals(
     :return dict[str, PhaseRefusal]: Refusals by phase.
     """
     refusals: dict[str, PhaseRefusal] = dict(pending)
+    pool = replayed.projected.trainings.pool
     for phase in experiment.phases:
         final = replayed.refusals.get(phase.name)
         address = replayed.addresses.get(phase.name)
-        siblings = replayed.recorded.own(phase)
+        siblings = pool.lineage.own(phase)
         if isinstance(final, PhaseRefusal):
             refusals[phase.name] = final
         elif (
@@ -147,7 +139,6 @@ def _phase_refusals(
             and address is not None
             and (study := study_named(siblings, address.name)) is not None
         ):
-            pool = replayed.recorded.trainings.pool
             refusal = _study_diagnostics(
                 experiment, phase, study, address.inherited, siblings, pool
             )
