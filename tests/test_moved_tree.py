@@ -529,6 +529,15 @@ def test_a_copy_is_refused_while_a_trainer_of_its_killed_original_runs(
     assert "trial 1 COMPLETE" in resumed and "No trial launched" in resumed
 
 
+def _copied_project_catalog(original: Path, *, allow: dict[str, bool]) -> Path:
+    """Copy the live project and register that copy in a catalog sharing the original's state."""
+    copy = original.with_name("copy")
+    shutil.copytree(original, copy)
+    return write_mcp_catalog(
+        copy.parent, {"srv": copy / "experiment.yaml"}, allow=allow, filename="copy.yaml"
+    )
+
+
 @pytest.mark.integration
 def test_a_launch_through_a_copys_catalog_gets_the_copy_refusal_while_its_original_runs(
     tmp_path: Path, runs: PhasesweepRuns
@@ -537,11 +546,7 @@ def test_a_launch_through_a_copys_catalog_gets_the_copy_refusal_while_its_origin
     gate = tmp_path / "gate"
     original = tmp_path / "proj"
     live = _train_trial_1(runs, _project(original, gate), gate)
-    copy = tmp_path / "copy"
-    shutil.copytree(original, copy)
-    app, _, store = make_mcp_app(
-        write_mcp_catalog(tmp_path, {"srv": copy / "experiment.yaml"}, allow={"launch": True})
-    )
+    app, _, store = make_mcp_app(_copied_project_catalog(original, allow={"launch": True}))
 
     with pytest.raises(McpToolError, match="copy of another project's") as refused:
         app.launch("srv")
@@ -657,11 +662,7 @@ def test_a_copied_catalog_cannot_control_the_originals_run(tmp_path: Path, runne
         assert wait_for_condition((gate / "reached-0").exists, timeout=60, interval=0.05), (
             "trial 0 started"
         )
-        copy = tmp_path / "copy"
-        shutil.copytree(original, copy)
-        copy_catalog = write_mcp_catalog(
-            tmp_path, {"srv": copy / "experiment.yaml"}, allow=allow, filename="copy.yaml"
-        )
+        copy_catalog = _copied_project_catalog(original, allow=allow)
         if runner == "live":
             copy_app, _, _ = make_mcp_app(copy_catalog)
             latest = copy_app.latest_run("srv")["run"]

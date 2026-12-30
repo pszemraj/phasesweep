@@ -208,6 +208,30 @@ def test_the_relayed_recover_run_step_recovers_a_first_run_killed_before_its_cla
     assert app.status(run_id=run_id)["run"]["recovery_required"] is False
 
 
+def _stage_dead_run_with_trial(
+    store: RunStore,
+    run_id: str,
+    config: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    cleanup_uncertain: bool,
+) -> int:
+    """Leave a claimed run with one stale trial whose process cleanup will succeed."""
+    stage_dead_run(store, run_id, config, "srv", cleanup_uncertain=cleanup_uncertain, claimed=True)
+    trial_number = write_launched_stale_trial(config, cleanup_confirmed=False, generation_id=run_id)
+    monkeypatch.setattr(
+        "phasesweep.engine.attempts.cleanup_stale_trial_process", Mock(return_value=True)
+    )
+    return trial_number
+
+
+def _move_workdir(tmp_path: Path, project: Path) -> Path:
+    """Move the artifact tree away from the workdir recorded at launch."""
+    destination = tmp_path / "other" / "runs"
+    destination.parent.mkdir()
+    return (project / "runs").rename(destination)
+
+
 @pytest.mark.parametrize("move", ["workdir", "project"])
 def test_recover_run_with_the_catalog_settles_the_run_in_its_moved_tree(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, move: str
@@ -227,16 +251,12 @@ def test_recover_run_with_the_catalog_settles_the_run_in_its_moved_tree(
     app, registry, store = make_mcp_app(
         write_srv_catalog(tmp_path, config, allow=ALLOW_SIDE_EFFECTS)
     )
-    stage_dead_run(store, run_id, config, "srv", cleanup_uncertain=True, claimed=True)
-    trial_number = write_launched_stale_trial(config, cleanup_confirmed=False, generation_id=run_id)
-    record_runner_cleanup(monkeypatch, module="phasesweep.mcp.recovery")
-    monkeypatch.setattr(
-        "phasesweep.engine.attempts.cleanup_stale_trial_process", Mock(return_value=True)
+    trial_number = _stage_dead_run_with_trial(
+        store, run_id, config, monkeypatch, cleanup_uncertain=True
     )
+    record_runner_cleanup(monkeypatch, module="phasesweep.mcp.recovery")
     if move == "workdir":
-        moved, tree = project, tmp_path / "other" / "runs"
-        tree.parent.mkdir()
-        (project / "runs").rename(tree)
+        moved, tree = project, _move_workdir(tmp_path, project)
         storage = f"journal:///{tree / 'srv' / 'study.journal'}"
         other_journal = tmp_path / "other.journal"
         other_journal.write_bytes((tree / "srv" / "study.journal").read_bytes())
@@ -291,12 +311,8 @@ def test_recover_run_refuses_a_tree_moved_away_from_the_place_its_entry_still_na
     run_id = "srv-run"
     store = RunStore(tmp_path / "state")
     if step == "workdir":
-        handle = stage_dead_run(store, run_id, config, "srv", cleanup_uncertain=False, claimed=True)
-        trial_number = write_launched_stale_trial(
-            config, cleanup_confirmed=False, generation_id=run_id
-        )
-        monkeypatch.setattr(
-            "phasesweep.engine.attempts.cleanup_stale_trial_process", Mock(return_value=True)
+        trial_number = _stage_dead_run_with_trial(
+            store, run_id, config, monkeypatch, cleanup_uncertain=False
         )
     else:
         handle = replace(
@@ -315,9 +331,7 @@ def test_recover_run_refuses_a_tree_moved_away_from_the_place_its_entry_still_na
         store.mark_cleanup_uncertain(handle)
     record_runner_cleanup(monkeypatch, module="phasesweep.mcp.recovery")
     catalog = write_srv_catalog(tmp_path, config, allow=ALLOW_SIDE_EFFECTS)
-    tree = tmp_path / "other" / "runs"
-    tree.parent.mkdir()
-    (project / "runs").rename(tree)
+    tree = _move_workdir(tmp_path, project)
 
     refused = recover_run_cli(tmp_path / "state", run_id, confirm=True, catalog=catalog)
 

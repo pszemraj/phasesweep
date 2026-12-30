@@ -65,16 +65,21 @@ from tests.mcp_helpers import (
 from tests.recovery_helpers import stale_trial_rerun_config
 
 
+def _publication_config(tmp_path: Path, journal: Path | None) -> tuple[Path, Experiment, Path]:
+    """Write the trainer and config shared by CLI and MCP publications."""
+    trainer = write_constant_trainer(tmp_path)
+    experiment = drift_experiment(tmp_path, trainer)
+    if journal is not None:
+        experiment = experiment.model_copy(update={"storage": f"journal:///{journal}"})
+    config = write_experiment_config(tmp_path / "srv.yaml", experiment)
+    return trainer, experiment, config
+
+
 def _record_published_run_snapshot(
     tmp_path: Path, *, journal: Path | None = None
 ) -> tuple[str, Path, Path, Path]:
     """Publish one generation whose id also has a completed MCP run snapshot, its journal at ``journal`` when given."""
-    trainer = write_constant_trainer(tmp_path)
-    config = tmp_path / "srv.yaml"
-    experiment = drift_experiment(tmp_path, trainer)
-    if journal is not None:
-        experiment = experiment.model_copy(update={"storage": f"journal:///{journal}"})
-    write_experiment_config(config, experiment)
+    trainer, experiment, config = _publication_config(tmp_path, journal)
     catalog = write_srv_catalog(tmp_path, config)
     _app, registry, store = make_mcp_app(catalog)
     run_id = "srv-frozen-result"
@@ -504,14 +509,14 @@ def test_repointed_workdir_cannot_borrow_another_id_visibility(tmp_path: Path, a
     assert not GetLatestRunResult.model_validate(app.latest_run("public")).catalog_status.stale
 
 
-def _cli_sweep(tmp_path: Path) -> tuple[PhaseSweepMCP, Experiment]:
+def _cli_sweep(tmp_path: Path, *, journal: Path | None = None) -> tuple[PhaseSweepMCP, Experiment]:
     """Publish ``srv`` as ``phasesweep run`` does, with no MCP run record, and serve its catalog.
 
     :param Path tmp_path: Directory receiving the trainer, config, ledger and state.
+    :param Path | None journal: Explicit journal path when testing a separate volume.
     :return tuple[PhaseSweepMCP, Experiment]: The server and the cataloged experiment.
     """
-    experiment = drift_experiment(tmp_path, write_constant_trainer(tmp_path))
-    config = write_experiment_config(tmp_path / "srv.yaml", experiment)
+    _, experiment, config = _publication_config(tmp_path, journal)
     run_experiment(experiment)
     app, _registry, _store = make_mcp_app(
         write_srv_catalog(tmp_path, config, allow=ALLOW_SIDE_EFFECTS)
@@ -578,24 +583,22 @@ def test_experiment_id_reads_refuse_another_artifact_root_format(tmp_path: Path)
         assert str(tmp_path) not in str(response.content), tool
 
 
+def _unmount_and_check_latest(app: PhaseSweepMCP, volume: Path, run_id: str) -> None:
+    """Disconnect the journal volume and query the last successful run by experiment ID."""
+    volume.rename(volume.with_name("unmounted"))
+    latest = GetLatestRunResult.model_validate(app.latest_run("srv")).run
+    assert latest is not None and (latest.run_id, latest.state) == (run_id, "succeeded")
+
+
 def test_experiment_id_reads_and_launch_refuse_a_journal_that_cannot_be_reached(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A sweep whose explicit journal lies on a drive that is not mounted is refused by every read of its trials rather than read as holding none, and its launch is refused before spawning or creating anything there."""
     volume = tmp_path / "volume"
-    experiment = drift_experiment(tmp_path, write_constant_trainer(tmp_path)).model_copy(
-        update={"storage": f"journal:///{volume / 'ledgers' / 'drift.journal'}"}
-    )
-    config = write_experiment_config(tmp_path / "srv.yaml", experiment)
-    run_experiment(experiment)
-    app, _registry, _store = make_mcp_app(
-        write_srv_catalog(tmp_path, config, allow=ALLOW_SIDE_EFFECTS)
-    )
+    app, _ = _cli_sweep(tmp_path, journal=volume / "ledgers" / "drift.journal")
     spawned = patch_popen_capture(monkeypatch)
-    volume.rename(tmp_path / "unmounted")
 
-    latest = GetLatestRunResult.model_validate(app.latest_run("srv")).run
-    assert latest is not None and (latest.run_id, latest.state) == ("srv", "succeeded")
+    _unmount_and_check_latest(app, volume, "srv")
     for tool, id_key in (
         ("get_run_status", "run_id"),
         ("get_run_results", "run_id"),
@@ -618,13 +621,11 @@ def test_a_finished_mcp_run_reads_by_experiment_id_from_its_snapshot_while_its_j
         tmp_path, journal=volume / "ledgers" / "drift.journal"
     )
     app, _registry, _store = make_mcp_app(catalog)
-    volume.rename(tmp_path / "unmounted")
 
-    latest = GetLatestRunResult.model_validate(app.latest_run("srv")).run
+    _unmount_and_check_latest(app, volume, run_id)
     status = GetRunStatusResult.model_validate(app.status(run_id="srv"))
     results = GetRunResultsResult.model_validate(app.winners(run_id="srv"))
 
-    assert latest is not None and (latest.run_id, latest.state) == (run_id, "succeeded")
     assert (status.run.run_id, status.result_source) == (run_id, "frozen_run_snapshot")
     assert status.phases[0].finished_trials_total == 1
     assert (results.run_id, results.result_source) == (run_id, "frozen_run_snapshot")
