@@ -1033,8 +1033,9 @@ def test_prune_keeps_an_interrupted_extension_beyond_the_saved_target(tmp_path: 
     assert len(_prune_back_at(original).deletions) == 1
 
 
-def test_prune_keeps_an_interrupted_readings_saved_repeat_winner(tmp_path: Path) -> None:
-    """A different goal and reducer leave the interrupted reading's winning group intact."""
+@pytest.mark.parametrize("name", ["p", "renamed"])
+def test_prune_keeps_an_interrupted_readings_saved_repeat_winner(tmp_path: Path, name: str) -> None:
+    """An interrupted reading's winning group survives a new goal and reducer, including after a rename."""
     write_trainer(
         tmp_path / "trainer.py",
         """
@@ -1072,10 +1073,16 @@ def test_prune_keeps_an_interrupted_readings_saved_repeat_winner(tmp_path: Path)
     assert all(row.state == optuna.trial.TrialState.COMPLETE for row in rows)
 
     # The original median chooses x=0, its mean would choose x=1, and the current mean chooses x=2.
-    assert run_experiment(current)["p"].metric == 4
+    current = current.model_copy(
+        update={"phases": [current.phases[0].model_copy(update={"name": name})]}
+    )
+    assert run_experiment(current)[name].metric == 4
     _prune(current)
     assert all(_directory(row).is_dir() == (row.params["x"] != 1) for row in rows)
-    assert run_experiment(original)["p"].metric == 0
+    restored = original.model_copy(
+        update={"phases": [original.phases[0].model_copy(update={"name": name})]}
+    )
+    assert run_experiment(restored)[name].metric == 0
 
 
 @pytest.mark.parametrize("change", ["goal", "add-constraint", "remove-constraint"])

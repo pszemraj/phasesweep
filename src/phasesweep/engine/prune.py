@@ -481,6 +481,7 @@ def _read_rows(
     configs: Sequence[Experiment],
     *,
     addressed: str | None,
+    saved_name: str | None = None,
 ) -> _PhaseRows:
     """Collect which directories each study's rows name, owe work in, or select.
 
@@ -492,6 +493,7 @@ def _read_rows(
     :param Sequence[Experiment] configs: Recorded configurations containing this phase.
     :param str | None addressed: The study the next run reads, or ``None`` when no parent value
         settles it.
+    :param str | None saved_name: The phase's name in earlier configs, defaulting to its current name.
     :return _PhaseRows: The producing rows, the kept directories and the rows naming each
         directory.
     """
@@ -506,8 +508,9 @@ def _read_rows(
     current = json_text(settings_now)
     siblings: dict[str, dict[str, Experiment]] = {}
     saved_targets: dict[str, int] = {}
+    name = saved_name or phase.name
     for config in configs:
-        saved_phase = config.phase(phase.name)
+        saved_phase = config.phase(name)
         settings = json_text(reading_settings(config, saved_phase))
         if settings != current:
             saved_targets[settings] = max(saved_targets.get(settings, 0), saved_phase.n_trials)
@@ -554,7 +557,9 @@ def _read_rows(
         if key == current:
             found.infeasible |= outside
         for config in rank_with:
-            ranking = rank_study(settled, config, config.phase(phase.name))
+            ranking = rank_study(
+                settled, config, phase if config is experiment else config.phase(name)
+            )
             if study.study_name == addressed:
                 label = "current winner"
                 found.awaits_bound = bool(outside) and _awaits_corrected_bound(
@@ -1094,6 +1099,26 @@ def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
     }
     for name in sorted(studies.keys() - rows.keys()):
         rows[name] = _PhaseRows(producing_attempts(studies[name], root=_experiment_dir(experiment)))
+        for phase in experiment.phases:
+            # The successor ranks the continued reading. A different reading that
+            # stopped before publication can still own a winner under the old name.
+            previous = [
+                study
+                for study in studies[name]
+                if study.study_name in former[phase.name]
+                and recorded_reading(study) != reading_settings(experiment, phase)
+            ]
+            if previous:
+                saved = _read_rows(
+                    experiment,
+                    phase,
+                    previous,
+                    previous,
+                    by_phase.get(name, ()),
+                    addressed=None,
+                    saved_name=name,
+                )
+                rows[name].kept.update(saved.kept)
         for study in studies[name]:
             current = [key for key, past in former.items() if study.study_name in past]
             for trial in study.get_trials(deepcopy=False):
