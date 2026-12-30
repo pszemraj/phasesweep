@@ -49,10 +49,10 @@ from phasesweep.engine.fingerprints import (
 from phasesweep.engine.launch_environment import same_cohort
 from phasesweep.engine.ledger import copy_studies_for_recovery
 from phasesweep.engine.lineage import StudyLineage
-from phasesweep.engine.optuna import _study_phase, study_named
+from phasesweep.engine.optuna import DrawHistory, _study_phase, study_named
 from phasesweep.engine.paths import _experiment_dir, _trial_dir_for
 from phasesweep.engine.progress import _configuration_tail, trial_name
-from phasesweep.engine.reread import finish_assumed, reusable_studies
+from phasesweep.engine.reread import finish_assumed, needs_results, reusable_studies
 from phasesweep.engine.selection import effective_budget
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
@@ -700,6 +700,8 @@ def _drawn_running(
     siblings = lineage.own(phase)
     name = lineage.phase_study_name(phase, inherited)
     addressed = study_named(siblings, name)
+    draws = DrawHistory(() if addressed is None else addressed.get_trials(deepcopy=False))
+    replacing = False
     if layer.marks or study.study_name != name:
         # Another study takes a trial by the input it trained, running or finished.
         payload = _identity_payload(experiment, phase, layer.values)
@@ -709,19 +711,24 @@ def _drawn_running(
             # A free slot at another input cannot take a second score at this one.
             measured = {
                 configuration_id(row.params)
-                for row in addressed.get_trials(
-                    deepcopy=False, states=(optuna.trial.TrialState.COMPLETE,)
-                )
+                for row in draws.finished
+                if row.state == optuna.trial.TrialState.COMPLETE
             }
             trials = [
                 trial for trial in trials if configuration_id(drawn[trial.number]) not in measured
             ]
+            # An earlier failure spent a trial, but a result at that input can
+            # still replace it without a launch, even at a full target.
+            attempted = {configuration_id(row.params) for row in draws.finished}
+            replacing = any(
+                configuration_id(drawn[trial.number]) in attempted for trial in trials
+            ) and needs_results(addressed, experiment, phase, draws)
     remaining = (
         phase.n_trials
         if addressed is None
-        else effective_budget(addressed, experiment, phase, for_launch=True).remaining
+        else effective_budget(addressed, experiment, phase, draws=draws, for_launch=True).remaining
     )
-    if trials and remaining and study.study_name != name:
+    if trials and (remaining or replacing) and study.study_name != name:
         from phasesweep.engine.adoption_plan import plan_adoption
 
         others, environment = reusable_studies(experiment, phase, inherited, addressed, siblings)
@@ -731,14 +738,14 @@ def _drawn_running(
             trials = [trial for trial in trials if same_cohort(environment, trial)]
             if not trials:
                 return [], 0
-        project_draws = (
+        project_draws = replacing or (
             borrowed
             and not layer.marks
             and not draws_whole_space(phase)
             and (continuous or not draws_adaptively(phase))
         )
         if project_draws:
-            # Let a partial search place these results as if the trainers already finished.
+            # Let the search place these results as if the trainers already finished.
             named = _study_phase(study.study_name)
             assert named is not None
             live = _live(experiment, named[1], trials)
@@ -764,7 +771,7 @@ def _drawn_running(
         if project_draws:
             # A re-read can change which finite slots are free. For a continuous
             # range require a projected match, such as a repeat the group lacks.
-            if plan is None or not plan.unread or continuous:
+            if plan is None or not plan.unread or continuous or replacing:
                 rows = (
                     () if plan is None else (*plan.complete.get_trials(deepcopy=False), *plan.later)
                 )

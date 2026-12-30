@@ -388,6 +388,30 @@ def test_a_crash_is_no_final_refusal_while_an_earlier_phase_trains_that_value(
     assert _launches(harness) == started
 
 
+def test_a_full_phase_waits_for_a_surviving_trainer_at_its_failed_draw(
+    harness: RerunHarness, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A trainer from a removed phase can replace a crash even when the phase has spent its target."""
+    original = harness.experiment("killed", _rates(1e-4, 3e-4))
+    crash = harness.gate / "crash-0"
+    crash.touch()
+    assert run_experiment(original)["p"].params == {"optimizer.lr": 1e-4}
+    crash.unlink()
+    retry = _rates(3e-4, name="retry")
+    both = original.model_copy(update={"phases": [*original.phases, retry]})
+    harness.interrupt(harness.config(both), 0, signal.SIGKILL)
+
+    assert read_trial_tables(original).unsettled_trials == LeftTrials(1, 1)
+    with caplog.at_level(logging.INFO):
+        run_experiment(original, dry_run=True)
+    assert all(_STOPS not in line for line in plan_lines(caplog))
+    _finish_during_the_wait(harness, harness.config(original), waiting=1)
+    winner = run_experiment(original)["p"]
+    assert winner.params == {"optimizer.lr": 3e-4}
+    assert winner.attempt_id == phase_trials(both, "retry")[-1].user_attrs[ATTEMPT_ID_ATTR]
+    assert _launches(harness) == 3
+
+
 def test_a_crash_is_no_final_refusal_while_a_later_child_trains_that_value(
     harness: RerunHarness, caplog: pytest.LogCaptureFixture
 ) -> None:
