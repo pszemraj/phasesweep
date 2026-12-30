@@ -65,7 +65,7 @@ The server instructs agents to use these tools only when the user asks for Phase
 3. Get explicit authorization, then call `launch_run(experiment_id, from_phase?)` and keep its top-level `run_id`. Relay any [sandbox PID namespace](#pid-namespaces) warning.
 4. Follow that ID with `await_run`. Use `get_run_status(run_id)` for a single status check and `get_run_results(run_id)` for terminal results. Call `cancel_run(run_id)` only at the user's request and when permitted.
 
-When reconnecting without a run ID, call `get_latest_run(experiment_id)` and monitor with the returned `run.run_id`. This is either a saved MCP run ID or the [experiment ID for a sweep on disk](#sweeps-started-outside-mcp). Save exact IDs to read older MCP runs. No tool lists the full history. If `found` is false, stop and report it with any `catalog_status.remediation`.
+When reconnecting without a run ID, call `get_latest_run(experiment_id)` and monitor with the returned `run.run_id`. This is either a saved MCP run ID or the [experiment ID for a sweep on disk](#sweeps-started-outside-mcp). Save exact IDs to read older MCP runs. No tool lists the full history. A response with `found: false` has no run to monitor. Relay any `catalog_status.remediation`.
 
 ```json
 {

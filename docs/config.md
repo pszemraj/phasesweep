@@ -158,7 +158,7 @@ A search space is finite if each key is categorical, an integer range or a float
 
 See `phasesweep explain 'phases[].sampler'` for valid settings and [Noisy objectives and small budgets](#noisy-objectives-and-small-budgets) for choosing a sampler.
 
-With persistent storage, a phase that draws with `random`, `tpe` or `cmaes` needs `sampler.seed`. See [what a search edit or rename keeps](runtime.md#reuse-the-parents-result) and [how to budget for new values](runtime.md#retry-fixed-configurations-and-grids). Adding a key with one choice that matches every trial's input requires no extra training.
+With persistent storage, a phase that draws with `random`, `tpe` or `cmaes` needs `sampler.seed`. See [what a search edit or rename keeps](runtime.md#rename-split-or-merge-a-search) and [how to budget for new values](runtime.md#retry-fixed-configurations-and-grids). Adding a key with one choice that matches every trial's input requires no extra training.
 
 ### Repeats
 

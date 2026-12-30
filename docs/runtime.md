@@ -501,9 +501,9 @@ If the trainer working directory changed, the refusal gives both directories in 
 
 Each trial stores the [tracked environment](config.md#trainer-contract) in plain text in `phasesweep_trainer_env` and its SHA-256 in `phasesweep_trainer_env_digest`. Comparisons exclude the current pass-through list even for earlier trials.
 
-A trial whose trainer finished, one taken from another phase included, is compared by every tracked name, even if its result was refused, because a corrected reading can score it. So is one that was stopped while training, by a timeout, an interruption or a kill such as the kernel's when memory runs out, if its trainer left a file with content in the trial directory, because its retry may [continue a checkpoint](#interrupted-trials-rerun). The refusal names the directory. If it holds nothing worth continuing, such as only a copy of the trainer's config, delete it and run again.
+PhaseSweep checks [which trials bind the environment](invariants.md#12-a-persistent-study-holds-one-environment-cohort) before a launch. Finished training counts even if another phase supplied the result or the original reading failed. An interrupted trainer may have left a [checkpoint](#interrupted-trials-rerun). If a refusal names its directory, inspect the contents. Delete the directory and run again only if it holds nothing worth continuing, such as a copy of the trainer's config.
 
-A trial whose trainer failed by itself is not compared: when trials failed because a variable was missing or wrong, correct it, raise `n_trials` as the refusal says and run again. The retry then starts at step 0 in a fresh directory, because the failed trial's checkpoint trained under the old values, and the dry run says so.
+If the trainer itself failed because a variable was missing or wrong, correct it, raise `n_trials` as instructed and run again. The dry run shows that the retry starts at step 0 in a fresh directory to avoid continuing under a different environment.
 
 If only some measured trials recorded a variable, adding it back to `inherit_env` cannot make them agree. This includes trials carried from another reading, even when they fill a raised target and nothing would launch. Keep it in `execution.passthrough_env` if it does not affect results. Otherwise start a new `experiment`.
 
@@ -593,19 +593,27 @@ A sampler still decides what it tries. When `n_trials` covers the whole search s
 
 An independent [continuous search](config.md#search-spaces-and-samplers) keeps trials from its own earlier studies. Under the same [tracked environment](#resolve-a-changed-study-or-trainer-environment), a renamed phase goes on from everything its old name left: finished results, failures, the directory of an interrupted trial under the old name, and a trainer that outlived a killed run.
 
-PhaseSweep tells a renamed phase by comparing the config with the one before it, and reads the edit in the way that needs the fewest changes. `lr` can become `rate`, also with a wider range or another sampler. It can become `lr_coarse` while `lr` searches a narrower range, which keeps the trials that lie in it, or `lr_adam` while `lr` becomes a phase for another optimizer. Numbered phases can shift: when `phase1` is dropped and `phase2` and `phase3` move up, each keeps its own trials, also if `phase1` is put back later. A phase can sit out a run: comment out the branch of one optimizer, and once it is back it goes on from its trials and checkpoints. A phase that no edit touched counts none of the trials of a dropped neighbour. A phase added beside others is a new search, also over the same values with another sampler, over a part of them or over a wider range. It goes on from an earlier search only if it runs that very search, or for values that no other phase searches any more.
+#### Rename, split or merge a search
+
+PhaseSweep compares successive configs to [identify renamed phases](invariants.md#55-an-edit-says-once-which-phase-each-phase-was). You can rename `lr` to `rate` while changing the sampler or widening the range. You can also rename it to `lr_coarse` and keep `lr` for a narrower range, or rename it to `lr_adam` and use `lr` for another optimizer.
+
+If you remove `phase1` and renumber `phase2` and `phase3`, each keeps its trials even if you restore `phase1` later. You can comment out an optimizer's branch for one run and resume it from its trials and checkpoints when you put it back.
+
+An unchanged phase takes no history from a removed neighbour. Adding a phase alongside an existing one starts a new search, even with overlapping ranges or the same values under another sampler. The added phase continues an earlier search only if it runs that exact search or draws values no other phase still searches.
 
 A phase that switches from searching one key to searching another keeps trials with matching trainer inputs. For example, when `trainer_config` sets both `x` and `y` to 0, the trial at `x=0` counts toward a partial search of `y` that includes 0. If the `y` search trains that input first, its result counts when you switch back to `x`, even if you rename the phase at the same time. If several earlier searches each fixed `y` at a different value, their matching trials count across a rename too. A sibling that continues the `x` grid keeps its baseline whether it spells out `y=0` or leaves it in `trainer_config`. If it takes over only `x=1,2,3` or switches optimizers, it leaves the original `x=0` result available to the `y` search.
 
 If you change both the name and every search key with no [recorded link](invariants.md#55-an-edit-says-once-which-phase-each-phase-was) between the searches, you start a separate phase. Its partial search takes earlier results only at the inputs it draws. To keep the earlier trials in the ranking, rename the phase in one run and change the search keys in the next.
 
-A search can be split and merged. When one search over two optimizers becomes a phase for each, or a range is cut in two, each part goes on from the results and checkpoints whose input it draws, also if you add the second part later. A phase that joins several searches goes on from all of them. A trial counts in every part that draws its value, also when it crashed.
+If you split a range or give each optimizer its own phase, each part keeps the results and checkpoints for the inputs it can draw. You can add the second part later. A merged search continues from all its parts. A crashed trial counts against the budget of every part that draws its input.
 
-Some edits read in two ways. If `phase1` searched 0 to 1, `phase2` searched 0 to 0.5 and only a `phase1` with 0 to 0.5 is left, either `phase1` was narrowed or `phase2` was renumbered. The phase then goes on from the trials of both, so no result is lost. If its range also moved, only the closer one may count. Their finished trials count toward `n_trials` together, so an interrupted one can wait until you raise it.
+Some edits have two plausible explanations. Suppose `phase1` searched 0 to 1 and `phase2` searched the same key from 0 to 0.5. A single remaining `phase1` covering 0 to 0.5 could be a narrower `phase1` or a renumbered `phase2`. Matching trials from both histories count toward `n_trials`, so you may need to raise it to rerun an interrupted trial. If you also shift the range, only the closer match may count.
 
 The first phase to draw an interrupted trial can [rerun it in its original directory](#interrupted-trials-rerun), even if another phase started it. A matching draw can also continue a checkpoint left by a timeout or crash. The original phase still counts the failure and can take the new result. A phase keeps the results it took through later edits under the same rules as trials it trained.
 
 See [trainer code state](#trainer-code-state) for reuse after code edits and [when to start a fresh experiment](#timeouts-cleanup-and-continuation) after a trainer defect.
+
+#### Inspect reused results
 
 The [dry run](#validate-and-preview) reports expected reuse. The `taken from` column in `status --trials` and `taken_from` in `trials.csv` identify the trial that trained the input, such as `depth trial 0` or `depth (earlier study)` when the source trial is absent from the producing phase's current study. For local training, the table shows `-` and the CSV cell is empty. With `storage: null`, read `trials.csv` for reuse within the invocation. See [shared runs and winner tags](mlflow.md#shared-runs-and-winner-tags) for MLflow.
 
