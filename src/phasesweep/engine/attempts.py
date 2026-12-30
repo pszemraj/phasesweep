@@ -1405,7 +1405,7 @@ def _recover_completed_trial(
     :raises ProcessCleanupUncertainError: The attempt or a source the rerun continued records
         a malformed directory.
     """
-    from phasesweep.engine.ledger import phase_studies_for
+    from phasesweep.engine.ledger import experiment_studies_for
     from phasesweep.engine.trial import (
         ResultVerdict,
         TrialResult,
@@ -1445,7 +1445,7 @@ def _recover_completed_trial(
     earlier_attempts: tuple[tuple[str, str], ...] = ()
     if finished.baseline.reused:
         root = _experiment_dir(current)
-        attempts = producing_attempts(phase_studies_for(study), root=root)
+        attempts = producing_attempts(experiment_studies_for(study), root=root)
         launches = directory_launches(attempts, root, directory=finished.trial_dir)
         earlier_attempts = directory_history(
             launches,

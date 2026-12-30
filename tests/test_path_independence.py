@@ -10,8 +10,9 @@ from pathlib import Path
 import pytest
 
 from phasesweep import run_experiment
-from phasesweep.config.models import Experiment
+from phasesweep.config.models import Experiment, Metric
 from phasesweep.engine.errors import NoFeasibleTrialError
+from phasesweep.evidence.models import LogRegexExtractor
 from phasesweep.runtime.json import JsonObject, JsonValue
 from tests.conftest import (
     parent_child_experiment,
@@ -228,6 +229,54 @@ def test_a_failed_reread_leaves_the_retry_for_training(
     for _ in range(2):
         assert run_experiment(raised)["p"].params == {"x": 1}
         assert len(log.read_text().splitlines()) == 5
+
+
+@pytest.mark.parametrize("finished", [True, False], ids=["published", "crashed"])
+def test_a_retry_keeps_another_phases_work_in_its_directory(tmp_path: Path, finished: bool) -> None:
+    """A retry leaves a finished result alone or continues from the other phase's checkpoint and logs."""
+    trainer, log = write_launching_trainer(
+        tmp_path,
+        f"""
+        checkpoint = out.parent / "checkpoint"
+        step = int(checkpoint.read_text()) + 1 if checkpoint.exists() else 1
+        checkpoint.write_text(str(step))
+        loss = args.x if args.x != 2 else 0.1 if step == 2 else 3
+        print("loss=", loss)
+        if args.x == 2 and not saves and (step == 1 or not {finished!r}):
+            raise SystemExit(1)
+        out.write_text(json.dumps({{"loss": 0 if saves else loss}}))
+        if args.x != 2 or saves:
+            (out.parent / "best.ckpt").touch()
+        """,
+        arguments=('"--out", required=True', '"--x", type=int'),
+    )
+
+    def config(target: int) -> Experiment:
+        first, _ = _search(1, 2, n_trials=target)
+        first["gates"] = [{"type": "required_file", "path": "best.ckpt"}] if finished else []
+        second, _ = _search(2, 3, n_trials=2)
+        second.update({"inherits": [], "gates": []})
+        exp = parent_child_experiment(tmp_path, trainer, parent=first, child=second)
+        if finished:
+            return exp
+        metric = Metric(
+            extractor=LogRegexExtractor(
+                type="log_regex", pattern=r"loss= (?P<value>\S+)", select="min"
+            )
+        )
+        return exp.model_copy(update={"metric": metric})
+
+    other = run_experiment(config(2))["c"]
+    assert other.metric == (0.1 if finished else 3)
+    (tmp_path / "saves").touch()
+    for _ in range(2):
+        winners = run_experiment(config(3))
+        assert winners["p"].metric == (0 if finished else 0.1)
+        assert winners["p"].params == {"x": 2}
+        assert len(log.read_text().splitlines()) == 5
+        if finished:
+            assert winners["c"].trial_dir == other.trial_dir != winners["p"].trial_dir
+            assert winners["c"].metric == other.metric
 
 
 def test_tied_borrower_keeps_its_first_draw(tmp_path: Path) -> None:

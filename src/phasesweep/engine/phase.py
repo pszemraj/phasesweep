@@ -8,7 +8,7 @@ import json
 import logging
 import threading
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -56,7 +56,6 @@ from phasesweep.engine.ledger import (
     every_study,
     experiment_studies_for,
     open_phase_study,
-    producer_studies_for,
 )
 from phasesweep.engine.lineage import StudyLineage, record_config
 from phasesweep.engine.optuna import (
@@ -154,12 +153,13 @@ from phasesweep.engine.trial import (
     result_verdict,
 )
 from phasesweep.engine.trial_dirs import (
+    _finished_there,
     _trial_dir_for_attempt,
     directory_history,
     directory_launches,
     fresh_trial_directory,
     producing_attempts,
-    started_launches,
+    started_trainers,
 )
 from phasesweep.engine.workers import _await_worker_trials, _WorkerTrials
 from phasesweep.errors import (
@@ -275,7 +275,6 @@ class _PhaseExecution:
     timeout_source: str | None
     # Whether an earlier phase of this run trained on the budget that sets the deadline.
     trained_before: bool = False
-    other_studies: Sequence[optuna.Study] = ()
     # Records the trainer code each trial launches under; None records nothing.
     code_state: CodeStateReader | None = None
     recorded_outcomes: dict[int, str] = field(default_factory=dict)
@@ -550,10 +549,10 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
     try:
         trials = {frozen.number: frozen for frozen in run.study.get_trials(deepcopy=False)}
         current = trials[trial.number]
-        # Only a rerun can continue a directory that an earlier attempt opened.
+        # Another phase can continue this checkpoint without lending us a result.
         root = _experiment_dir(experiment)
         attempts = (
-            producing_attempts((run.study, *run.other_studies), root=root)
+            producing_attempts(experiment_studies_for(run.study), root=root)
             if current.user_attrs.get(RERUN_OF_ATTR) is not None
             else {}
         )
@@ -568,32 +567,23 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
         )
         reusing_directory = directory.opener_attempt_id != attempt_id
         earlier_attempts: tuple[tuple[str, str], ...] = ()
-        launches = (
-            directory_launches(attempts, root, directory=directory.path)
-            if reusing_directory
-            else {}
-        )
-        if reusing_directory and (
-            elsewhere := checkpoint_from_elsewhere(
-                run.environment_identity,
-                (
-                    attempts[launch.attempt_id].trial
-                    for launch in started_launches(launches.get(directory.path.name, ()))
-                ),
-            )
-        ):
-            directory = fresh_trial_directory(
-                experiment, phase.name, current, attempt_id, elsewhere
-            )
-            reusing_directory = False
         if reusing_directory:
-            earlier_attempts = directory_history(
-                launches,
-                directory.path,
-                trials,
-                trials[trial.number],
-                attempts,
+            launches = directory_launches(attempts, root, directory=directory.path)
+            started = started_trainers(attempts, launches.get(directory.path.name, ()))
+            restart = (
+                "another trainer finished there"
+                if any(map(_finished_there, started))
+                else checkpoint_from_elsewhere(run.environment_identity, started)
             )
+            if restart:
+                directory = fresh_trial_directory(
+                    experiment, phase.name, current, attempt_id, restart
+                )
+                reusing_directory = False
+            else:
+                earlier_attempts = directory_history(
+                    launches, directory.path, trials, current, attempts
+                )
     except PhaseSweepError as exc:
         run.record_fatal(exc)
         raise _TrialLeftRunning(exc) from exc
@@ -1300,7 +1290,6 @@ def _run_phase(
         optimize_deadline=optimize_deadline,
         timeout_source=None if deadline is None else deadline.scope,
         trained_before=deadline is not None and deadline.finished,
-        other_studies=producer_studies_for((study, *siblings))[1:],
     )
     raised = streak_target(phase, study, resume.policy_state) < phase.n_trials
     if resume.recovery_abort is not None or raised:

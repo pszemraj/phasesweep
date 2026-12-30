@@ -77,13 +77,12 @@ def producing_attempts(
     root: Path | None = None,
     study_rows: Mapping[Study, Mapping[int, FrozenTrial]] | None = None,
 ) -> dict[str, ProducingAttempt]:
-    """Resolve physical attempts by ID across all studies of a phase, each owned by the study that launched it.
+    """Resolve physical attempts by ID, each owned by the study that launched it.
 
     A row taken from another phase, which the taking run may share a generation with, never
     produces.
 
-    :param Sequence[Study] studies: Studies of the phase from one ledger or live run, and any
-        studies of the phases their rows' directories are under.
+    :param Sequence[Study] studies: Studies from one ledger or live run. Directory history needs every phase that could continue a checkpoint.
     :param Path | None root: The artifact root where the tree is now, whose frozen generations
         tell apart studies sharing an attempt; without it they are read where each attempt's
         directory was recorded, defaults to None.
@@ -189,7 +188,7 @@ def directory_launches(
 ) -> dict[str, list[DirectoryLaunch]]:
     """Index the physical launches sharing each training directory, opener first.
 
-    :param Mapping[str, ProducingAttempt] attempts: Producing rows across the phase's studies.
+    :param Mapping[str, ProducingAttempt] attempts: Producing rows across the experiment's studies.
     :param Path root: The artifact root where the tree is now, which holds the launch records.
     :param Path | None directory: When supplied, inspect only this directory's launches.
     :return dict[str, list[DirectoryLaunch]]: Launch records indexed by training directory name.
@@ -219,13 +218,20 @@ def directory_launches(
     return launches
 
 
-def started_launches(launches: Iterable[DirectoryLaunch]) -> list[DirectoryLaunch]:
-    """Keep the launches in a directory that may have started a trainer, in launch order.
+def started_trainers(
+    attempts: Mapping[str, ProducingAttempt], launches: Iterable[DirectoryLaunch]
+) -> list[FrozenTrial]:
+    """Find every trial that may have trained in a directory, in launch order.
 
+    :param Mapping[str, ProducingAttempt] attempts: Physical attempts across the experiment.
     :param Iterable[DirectoryLaunch] launches: One directory's physical launch records.
-    :return list[DirectoryLaunch]: Those that may have started, ordered by launch.
+    :return list[FrozenTrial]: Producing rows of the trainers that may have started.
     """
-    return sorted((item for item in launches if item.may_have_started), key=lambda i: i.order)
+    return [
+        attempts[item.attempt_id].trial
+        for item in sorted(launches, key=lambda item: item.order)
+        if item.may_have_started
+    ]
 
 
 def removed_directory_notes(winner: Winner, root: Path) -> tuple[str, ...]:
@@ -257,7 +263,7 @@ def continuing_reruns(
 ) -> list[int]:
     """Find the reruns that launch where an earlier attempt trained.
 
-    :param Sequence[Study] studies: Every study of the phase that can share a directory.
+    :param Sequence[Study] studies: Every study of the experiment.
     :param Mapping[int, FrozenTrial] trials: The rerunning study's trials by number.
     :param Sequence[int] reruns: Trial numbers of reruns about to launch.
     :param Path root: The artifact root where the tree is now.
@@ -266,6 +272,7 @@ def continuing_reruns(
     :return list[int]: The reruns that continue an earlier attempt's directory.
     """
     attempts = producing_attempts(studies, root=root)
+    launches = directory_launches(attempts, root)
     continuing: list[int] = []
     for number in reruns:
         try:
@@ -273,8 +280,11 @@ def continuing_reruns(
         except PhaseSweepError:
             # Its launch refuses the unresolved directory.
             continue
-        started = [source for source in sources if not _trainer_never_started(source, root)]
-        if started and all(map(continues, started)):
+        if not sources:
+            continue
+        name = _required_trial_dir(sources[0]).name
+        started = started_trainers(attempts, launches.get(name, ()))
+        if started and all(not _finished_there(row) and continues(row) for row in started):
             continuing.append(number)
     return continuing
 

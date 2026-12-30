@@ -37,7 +37,7 @@ from phasesweep.engine.evidence import (
     _verify_winner_evidence,
 )
 from phasesweep.engine.launch_environment import _trainer_finished
-from phasesweep.engine.ledger import phase_studies_for
+from phasesweep.engine.ledger import experiment_studies_for
 from phasesweep.engine.optuna import (
     DrawHistory,
     TrialBudget,
@@ -861,7 +861,7 @@ def _ranked_code_sources(
     if len(ranked) < 2 or not reruns:
         return sources
     by_number = {trial.number: trial for trial in trials}
-    attempts = producing_attempts(phase_studies_for(study), root=root)
+    attempts = producing_attempts(experiment_studies_for(study), root=root)
     launches = directory_launches(attempts, root)
     for trial in reruns:
         # A malformed ancestor must not turn a code revision advisory into a refusal.

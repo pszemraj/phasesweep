@@ -250,7 +250,7 @@ def _log_reruns(
         )
     # The trial-directory rules import this module, so they load on first use.
     from phasesweep.engine.launch_environment import same_cohort
-    from phasesweep.engine.ledger import phase_studies_for
+    from phasesweep.engine.ledger import experiment_studies_for
     from phasesweep.engine.trial_dirs import continuing_reruns
 
     query = compile_wandb_query(experiment, phase.gates)
@@ -264,7 +264,7 @@ def _log_reruns(
     if not unmerged:
         return
     continuing = continuing_reruns(
-        phase_studies_for(study),
+        experiment_studies_for(study),
         trials,
         reruns,
         root,
