@@ -20,13 +20,13 @@ experiments:
     visible_params: none
 ```
 
-The catalog and experiment YAML reject unknown fields and duplicate keys. Startup exits 2 for an invalid catalog, including any entry with a malformed `id`, `description` or `visible_params`, or for an unusable `state_dir`. A config or path error confined to one entry leaves the other entries available, including for launch. For a repeated ID, the second entry fails and neither is served. Affected experiment tools name the ID and direct the operator to `mcp check`. Saved-run reads and lookup still work, and cancellation follows the table below.
+Catalog and experiment YAML reject unknown schema fields and duplicate keys. Startup exits 2 for an invalid catalog document, including any entry with a malformed `id`, `description` or `visible_params`, or for an unusable `state_dir`. An entry whose config file cannot be read or validated leaves other valid entries available, including for launch. For a repeated ID, the second entry fails and neither is served. Affected tools name the ID and direct the operator to `mcp check`. Saved-run reads and lookup still work, and cancellation follows the table below.
 
 Catalog-backed tools check for edits on every call, including changes to resolved config, working-directory, artifact-root and journal paths. A broken entry fails on its own. An invalid catalog, changed `state_dir`, or two entries sharing an output or study cause a catalog-wide refusal. The alias rule prevents reordering entries from moving a failure onto a live run.
 
 A refused reload keeps the previous catalog for reads and cancellation, blocks inspection of changed configs and blocks every launch. An entry whose root or journal changed stays unavailable. Run [the catalog check](mcp_setup.md#2-create-and-review-the-catalog) and read the server's stderr for the diagnostic. Restart the server if `state_dir` changed.
 
-After a move, [update the catalog](#run-state-and-recovery). [Sweeps started outside MCP](#sweeps-started-outside-mcp) have separate rules for a moved explicit journal.
+After a move, [update the catalog](#run-state-and-recovery). Reads apply the entry's `visible_params` once the catalog points to the tree that holds the run. [Sweeps started outside MCP](#sweeps-started-outside-mcp) have separate rules for a moved explicit journal.
 
 While the original stands, a [copy](runtime.md#copies-and-backups) cannot claim its run, even if both catalogs share `state_dir`. `launch_run` names an active original run that blocks it. Recovery refuses the copy because its records can name the original's trainers. See the rules for [experiment-ID reads](#sweeps-started-outside-mcp) and [visibility](#security-boundary).
 
@@ -65,7 +65,7 @@ The server instructs agents to use these tools only when the user asks for Phase
 3. Get explicit authorization, then call `launch_run(experiment_id, from_phase?)` and keep its top-level `run_id`. Relay any [sandbox PID namespace](#pid-namespaces) warning.
 4. Follow that ID with `await_run`. Use `get_run_status(run_id)` for a single status check and `get_run_results(run_id)` for terminal results. Call `cancel_run(run_id)` only at the user's request and when permitted.
 
-When reconnecting without a run ID, call `get_latest_run(experiment_id)` and monitor with the returned `run.run_id`. This is either a saved MCP run ID or the [experiment ID for a sweep on disk](#sweeps-started-outside-mcp). Save exact IDs to read older MCP runs. No tool lists the full history. If `found` is false, stop and report that the experiment has no run.
+When reconnecting without a run ID, call `get_latest_run(experiment_id)` and monitor with the returned `run.run_id`. This is either a saved MCP run ID or the [experiment ID for a sweep on disk](#sweeps-started-outside-mcp). Save exact IDs to read older MCP runs. No tool lists the full history. If `found` is false, stop and report it with any `catalog_status.remediation`.
 
 ```json
 {
@@ -82,7 +82,7 @@ When reconnecting without a run ID, call `get_latest_run(experiment_id)` and mon
 }
 ```
 
-`await_run(run_id, timeout_seconds?)` defaults to 20 seconds and accepts 5 to 600. It returns the status payload and a `reason` of `recovery_required`, `terminal`, `phase_completed` (a phase gained a winner during the wait), or `timeout`. The `changed` flag compares `run` and `phases` with the first read of that wait. Leave room between `timeout_seconds` and the client's tool deadline because a status read in progress can finish after the wait deadline. Repeat while `run.state` is `running` and `run.recovery_required` is false, including after `phase_completed`. The terminal states are `succeeded`, `failed` and `cancelled`. When recovery is required, stop polling and relay any `run.failure.remediation` before reading the available results.
+`await_run(run_id, timeout_seconds?)` defaults to 20 seconds and accepts 5 to 600. It returns the status payload and a `reason` of `recovery_required`, `terminal`, `phase_completed` (a phase gained a winner during the wait), or `timeout`. Trial progress alone does not end the wait. The `changed` flag compares `run` and `phases` with the first read of that wait. Leave room between `timeout_seconds` and the client's tool deadline because a status read in progress can finish after the wait deadline. Repeat while `run.state` is `running` and `run.recovery_required` is false, including after `phase_completed`. The terminal states are `succeeded`, `failed` and `cancelled`. When recovery is required, stop polling and relay any `run.failure.remediation` before reading the available results.
 
 Use `explain_config(key?)` for [configuration reference lookups](config.md#reference-lookups). Omit the key for top-level entries and notes. An unknown key returns `found: false` and the `closest` keys. The tool exposes no experiment config values.
 
@@ -115,7 +115,7 @@ echo "$out" | jq '.run'
 
 - `target_finished_trials` is the effective target. It is below the configured `n_trials` when no failure needs the extra [retries](runtime.md#retry-fixed-configurations-and-grids), and above it when the retries already spent leave `n_trials` too few trials for every value of a search it covers, or for every repeat of a started group. When `trial_data_available` is false, trial counts, `remaining_trials` and `target_already_satisfied` are null. A confirmed empty study reports zero counts.
 - The [finished trial states](runtime.md#read-status) count toward the target. `remaining_trials` counts the shortfall, including scheduled reruns. It can stay positive when a [partial winner](runtime.md#timeouts-cleanup-and-continuation) is accepted and a replay launches nothing. `attempts_this_run` includes attempts stopped before their trainer launched. `taken_trials` counts finished trials [reused from another phase or an earlier name](runtime.md#reuse-the-parents-result). `finished_trials_before_run`, `finished_trials_this_run` and `taken_trials` add up to `finished_trials_total`. `target_already_satisfied` means that `finished_trials_before_run` and `taken_trials` met the target.
-- Counts describe the study addressed by the [reading settings](runtime.md#correct-a-reading-setting) and inherited values. When a re-read is pending, `reread_pending.statement` names the changed settings, or says that the phase has not run under the current config, as after a rename. `reread_pending.finished_trials` counts finished trials the next run can reuse by carrying their outcome or reading their evidence again.
+- Counts describe the study addressed by the [reading settings](runtime.md#correct-a-reading-setting) and inherited values. `reread_pending.statement` names changed reading settings or says the phase has yet to run under the current config, as after a rename or search edit. `reread_pending.finished_trials` is an upper bound on the trials the next run can carry forward or read again. A parent's next winner can change which trials fit.
 
 A live `get_run_results` can show winners recorded before final publication. Check completion with `get_run_status` or `await_run`. A terminal MCP read uses that run's frozen snapshot. If confirmed recovery settles a trial in it, the verdict comes from the study that launched the attempt. `catalog_status` and the config-match check reflect the current catalog.
 
@@ -159,7 +159,7 @@ The path-free `remediation` says what happened. It gives a step to relay only wh
 
 A stopped run with no failure of its own reports the corresponding publication failure. An active run does not. Either problem blocks a new run before its first trial.
 
-Each winner includes [confound verdicts](runtime.md#confound-verdicts) with counts. `confound.tie` carries `tied_trials` and `within_noise` as counts, `pooled_sd` and `df`; it names no trial or params. Each group in [`tie_groups`](runtime.md#read-winners) identifies its representative trial and filters parameters through `visible_params`. `incomplete: true` marks a [partial selection after a timeout](runtime.md#timeouts-cleanup-and-continuation).
+Each winner includes [confound verdicts](runtime.md#confound-verdicts) with counts. `confound.tie` carries `tied_trials` and `within_noise` as counts, plus `pooled_sd` and `df`. Each group in [`tie_groups`](runtime.md#read-winners) identifies its representative trial and filters parameters through `visible_params`. `confound.code_revision` counts distinct code states and those with uncommitted changes. The [recorded commits and patches](runtime.md#trainer-code-state) stay on the host. `incomplete: true` marks a [partial selection after a timeout](runtime.md#timeouts-cleanup-and-continuation).
 
 `observed` contains [report-only measurements](config.md#report-only-observations). For a [repeat-group winner](runtime.md#repeat-groups), MCP returns the reducer, spread and `member_trials`. The repeat key and values stay in the full record.
 
@@ -169,7 +169,7 @@ Status counts `interrupted_reruns`, the finished reruns of interrupted trials wh
 
 Frozen results need no tracking SDK, credentials or remote access.
 
-For MLflow, `get_run_status` and `await_run` report live [`tracking_delivery` counts and the sync command for the run ID](mlflow.md#pending-uploads), even after the results snapshot is frozen. `tracking_delivery` is null when the launch config has no `mlflow` block or can no longer be read. Delivery counts are available only in status.
+For MLflow, `get_run_status` and `await_run` report live [`tracking_delivery` counts](mlflow.md#pending-uploads) for the run ID, even after the results snapshot is frozen. For a terminal run with pending delivery, `tracking_delivery.remedy` names the sync command. `tracking_delivery` is null when the launch config has no `mlflow` block or can no longer be read. Delivery counts are available only in status.
 
 ## Run state and recovery
 
@@ -181,7 +181,9 @@ A run's reported `state` and `recovery_required` follow that durable evidence. W
 
 ![launch_run starts a runner and the run reports running. It ends as succeeded, failed or cancelled. If the runner dies or its cleanup is not confirmed, or the server stopped before the runner started, the run keeps reporting running with recovery_required true until you run recover-run.](images/mcp-run-states.svg)
 
-A run awaiting recovery may still have trials running, so it blocks another launch of that experiment. It blocks another experiment, unless that one's config sets `allow_concurrent_sweeps: true`, only while a trainer it started still runs. Status, results and cancellation errors give the operator's cleanup remedy and retain the underlying failure. Once recovery settles the run, reads keep its failure diagnosis and identify any missing results. A successful run with uncertain MLflow worker cleanup can still expose its published winners, and its remedy is `recover-run`.
+A run awaiting recovery blocks another launch of the same experiment. By default it also blocks a different experiment while the runner holds its launch lease on this server or a surviving trainer holds the sweep marker. The other experiment can opt into [concurrent sweeps](runtime.md#journal-access-and-host-locks) with `allow_concurrent_sweeps: true`.
+
+Status, results and cancellation errors give the operator's cleanup remedy and retain the underlying failure. Once recovery settles the run, reads keep its failure diagnosis and identify any missing results. A successful run with uncertain MLflow worker cleanup can still expose its published winners, and its remedy is `recover-run`.
 
 An operator can inspect or remove an abandoned launch with `recover-run`. A later launch can remove it automatically if the launch lease proves no runner can still start. Removal saves any runner log as `state_dir/logs/<run-id>.log.recovered`. If the runner exits before its startup receipt, the launch fails and reports the exit code when available. Read `state_dir/logs/<run-id>.log`.
 
@@ -242,7 +244,7 @@ An experiment-ID read has the following limits.
 - `sync-tracking` and confirmed `prune` also hold the experiment lock, so status can report `running` during maintenance.
 - Overrides that move the output root, such as `--set workdir=...`, put the sweep where the catalog entry cannot see it. A shared journal lock still blocks conflicting launches. If the generation's recorded workdir points elsewhere, restore it to the published root before reading results.
 - A server that cannot read the artifact root's lock file refuses these reads until its access is restored.
-- A sweep whose journal cannot be reached, behind a dangling link or missing, as on a drive that is not mounted, is refused by these reads rather than reported as holding no trials, as CLI `status` refuses it. `get_latest_run` reads only the lock and the generation pointer, so it still reports the sweep's state, as `show-winners` still reads the publication, and an MCP run that owns the current generation still answers by experiment ID from its frozen snapshot. `launch_run` refuses the sweep before spawning. The operator mounts or restores what cannot be reached.
+- Result and status reads of a sweep on disk refuse an [unreachable journal](runtime.md#journal-access-and-host-locks). `get_latest_run` can still report the sweep's state without reading trial rows. `show-winners` can read the publication, and an MCP run that owns the current generation can still answer by experiment ID from its frozen snapshot. `launch_run` refuses before spawning until the operator restores access.
 - When a project and its explicit journal move, the sweep's recorded config still names the old journal. MCP refuses to read the sweep on disk until a run writes a generation with the updated journal path. In the meantime, use `phasesweep status CONFIG` on the host. A replay that leaves the existing publication in place keeps its recorded path. See [the declined journal-rebasing request](development.md#declined-requests).
 
 ### PID namespaces
