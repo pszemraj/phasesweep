@@ -70,7 +70,7 @@ Use `provenance` for inputs the [recorded Git state](runtime.md#trainer-code-sta
 
 Phases run in declaration order. `inherits` names earlier phases whose winning override values become inputs to the child. Without it a phase is independent. The trainer owns initialization and checkpoint loading.
 
-Each exported key has an origin. Two paths can carry a key from the same origin. When parents supply a key from different origins, the child must fix it in `fixed_overrides` or use it as `repeats.key`. Reordering `inherits` preserves the inputs, study and validity of an existing publication.
+Each exported key has an origin. Two paths can carry a key from the same origin. When parents supply a key from different origins, even with equal fixed values, the child must fix it in `fixed_overrides` or use it as `repeats.key`. Reordering `inherits` preserves the inputs, study and validity of an existing publication.
 
 A local fixed, sampled or repeat value replaces the inherited value and removes it from the study's inherited inputs. A child can search a new key or one it inherits as fixed. It cannot search a key it inherits as sampled, even through several phases. If an intermediate phase fixes that key, it becomes the new origin and its children can search the key again.
 

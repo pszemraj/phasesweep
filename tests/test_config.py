@@ -607,14 +607,16 @@ def test_repeats_trial_count_covers_every_repeat(fields: JsonObject, match: str)
     )
 
 
-def test_repeats_key_overrides_inherited_value_and_is_never_exported() -> None:
-    """The repeat key settles conflicting parents and reaches the trainer in place of their values, and descendants never inherit it."""
+@pytest.mark.parametrize("right", [1, 2], ids=["equal-values", "different-values"])
+def test_repeats_key_overrides_inherited_value_and_is_never_exported(right: int) -> None:
+    """The repeat key resolves independent sources even if their values agree, and descendants never inherit it."""
     parents = [
         Phase(name="a", n_trials=1, fixed_overrides={"data.shard": 1}),
-        Phase(name="b", n_trials=1, fixed_overrides={"data.shard": 2}),
+        Phase(name="b", n_trials=1, fixed_overrides={"data.shard": right}),
     ]
-    with pytest.raises(ValidationError, match="'data.shard' from 'a' and 'b', which each set it"):
+    with pytest.raises(ValidationError, match="'data.shard' from 'a' and 'b'") as conflict:
         make_experiment(phases=[*parents, Phase(name="c", n_trials=1, inherits=["a", "b"])])
+    assert "fixed_overrides" in str(conflict.value) and "repeats.key" in str(conflict.value)
     repeats: JsonObject = {"key": "data.shard", "values": [0, 1, 2]}
     child = repeats_phase(name="c", search_space=_LR_SPACE, inherits=["a", "b"], repeats=repeats)
     # data.shard is not exported, so its prefix is free below the repeats phase.

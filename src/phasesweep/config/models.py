@@ -1139,7 +1139,11 @@ def _export_origins(
             f"{key!r} from {and_list([repr(o.rpartition(':')[0]) for o in origins])}"
             for key, origins in unresolved
         )
-        raise ValueError(f"phases[{phase.name}] inherits {details}, which each set it.")
+        raise ValueError(
+            f"phases[{phase.name}] inherits {details}, which each set it. "
+            "Even when values agree, choose one source or resolve the key in the child's "
+            "`fixed_overrides` or `repeats.key`."
+        )
     resampled = {
         key: sorted(o.rpartition(":")[0] for o in inherited[key] if o.endswith(":sampled"))
         for key in phase.search_space
