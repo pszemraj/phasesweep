@@ -210,11 +210,12 @@ def _publication_holds(experiment: Experiment, winners: Mapping[str, Winner]) ->
     ):
         return None
     for phase_name, winner in winners.items():
-        written, published = (
-            yaml.safe_load(yaml.safe_dump(artifact_io._winner_payload(experiment, phase_name, w)))
-            for w in (winner, validated.winners[phase_name])
+        proposed = artifact_io._winner_payload(experiment, phase_name, winner)
+        published = artifact_io._winner_payload(
+            experiment, phase_name, validated.winners[phase_name]
         )
-        if written != published:
+        # A Python config may supply CLI overrides as tuples; winner.yaml reads them as lists.
+        if yaml.safe_load(yaml.safe_dump(proposed)) != published:
             return None
     return validated.generation_id
 

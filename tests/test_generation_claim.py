@@ -32,6 +32,7 @@ from phasesweep.engine.paths import (
     _last_successful_generation_path,
 )
 from tests.conftest import make_experiment, phase_trials, read_status
+from tests.experiments import repeats_phase
 from tests.ledger_fixtures import published_generation_id
 
 pytestmark = pytest.mark.integration
@@ -94,6 +95,32 @@ def test_changed_passthrough_values_keep_the_publication_current(tmp_path: Path)
         assert run_experiment(config, from_phase=from_phase) == winners
         assert _tree(first) == before
     assert read_status(changed)["published_config_matches_current"] is True
+
+
+def test_a_moved_repeat_winner_replays_with_tuple_overrides(tmp_path: Path) -> None:
+    """Replay preserves each member's evidence after a move and publishes again if the requested target changes."""
+    phase = repeats_phase(n_trials=4, fixed_overrides={"layers": (8, 16)})
+    experiment = make_experiment(persistent=tmp_path, trial_command=_ECHO, phases=[phase])
+    winner = run_experiment(experiment)["p"]
+    assert winner.repeats is not None and len(winner.repeats["members"]) == 3
+    assert all(member["objective_provenance"] for member in winner.repeats["members"])
+    generation = published_generation_id(experiment)
+    assert generation is not None
+    record = yaml.safe_load(_generation_winner_path(experiment, generation, "p").read_text())
+    assert winner.effective_overrides["layers"] == (8, 16)
+    assert record["effective_overrides"]["layers"] == [8, 16]
+    assert record["repeats"] == winner.repeats
+
+    before = _tree(experiment)
+    workdir = Path(experiment.workdir).rename(tmp_path / "renamed")
+    moved = experiment.model_copy(update={"workdir": str(workdir)})
+    assert run_experiment(moved)["p"] == winner
+    assert _tree(moved) == before
+
+    reduced = moved.model_copy(update={"phases": [phase.model_copy(update={"n_trials": 3})]})
+    assert run_experiment(reduced)["p"].completion["requested_trials"] == 3
+    assert published_generation_id(reduced) != generation
+    assert len(phase_trials(reduced, "p")) == 3
 
 
 def test_a_relabelled_config_republishes_the_winners_under_its_labels(tmp_path: Path) -> None:
