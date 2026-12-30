@@ -17,16 +17,48 @@ from phasesweep.engine.ledger import validate_ledger
 from phasesweep.engine.paths import _experiment_dir, _last_successful_generation_path, _phase_dir
 from phasesweep.engine.read import inspect_status, read_result
 from phasesweep.engine.state import _trial_attempt_dir
-from phasesweep.evidence.models import WandbExtractor
+from phasesweep.evidence.models import JsonExtractor, WandbExtractor
 from tests.conftest import (
     count_launches,
     make_experiment,
     phase_trials,
+    write_call_indexed_trainer,
     write_flaky_trainer,
     write_trainer,
 )
 
 pytestmark = pytest.mark.integration
+
+
+def test_unrelated_nonfinite_trainer_metric_keeps_the_better_trial(tmp_path: Path) -> None:
+    """A finite loss wins even if the same evaluation found a correlation undefined."""
+    trainer, launches = write_call_indexed_trainer(
+        tmp_path,
+        """
+        import json, os
+
+        metrics = (
+            {"eval_loss": 0.30, "eval_pearson": float("nan")}
+            if seen == 0 else {"eval_loss": 0.777, "eval_pearson": 0.50}
+        )
+        directory = Path(os.environ["PHASESWEEP_TRIAL_DIR"])
+        (directory / "eval_results.json").write_text(json.dumps(metrics), encoding="utf-8")
+        """,
+    )
+    experiment = make_experiment(
+        persistent=tmp_path,
+        trainer=trainer,
+        metric=Metric(
+            extractor=JsonExtractor(type="json", path="eval_results.json", key="eval_loss")
+        ),
+        n_trials=2,
+    )
+
+    winner = run_experiment(experiment)["p"]
+
+    assert count_launches(launches) == 2
+    assert [trial.value for trial in phase_trials(experiment)] == [0.30, 0.777]
+    assert (winner.trial_number, winner.metric) == (0, 0.30)
 
 
 def test_a_captured_wandb_value_replays_without_the_service(

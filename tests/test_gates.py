@@ -153,7 +153,7 @@ def test_file_gate_io_failures_are_failed_evidence(
 
 def test_json_equals_gate_requires_matching_json_type(tmp_path: Path) -> None:
     """Protocol equality is type-strict; numeric tolerance belongs in scalar bounds."""
-    (tmp_path / "result.json").write_text('{"flag": true, "count": 1}')
+    (tmp_path / "result.json").write_text('{"flag": true, "count": 1, "unused": NaN}')
     ctx = make_trial_context(tmp_path)
 
     results = evaluate_gates(
@@ -170,15 +170,16 @@ def test_json_equals_gate_requires_matching_json_type(tmp_path: Path) -> None:
     assert "float" in results[2].detail
 
 
-def test_json_scalar_gate_rejects_overflowed_number(tmp_path: Path) -> None:
-    """A JSON numeric literal that overflows fails the finite-number guard."""
-    (tmp_path / "result.json").write_text('{"value": 1e999}')
+@pytest.mark.parametrize("token, number", [("1e999", "inf"), ("NaN", "nan")])
+def test_json_scalar_gate_rejects_nonfinite_number(tmp_path: Path, token: str, number: str) -> None:
+    """A nonfinite selected value fails the numeric gate."""
+    (tmp_path / "result.json").write_text(f'{{"value": {token}}}')
     gate = JsonScalarBoundGate(type="json_scalar_bound", path="result.json", key="value", min=0)
 
     result = evaluate_gates(make_trial_context(tmp_path), [gate])[0]
 
     assert result.passed is False
-    assert result.detail == "value was non-finite: inf"
+    assert result.detail == f"value was non-finite: {number}"
 
 
 def test_artifact_size_directory_gate_counts_file_symlinks_not_directory_symlinks(

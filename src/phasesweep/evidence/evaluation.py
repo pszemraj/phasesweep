@@ -61,13 +61,12 @@ from phasesweep.formats import (
 )
 from phasesweep.runtime.files import broken_symlink_detail, file_sha256
 from phasesweep.runtime.json import (
-    NonFiniteJsonConstantError,
     canonical_json_sha256,
     json_float,
     json_object,
     json_path,
     number_or_none,
-    strict_json_loads,
+    trainer_json_loads,
     versioned_object,
 )
 from phasesweep.runtime.process import ATTEMPT_LIFECYCLE_FILE
@@ -357,8 +356,7 @@ def load_json_value(
         failing segment as the argument and what the file holds there.
     :raises OSError: If the resolved file exists but cannot be read.
     :raises UnicodeDecodeError: If the file bytes are not valid UTF-8.
-    :raises ValueError: If the contents are not strict JSON (malformed document,
-        duplicate object keys, or a rejected JSON constant).
+    :raises ValueError: If the JSON document is malformed or has duplicate object keys.
     :return JsonValue: The value at the requested key.
     """
     target = _evidence_file(ctx, relative_path)
@@ -366,7 +364,7 @@ def load_json_value(
     raw = target.read_bytes()
     if digest is not None:
         digest.update({**credit, **_file_digest(raw)})
-    cur = strict_json_loads(raw.decode("utf-8"))
+    cur = trainer_json_loads(raw.decode("utf-8"))
     walked: list[str] = []
     for part in key.split("."):
         if isinstance(cur, dict) and part in cur:
@@ -466,17 +464,8 @@ def _read_failure(ctx: TrialContext, relative: str, exc: BaseException) -> type[
         return ExtractorError
     if isinstance(exc, FileNotFoundError):
         return NothingToScoreError
-    unparsed = isinstance(exc, ValueError) and not isinstance(exc, NonFiniteJsonConstantError)
+    unparsed = isinstance(exc, ValueError)
     return NothingToScoreError if unparsed and relative in ctx.earlier_files else ExtractorError
-
-
-def _non_finite_text(constant: str) -> str:
-    """Say what a file holding NaN or Infinity means, for a trial's failure reason.
-
-    :param str constant: The refused token.
-    :return str: A clause that follows the file's subject.
-    """
-    return f"holds {constant}"
 
 
 def _missing_file_text(ctx: TrialContext, noun: str, path: Path) -> str:
@@ -517,8 +506,6 @@ def _trial_json_read_errors(
         raise _read_failure(ctx, relative, exc)(
             f"{noun} at {target} is not valid UTF-8: {exc}"
         ) from exc
-    except NonFiniteJsonConstantError as exc:
-        raise ExtractorError(f"{noun} at {target} {_non_finite_text(exc.constant)}.") from exc
     except ValueError as exc:
         raise _read_failure(ctx, relative, exc)(f"Invalid {noun} at {target}: {exc}") from exc
     except OSError as exc:
@@ -619,6 +606,8 @@ def _extract_json(
         value = json_float(cur, label=cfg.key)
     except ValueError as exc:
         raise ExtractorError(str(exc)) from exc
+    if not math.isfinite(value):
+        raise ExtractorError(f"{cfg.key!r} in {target} was non-finite: {value!r}.")
     if provenance is not None:
         provenance["source"] = {"kind": "file", "path": cfg.path, "key": cfg.key, **digest}
     return value
@@ -655,7 +644,7 @@ def _extract_json_envelope(
     target = trial_file(ctx.trial_dir, ctx.attempt_dir, path, check="none")
     with _trial_json_read_errors(ctx, path, target, noun="JSON envelope"):
         raw = _evidence_file(ctx, path).read_bytes()
-        data = strict_json_loads(raw.decode("utf-8"))
+        data = trainer_json_loads(raw.decode("utf-8"))
 
     try:
         data = versioned_object(
@@ -737,6 +726,8 @@ def _extract_json_envelope(
         value = json_float(objective.get("value"), label="objective.value")
     except ValueError as exc:
         raise ExtractorError(str(exc)) from exc
+    if not math.isfinite(value):
+        raise ExtractorError(f"'objective.value' in {target} was non-finite: {value!r}.")
     if provenance is not None:
         provenance["source"] = {
             "kind": "file",
@@ -1519,15 +1510,10 @@ def _json_gate(
     try:
         value = load_json_value(ctx, gate.path, key)
     except Exception as exc:
-        detail = (
-            f"the file {_non_finite_text(exc.constant)}"
-            if isinstance(exc, NonFiniteJsonConstantError)
-            else str(exc)
-        )
         return GateResult(
             gate.type,
             False,
-            f"{gate.path}:{key} unavailable: {detail}",
+            f"{gate.path}:{key} unavailable: {exc}",
             nothing_to_score=_read_failure(ctx, gate.path, exc) is NothingToScoreError,
         )
     if isinstance(gate, JsonEqualsGate):

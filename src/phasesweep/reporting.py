@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
 from collections.abc import Mapping
@@ -9,7 +10,7 @@ from pathlib import Path
 
 from phasesweep.formats import OBJECTIVE_ENVELOPE_SCHEMA_VERSION
 from phasesweep.runtime.files import atomic_write_text
-from phasesweep.runtime.json import json_text, nonempty_text, number_or_none
+from phasesweep.runtime.json import nonempty_text, number_or_none
 
 _IDENTITY_ENV = (
     "PHASESWEEP_GENERATION_ID",
@@ -98,6 +99,7 @@ def report_objective(
         it instead of ``step``.
     :param Mapping[str, object] | None extra: Optional additional top-level JSON fields, for
         constraints, observations or gates; they cannot replace envelope fields.
+        Extra metrics may contain non-finite floats, which cannot be selected as measurements.
     :raises RuntimeError: If called outside a compatible PhaseSweep trial.
     :raises ValueError: If objective metadata is invalid or ``extra`` replaces a
         reserved envelope field.
@@ -147,5 +149,5 @@ def report_objective(
         },
         "evaluation": evaluation,
     }
-    atomic_write_text(destination, json_text(payload, indent=2))
+    atomic_write_text(destination, json.dumps(payload, indent=2, sort_keys=True) + "\n")
     return destination

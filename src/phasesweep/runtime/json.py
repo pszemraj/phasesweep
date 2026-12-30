@@ -1,4 +1,4 @@
-"""Strict JSON parsing shared by result evidence and runtime state."""
+"""JSON parsing shared by trainer evidence and runtime state."""
 
 from __future__ import annotations
 
@@ -86,6 +86,17 @@ def strict_json_loads(text: str) -> JsonValue:
         object_pairs_hook=_unique_object,
         parse_constant=_reject_constant,
     )
+    return json_value(decoded)
+
+
+def trainer_json_loads(text: str) -> JsonValue:
+    """Read trainer metrics, whose writers may emit NaN and infinities in unused fields.
+
+    :param str text: JSON evidence supplied by a trainer.
+    :raises ValueError: The document is malformed or a member name occurs more than once.
+    :return JsonValue: Decoded evidence whose selected values still need validation.
+    """
+    decoded: object = json.loads(text, object_pairs_hook=_unique_object)
     return json_value(decoded)
 
 

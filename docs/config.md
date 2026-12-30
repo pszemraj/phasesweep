@@ -314,7 +314,7 @@ Review `phasesweep validate hf_sst2.yaml` and `phasesweep run hf_sst2.yaml --dry
 
 The metric is a finite scalar extracted after the trainer exits successfully. Use the reader that matches the trainer's existing reporting:
 
-- `json` reads a finite number at a trial-relative path and dotted key, such as `{type: json, path: result.json, key: eval.loss}`. A missing file on the first attempt or a non-finite value fails the trial.
+- `json` reads a finite number at a trial-relative path and dotted key, such as `{type: json, path: result.json, key: eval.loss}`. A missing file on the first attempt or a non-finite objective fails the trial. Trainer JSON and `report_objective` extras can contain `NaN` or infinities in unrelated metrics. For example, an undefined correlation does not discard a finite validation loss.
 - `wandb` reads a scalar summary key in a native W&B run. See [W&B setup and selection](#wb-evidence).
 - `mlflow` selects one point from native metric history. See [MLflow setup and selectors](mlflow.md#select-metrics-and-require-evidence).
 - `json_envelope` reads a [versioned result envelope](#reporting-an-objective) that binds the objective to a trial attempt, evaluation policy, checkpoint, and step.

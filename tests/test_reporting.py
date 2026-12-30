@@ -91,6 +91,33 @@ def test_report_objective_progress_is_what_a_declared_evaluation_axis_reads(
         run_extractor(context, extractor.model_copy(update={"evaluation_axis": "samples"}))
 
 
+def test_report_objective_accepts_nonfinite_extra_metrics(
+    reporting_environment: Path, tmp_path: Path
+) -> None:
+    """A trainer can report undefined extra metrics while retaining a finite objective."""
+    assert (
+        report_objective(
+            0.125,
+            name="eval_loss",
+            split="validation",
+            policy="best_checkpoint",
+            checkpoint="checkpoint-40",
+            step=40,
+            extra={"metrics": {"pearson": float("nan"), "limits": [float("inf"), -float("inf")]}},
+        )
+        == reporting_environment
+    )
+    extractor = JsonEnvelopeExtractor(
+        type="json_envelope",
+        path="reports/objective.json",
+        objective_name="eval_loss",
+        split="validation",
+        policy="best_checkpoint",
+    )
+
+    assert run_extractor(make_trial_context(tmp_path), extractor) == 0.125
+
+
 class _ZeroDimensional:
     """The shape of a 0-D tensor or array an untyped trainer hands over."""
 
