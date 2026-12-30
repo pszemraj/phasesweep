@@ -318,16 +318,20 @@ def _match(
     """
     if not configs:
         return {name: [] for name in drawing}
-    parents = {parent for drew in drawing.values() for parent in _names(drew["inherits"])}
-    was: dict[str, list[_Place]] = {
-        name: [configs[-1][name].place] if name in configs[-1] else [] for name in drawing
+    previous = configs[-1]
+    parent_lines = {
+        name: previous[name].line if name in previous else frozenset[_Place]()
+        for drew in drawing.values()
+        for name in _names(drew["inherits"])
     }
+    settled: dict[str, list[_Place]] = {}
     for _ in drawing:
-        settled = _Edit(configs, drawing, ran, was).match(bases or {})
-        if all(settled[name] == was[name] for name in parents):
-            return settled
-        was = settled
-    return was
+        settled = _Edit(configs, drawing, ran, parent_lines).match(bases or {})
+        lines = {name: _line(configs, settled[name]) for name in parent_lines}
+        if lines == parent_lines:
+            break
+        parent_lines = lines
+    return settled
 
 
 class _Likeness(NamedTuple):
@@ -379,18 +383,18 @@ class _Edit:
         configs: Sequence[Mapping[str, _Past]],
         drawing: Mapping[str, JsonObject],
         ran: Collection[_Place],
-        was: Mapping[str, list[_Place]],
+        parent_lines: Mapping[str, frozenset[_Place]],
     ) -> None:
         """Compare the phases of both sides.
 
         :param Sequence[Mapping[str, _Past]] configs: The configs that ran, oldest first.
         :param Mapping[str, JsonObject] drawing: What each phase of the edited one draws.
         :param Collection[_Place] ran: The phases that have trials.
-        :param Mapping[str, list[_Place]] was: The former phases of each phase as far as they are known.
+        :param Mapping[str, frozenset[_Place]] parent_lines: The earlier phases each parent goes on from in this round.
         """
         self.configs = configs
         self.drawing = drawing
-        self.lines = {name: _line(configs, formers) for name, formers in was.items()}
+        self.parent_lines = parent_lines
         every = [past for config in reversed(configs) for past in config.values()]
         self.boxes = {name: _box(drawing, name) for name in drawing}
         self.old_boxes = {
@@ -413,11 +417,14 @@ class _Edit:
         #: The phases that have trials, the latest first.
         self.ran = [past for past in every if not past.line.isdisjoint(ran)]
         continued = {place for past in every for place in past.was}
-        #: The phases of the last config, and those with trials that left before it.
-        self.last = [
+        # The phases of the last config, and those with trials that left before it.
+        last = [
             past
             for past in every
             if self._in_last_config(past) or (past in self.ran and past.place not in continued)
+        ]
+        self.candidates = [
+            (past, name) for past in last for name in drawing if self._continues(past, name)
         ]
 
     def _in_last_config(self, past: _Past) -> bool:
@@ -469,7 +476,7 @@ class _Edit:
         return _Likeness(
             parents=len(parents_had) != len(parents_has)
             or any(
-                (at, one) not in self.lines[other]
+                (at, one) not in self.parent_lines[other]
                 for one, other in zip(parents_had, parents_has, strict=True)
             ),
             fixed=past.drew["repeats"] != drew["repeats"]
@@ -520,10 +527,8 @@ class _Edit:
         for moved in (False, True):
             costs = {
                 (past.place, name): self._cost(past, name, moved=moved)
-                for past in self.last
-                for name in self.drawing
-                if self._continues(past, name)
-                and (fixed is None or (past is fixed[0]) == (name == fixed[1]))
+                for past, name in self.candidates
+                if fixed is None or (past is fixed[0]) == (name == fixed[1])
             }
             pairs = _assign([*self.drawing], costs)
             new = len(self.drawing) - len(pairs)
@@ -546,17 +551,13 @@ class _Edit:
         :return dict[str, list[_Place]]: The earlier phases by phase name.
         """
         total, reading = self._cheapest()
-        formers = {
-            name: [
-                *([reading[name]] if name in reading else []),
-                *(past for past in self.last if self._goes_on_too(past, name, reading, total)),
-            ]
-            for name in self.drawing
+        formers: dict[str, list[_Place]] = {
+            name: [reading[name].place] if name in reading else [] for name in self.drawing
         }
-        lines = {
-            name: frozenset[_Place]().union(*(past.line for past in found))
-            for name, found in formers.items()
-        }
+        for past, name in self.candidates:
+            if self._goes_on_too(past, name, reading, total):
+                formers[name].append(past.place)
+        lines = {name: _line(self.configs, found) for name, found in formers.items()}
         histories: dict[str, frozenset[_Place]] = {}
 
         # A split across search keys compares the inputs each side can train.
@@ -571,7 +572,7 @@ class _Edit:
             taken = lines[name]
             for past in self.ran:
                 if past.place not in taken and self._takes_over(past, name, reading, lines):
-                    found.append(past)
+                    found.append(past.place)
                     taken |= past.line
             histories[name] = taken
         for name, found in formers.items():
@@ -602,10 +603,10 @@ class _Edit:
                 names.update(old for _, old in past.line)
                 if not self._meets(past, name):
                     continue
-                found[:] = [old for old in found if old.place not in past.line]
-                found.append(past)
+                found[:] = [place for place in found if place not in past.line]
+                found.append(past.place)
                 covered |= past.line
-        return {name: [past.place for past in found] for name, found in formers.items()}
+        return formers
 
     def _goes_on_too(
         self, past: _Past, name: str, reading: Mapping[str, _Past], total: float
@@ -621,7 +622,7 @@ class _Edit:
         :return bool: Whether it does.
         """
         best = reading.get(name)
-        if past is best or past not in self.ran or not self._continues(past, name):
+        if past is best or past not in self.ran:
             return False
         like = self.like[past.place, name]
         heir = next((each for each, old in reading.items() if old is past), None)
