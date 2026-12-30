@@ -14,11 +14,13 @@ import pytest
 
 from phasesweep import run_experiment
 from phasesweep.config.models import Experiment, Phase, Sampler
+from phasesweep.engine import ledger
 from phasesweep.engine.cleanup import LeftTrials
 from phasesweep.engine.errors import (
     PhaseAbortRefusedError,
     PhaseTrialsFailedError,
     ReplayWithoutFeasibleTrialError,
+    StudyStorageUnavailableError,
 )
 from phasesweep.engine.ledger import _resolve_storage, validate_ledger
 from phasesweep.engine.optuna import _trial_run_state
@@ -30,6 +32,7 @@ from tests.conftest import (
     invoke_cli,
     json_key_metric,
     make_experiment,
+    read_status,
     write_experiment_config,
     write_trainer,
 )
@@ -481,6 +484,26 @@ def test_renamed_widened_branch_counts_crash(sweep: _Sweep, by: str) -> None:
     run_experiment(sweep.experiment(*branch("lr_adam", "adam", 1, 2, 3, 4, 5), *muon))
 
     assert len(sweep.launches()) == launched + 1 + len(muon) - 1 + 4
+
+
+def test_status_keeps_the_history_of_an_unreadable_former_name(
+    sweep: _Sweep, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Status can still count the renamed phase when the first read misses its predecessor."""
+    old = run_experiment(sweep.experiment(_grid("lr", 1, 2)))["lr"]
+    renamed = sweep.experiment(_grid("rate", 1, 2))
+    run_experiment(renamed)
+    load = ledger._load_snapshot_study
+
+    def miss_old_name(storage: optuna.storages.BaseStorage, study_name: str) -> optuna.Study | None:
+        if study_name == old.study_name:
+            monkeypatch.setattr(ledger, "_load_snapshot_study", load)
+            raise StudyStorageUnavailableError("lr could not be read")
+        return load(storage, study_name)
+
+    monkeypatch.setattr(ledger, "_load_snapshot_study", miss_old_name)
+    (phase,) = read_status(renamed)["phases"]
+    assert phase["trials"] == {"COMPLETE": 2}
 
 
 def test_rename_back_counts_trials_since(sweep: _Sweep) -> None:

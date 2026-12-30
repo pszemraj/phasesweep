@@ -49,6 +49,7 @@ from phasesweep.engine.fingerprints import (
 )
 from phasesweep.engine.ledger import (
     ValidatedLedger,
+    every_study,
     experiment_studies_for,
     phase_trial_stats,
     producer_studies_for,
@@ -1036,6 +1037,22 @@ def study_addresses(
     return replay_addresses(experiment, studies, overrides, any_shell=True)
 
 
+def _by_phase(
+    experiment: Experiment, studies: Sequence[optuna.Study]
+) -> dict[str, list[optuna.Study]]:
+    """Group the ledger in config order, followed by former phase names.
+
+    :param Experiment experiment: Current config.
+    :param Sequence[optuna.Study] studies: All studies in one reading of the ledger.
+    :return dict[str, list[optuna.Study]]: The studies by phase, oldest first within a name.
+    """
+    groups: dict[str, list[optuna.Study]] = {phase.name: [] for phase in experiment.phases}
+    for study in studies:
+        if (owner := _study_phase(study.study_name)) is not None:
+            groups.setdefault(owner[1], []).append(study)
+    return groups
+
+
 def current_studies(experiment: Experiment, study: optuna.Study) -> dict[str, optuna.Study]:
     """Resolve the studies to report when starting with a live study.
 
@@ -1043,10 +1060,7 @@ def current_studies(experiment: Experiment, study: optuna.Study) -> dict[str, op
     :param optuna.Study study: A study in the experiment's storage.
     :return dict[str, optuna.Study]: The study each configured phase addresses, where it exists.
     """
-    studies: dict[str, list[optuna.Study]] = {phase.name: [] for phase in experiment.phases}
-    for other in experiment_studies_for(study):
-        if (owner := _study_phase(other.study_name)) is not None:
-            studies.setdefault(owner[1], []).append(other)
+    studies = _by_phase(experiment, experiment_studies_for(study))
     return study_addresses(experiment, studies).current()
 
 
@@ -1265,7 +1279,12 @@ def _read_status(
         else {name: [] for name in names}
     )
     judge = _identity_judge(experiment, selection.latest_id, every)
-    addressed, pending, unsettled, replayed = _addressed_phase_studies(judge, every, overrides)
+    # Even a removed phase can hold the only record of an edit. Resolve history from the
+    # same storage on a partial read, keeping the failed phases' own counts unavailable.
+    complete = _by_phase(judge, every_study(every)) if failures else every
+    addressed, pending, unsettled, replayed = _addressed_phase_studies(judge, complete, overrides)
+    for name in failures:
+        addressed.pop(name, None)
 
     latest_winners = (
         {
