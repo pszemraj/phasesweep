@@ -122,6 +122,19 @@ def _experiment(tmp_path: Path, *, key: str = "loss", **phase: object) -> Experi
     )
 
 
+def _full_grid(size: int) -> dict[str, object]:
+    """Cover each integer from one through the requested size in a seeded order.
+
+    :param int size: Number of cells and trials.
+    :return dict[str, object]: Phase settings for the complete grid.
+    """
+    return {
+        "search_space": {"x": IntParam(type="int", low=1, high=size)},
+        "sampler": Sampler(type="grid", seed=1),
+        "n_trials": size,
+    }
+
+
 def _rows(experiment: Experiment) -> list[optuna.trial.FrozenTrial]:
     """Read the rows of phase ``p``'s study under the experiment's reading settings.
 
@@ -792,12 +805,7 @@ def test_pruned_trial_keeps_a_gate_pass_from_a_later_reading(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A gate that a run over two of the three values verified between training and prune still counts when the metric changes. The third value's checkpoint is gone unverified, so it cannot pass."""
-    grid = {
-        "search_space": {"x": IntParam(type="int", low=1, high=3)},
-        "sampler": Sampler(type="grid", seed=1),
-        "allow_partial_grid": True,
-        "n_trials": 3,
-    }
+    grid = {**_full_grid(3), "allow_partial_grid": True}
     original = _experiment(tmp_path, **grid)
     losers = _losers(original)
     checkpoint = ArtifactSizeGate(type="artifact_size", source="file", path="ckpt.bin", min_bytes=1)
@@ -941,40 +949,24 @@ def test_prune_preserves_value_paths_from_the_producing_config(tmp_path: Path) -
     assert reread.user_attrs["observed:reported"] == loser.params["x"]
 
 
-@pytest.fixture
-def unread_evaluation(tmp_path: Path) -> tuple[Experiment, optuna.trial.FrozenTrial]:
-    """Train both cells with an evaluation file the original reading does not use."""
+def test_prune_keeps_a_file_only_another_readings_observation_read(tmp_path: Path) -> None:
+    """A file read only by another saved reading's observation is retained, so a later metric reads it."""
     write_trainer(
         tmp_path / "trainer.py",
         """
         import json
 
         args.out.write_text(json.dumps({"loss": args.x, "aux": {"double": 2 * args.x}}))
-        (args.out.parent / "eval.json").write_text(json.dumps({"loss": args.x, "score": -args.x}))
+        (args.out.parent / "eval.json").write_text(json.dumps({"score": -args.x}))
         """,
         arguments=_X_RESULT_ARGS,
     )
-    original = _experiment(
-        tmp_path,
-        n_trials=2,
-        search_space={"x": IntParam(type="int", low=1, high=2)},
-        sampler=Sampler(type="grid", seed=1),
-    )
+    grid = _full_grid(2)
+    original = _experiment(tmp_path, **grid)
     (loser,) = _losers(original)
-    return original, loser
-
-
-def test_prune_keeps_a_file_only_another_readings_observation_read(
-    unread_evaluation: tuple[Experiment, optuna.trial.FrozenTrial],
-) -> None:
-    """A file read only by another saved reading's observation is retained, so a later metric reads it."""
-    original, loser = unread_evaluation
     score = JsonExtractor(type="json", path="eval.json", key="score")
-    observed = original.model_copy(
-        update={
-            "metric": Metric(extractor=JsonExtractor(type="json", path="r.json", key="aux.double")),
-            "observe": [Observation(name="score", extractor=score)],
-        }
+    observed = _experiment(tmp_path, key="aux.double", **grid).model_copy(
+        update={"observe": [Observation(name="score", extractor=score)]}
     )
     run_experiment(observed)
 
@@ -986,11 +978,14 @@ def test_prune_keeps_a_file_only_another_readings_observation_read(
     assert {row.params["x"]: row.value for row in _rows(scored)} == {1: -1.0, 2: -2.0}
 
 
-def test_prune_keeps_changed_files_measured_only_by_a_sibling(
-    unread_evaluation: tuple[Experiment, optuna.trial.FrozenTrial],
-) -> None:
+def test_prune_keeps_changed_files_measured_only_by_a_sibling(tmp_path: Path) -> None:
     """A corrected sibling metric must still see the loser that would win the new reading."""
-    experiment, loser = unread_evaluation
+    experiment = _experiment(tmp_path, **_full_grid(2))
+    (loser,) = _losers(experiment)
+    # A separate evaluation adds these reports after the original sweep has finished.
+    for row in _rows(experiment):
+        loss = row.params["x"]
+        (_directory(row) / "eval.json").write_text(json.dumps({"loss": loss, "corrected": -loss}))
     sibling = experiment.model_copy(
         update={
             "metric": Metric(extractor=JsonExtractor(type="json", path="eval.json", key="loss"))
@@ -1003,7 +998,9 @@ def test_prune_keeps_changed_files_measured_only_by_a_sibling(
     assert not _directory(loser).exists()
     corrected = experiment.model_copy(
         update={
-            "metric": Metric(extractor=JsonExtractor(type="json", path="eval.json", key="score"))
+            "metric": Metric(
+                extractor=JsonExtractor(type="json", path="eval.json", key="corrected")
+            )
         }
     )
     winner = run_experiment(corrected)["p"]
@@ -1090,12 +1087,7 @@ def test_prune_keeps_an_interrupted_readings_saved_repeat_winner(tmp_path: Path,
 @pytest.mark.parametrize("change", ["goal", "add-constraint", "remove-constraint"])
 def test_prune_preserves_the_winner_of_an_interrupted_reading(tmp_path: Path, change: str) -> None:
     """Pruning with the original config cannot delete a different reading's selected trial."""
-    original = _experiment(
-        tmp_path,
-        n_trials=3,
-        search_space={"x": IntParam(type="int", low=1, high=3)},
-        sampler=Sampler(type="grid", seed=1),
-    )
+    original = _experiment(tmp_path, **_full_grid(3))
     limit = Constraint(
         name="size", min=3, extractor=JsonExtractor(type="json", path="r.json", key="aux.double")
     )
@@ -1244,13 +1236,6 @@ def test_a_dry_run_counts_pruned_trials_whose_envelope_constraint_file_was_not_k
     assert any(line.endswith(notice) for line in plan_lines(caplog))
 
 
-_THREE_CELL_GRID = {
-    "search_space": {"x": IntParam(type="int", low=1, high=3)},
-    "sampler": Sampler(type="grid", seed=1),
-    "n_trials": 3,
-}
-
-
 def _scored_directories(experiment: Experiment, *, winning_metric: float) -> dict[int, Path]:
     """Run the original grid and index its trial directories by the measured x value."""
     assert run_experiment(experiment)["p"].metric == winning_metric
@@ -1285,9 +1270,9 @@ def test_prune_refuses_a_changed_reading_until_a_run_rereads_its_trials(
         """,
         arguments=_X_RESULT_ARGS,
     )
-    original = _experiment(tmp_path, **_THREE_CELL_GRID)
+    original = _experiment(tmp_path, **_full_grid(3))
     directories = _scored_directories(original, winning_metric=1)
-    edited = _experiment(tmp_path, key="corrected", **_THREE_CELL_GRID)
+    edited = _experiment(tmp_path, key="corrected", **_full_grid(3))
 
     refusal = (
         "The reading settings of phase 'p' changed since 3 finished trials were scored "
@@ -1324,8 +1309,8 @@ def test_the_winner_of_two_readings_is_named_the_current_winner(tmp_path: Path) 
         """,
         arguments=_X_RESULT_ARGS,
     )
-    run_experiment(_experiment(tmp_path, **_THREE_CELL_GRID))
-    corrected = _experiment(tmp_path, key="corrected", **_THREE_CELL_GRID)
+    run_experiment(_experiment(tmp_path, **_full_grid(3)))
+    corrected = _experiment(tmp_path, key="corrected", **_full_grid(3))
     winner = run_experiment(corrected)["p"]
 
     entries = prune_ops.plan_prune(corrected).phases[0].entries
@@ -1335,9 +1320,9 @@ def test_the_winner_of_two_readings_is_named_the_current_winner(tmp_path: Path) 
 
 def test_prune_refuses_a_changed_reading_beside_a_changed_tmpdir(tmp_path: Path) -> None:
     """``TMPDIR`` is a pass-through name even when ``env`` sets it, so a new value beside a changed reading still leaves the trials to the run that re-reads them."""
-    run_experiment(_experiment(tmp_path, env={"TMPDIR": str(tmp_path)}, **_THREE_CELL_GRID))
+    run_experiment(_experiment(tmp_path, env={"TMPDIR": str(tmp_path)}, **_full_grid(3)))
     edited = _experiment(
-        tmp_path, key="aux.double", env={"TMPDIR": str(tmp_path / "runs")}, **_THREE_CELL_GRID
+        tmp_path, key="aux.double", env={"TMPDIR": str(tmp_path / "runs")}, **_full_grid(3)
     )
 
     with pytest.raises(prune_ops.PruneRefusedError, match="3 finished trials were scored"):
