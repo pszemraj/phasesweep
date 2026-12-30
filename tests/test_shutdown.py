@@ -12,7 +12,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Collection
+from collections.abc import Collection, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -21,6 +21,7 @@ import optuna
 import pytest
 
 from phasesweep import run_experiment
+from phasesweep.config.models import Experiment
 from phasesweep.engine import phase as phase_module
 from phasesweep.engine.errors import NoFeasibleTrialError
 from phasesweep.runtime import shutdown as runtime_shutdown
@@ -350,34 +351,34 @@ else:
 """
 
 
-def _start_ownership_child(sighup: str, entry: str) -> subprocess.Popen[str]:
-    """Start a process with SIGHUP at ``sighup`` that takes shutdown ownership through ``entry``.
+@contextlib.contextmanager
+def _ownership_child(sighup: str, entry: str, exit_code: int) -> Iterator[subprocess.Popen[str]]:
+    """Send SIGHUP once the child owns shutdown handling, then check its exit status.
 
     :param str sighup: ``SIG_IGN`` or ``SIG_DFL``, the disposition the process starts with.
     :param str entry: ``install`` for :func:`install_signal_handlers`, ``scope`` for
         :func:`signal_handler_scope`.
-    :return subprocess.Popen[str]: The process, with piped text stdin, stdout and stderr.
+    :param int exit_code: The status the child must exit with.
+    :return Iterator[subprocess.Popen[str]]: The child after sending SIGHUP.
     """
-    return subprocess.Popen(
+    with subprocess.Popen(
         [sys.executable, "-c", _EXEC_WITH_SIGHUP, sighup, _OWNERSHIP_CHILD, entry],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
-    )
-
-
-def _reap(proc: subprocess.Popen[str]) -> str:
-    """Kill an ownership child that is still running, reap it and return its stderr.
-
-    :param subprocess.Popen[str] proc: Child started by :func:`_start_ownership_child`.
-    :return str: Everything the child wrote to stderr.
-    """
-    if proc.poll() is None:
-        proc.kill()
-    proc.wait(timeout=5.0)
-    assert proc.stderr is not None
-    return proc.stderr.read()
+    ) as proc:
+        try:
+            assert proc.stdout is not None and proc.stderr is not None
+            assert proc.stdout.readline() == f"ready {sighup == 'SIG_IGN'}\n"
+            os.kill(proc.pid, signal.SIGHUP)
+            yield proc
+            proc.wait(timeout=10.0)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=5.0)
+        assert proc.returncode == exit_code, proc.stderr.read()
 
 
 @pytest.mark.integration
@@ -391,34 +392,20 @@ def test_sighup_ignored_at_first_ownership_stays_ignored_while_term_and_int_stil
     SIGHUP from outside, inside a deferral and inside an absorb window is dropped by the
     kernel, so nothing is absorbed, deferred or serviced, and SIGHUP is still ignored.
     """
-    proc = _start_ownership_child("SIG_IGN", entry)
-    assert proc.stdin is not None and proc.stdout is not None
-    try:
-        assert proc.stdout.readline() == "ready True\n"
-        os.kill(proc.pid, signal.SIGHUP)
+    with _ownership_child("SIG_IGN", entry, 128 + stop) as proc:
+        assert proc.stdin is not None and proc.stdout is not None
         proc.stdin.write("continue\n")
         proc.stdin.flush()
         assert proc.stdout.readline() == "survived None None None True\n"
         os.kill(proc.pid, stop)
-        proc.wait(timeout=10.0)
-    finally:
-        stderr = _reap(proc)
-    assert proc.returncode == 128 + stop, stderr
 
 
 @pytest.mark.integration
 @pytest.mark.parametrize("entry", ["install", "scope"])
 def test_sighup_at_default_on_first_ownership_still_stops_the_process(entry: str) -> None:
     """A process started with SIGHUP at its default takes SIGHUP as a shutdown and exits 129."""
-    proc = _start_ownership_child("SIG_DFL", entry)
-    assert proc.stdout is not None
-    try:
-        assert proc.stdout.readline() == "ready False\n"
-        os.kill(proc.pid, signal.SIGHUP)
-        proc.wait(timeout=10.0)
-    finally:
-        stderr = _reap(proc)
-    assert proc.returncode == 128 + signal.SIGHUP, stderr
+    with _ownership_child("SIG_DFL", entry, 128 + signal.SIGHUP):
+        pass
 
 
 @pytest.mark.integration
@@ -625,6 +612,22 @@ def test_a_launch_while_a_shutdown_is_serviced_starts_no_process(
     assert lifecycle["cleanup_confirmed"] is True
 
 
+def _assert_shutdown_recovery(
+    experiment: Experiment, tmp_path: Path, stopped: PhaseSweepShutdown, interrupted_count: int
+) -> None:
+    """Check the SIGTERM exit and the one remaining result after resuming the sweep.
+
+    :param Experiment experiment: Sweep whose first invocation stopped.
+    :param Path tmp_path: Directory holding the trial result files.
+    :param PhaseSweepShutdown stopped: Shutdown observed by the interrupted invocation.
+    :param int interrupted_count: Number of results already written when the sweep stopped.
+    """
+    assert stopped.code == 128 + signal.SIGTERM
+    assert len(list(tmp_path.rglob("r.json"))) == interrupted_count
+    assert set(run_experiment(experiment)) == {"p"}
+    assert len(list(tmp_path.rglob("r.json"))) == interrupted_count + 1
+
+
 @pytest.mark.integration
 def test_a_shutdown_serviced_before_a_run_stops_that_run_before_any_launch(
     tmp_path: Path,
@@ -642,10 +645,7 @@ def test_a_shutdown_serviced_before_a_run_stops_that_run_before_any_launch(
     with pytest.raises(PhaseSweepShutdown) as stopped:
         run_experiment(experiment)
 
-    assert stopped.value.code == 128 + signal.SIGTERM
-    assert not list(tmp_path.rglob("r.json"))
-    assert set(run_experiment(experiment)) == {"p"}
-    assert len(list(tmp_path.rglob("r.json"))) == 1
+    _assert_shutdown_recovery(experiment, tmp_path, stopped.value, interrupted_count=0)
 
 
 @pytest.mark.integration
@@ -672,10 +672,7 @@ def test_a_shutdown_discarded_between_trials_ends_its_run_and_not_the_next(
         with pytest.raises(PhaseSweepShutdown) as stopped:
             run_experiment(experiment)
 
-    assert stopped.value.code == 128 + signal.SIGTERM
-    assert len(list(tmp_path.rglob("r.json"))) == 1
-    assert set(run_experiment(experiment)) == {"p"}
-    assert len(list(tmp_path.rglob("r.json"))) == 2
+    _assert_shutdown_recovery(experiment, tmp_path, stopped.value, interrupted_count=1)
 
 
 @pytest.mark.integration
