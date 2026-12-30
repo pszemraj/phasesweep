@@ -411,6 +411,21 @@ def _last(experiment: Experiment, **fields: object) -> Experiment:
     return experiment.model_copy(update={"phases": [*experiment.phases[:-1], last]})
 
 
+def _record_measured_retry(raised: Experiment, calls: Path) -> list[str]:
+    """Clear the trainer failure and capture the calls once the retry measures.
+
+    :param Experiment raised: Experiment with room in its target for the retry.
+    :param Path calls: Trainer log beside the file that caused its failure.
+    :return list[str]: Calls before the reading or phase changes.
+    """
+    (calls.parent / "broken").unlink()
+    assert run_experiment(raised)["last"].metric == 4
+    return _calls(calls)
+
+
+_STDOUT_GATE = RequiredFileGate(type="required_file", path="stdout.log")
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize("edit", ["insert", "gate"])
 def test_a_kept_retry_that_measured_goes_before_the_crash_it_replaced(
@@ -425,12 +440,9 @@ def test_a_kept_retry_that_measured_goes_before_the_crash_it_replaced(
 
     (tmp_path / "broken").write_text("1")
     run_experiment(chain(False, 3))
-    (tmp_path / "broken").unlink()
-    assert run_experiment(chain(False, 4))["last"].metric == 4
-    before = _calls(calls)
+    before = _record_measured_retry(chain(False, 4), calls)
 
-    gate = RequiredFileGate(type="required_file", path="stdout.log")
-    edited = chain(True, 3) if edit == "insert" else chain(False, 3, gate)
+    edited = chain(True, 3) if edit == "insert" else chain(False, 3, _STDOUT_GATE)
 
     assert run_experiment(edited)["last"].metric == 4
     assert _calls(calls)[len(before) :] == (["middle"] if edit == "insert" else [])
@@ -451,10 +463,8 @@ def test_a_fixed_phases_retry_that_measured_goes_before_the_crash_it_replaced(
     (tmp_path / "broken").touch()
     with pytest.raises(PhaseSweepError, match="has no winner"):
         run_experiment(fixed(1))
-    (tmp_path / "broken").unlink()
-    assert run_experiment(fixed(2))["last"].metric == 4
-    before = _calls(calls)
-    gated = fixed(1, RequiredFileGate(type="required_file", path="stdout.log"))
+    before = _record_measured_retry(fixed(2), calls)
+    gated = fixed(1, _STDOUT_GATE)
 
     with caplog.at_level(logging.INFO, logger="phasesweep"):
         run_experiment(gated, dry_run=True)

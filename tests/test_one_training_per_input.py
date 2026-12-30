@@ -683,17 +683,18 @@ def test_two_phases_renamed_at_once_each_keep_their_own_trials(tmp_path: Path) -
     _trainer(tmp_path)
     rates = _drawn("random", 3.0, 3)
     decays: JsonObject = {
-        **_drawn("random", 3.0, 3),
+        **rates,
         "name": "q",
         "inherits": ["p"],
         "search_space": {"y": {"type": "float", "low": 0.0, "high": 0.5}},
     }
     before = run_experiment(_experiment(tmp_path, Step([rates, decays], 6)))
+    launched = _launched(tmp_path)
     renamed = [{**rates, "name": "rates"}, {**decays, "name": "decays", "inherits": ["rates"]}]
 
     after = run_experiment(_experiment(tmp_path, Step(renamed, 0)))
 
-    assert len(_launched(tmp_path)) == 6
+    assert len(launched) == 6 and _launched(tmp_path) == launched
     assert after["rates"].attempt_id == before["p"].attempt_id
     assert after["decays"].attempt_id == before["q"].attempt_id
 
@@ -707,12 +708,13 @@ def test_a_renamed_phase_continues_its_own_search_beside_another_over_the_same_r
     _trainer(tmp_path)
     first, second = _drawn("random", 4.0, 3), {**_drawn("tpe", 4.0, 3), "name": "q"}
     before = run_experiment(_experiment(tmp_path, Step([first, second], 6)))
+    launched = _launched(tmp_path)
     assert before["p"].params != before["q"].params
     renamed = [{**first, "name": "one"}] if both else []
 
     after = run_experiment(_experiment(tmp_path, Step([*renamed, {**second, "name": "two"}], 0)))
 
-    assert len(_launched(tmp_path)) == 6
+    assert len(launched) == 6 and _launched(tmp_path) == launched
     assert after["two"].attempt_id == before["q"].attempt_id
 
 
