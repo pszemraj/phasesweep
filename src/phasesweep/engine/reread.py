@@ -395,6 +395,46 @@ def _reached_target(study: optuna.Study, draws: DrawHistory) -> int:
     return 0 if draws.budget(phase).remaining else target
 
 
+def _retry_thresholds(
+    phase: Phase, histories: Mapping[optuna.Study, DrawHistory], retained: set[object]
+) -> Counter[object]:
+    """Find the target each retained attempt must pass before another retry.
+
+    A study covering the current grid has already discounted earlier, wider grids.
+    Read newest first so a later expansion still spends its raise on new values.
+    Coverage depends on the inputs, independently of sampler syntax or draw order.
+
+    :param Phase phase: Phase whose target is being applied.
+    :param Mapping[optuna.Study, DrawHistory] histories: Earlier studies and their draws.
+    :param set[object] retained: Attempts that still fit the search.
+    :return Counter[object]: Retry threshold by attempt ID.
+    """
+    cells = distinct_trials(phase) if phase.sampler.type == "grid" else None
+    projected: set[object] = set()
+    left_under: Counter[object] = Counter()
+    for other in sorted(histories, key=lambda study: study._study_id, reverse=True):
+        draws = histories[other]
+        target = _reached_target(other, draws)
+        removed = (
+            sum(row.user_attrs.get(ATTEMPT_ID_ATTR) not in retained for row in draws.finished)
+            if cells is not None
+            else 0
+        )
+        covers = cells is not None and not removed and draws.covered(draws.tries) == cells
+        for row in draws.finished:
+            attrs = row.user_attrs
+            threshold = max(target, left_target(phase, row))
+            if threshold > phase.n_trials:
+                threshold = max(phase.n_trials, threshold - removed)
+            for attempt in (attrs.get(ATTEMPT_ID_ATTR), *attrs.get(PASSED_OVER_ATTR, ())):
+                if removed and attempt in projected:
+                    continue
+                if covers:
+                    projected.add(attempt)
+                left_under[attempt] = max(left_under[attempt], threshold)
+    return left_under
+
+
 def kept_attempts(
     experiment: Experiment,
     phase: Phase,
@@ -515,8 +555,7 @@ def kept_attempts(
     # Lent ones first, so that they never break off a failure streak the phase's own trials end on.
     pool = [*lent, *_allocation_order(pool)]
     retained = present | {each.owner.trial.user_attrs[ATTEMPT_ID_ATTR] for each in pool}
-    left_under: Counter[object] = Counter()
-    projected_in: dict[object, int] = {}
+    histories: dict[optuna.Study, DrawHistory] = {}
     allocations: dict[object, int] = {}
     independent: dict[object, str] = {}
     spent: set[object] = set()
@@ -531,26 +570,7 @@ def kept_attempts(
         draws = DrawHistory(trials)
         for draw_number, key in draws.draw_keys(repeated_only=True).items():
             independent.setdefault(rows[draw_number].user_attrs.get(ATTEMPT_ID_ATTR), key)
-        target = _reached_target(other, draws)
-        # A smaller grid no longer spends the trials of dropped values.
-        removed = (
-            sum(row.user_attrs.get(ATTEMPT_ID_ATTR) not in retained for row in draws.finished)
-            if phase.sampler.type == "grid"
-            else 0
-        )
-        for row in draws.finished:
-            attrs = row.user_attrs
-            threshold = max(target, left_target(phase, row))
-            if threshold > phase.n_trials:
-                threshold = max(phase.n_trials, threshold - removed)
-            for attempt in (attrs.get(ATTEMPT_ID_ATTR), *attrs.get(PASSED_OVER_ATTR, ())):
-                # Same-search studies come first. They already discounted earlier
-                # wide grids, but a later expansion spent its raise on new values.
-                if same_search[other.study_name]:
-                    projected_in[attempt] = other._study_id
-                elif removed and projected_in.get(attempt, -1) > other._study_id:
-                    continue
-                left_under[attempt] = max(left_under[attempt], threshold)
+        histories[other] = draws
         # A loan's launch time belongs to its producer. Only the borrower's row
         # says which draw came first, and a later replay must not move it.
         for row in trials:
@@ -563,6 +583,7 @@ def kept_attempts(
             if row.state == optuna.trial.TrialState.WAITING
             and isinstance(number := row.user_attrs.get(RERUN_OF_ATTR), int)
         )
+    left_under = _retry_thresholds(phase, histories, retained)
     whole_groups = draws_whole_groups(phase)
     return [
         each._replace(

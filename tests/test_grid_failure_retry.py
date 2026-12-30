@@ -380,11 +380,11 @@ def test_a_lowered_target_gives_no_trial_back(
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("add_gate", [False, True], ids=["same-reading", "new-gate"])
+@pytest.mark.parametrize("edit", ["same-reading", "new-gate", "reorder", "range"])
 def test_a_raise_after_narrowing_retries_the_retained_failure(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, add_gate: bool
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, edit: str
 ) -> None:
-    """After six values shrink to three, the fourth slot can recover the missing winner even when the raise adds a gate."""
+    """After six values shrink to three, the fourth slot retries the failed value across equivalent grids and gate edits."""
     trainer, calls = write_launching_trainer(
         tmp_path,
         """
@@ -395,6 +395,12 @@ def test_a_raise_after_narrowing_retries_the_retained_failure(
     )
     caplog.set_level(logging.INFO)
     for cells, target, expected in [(6, 6, 6), (3, 3, 0), (3, 4, 1), (3, 4, 0), (6, 6, 0)]:
+        space: dict[str, SearchParam] | bool = True
+        if edit in ("reorder", "range") and not (edit == "range" and target == 4):
+            values = list(range(1, cells + 1))
+            if target == 4:
+                values.reverse()
+            space = {"x": CategoricalParam(type="categorical", choices=values)}
         config = _shaped(
             tmp_path,
             trainer,
@@ -402,7 +408,8 @@ def test_a_raise_after_narrowing_retries_the_retained_failure(
             limit=2,
             high=cells,
             metric=json_key_metric("loss"),
-            gates=(_STDOUT,) if add_gate and target == 4 else (),
+            space=space,
+            gates=(_STDOUT,) if edit == "new-gate" and target == 4 else (),
         )
         before = count_launches(calls)
         caplog.clear()
