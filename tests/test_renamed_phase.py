@@ -1094,18 +1094,49 @@ def test_switching_search_keys_keeps_the_matching_base_configuration(
         assert sweep.launches() == [*before, (base["x"], False), (base["x"], False)]
 
 
-@pytest.mark.parametrize("optimizer", ["adam", "sgd"])
-def test_a_sibling_covers_only_inputs_it_can_train(sweep: _Sweep, optimizer: str) -> None:
-    """A sibling taking the x grid covers its baseline only under the width search's optimizer."""
+@pytest.mark.parametrize(
+    ("before", "after", "x", "width", "covered", "launches"),
+    [
+        ({}, {"optimizer": "adam"}, 0, 128, True, 4),
+        ({}, {"optimizer": "sgd"}, 0, 128, False, 5),
+        ({}, {"width": 128}, 0, 128, True, 4),
+        ({"width": 128}, {}, 0, 128, True, 4),
+        ({}, {"width": 64}, 0, 128, False, 5),
+        ({}, {}, 0, 64, False, 5),
+        ({}, {}, 1.0, 128, False, 4),
+        ({}, {}, -0.0, 128, True, 4),
+    ],
+    ids=[
+        "same-optimizer",
+        "other-optimizer",
+        "explicit",
+        "implicit",
+        "other-width",
+        "new-base",
+        "typed",
+        "zero",
+    ],
+)
+def test_a_sibling_covers_only_inputs_it_can_train(
+    sweep: _Sweep,
+    before: dict[str, object],
+    after: dict[str, object],
+    x: float,
+    width: int,
+    covered: bool,
+    launches: int,
+) -> None:
+    """A split assigns the baseline to the sibling only if its resolved inputs match, however written."""
 
-    def experiment(*phases: Phase) -> Experiment:
-        """Hold the trainer base fixed while splitting the grid."""
+    def experiment(*phases: Phase, base_width: int) -> Experiment:
+        """Supply the defaults in force when each grid ran."""
         return sweep.experiment(*phases).model_copy(
-            update={"trainer_config": {"x": 0, "width": 128, "optimizer": "adam"}}
+            update={"trainer_config": {"x": x, "width": base_width, "optimizer": "adam"}}
         )
 
-    first = run_experiment(experiment(_grid("p", 0, 1)))["p"]
-    sibling = _grid("coarse", 0, 1, fixed_overrides={"optimizer": optimizer})
+    original = _grid("p", x, 2, fixed_overrides=before)
+    first = run_experiment(experiment(original, base_width=128))["p"]
+    sibling = _grid("coarse", int(x), 2, fixed_overrides=after)
     changed = _grid(
         "p",
         n_trials=2,
@@ -1113,15 +1144,14 @@ def test_a_sibling_covers_only_inputs_it_can_train(sweep: _Sweep, optimizer: str
         allow_partial_grid=True,
     )
     for _ in range(2):
-        winners = run_experiment(experiment(sibling, changed))
-        if optimizer == "sgd":
+        winners = run_experiment(experiment(sibling, changed, base_width=width))
+        assert len(sweep.launches()) == launches
+        if not covered:
             assert winners["p"].attempt_id == first.attempt_id
             assert winners["p"].params == {"width": 128}
-            assert len(sweep.launches()) == 5
         else:
             assert winners["coarse"].attempt_id == first.attempt_id
             assert winners["p"].params == {"width": 64}
-            assert len(sweep.launches()) == 4
 
 
 @pytest.mark.parametrize("name", ["p", "renamed"])
