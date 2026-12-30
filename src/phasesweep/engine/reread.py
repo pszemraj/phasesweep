@@ -399,37 +399,33 @@ def _retry_thresholds(
 ) -> Counter[object]:
     """Find the target each retained attempt must pass before another retry.
 
-    A study covering the current finite space has already discounted earlier, wider searches.
-    Read newest first so a later expansion still spends its raise on new values.
-    Coverage depends on the inputs, independently of sampler syntax or draw order.
+    Each study carries the threshold of each attempt it kept. Read newest first
+    so an earlier, wider search cannot charge an already discounted attempt again
+    when a raise adds other values. A later expansion still spends its own raise.
 
     :param Phase phase: Phase whose target is being applied.
     :param Mapping[optuna.Study, DrawHistory] histories: Earlier studies and their draws.
     :param set[object] retained: Attempts that still fit the search.
     :return Counter[object]: Retry threshold by attempt ID.
     """
-    cells = distinct_trials(phase)
-    projected: set[object] = set()
+    finite = distinct_trials(phase) is not None
     left_under: Counter[object] = Counter()
     for other in sorted(histories, key=lambda study: study._study_id, reverse=True):
         draws = histories[other]
         target = _reached_target(other, draws)
         removed = (
             sum(row.user_attrs.get(ATTEMPT_ID_ATTR) not in retained for row in draws.finished)
-            if cells is not None
+            if finite
             else 0
         )
-        covers = cells is not None and not removed and draws.covered(draws.tries) == cells
         for row in draws.finished:
             attrs = row.user_attrs
             threshold = max(target, left_target(phase, row))
             if threshold > phase.n_trials:
                 threshold = max(phase.n_trials, threshold - removed)
             for attempt in (attrs.get(ATTEMPT_ID_ATTR), *attrs.get(PASSED_OVER_ATTR, ())):
-                if removed and attempt in projected:
+                if removed and attempt in left_under:
                     continue
-                if covers:
-                    projected.add(attempt)
                 left_under[attempt] = max(left_under[attempt], threshold)
     return left_under
 

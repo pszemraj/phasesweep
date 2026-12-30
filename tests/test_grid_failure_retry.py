@@ -390,6 +390,8 @@ def test_a_lowered_target_gives_no_trial_back(
         ("same-reading", "random"),
         ("same-reading", "tpe"),
         ("switch-sampler", "tpe"),
+        ("new-value", "grid"),
+        ("restored-value", "tpe"),
     ],
 )
 def test_a_raise_after_narrowing_retries_the_retained_failure(
@@ -408,8 +410,15 @@ def test_a_raise_after_narrowing_retries_the_retained_failure(
         arguments=('"--out", required=True', '"--x", type=int'),
     )
     caplog.set_level(logging.INFO)
-    for cells, target, expected in [(6, 6, 6), (3, 3, 0), (3, 4, 1), (3, 4, 0), (6, 6, 0)]:
+    steps = [(6, 6, 6), (3, 3, 0)]
+    if edit in ("new-value", "restored-value"):
+        steps.extend([(4, 5, 2 if edit == "new-value" else 1), (4, 5, 0)])
+    else:
+        steps.extend([(3, 4, 1), (3, 4, 0), (6, 6, 0)])
+    for cells, target, expected in steps:
         space: dict[str, SearchParam] | bool = True
+        if edit == "new-value" and cells == 4:
+            space = {"x": CategoricalParam(type="categorical", choices=[1, 2, 3, 7])}
         if edit in ("reorder", "range") and not (edit == "range" and target == 4):
             values = list(range(1, cells + 1))
             if target == 4:
