@@ -10,7 +10,7 @@ from typing import NamedTuple
 import optuna
 
 from phasesweep.config.models import Experiment, Phase
-from phasesweep.config.search import configuration_id, draws_whole_groups
+from phasesweep.config.search import draws_whole_groups
 from phasesweep.engine.attempts import GateMeasurement
 from phasesweep.engine.optuna import DrawHistory
 from phasesweep.engine.repeats import group_key, reduce_values, repeat_axis
@@ -265,29 +265,6 @@ def _without_room(
     # A phase without room reads nothing.
     kept = sorted(unfinished, key=rank)[:room] if room else []
     return [draw for group in unfinished if group not in kept for draw in groups[group]]
-
-
-def still_fitting(
-    phase: Phase, offers: Sequence[_Candidate], history: DrawHistory
-) -> list[_Candidate]:
-    """Leave out the results of other phases that cannot score, at the draws that a raised ``n_trials`` tries again, since the raise asks for another training there.
-
-    :param Phase phase: The phase.
-    :param Sequence[_Candidate] offers: What other phases trained and this one has not taken yet.
-    :param DrawHistory history: The study's rows.
-    :return list[_Candidate]: The others.
-    """
-    reopened = history.reopened(phase)
-    rows = [row for row in history.finished if history.positions[row.number] in reopened]
-    draws = {row.number: configuration_id(row.params) for row in rows}
-    read = {draws[row.number] for row in rows if _trainer_seconds(row) is not None}
-    return [
-        kept
-        for kept in offers
-        if kept.content.state == _COMPLETE
-        or kept.rereads
-        or kept.draw not in (read if kept.measured else draws.values())
-    ]
 
 
 def _next_kept(

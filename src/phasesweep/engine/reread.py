@@ -41,7 +41,6 @@ from phasesweep.engine.candidates import (
     _read_one,
     _spent_only,
     phase_history,
-    still_fitting,
 )
 from phasesweep.engine.errors import (
     StudyFingerprintMismatchError,
@@ -1117,7 +1116,6 @@ def walk(
     while offers or through_target:
         trials = mirror.get_trials(deepcopy=False)
         draws = DrawHistory(trials)
-        candidates = still_fitting(phase, offers, draws)
         slot = next_slot(mirror, experiment, phase, launching, draws=draws)
         if slot is None:
             return
@@ -1125,16 +1123,26 @@ def walk(
         asked: optuna.trial.FrozenTrial | None = None
         if slot.rerun is not None:
             draw = configuration_id(slot.rerun.params)
-            fits = [kept for kept in candidates if kept.draw == draw]
+            fits = [kept for kept in offers if kept.draw == draw]
         else:
             if cells is not None and not draws.undrawn(phase):
                 return
-            fits = _next_kept(phase, candidates, draws, held)
+            fits = _next_kept(phase, offers, draws, held)
             if not fits:
                 asked = ask_draw(mirror, phase)
                 draw = configuration_id(asked.params)
-                fits = [kept for kept in candidates if kept.draw == draw]
-        if not fits:
+                fits = [kept for kept in offers if kept.draw == draw]
+        result = _read_one(fits, read) if fits else None
+        # A raise pays for another training unless an offer scores under this
+        # phase's own gates. Only the re-read can settle that.
+        if (
+            result is not None
+            and slot.rerun is not None
+            and result[1].state != _COMPLETE
+            and draws.positions[slot.rerun.number] in draws.reopened(phase)
+        ):
+            result = None
+        if result is None:
             yield Launch(slot, None if asked is None else asked.number, waits=owed)
             if slot.rerun is not None and owed:
                 launching.add(slot.rerun.number)
@@ -1159,7 +1167,7 @@ def walk(
                 origin_attr = {RERUN_OF_ATTR: rerun.number}
                 mirror.add_trial(_assumed_row(experiment, phase, mirror, rerun, origin_attr))
             continue
-        match, content = _read_one(fits, read)
+        match, content = result
         # One result speaks for the draw. The others stay with the phases that trained them.
         passed = [kept for kept in offers if kept.draw == match.draw and kept is not match]
         row = _add_adopted(

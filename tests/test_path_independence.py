@@ -180,6 +180,47 @@ def test_borrower_uses_the_newest_attempt_its_gate_accepts(tmp_path: Path) -> No
     assert len(log.read_text().splitlines()) == 5
 
 
+@pytest.mark.parametrize("donor_scores", [False, True])
+def test_a_failed_reread_leaves_the_retry_for_training(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, donor_scores: bool
+) -> None:
+    """A borrowed result missing the borrower's checkpoint leaves its raised target free to train the winner."""
+    trainer, log = write_launching_trainer(
+        tmp_path,
+        f"""
+        out.write_text(json.dumps({{"loss": args.x}}))
+        if args.x != 1 or saves:
+            (out.parent / "best.ckpt").touch()
+        if args.x != 1 or (launch == 4 and {donor_scores!r}):
+            (out.parent / "other.ckpt").touch()
+        """,
+        arguments=('"--out", required=True', '"--x", type=int'),
+    )
+    first, _ = _search(1, 2, n_trials=2)
+    first["gates"] = [{"type": "required_file", "path": "best.ckpt"}]
+    second, _ = _search(1, 3, n_trials=2)
+    second["inherits"] = []
+    second["gates"] = [{"type": "required_file", "path": "other.ckpt"}]
+    for target in (2, 3):
+        second["n_trials"] = target
+        winners = run_experiment(
+            parent_child_experiment(tmp_path, trainer, parent=first, child=second)
+        )
+    assert winners["c"].params["x"] == (1 if donor_scores else 3)
+    assert len(log.read_text().splitlines()) == 4
+
+    (tmp_path / "saves").touch()
+    first["n_trials"] = 3
+    raised = parent_child_experiment(tmp_path, trainer, parent=first, child=second)
+    with caplog.at_level(logging.INFO):
+        caplog.clear()
+        run_experiment(raised, dry_run=True)
+    assert most_launches(caplog, "p") == 1
+    for _ in range(2):
+        assert run_experiment(raised)["p"].params == {"x": 1}
+        assert len(log.read_text().splitlines()) == 5
+
+
 def test_tied_borrower_keeps_its_first_draw(tmp_path: Path) -> None:
     """The borrower drew 2 before 3, though the producer trained 3 before 2."""
     trainer, log = write_xy_trainer(tmp_path)

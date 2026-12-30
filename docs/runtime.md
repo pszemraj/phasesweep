@@ -573,7 +573,7 @@ The warning is not stored; a run that replays the phase logs it again, and `show
 
 ![Phase depth trains n_layers 8 and 6 at lr 0.0001, and n_layers 8 wins. Phase learning_rate keeps n_layers 8 and tries lr 0.0001 and 0.0003. It reuses the depth winner's result for lr 0.0001 and trains only lr 0.0003.](images/reuse-parent-result.svg)
 
-Within one experiment, a [finite search](config.md#search-spaces-and-samplers) or [fixed configuration](config.md#phase-composition) can reuse a finished trial from another phase, even one you removed. A continuous search with a sampler `seed` can reuse a trial when it draws the same input. The phase reads the result under its own metric, constraints and gates. The reused trial keeps the original directory and evidence and counts toward `n_trials`.
+Within one experiment, a [finite search](config.md#search-spaces-and-samplers) or [fixed configuration](config.md#phase-composition) can reuse a finished trial from another phase, even one you removed. A continuous search with a sampler `seed` can reuse a trial when it draws the same input. The phase reads the result under its own metric, constraints and gates. The reused trial keeps the original directory and evidence and counts toward `n_trials`. When you raise `n_trials` to retry a failed draw, another phase's result fills that retry only if this phase can score it.
 
 A child with a finite search space draws the configuration it inherits first under any sampler, when the space holds every value its parents ran at: the inherited value, or else the one in `trainer_config`. With `repeats`, the whole first group is that configuration.
 
