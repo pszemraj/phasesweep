@@ -15,6 +15,7 @@ import optuna
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import (
     conditional_retries,
+    configuration_id,
     retries_failures,
 )
 from phasesweep.engine.candidates import _Candidate
@@ -243,11 +244,25 @@ def _most_launches(phase: Phase, complete: _Projection, failed: _Projection) -> 
         most = max(0, target - len(draws.finished))
         return most, conditional_retries(phase, target, most)
     adds = max(complete.conditional, failed.conditional)
-    rereads = failed.whole_run.rereads + failed.whole_run.taken_rereads
-    if complete.partial or not rereads or not retries_failures(phase):
+    if complete.partial or not failed.unread or not retries_failures(phase):
         return most + again, adds
-    owed = sum(map(_trainer_finished, _failed_draws(phase, DrawHistory([*kept, *failed.later]))))
+    # A borrowed score can replace a crash in the successful projection. If
+    # its gate fails, another score can still let the phase train that draw.
+    replacements = {
+        configuration_id(row.params)
+        for row in scored
+        if row.number in complete.whole_run.taken
+        and RERUN_OF_ATTR in row.user_attrs
+        and ASSUMED_ATTR in row.user_attrs
+    }
     spent = len(_finished_trials(read))
+    owed = 0
+    for row in _failed_draws(phase, DrawHistory([*kept, *failed.later])):
+        if replacements and configuration_id(row.params) in replacements:
+            spent -= 1
+            owed += 1
+        elif _trainer_finished(row):
+            owed += 1
     most = max(most, min(phase.n_trials - spent, complete.launches + owed))
     adds = max(adds, conditional_retries(phase, spent + most, most))
     return most + again, min(adds, max(0, phase.n_trials - spent - most))

@@ -36,6 +36,7 @@ from tests.conftest import (
     phase_trials,
     write_experiment_config,
     write_flaky_trainer,
+    write_launching_trainer,
     write_trainer,
     write_xy_trainer,
 )
@@ -219,6 +220,48 @@ def test_the_dry_run_bounds_the_launches_of_every_outcome_of_the_re_reads(
     assert count_launches(launches) - before == launched
     assert most is not None
     assert launched <= most <= 3
+
+
+@pytest.mark.integration
+def test_mixed_gate_results_can_reject_a_replacement_and_still_launch(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A rejected loan leaves a retry if another draw passes the gate and clears the failure streak."""
+    trainer, calls = write_launching_trainer(
+        tmp_path,
+        """
+        if args.x == 1 and launch <= 2:
+            raise SystemExit(1)
+        out.write_text(json.dumps({"loss": args.x}))
+        if args.x != 1 or saves:
+            (out.parent / "best.ckpt").touch()
+        """,
+        arguments=('"--out", required=True', '"--x", type=int'),
+    )
+    first: JsonObject = {
+        "sampler": {"type": "grid", "seed": 1},
+        "search_space": {"x": {"type": "categorical", "choices": [1, 2]}},
+        "n_trials": 2,
+    }
+    second: JsonObject = {
+        **first,
+        "inherits": [],
+        "search_space": {"x": {"type": "categorical", "choices": [1, 3]}},
+    }
+    original = parent_child_experiment(tmp_path, trainer, parent=first, child=second)
+    assert run_experiment(original)["p"].metric == 2
+    assert count_launches(calls) == 4
+
+    (tmp_path / "saves").touch()
+    first.update(n_trials=3, max_consecutive_failures=1)
+    first["gates"] = [{"type": "required_file", "path": "best.ckpt"}]
+    edited = parent_child_experiment(tmp_path, trainer, parent=first, child=second)
+    with caplog.at_level(logging.INFO):
+        caplog.clear()
+        run_experiment(edited, dry_run=True)
+    assert most_launches(caplog, "p") == 1
+    assert run_experiment(edited)["p"].metric == 1
+    assert count_launches(calls) == 5
 
 
 @pytest.mark.integration
