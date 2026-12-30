@@ -394,6 +394,7 @@ def _validate_environment_cohort(
             f"environment; they differ in {names}.",
             action=OperatorAction.FIX_CONFIG,
             remediation=MIXED_VARIABLES_STEP,
+            changed_keys=tuple(sorted(mixed)),
         )
     if launching and elsewhere:
         # Each of these trials recorded an environment that differs, so there is a change to name.
@@ -421,6 +422,7 @@ def _validate_environment_cohort(
             f"{change}",
             action=OperatorAction.FIX_CONFIG,
             remediation=changed_variables_step(otherwise),
+            changed_keys=tuple(_environment_entries(recorded[0], current.tracked)),
         )
 
 

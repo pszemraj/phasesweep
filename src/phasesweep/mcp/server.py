@@ -449,6 +449,9 @@ class _ResultContextPayload(_ToolPayload):
     experiment_id: ExperimentId
     catalog_status: CatalogStatusPayload
     result_source: ResultSourceField
+    published_generation_id: str | None = Field(
+        description="Published generation at this read or snapshot capture; null if unavailable."
+    )
     represented_generation_id: RepresentedGenerationId
     run_wrote_generation: RunWroteGeneration
     publication_integrity: PublicationIntegrity
@@ -465,9 +468,6 @@ class GetRunStatusResult(_ResultContextPayload):
             "Newest generation at this read, which can belong to another run; null before any "
             "generation starts."
         )
-    )
-    published_generation_id: str | None = Field(
-        description="Published generation at this read; null before the first publication."
     )
     is_published: bool = Field(
         description="Whether the represented generation is the published one."
@@ -848,15 +848,30 @@ def build_server(app: PhaseSweepMCP) -> FastMCP:
         TOOL_GET_RUN_RESULTS,
         "Get Run Results",
         "Return a run's winner per phase, with its metric, gates, checks and the parameters the "
-        "catalog shows. Read-only.",
+        "catalog shows. Pass published_generation_id to read the last successful publication "
+        "if a later run failed or was cancelled. Read-only.",
     )
-    async def get_run_results(run_id: RunId) -> GetRunResultsResult:
+    async def get_run_results(
+        run_id: RunId,
+        published_generation_id: Annotated[
+            str | None,
+            Field(
+                description="Read this generation if it is still the experiment's publication.",
+                pattern=SAFE_NAME_JSON_PATTERN,
+            ),
+        ] = None,
+    ) -> GetRunResultsResult:
         """Read one run's winners.
 
         :param RunId run_id: Run id.
+        :param str | None published_generation_id: Last successful generation to read instead.
         :return GetRunResultsResult: The run's winners.
         """
-        return GetRunResultsResult.model_validate(await asyncio.to_thread(app.winners, run_id))
+        return GetRunResultsResult.model_validate(
+            await asyncio.to_thread(
+                app.winners, run_id, published_generation_id=published_generation_id
+            )
+        )
 
     @tool(
         TOOL_LAUNCH_RUN,

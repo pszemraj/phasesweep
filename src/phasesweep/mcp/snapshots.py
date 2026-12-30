@@ -411,16 +411,20 @@ def run_result_snapshot(
     )
 
 
-def capture_pre_generation_result_snapshot(experiment: Experiment) -> RunResultSnapshot:
+def capture_pre_generation_result_snapshot(
+    experiment: Experiment, *, published_generation_id: str | None = None
+) -> RunResultSnapshot:
     """Build the placeholder snapshot of a run whose result is unknown, from its config alone.
 
     :param Experiment experiment: The run's config snapshot.
+    :param str | None published_generation_id: Existing publication, if its pointer was verified.
     :return RunResultSnapshot: Zero counts, no winners, no generation, ``unknown`` publication.
     """
     zero_counts: dict[str, int] = {state: 0 for state in TRIAL_STATE_NAMES}
     return RunResultSnapshot(
         schema_version=RESULT_SNAPSHOT_SCHEMA_VERSION,
         status=StatusSnapshot(
+            published_generation_id=published_generation_id,
             publication_integrity="unknown",
             result_context="current_config",
             result_phase_plan=[phase.name for phase in experiment.phases],

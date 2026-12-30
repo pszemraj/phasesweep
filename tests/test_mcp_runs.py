@@ -109,16 +109,16 @@ def test_run_store_refuses_another_format_without_writing(tmp_path: Path) -> Non
     assert tree_snapshot(state_dir) == before
 
 
-def test_state_reserves_recovery_on_pid_reuse_mismatch(tmp_path: Path) -> None:
-    """A run whose PID now belongs to another process waits for recovery, since the trainers of its dead runner are not proven gone."""
+def test_reused_runner_pid_does_not_block_another_run(tmp_path: Path) -> None:
+    """A reused PID belongs to another process, so the next run can recover the dead runner's trials."""
     store = RunStore(tmp_path / "state")
     live_starttime = read_proc_starttime(os.getpid())
     if live_starttime is None:
         pytest.skip("/proc starttime unavailable; no PID-reuse guard")
     handle = make_run_handle(run_id="exp-x", pid=os.getpid(), starttime=live_starttime + 99_999)
     observation = store.observe(handle)
-    assert observation.state == "running"
-    assert observation.recovery_required
+    assert observation.state == "failed"
+    assert not observation.recovery_required
     assert not store.cleanup_uncertain_path(handle.run_id).exists()
 
 

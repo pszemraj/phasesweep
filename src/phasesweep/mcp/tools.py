@@ -172,9 +172,9 @@ AWAIT_RECHECK_SECONDS = 5
 #: runner joins this namespace and the kernel ends it with the namespace, which no record shows.
 SANDBOXED_LAUNCH_WARNING = "This server runs in a sandbox, so the run ends when the sandbox does."
 
-#: The interpreter's pre-import code hooks, which the runner never inherits from the server. The
-#: user site stays as the server has it, so trainers see the same site as from a shell.
-RUNNER_STRIPPED_ENV = ("PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "PYTHONEXECUTABLE")
+#: Runner startup ignores Python environment settings. Trainers can inherit PYTHONPATH under
+#: the execution contract; interpreter home and startup hooks are discarded.
+RUNNER_STRIPPED_ENV = ("PYTHONHOME", "PYTHONSTARTUP", "PYTHONEXECUTABLE")
 
 
 def _runner_environment() -> dict[str, str]:
@@ -709,11 +709,16 @@ class PhaseSweepMCP:
         snapshot, source = self._result_source(observation)
         if snapshot is None:
             experiment = self._load_run_experiment(handle, located)
-            if source == "current_shared_study":
+            selection = _read_generation_selection(experiment)
+            owns_current = selection.current_id == run_id
+            if source == "current_shared_study" or (observation.state == "failed" and owns_current):
                 require_reachable_journal("run", handle.run_id, experiment)
                 try:
                     live_status, views = read_result(
-                        experiment, generation_id=handle.run_id, comparison_experiment=comparison
+                        experiment,
+                        generation_id=run_id,
+                        comparison_experiment=comparison,
+                        selection=selection,
                     )
                 except (
                     ArtifactRootConflictError,
@@ -726,12 +731,15 @@ class PhaseSweepMCP:
                 # A live read may span the runner's final snapshot write; a durable one wins.
                 observation = self._runs.observe(handle, view=view)
                 snapshot, source = self._result_source(observation)
-                if source == "current_shared_study" and (
-                    observation.recovery_required or not observation.runner_awaiting_terminal_status
+                if snapshot is None and (
+                    observation.runner_awaiting_terminal_status
+                    or (
+                        owns_current
+                        and observation.state == "failed"
+                        and _read_generation_selection(experiment).current_id == run_id
+                    )
                 ):
-                    # Nothing keeps the shared study this run's once its runner stopped.
-                    source = "terminal_snapshot_unavailable"
-                if source == "current_shared_study":
+                    source = "current_shared_study"
                     if comparison is None:
                         live_status = replace(live_status, published_config_matches_current=None)
                     snapshot = run_result_snapshot(
@@ -850,18 +858,35 @@ class PhaseSweepMCP:
                 raise
             raise RunsUnderAnotherRootError(experiment_id, newest.run_id) from None
 
-    def winners(self, run_id: str) -> JsonObject:
+    def winners(self, run_id: str, *, published_generation_id: str | None = None) -> JsonObject:
         """Return a run's phase winners under its parameter visibility policy.
 
         :param str run_id: Run id, or a catalog experiment id (:meth:`_run_reference`).
+        :param str | None published_generation_id: Last successful publication to read.
         :return JsonObject: The path-free winners payload.
         """
         registry, refusal = self._refresh_registry()
-        entry, run_id = self._run_reference(registry, run_id)
+        if published_generation_id is None:
+            entry, run_id = self._run_reference(registry, run_id)
+        else:
+            entry = outside_sweep_entry(registry, run_id)
+            if entry is None:
+                handle = self._require_run_handle(run_id)
+                entry = registry.get(handle.experiment_id)
+                if not handle_in_tree(handle, entry.artifact_root):
+                    raise McpToolError("The run's experiment is no longer at this catalog entry.")
+                read = self._read_result(run_id, registry, refusal)
+                if read.status.published_generation_id != published_generation_id:
+                    raise McpToolError(
+                        "This run did not report that publication. Use its experiment id to "
+                        "read the current publication."
+                    )
         if entry is not None:
             with self._naming_runs_elsewhere(entry.id):
                 result = outside_winners(
-                    entry, lambda: self._current_visible_params(entry.id, entry.artifact_root)
+                    entry,
+                    lambda: self._current_visible_params(entry.id, entry.artifact_root),
+                    published_generation_id=published_generation_id,
                 )
             result["catalog_status"] = self._catalog_status(refusal)
             return result
@@ -916,7 +941,7 @@ class PhaseSweepMCP:
         return None, "current_shared_study" if live else "terminal_snapshot_unavailable"
 
     def _sweeps_running(
-        self, reg: RegisteredExperiment, unsettled: Sequence[RunHandle]
+        self, reg: RegisteredExperiment, handles: Sequence[RunHandle]
     ) -> SweepsRunningError | None:
         """Refuse, before a spawn, a launch the sweep guard would refuse in the runner.
 
@@ -926,8 +951,8 @@ class PhaseSweepMCP:
         still settles concerns its own experiment alone.
 
         :param RegisteredExperiment reg: The experiment to launch; only its config's setting counts.
-        :param Sequence[RunHandle] unsettled: This state's runs of other experiments that are
-            running or await recovery.
+        :param Sequence[RunHandle] handles: This state's runs, used to name blocking sweeps and
+            find runners that have started but have yet to take their sweep marker.
         :raises McpToolError: The lock directory cannot be read.
         :return SweepsRunningError | None: The refusal, naming this state's runs by run id and
             catalog id, or ``None`` when the launch may start.
@@ -936,7 +961,9 @@ class PhaseSweepMCP:
             return None
         # Read before the markers, so a run that ends in between holds neither.
         alive = {
-            handle.run_id for handle in unsettled if self._runs.launch_lease_held(handle.run_id)
+            handle.run_id
+            for handle in handles
+            if handle.experiment_id != reg.id and self._runs.launch_lease_held(handle.run_id)
         }
         try:
             sweeps = running_sweeps(reg.experiment)
@@ -946,7 +973,7 @@ class PhaseSweepMCP:
         marked = {sweep.generation_id for sweep in sweeps}
         blockers = {
             handle.run_id: handle.experiment_id
-            for handle in sorted(unsettled, key=lambda item: (item.started_at, item.run_id))
+            for handle in sorted(handles, key=lambda item: (item.started_at, item.run_id))
             if handle.run_id in alive | marked
         }
         others = [sweep.experiment for sweep in sweeps if sweep.generation_id not in blockers]
@@ -1021,7 +1048,6 @@ class PhaseSweepMCP:
                 handles, unreadable = self._runs.launch_inventory()
             if unreadable:
                 raise RunStateUnknownError(unreadable)
-            unsettled: list[RunHandle] = []
             for inventory_handle in handles:
                 observation = self._runs.observe(inventory_handle)
                 if observation.state != "running":
@@ -1032,7 +1058,6 @@ class PhaseSweepMCP:
                         inventory_handle.run_id,
                         recovery_required=observation.recovery_required,
                     )
-                unsettled.append(inventory_handle)
             # Read before the lock probe, so any generation claimed after this read belongs to
             # a sweep that took the lock after the probe and is newer than this run. A missing
             # or damaged pointer reads as no generation and never stops the launch.
@@ -1077,7 +1102,7 @@ class PhaseSweepMCP:
                 log.info("launch refused for experiment=%s: %s", experiment_id, unwritable)
                 raise McpToolError(EXPERIMENT_TREE_UNWRITABLE)
             # The runner's own marker would refuse it at preflight.
-            sweeps_running = self._sweeps_running(reg, unsettled)
+            sweeps_running = self._sweeps_running(reg, handles)
             if sweeps_running is not None:
                 raise sweeps_running
             config_bytes = self._current_config_bytes(reg, refusal)
@@ -1504,7 +1529,9 @@ class PhaseSweepMCP:
                 # The runner must import the PhaseSweep this server imported, so it keeps or drops
                 # the user site as this server does.
                 *(["-s"] if sys.flags.no_user_site else []),
-                # Keep the script's own directory off sys.path during interpreter startup.
+                # Ignore PYTHONPATH at startup while keeping it in the ambient trainer environment.
+                # Keep the script's own directory off sys.path too.
+                "-E",
                 "-P",
                 str(RUNNER_SCRIPT_PATH),
                 "--run-id",

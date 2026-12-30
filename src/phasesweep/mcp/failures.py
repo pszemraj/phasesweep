@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Literal, NamedTuple, TypeAlias
@@ -36,6 +37,7 @@ from phasesweep.engine.errors import (
     TrialEvidenceMissingError,
     WinnerIntegrityError,
 )
+from phasesweep.engine.fingerprints import capped_listing
 from phasesweep.errors import (
     FRESH_FORMAT_STUDY,
     OTHER_FORMAT_STEP,
@@ -287,6 +289,10 @@ def _fingerprint_wording(error: PhaseSweepError, run_id: str) -> str:
     :return str: The remediation.
     """
     changed = "A phase's recorded study ran under another config or trainer environment."
+    if isinstance(error, StudyFingerprintMismatchError):
+        keys = [f"`{key}`" for key in error.changed_keys if re.fullmatch(r"[A-Za-z0-9_.-]+", key)]
+        if keys:
+            changed += f" Changed keys are {capped_listing(keys)}."
     return _with_users_step(_with_log(changed, run_id), error)
 
 
@@ -811,13 +817,12 @@ def diagnose(
     runner_exited = terminal.get("error_class") == "RunnerExitedWithoutStatus" or (
         observation.terminal_status is None
         and handle.launch_state == "spawned"
-        and observation.recovery_required
-        and not runs.runner_may_be_alive(handle, view=view)
+        and not observation.runner_awaiting_terminal_status
     )
     # The trials it finished are in the shared study; only its own result snapshot is missing.
     unrecorded = (
-        f"Run {handle.run_id} ended before it recorded its results; its finished trials are kept, "
-        "and a new run of this experiment continues from them."
+        f"Run {handle.run_id} ended before it recorded its results. The next launch waits for "
+        "any trainer it left running whose result it can use, and keeps finished trials."
     )
     if runner_exited or runner_ended_with_boot:
         # An earlier host boot took its processes with it, so nothing is left to recover.

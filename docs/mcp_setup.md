@@ -61,7 +61,7 @@ codex mcp list
 
 To keep a client from connecting the server at all, disable it in that client's own MCP settings.
 
-The client supplies the server's environment. If the runner cannot find the trainer program, set `PATH` in the client entry or use an [absolute executable in the trainer command](config.md#trainer-contract). The [runner log](mcp.md#run-state-and-recovery) names the failed program. When switching between a shell and the server, match the [trainer directory and tracked environment](runtime.md#resolve-a-changed-study-or-trainer-environment). Ambient `PATH` and `LANG` can also affect training.
+The client supplies the server's environment. If the runner cannot find the trainer program, set `PATH` in the client entry or use an [absolute executable in the trainer command](config.md#trainer-contract). The [runner log](mcp.md#run-state-and-recovery) names the failed program. If the trainer relies on an ambient `PYTHONPATH`, list it in `execution.inherit_env` or use `inherit_env: all`. When switching between a shell and the server, match the [trainer directory and tracked environment](runtime.md#resolve-a-changed-study-or-trainer-environment). Ambient `PATH` and `LANG` can also affect training.
 
 #### Over SSH
 

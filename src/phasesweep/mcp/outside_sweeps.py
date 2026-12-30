@@ -49,6 +49,7 @@ from phasesweep.mcp.errors import (
     CatalogEntryInvalidError,
     JournalLeftBehindByMoveError,
     LockProbeUnavailableError,
+    McpToolError,
     NeverRunError,
     RunPersistentStateUnavailableError,
     UnknownExperimentError,
@@ -273,7 +274,9 @@ class _OutsideRead:
     visible_params_at_launch: VisibleParamsPolicy | None
 
 
-def _read_outside_sweep(entry: RegisteredExperiment) -> _OutsideRead:
+def _read_outside_sweep(
+    entry: RegisteredExperiment, *, published_generation_id: str | None = None
+) -> _OutsideRead:
     """Read the sweep's status and winners on the generation its pointer names.
 
     The generation's recorded config addresses its study, so a sweep started from another
@@ -281,6 +284,7 @@ def _read_outside_sweep(entry: RegisteredExperiment) -> _OutsideRead:
     the catalog's config.
 
     :param RegisteredExperiment entry: The experiment.
+    :param str | None published_generation_id: Publication to read instead of current activity.
     :raises LockProbeUnavailableError: The experiment's lock file cannot be probed.
     :raises NeverRunError: Nothing holds the lock and no generation was ever claimed.
     :raises JournalLeftBehindByMoveError: The generation's config records its journal where the
@@ -290,18 +294,28 @@ def _read_outside_sweep(entry: RegisteredExperiment) -> _OutsideRead:
     :return _OutsideRead: The read.
     """
     sweep = probe_outside_sweep(entry)
+    if (
+        published_generation_id is not None
+        and sweep.selection.published_id != published_generation_id
+    ):
+        raise McpToolError(
+            "That generation is no longer the experiment's available publication. "
+            "Read get_run_status by experiment id for the current publication."
+        )
     if not sweep.found:
         raise NeverRunError(entry.id)
-    current = sweep.selection.current_id
+    generation_id = published_generation_id or sweep.selection.current_id
     catalog_experiment = entry.experiment
     visible_params_at_launch: VisibleParamsPolicy | None = None
-    if current is None:
+    if generation_id is None:
         # Something holds the lock before any generation exists, so no study can be read yet.
         snapshot = capture_pre_generation_result_snapshot(catalog_experiment)
     else:
         left_behind = False
         try:
-            generation = _load_generation_provenance(_experiment_dir(catalog_experiment), current)
+            generation = _load_generation_provenance(
+                _experiment_dir(catalog_experiment), generation_id
+            )
             experiment, visible_params_at_launch = generation.experiment, generation.visible_params
             if _artifact_root_identity(experiment) != entry.artifact_root:
                 raise WinnerIntegrityError("The recorded workdir points to another artifact root")
@@ -315,7 +329,7 @@ def _read_outside_sweep(entry: RegisteredExperiment) -> _OutsideRead:
             require_reachable_journal("experiment", entry.id, experiment)
             live_status, views = read_result(
                 experiment,
-                generation_id=current,
+                generation_id=generation_id,
                 comparison_experiment=catalog_experiment,
                 selection=sweep.selection,
             )
@@ -336,7 +350,7 @@ def _read_outside_sweep(entry: RegisteredExperiment) -> _OutsideRead:
             plan_length = len(snapshot.status.result_phase_plan)
             matches = generation_config_matches(
                 catalog_experiment,
-                current,
+                generation_id,
                 _experiment_semantic_fingerprint(experiment, phase_count=plan_length),
                 phase_count=plan_length,
                 load=lambda _: generation,
@@ -375,7 +389,10 @@ def outside_status(entry: RegisteredExperiment) -> JsonObject:
 
 
 def outside_winners(
-    entry: RegisteredExperiment, current_policy: Callable[[], VisibleParamsPolicy]
+    entry: RegisteredExperiment,
+    current_policy: Callable[[], VisibleParamsPolicy],
+    *,
+    published_generation_id: str | None = None,
 ) -> JsonObject:
     """Build the ``get_run_results`` payload of an experiment's sweep on disk.
 
@@ -384,6 +401,7 @@ def outside_winners(
 
     :param RegisteredExperiment entry: The experiment to read.
     :param Callable[[], VisibleParamsPolicy] current_policy: Policy getter evaluated after the result read.
+    :param str | None published_generation_id: Publication to read instead of current activity.
     :raises LockProbeUnavailableError: The experiment's lock file cannot be probed.
     :raises NeverRunError: The experiment never ran.
     :raises JournalLeftBehindByMoveError: Its generation recorded its journal before the
@@ -391,8 +409,7 @@ def outside_winners(
     :raises RunPersistentStateUnavailableError: Its persistent state is unreadable.
     :return JsonObject: The payload, without ``catalog_status``.
     """
-    read = _read_outside_sweep(entry)
-    current = read.sweep.selection.current_id
+    read = _read_outside_sweep(entry, published_generation_id=published_generation_id)
     visible_params = current_policy()
     result = winners_payload(
         entry.id,
@@ -405,7 +422,11 @@ def outside_winners(
             if read.visible_params_at_launch is None
             else intersect_visible_params(read.visible_params_at_launch, visible_params)
         ),
-        run_generation=current,
+        run_generation=read.sweep.selection.current_id,
     )
-    result["failure"] = read.sweep.run_payload(read.status.publication_integrity)["failure"]
+    result["failure"] = (
+        read.sweep.run_payload(read.status.publication_integrity)["failure"]
+        if published_generation_id is None
+        else outside_sweep_failure("published", read.status.publication_integrity)
+    )
     return result

@@ -23,6 +23,7 @@ from phasesweep.formats import ARTIFACT_ROOT_BINDING_SCHEMA_VERSION
 from phasesweep.mcp.errors import (
     CatalogEntryInvalidError,
     CatalogError,
+    McpToolError,
     NeverRunError,
     OutsideSweepCancelRefusedError,
     PermissionDeniedError,
@@ -324,7 +325,7 @@ def test_run_scoped_read_rereads_pending_snapshot_after_runner_exit(
 def test_run_scoped_live_read_follows_a_runner_that_ends_during_it(
     published_run: PublishedRunTerminal, monkeypatch: pytest.MonkeyPatch, ending: str
 ) -> None:
-    """A live read whose runner ends meanwhile gives the frozen result it saved, or none and the recovery a dead runner needs."""
+    """Prefer a frozen result when the runner stops, or its current generation when it dies."""
     app, _registry, store, handle, complete = published_run
     if ending == "finishes":
         write_run_status(store, **{**complete, "result_snapshot_state": "pending"})
@@ -355,9 +356,9 @@ def test_run_scoped_live_read_follows_a_runner_that_ends_during_it(
         assert payload["result_source"] == "frozen_run_snapshot"
         assert payload["winner_count"] == 1
     else:
-        assert payload["result_source"] == "terminal_snapshot_unavailable"
-        assert payload["winner_count"] == 0
-        assert payload["failure"]["code"] == "cleanup_uncertain"
+        assert payload["result_source"] == "current_shared_study"
+        assert payload["winner_count"] == 1
+        assert payload["failure"]["code"] == "result_snapshot_unavailable"
 
 
 def test_latest_run_and_visibility_follow_the_launch_root(
@@ -431,6 +432,11 @@ def test_run_winner_visibility_intersects_launch_and_restarted_catalog_policy(
 
     for reference in (run_id, "srv"):
         assert restarted.winners(run_id=reference)["phases"][0]["params"] == {
+            name: value if name in visible else "<redacted>"
+            for name, value in published.params.items()
+        }
+        explicit = restarted.winners(run_id=reference, published_generation_id=run_id)
+        assert explicit["phases"][0]["params"] == {
             name: value if name in visible else "<redacted>"
             for name, value in published.params.items()
         }
@@ -700,6 +706,12 @@ def test_a_cli_sweep_after_an_mcp_run_is_the_latest_and_the_run_keeps_its_snapsh
 
     assert app.latest_run("srv")["run"]["run_id"] == "srv"
     assert app.status(run_id=run_id)["result_source"] == "frozen_run_snapshot"
+    current = app.winners("srv")["published_generation_id"]
+    assert isinstance(current, str) and current != run_id
+    with pytest.raises(McpToolError, match="did not report that publication"):
+        app.winners(run_id, published_generation_id=current)
+    with pytest.raises(McpToolError, match="no longer the experiment"):
+        app.winners("srv", published_generation_id=run_id)
 
 
 def _launch_after_cli_sweep(
@@ -739,15 +751,20 @@ def test_an_mcp_launch_refused_before_a_generation_stays_newer_than_the_cli_swee
         "experiment_busy",
         True,
     )
+    result = app.winners(handle.run_id)
+    assert result["represented_generation_id"] is None
+    published = result["published_generation_id"]
+    assert isinstance(published, str)
+    assert app.winners(handle.run_id, published_generation_id=published)["winner_count"] == 1
 
     _top_up(experiment)
     assert app.latest_run("srv")["run"]["run_id"] == "srv"
 
 
-def test_a_later_cli_generation_supersedes_an_mcp_run_awaiting_recovery(
+def test_a_later_cli_generation_supersedes_a_killed_mcp_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A CLI sweep run after an MCP runner died is the experiment's latest, while the dead run keeps asking for its recovery."""
+    """A later CLI sweep supersedes the killed runner, whose historical snapshot remains unavailable."""
     app, experiment, store, handle = _launch_after_cli_sweep(tmp_path, monkeypatch)
     assert handle.pid_starttime is not None
     store.update(replace(handle, pid_starttime=handle.pid_starttime + 1))
@@ -759,8 +776,8 @@ def test_a_later_cli_generation_supersedes_an_mcp_run_awaiting_recovery(
     assert latest is not None
     assert (latest.run_id, latest.state, latest.recovery_required) == (
         handle.run_id,
-        "running",
-        True,
+        "failed",
+        False,
     )
 
     _top_up(experiment)
@@ -768,7 +785,9 @@ def test_a_later_cli_generation_supersedes_an_mcp_run_awaiting_recovery(
     latest = GetLatestRunResult.model_validate(app.latest_run("srv")).run
     assert latest is not None
     assert (latest.run_id, latest.state, latest.recovery_required) == ("srv", "succeeded", False)
-    assert app.status(handle.run_id)["run"]["recovery_required"] is True
+    old = app.winners(handle.run_id)
+    assert old["result_source"] == "terminal_snapshot_unavailable"
+    assert old["winner_count"] == 0
 
 
 def test_an_experiment_that_never_ran_has_no_run_and_no_sweep_to_read(tmp_path: Path) -> None:

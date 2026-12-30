@@ -976,10 +976,8 @@ class RunStore:
     def observe(self, handle: RunHandle, *, view: RunnerView | None = None) -> RunObservation:
         """Read and classify one run without mutating its persisted evidence.
 
-        A dead or unverifiable runner without terminal evidence stays running until recovery
-        reconciles its cleanup: its trials may still run after its locks are gone, so it keeps
-        blocking a launch of its experiment. Another experiment waits only for its trainers,
-        which hold its sweep marker.
+        A dead local runner leaves its trainers to the next launch. A foreign runner's
+        released lease, recorded cleanup uncertainty or unfinished snapshot needs recovery.
 
         :param RunHandle handle: Run whose state and recovery facts are needed.
         :param RunnerView | None view: Runner visibility already derived for this decision.
@@ -1010,24 +1008,17 @@ class RunStore:
             and not (gone and cleanup_confirmed is not False)
             and self.cleanup_uncertain(handle)
         )
-        needs_recovery_evidence = cleanup_confirmed is False or (
-            status is None and handle.launch_state == "spawned" and not runner_alive and not gone
-        )
-        cleanup_recovered = needs_recovery_evidence and self.cleanup_recovery(handle) is not None
+        cleanup_recovered = cleanup_confirmed is False and self.cleanup_recovery(handle) is not None
         terminal_cleanup_uncertain = cleanup_confirmed is False and not cleanup_recovered
-        cleanup_recovery = marker_reserves or terminal_cleanup_uncertain
+        # A released lease in another PID namespace says nothing about the runner's group.
+        foreign_exit = status is None and view.visibility == "absent"
+        cleanup_recovery = marker_reserves or terminal_cleanup_uncertain or foreign_exit
         snapshot_recovery = (
             status is not None
             and status.get("result_snapshot_state") == "pending"
             and not runner_alive
         )
         launch_outcome_unknown = handle.launch_state == "launching" and status is None
-        dead_without_status = (
-            handle.launch_state == "spawned"
-            and status is None
-            and view.visibility in {"observable", "absent"}
-            and not runner_alive
-        )
         if cleanup_recovery and not gone:
             state: RunState = "running"
         elif status is not None:
@@ -1044,10 +1035,10 @@ class RunStore:
         elif launch_outcome_unknown or runner_alive:
             state = "running"
         else:
-            state = "failed" if gone or cleanup_recovered else "running"
+            state = "failed"
         return RunObservation(
             state,
-            launch_outcome_unknown or dead_without_status or cleanup_recovery or snapshot_recovery,
+            launch_outcome_unknown or cleanup_recovery or snapshot_recovery,
             cleanup_recovery,
             snapshot_recovery,
             status,

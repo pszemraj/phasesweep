@@ -4,7 +4,7 @@ Call `list_experiments`, then `inspect_experiment`, and relay its `warnings`. Ke
 
 When reconnecting without that ID, call `get_latest_run`. If `found` is false, stop and report it with any `catalog_status.remediation`. Otherwise use `run.run_id`. If it is the experiment ID, it follows the newest activity.
 
-Repeat `await_run` while `run.state` is `running` and `run.recovery_required` is false. If the run fails or needs recovery, relay `run.failure` and any remediation. When polling ends, call `get_run_results` even after failure or cancellation. Report retained winners and `missing_phases`. Explain which comparisons remain incomplete.
+Repeat `await_run` while `run.state` is `running` and `run.recovery_required` is false. If the run fails or needs recovery, relay `run.failure` and any remediation. When polling ends, call `get_run_results` even after failure or cancellation. Report winners and `missing_phases`. If an earlier `published_generation_id` is available, pass it back to `get_run_results` to read that publication and identify it as the earlier result. Explain which comparisons remain incomplete.
 
 A compatible continuation can reuse finished trials after a training code change. The `code_revision` check flags rankings that mix code versions.
 

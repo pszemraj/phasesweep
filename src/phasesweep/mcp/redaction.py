@@ -78,6 +78,7 @@ def _result_fields(
     """
     return {
         "result_source": result_source,
+        "published_generation_id": status.published_generation_id,
         "represented_generation_id": status.represented_generation_id,
         "run_wrote_generation": (
             None
@@ -304,7 +305,6 @@ def status_payload(
         ),
         **delivery,
         "current_generation_id": status.current_generation_id,
-        "published_generation_id": status.published_generation_id,
         "is_published": status.is_published,
         "result_phase_plan": list(status.result_phase_plan),
         "phases": phases,

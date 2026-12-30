@@ -1340,4 +1340,5 @@ def _mismatch_refusal(
         f"Study {study_name!r} was created with a different config. Changed: "
         f"{capped_listing(entries)}.",
         remediation=step,
+        changed_keys=tuple(path for path, _old, _new in changes),
     )

@@ -44,6 +44,7 @@ from tests.mcp_helpers import (
     ALLOW_SIDE_EFFECTS,
     SEEDED_RANDOM,
     acknowledged_launch,
+    call_mcp_tool,
     fail_prepared_snapshot_reads,
     make_mcp_app,
     run_claimed_runner,
@@ -166,6 +167,41 @@ def test_damaged_storage_recovery_unblocks_launches(tmp_path: Path) -> None:
 
 
 @pytest.mark.integration
+def test_trainer_can_inherit_pythonpath_without_changing_runner_imports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The detached runner imports its installation and the trainer imports its ambient package."""
+    packages = tmp_path / "packages"
+    packages.mkdir()
+    (packages / "trainer_package.py").write_text("value = 42\n", encoding="utf-8")
+    (packages / "phasesweep.py").write_text(
+        'raise RuntimeError("the runner imported a trainer module")\n', encoding="utf-8"
+    )
+    monkeypatch.setenv("PYTHONPATH", str(packages))
+    trainer = write_constant_trainer(tmp_path)
+    trainer.write_text(
+        "import trainer_package\nassert trainer_package.value == 42\n"
+        + trainer.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    experiment = make_experiment(
+        experiment="srv",
+        persistent=tmp_path,
+        trainer=trainer,
+        phases=[Phase(name="p", n_trials=1, sampler=SEEDED_RANDOM, search_space={})],
+    ).model_copy(update={"execution": ExecutionContext(inherit_env="all")})
+    config = write_experiment_config(tmp_path / "srv.yaml", experiment)
+    catalog = write_srv_catalog(tmp_path, config, allow=ALLOW_SIDE_EFFECTS)
+    app, _registry, store = make_mcp_app(catalog)
+
+    run_id = app.launch("srv")["run_id"]
+    assert isinstance(run_id, str)
+    finished = wait_for_mcp_run(app, run_id, timeout=15, until_running_trial=False)
+    assert finished == "succeeded", store.log_path(run_id).read_text(encoding="utf-8")
+    assert app.winners(run_id)["winner_count"] == 1
+
+
+@pytest.mark.integration
 def test_preflight_failure_is_actionable_through_run_reads(tmp_path: Path) -> None:
     """A run refused over a changed config reports the same path-free failure through every run read."""
     config = tmp_path / "srv.yaml"
@@ -214,9 +250,23 @@ def test_preflight_failure_is_actionable_through_run_reads(tmp_path: Path) -> No
             False,
         )
         assert FRESH_STUDY in failure["remediation"]
+        assert "`trial_command`" in failure["remediation"]
+        assert "--verbose" not in failure["remediation"]
         assert str(tmp_path) not in failure["remediation"]
     assert status["phases"][0]["attempts_this_run"] == 0
     assert winners["winner_count"] == 0
+    published = winners["published_generation_id"]
+    assert isinstance(published, str)
+    assert winners["represented_generation_id"] is None
+    result = call_mcp_tool(
+        app, "get_run_results", {"run_id": run_id, "published_generation_id": published}
+    )
+    assert not result.isError
+    assert result.structuredContent is not None
+    assert result.structuredContent["represented_generation_id"] == published
+    assert result.structuredContent["winner_count"] == 1
+    assert result.structuredContent["failure"] is None
+    assert result.structuredContent["published_config_matches_current"] is False
 
 
 @pytest.mark.integration

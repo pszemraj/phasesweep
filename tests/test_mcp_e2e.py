@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import signal
 import sys
 import threading
 import time
@@ -13,6 +15,8 @@ from pathlib import Path
 
 import pytest
 
+from phasesweep.config.models import Phase
+from phasesweep.config.search import FloatParam, Sampler
 from phasesweep.mcp import agent_prompt_text
 from phasesweep.mcp.errors import (
     ExperimentBusyError,
@@ -45,8 +49,10 @@ from tests.mcp_helpers import (
     side_effect_app,
     slow_mcp_config_text,
     wait_for_mcp_run,
+    write_mcp_catalog,
     write_mcp_config_catalog,
 )
+from tests.recovery_helpers import RerunHarness
 
 MONITOR_DEADLINE_SECONDS = 300.0
 DISPATCH_DEADLINE_SECONDS = 30.0
@@ -199,6 +205,127 @@ def test_launch_then_cancel_from_restarted_server_then_relaunch(tmp_path: Path) 
         cancel_mcp_run_quietly(app, run_id)
         if second_run_id is not None:
             cancel_mcp_run_quietly(app, second_run_id)
+
+
+@pytest.mark.parametrize("resume_with_cli", [False, True], ids=["mcp", "cli-then-mcp"])
+def test_a_new_launch_keeps_the_trainer_of_a_killed_runner(
+    harness: RerunHarness, resume_with_cli: bool
+) -> None:
+    """The next authorized sweep waits for useful orphan training and settles the trial once."""
+    phase = Phase(
+        name="lr",
+        n_trials=1,
+        gpu_policy="none",
+        sampler=Sampler(type="random", seed=0),
+        search_space={"lr": FloatParam(type="float", low=1e-5, high=1e-2, log=True)},
+    )
+    second = Phase(
+        name="decay",
+        inherits=["lr"],
+        n_trials=2,
+        gpu_policy="none",
+        sampler=Sampler(type="random", seed=0),
+        search_space={"weight_decay": FloatParam(type="float", low=0.0, high=0.1)},
+    )
+    experiment = harness.experiment("killed", phase).model_copy(update={"phases": [phase, second]})
+    config = harness.config(experiment)
+    catalog = write_mcp_catalog(harness.root, {"srv": config}, allow=ALLOW_SIDE_EFFECTS)
+    app, _registry, store = make_mcp_app(catalog)
+    (harness.gate / "hold-1").touch()
+    first = app.launch("srv")["run_id"]
+    assert isinstance(first, str)
+    final = None
+    try:
+        deadline = time.monotonic() + 15
+        while not (harness.gate / "reached-1").exists():
+            assert time.monotonic() < deadline, store.log_path(first).read_text()
+            time.sleep(0.05)
+        handle = store.get(first)
+        assert handle is not None and handle.pid is not None
+        os.kill(handle.pid, signal.SIGKILL)
+        while store.launch_lease_held(first) is not False:
+            assert time.monotonic() < deadline, store.log_path(first).read_text()
+            time.sleep(0.05)
+        app, _registry, store = make_mcp_app(catalog)
+        stopped_result = app.winners(first)
+        assert stopped_result["represented_generation_id"] == first
+        assert stopped_result["winner_count"] == 1
+        assert stopped_result["missing_phases"] == ["decay"]
+
+        if resume_with_cli:
+            proc = harness.spawn(config, cwd=config.parent)
+            resumed_log = harness.log
+        else:
+            final = app.launch("srv")["run_id"]
+            assert isinstance(final, str)
+            resumed_log = store.log_path(final)
+        while "left by an earlier run; waiting for its result" not in resumed_log.read_text():
+            if resume_with_cli:
+                assert proc.poll() is None, resumed_log.read_text()
+            assert time.monotonic() < deadline, resumed_log.read_text()
+            time.sleep(0.05)
+        harness.release()
+
+        if resume_with_cli:
+            assert proc.wait(timeout=15) == 0, resumed_log.read_text()
+            final = app.launch("srv")["run_id"]
+        assert isinstance(final, str)
+        finished = wait_for_mcp_run(app, final, timeout=15, until_running_trial=False)
+        assert finished == "succeeded", store.log_path(final).read_text()
+        assert len(list((harness.gate / "launches").glob("*/*"))) == 3
+        result = app.winners(final)
+        assert result["winner_count"] == 2
+        assert app.status(first)["run"]["recovery_required"] is False
+    finally:
+        harness.release()
+        cancel_mcp_run_quietly(app, first)
+        if isinstance(final, str):
+            cancel_mcp_run_quietly(app, final)
+
+
+def test_cancelled_top_up_keeps_the_previous_publication_available(harness: RerunHarness) -> None:
+    """A stopped top-up reports its own completeness and links the retained publication."""
+    phase = Phase(
+        name="lr",
+        n_trials=1,
+        gpu_policy="none",
+        sampler=Sampler(type="random", seed=0),
+        search_space={"lr": FloatParam(type="float", low=1e-5, high=1e-2, log=True)},
+    )
+    experiment = harness.experiment("top_up", phase)
+    config = harness.config(experiment)
+    catalog = write_mcp_catalog(harness.root, {"srv": config}, allow=ALLOW_SIDE_EFFECTS)
+    app, _registry, store = make_mcp_app(catalog)
+    published = app.launch("srv")["run_id"]
+    assert isinstance(published, str)
+    try:
+        finished = wait_for_mcp_run(app, published, timeout=15, until_running_trial=False)
+        assert finished == "succeeded", store.log_path(published).read_text()
+    finally:
+        cancel_mcp_run_quietly(app, published)
+    top_up = experiment.model_copy(update={"phases": [phase.model_copy(update={"n_trials": 2})]})
+    harness.config(top_up)
+    (harness.gate / "hold-1").touch()
+
+    run_id = app.launch("srv")["run_id"]
+    assert isinstance(run_id, str)
+    try:
+        deadline = time.monotonic() + 15
+        while not (harness.gate / "reached-1").exists():
+            assert time.monotonic() < deadline, store.log_path(run_id).read_text()
+            time.sleep(0.05)
+        assert app.cancel(run_id)["state"] == "cancelled"
+        latest = app.winners(run_id)
+        assert latest["represented_generation_id"] == run_id
+        assert latest["published_generation_id"] == published
+        assert latest["winner_count"] == 0
+        assert latest["failure"]["code"] == "cancelled"
+        last_success = app.winners(run_id, published_generation_id=published)
+        assert last_success["represented_generation_id"] == published
+        assert last_success["winner_count"] == 1
+        assert last_success["failure"] is None
+    finally:
+        cancel_mcp_run_quietly(app, run_id)
 
 
 def test_sweep_guard_serializes_mcp_sweeps(tmp_path: Path) -> None:

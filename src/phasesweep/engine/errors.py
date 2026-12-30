@@ -21,6 +21,23 @@ class StudyFingerprintMismatchError(PhaseSweepError):
 
     default_action: ClassVar[OperatorAction] = OperatorAction.FRESH_NAMESPACE
 
+    def __init__(
+        self,
+        *args: object,
+        action: OperatorAction | None = None,
+        remediation: str | None = None,
+        changed_keys: tuple[str, ...] = (),
+    ) -> None:
+        """Create a refusal that can report config keys without its private values.
+
+        :param object args: Exception arguments; the first is the message.
+        :param OperatorAction | None action: Override the refusal's default action.
+        :param str | None remediation: The next step for the operator, defaults to none.
+        :param tuple[str, ...] changed_keys: Config keys or environment variable names that differ.
+        """
+        super().__init__(*args, action=action, remediation=remediation)
+        self.changed_keys = changed_keys
+
 
 class ResumeSelectionChangedError(StudyFingerprintMismatchError):
     """A resume would skip a phase whose winner was selected under a config that has since changed."""

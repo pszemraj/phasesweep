@@ -166,6 +166,7 @@ def mcp_experiment_fields(
     fields: dict[str, object] = {
         "experiment": name,
         "workdir": str(tmp_path / "runs" / name),
+        "storage": f"journal:///{tmp_path}/{name}.journal" if with_storage else None,
         "trial_command": "python train.py --out {trial_dir}/r.json {overrides}",
         "metric": {"name": "loss", "goal": "minimize", **json_metric("loss", path="r.json")},
         "phases": [
@@ -174,8 +175,6 @@ def mcp_experiment_fields(
             )
         ],
     }
-    if with_storage:
-        fields["storage"] = f"journal:///{tmp_path}/{name}.journal"
     fields.update(overrides)
     return fields
 

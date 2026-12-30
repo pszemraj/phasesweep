@@ -258,21 +258,24 @@ def test_inspection_relays_plan_warnings_without_any_config_value(tmp_path: Path
 def test_inspection_names_the_listed_variables_the_trainer_would_start_without(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A listed name the server lacks is reported, and so is ``PYTHONPATH``, which the runner never receives; one the server has or ``env`` supplies is not."""
+    """Name unset or stripped variables without disclosing values the trainer inherits."""
     monkeypatch.delenv("PS_TEST_MCP_UNSET", raising=False)
     monkeypatch.setenv("PS_TEST_MCP_SET", "SECRET_SET")
     monkeypatch.setenv("PYTHONPATH", "/SECRET_SOURCE_TREE")
+    monkeypatch.setenv("PYTHONHOME", "/SECRET_PYTHON_HOME")
 
     warnings = _inspected_warnings(
         tmp_path,
         execution=ExecutionContext(
             passthrough_env=["PS_TEST_MCP_UNSET", "PS_TEST_MCP_SET", "PS_TEST_MCP_FROM_ENV"],
-            inherit_env=["PYTHONPATH"],
+            inherit_env=["PYTHONPATH", "PYTHONHOME"],
         ),
         env={"PS_TEST_MCP_FROM_ENV": "SECRET_ENV"},
     )
 
     assert len(warnings) == 2
-    for name in ("PS_TEST_MCP_UNSET", "PYTHONPATH"):
+    for name in ("PS_TEST_MCP_UNSET", "PYTHONHOME"):
         assert sum(f"`{name}`" in warning for warning in warnings) == 1
-    assert_no_sensitive(warnings, ["SECRET_SET", "/SECRET_SOURCE_TREE", "SECRET_ENV"])
+    assert_no_sensitive(
+        warnings, ["SECRET_SET", "/SECRET_SOURCE_TREE", "/SECRET_PYTHON_HOME", "SECRET_ENV"]
+    )

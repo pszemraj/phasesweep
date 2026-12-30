@@ -214,6 +214,7 @@ def run_worker(
                         # keeps or drops the user site as the controller does, so it imports
                         # the installation the controller checked for.
                         *(["-s"] if sys.flags.no_user_site else []),
+                        *(["-E"] if sys.flags.ignore_environment else []),
                         "-P",
                         str(worker_path),
                         str(request_path),

@@ -40,8 +40,8 @@ def sweeps_running_text(
         f"Another sweep or its trainer is running on this machine{f' ({named})' if named else ''}, "
         "and this config's allow_concurrent_sweeps is false."
     ) + "".join(
-        f" Run {run_id!r} needs recovery: its runner died and a trainer it started still runs. "
-        f"Ask the user to {recover_run_step(run_id)}."
+        f" A trainer of run {run_id!r} outlived its runner. Wait for it to finish before "
+        f"retrying. To stop it, ask the user to {recover_run_step(run_id)}."
         for run_id in dead
     )
 

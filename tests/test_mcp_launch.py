@@ -320,13 +320,14 @@ def test_restarted_server_reaps_abandoned_transaction_before_retry(
 def test_launch_hardens_runner_interpreter_flags_and_environment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The runner keeps the server's user-site setting and drops the startup-path overrides, so it imports what the server did and nothing from the project."""
+    """The runner keeps the server's user-site setting and ignores the trainer's import path."""
     # Only the module that builds the command sees the server's flags; sys itself stays real.
     server_sys = SimpleNamespace(executable=sys.executable, flags=SimpleNamespace(no_user_site=1))
     monkeypatch.setattr(mcp_tools, "sys", server_sys)
-    dropped = ("PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "PYTHONEXECUTABLE")
+    dropped = ("PYTHONHOME", "PYTHONSTARTUP", "PYTHONEXECUTABLE")
     for name in dropped:
         monkeypatch.setenv(name, str(tmp_path / "project"))
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path / "packages"))
     monkeypatch.setenv("PHASESWEEP_KEEP_ME", "kept")
     _config, app, _registry, _store = side_effect_app(tmp_path)
     captured = patch_popen_capture(monkeypatch)
@@ -334,8 +335,9 @@ def test_launch_hardens_runner_interpreter_flags_and_environment(
     app.launch("srv")
 
     # The flags must precede the script, or the interpreter passes them to the script.
-    assert captured["cmd"][:4] == [sys.executable, "-s", "-P", str(RUNNER_SCRIPT_PATH)]
+    assert captured["cmd"][:5] == [sys.executable, "-s", "-E", "-P", str(RUNNER_SCRIPT_PATH)]
     assert not set(dropped) & set(captured["env"])
+    assert captured["env"]["PYTHONPATH"] == str(tmp_path / "packages")
     assert captured["env"]["PHASESWEEP_KEEP_ME"] == "kept"
 
 

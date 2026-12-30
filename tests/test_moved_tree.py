@@ -680,7 +680,7 @@ def test_a_copied_catalog_cannot_control_the_originals_run(tmp_path: Path, runne
             assert handle is not None and handle.pid is not None
             os.kill(handle.pid, signal.SIGKILL)
             assert wait_for_condition(
-                lambda: app.status(run_id)["run"]["recovery_required"] is True,
+                lambda: app.status(run_id)["run"]["state"] == "failed",
                 timeout=60,
                 interval=0.05,
             ), "the runner died"
@@ -693,6 +693,7 @@ def test_a_copied_catalog_cannot_control_the_originals_run(tmp_path: Path, runne
             ending = _trainer_ending(original)
             assert ending["return_code"] == 0, ending
     finally:
+        hold.unlink(missing_ok=True)
         cancel_mcp_run_quietly(app, run_id)
 
 

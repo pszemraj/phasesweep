@@ -12,6 +12,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from phasesweep.config.models import Experiment
+from phasesweep.engine.read import _read_generation_selection
 from phasesweep.engine.run import PublicationHook, TerminalReport, run_experiment
 from phasesweep.engine.state import Winner
 from phasesweep.errors import PhaseSweepError, ProcessCleanupUncertainError
@@ -448,9 +449,9 @@ def main(argv: list[str] | None = None) -> int:
             status.pop("result_publication_generation_id", None)
         if result_snapshot is None and terminal_report is None and config is not None:
             try:
-                result_snapshot = capture_pre_generation_result_snapshot(config).model_dump(
-                    mode="json"
-                )
+                result_snapshot = capture_pre_generation_result_snapshot(
+                    config, published_generation_id=_read_generation_selection(config).published_id
+                ).model_dump(mode="json")
             except Exception as exc:  # preserve the terminal engine failure
                 result_snapshot_error = type(exc).__name__
             else:

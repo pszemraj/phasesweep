@@ -169,10 +169,10 @@ def test_operator_recovery_clears_no_status_cleanup_uncertainty(
 def test_the_relayed_recover_run_step_recovers_a_first_run_killed_before_its_claim(
     tmp_path: Path,
 ) -> None:
-    """The recover-run command a status read relays works as printed: a first run killed before its claim has no tree, so it refuses, names the empty directory that says so, and with it recovers the run."""
+    """Resolve a recorded cleanup uncertainty before the first claim using the relayed recovery step."""
     config, app, registry, store = side_effect_app(tmp_path)
     run_id = "srv-killed-before-claim"
-    handle = stage_dead_run(store, run_id, config, "srv", cleanup_uncertain=False)
+    handle = stage_dead_run(store, run_id, config, "srv", cleanup_uncertain=True)
     root = Path(handle.artifact_root)
 
     remediation = app.status(run_id=run_id)["run"]["failure"]["remediation"]
