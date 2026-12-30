@@ -26,7 +26,7 @@ pip install git+https://github.com/pszemraj/phasesweep.git@main
 
 ## Quality gates
 
-Exercise changed runnable code with minimal input first. Check storage, publication and recovery changes after a restart or interruption. During iteration, run the checks below and the changed subsystem's tests. Complete qualification uses [both non-live lanes](#test-tiers).
+Exercise changed runnable code with minimal input first. Check storage, publication and recovery changes after a restart or interruption. During iteration, run the checks below and the changed subsystem's tests. For final qualification, run the static checks and [both non-live test lanes](#test-tiers).
 
 ```bash
 pytest -m "contract and not live"
@@ -96,14 +96,14 @@ pytest -m "not live and signals_own_pid"
 
 Both lanes run on Linux and macOS and together cover the same cases as plain `pytest`. Tests that require Linux procfs or PID namespaces skip on macOS. Simulated macOS discovery exercises MPS host leases in `tests/test_gpu_macos.py`. The native identity test in `tests/test_darwin_process.py` requires a Mac.
 
-Rerun only failing node IDs serially before diagnosing them. If contention could have caused a failure, wait for an idle machine for the rerun. The duration-report options work in both lanes. Default `addopts` already include `-q`.
+Rerun only failing node IDs serially before diagnosing them. If contention could have caused a failure, wait for an idle machine for the rerun. The duration-report options work in both lanes. Default `addopts` already include `-q`, so use another `-q` only when you want to hide the final count.
 
 > [!NOTE]
-> A command-line `-m` replaces the `-m 'not live and not reference_trainers'` in `addopts`. Include both exclusions when using a broad marker expression for ordinary testing.
+> A command-line `-m` replaces the default live and reference-trainer exclusions. For example, use `-m "integration and not live and not reference_trainers"` to run ordinary integration tests.
 
 `@pytest.mark.live` tests use real host hardware or a live external service. The [GPU discovery test](../tests/test_gpu_pool.py) checks index 0 against `nvidia-smi` and skips if the utility or CUDA devices are absent.
 
-The W&B round trip in `tests/test_wandb_live.py` runs a two-phase W&B-only sweep with a pure-Python trainer. It checks the per-attempt W&B run IDs and captured objectives, publication, inherited parameters, and a replay that reads no W&B state. Its resume test kills a trial's runner after the first attempt's rows reach W&B and checks that each attempt logs its own run, named by its attempt ID, and that the rerun's `eval/loss.min` objective with `merge_attempts: true` is scored from the retained history of both runs. A failure prints the runs' URLs, states, summaries and histories. W&B can serve a finished run's summary minutes late, so each read may wait up to its 600-second budget and a test can take tens of minutes.
+The [live W&B tests](../tests/test_wandb_live.py) run a two-phase W&B-only sweep and a separate checkpoint retry with a pure-Python trainer. The sweep checks per-attempt run IDs, captured objectives, inheritance, publication and replay without remote reads. The retry kills the runner after the first attempt logs rows, then verifies a distinct W&B run for each attempt and an `eval/loss.min` score from both histories with `merge_attempts: true`. A failure prints the runs' URLs, states, summaries and histories. Each test sets the extractor's wait budget to 600 seconds, so delayed W&B summaries can make a test take tens of minutes.
 
 Install the W&B SDK and use credentials with write access to the named project. The tests skip if `PHASESWEEP_WANDB_ENTITY` or `PHASESWEEP_WANDB_PROJECT` is unset. Set `PHASESWEEP_WANDB_BASE_URL` to test another W&B server.
 
@@ -126,7 +126,7 @@ The autouse `guard_runner_signals` fixture in `tests/conftest.py` intercepts in-
 
 The supported Optuna range is `>=4.6,<4.10`. PhaseSweep relies on its local storage and sampler internals for read-only inspection and position-seeded draws. `tests/test_draw_positions.py::test_model_samplers_resume_exactly_as_an_uninterrupted_run` exercises TPE and CMA-ES after reopening the study. Validate those behaviors before widening the range.
 
-The W&B reader supports `>=0.28,<0.29`. Tests exercise that SDK's summary decoding and error behavior with controlled responses, plus supervised worker fixtures for deadlines, cleanup faults, and recovery; only the live W&B round trip reaches the service. Input tests use the real Hydra 1.3 parser and entrypoint; rendering itself has no Hydra runtime dependency.
+The W&B reader supports `>=0.28,<0.29`. Tests exercise that SDK's summary decoding and error behavior with controlled responses and use supervised worker fixtures for deadlines, cleanup faults and recovery. The live tests above reach W&B. Input tests use the Hydra 1.3 parser and entry point. Rendering works without Hydra installed.
 
 ### Shared test setup
 
@@ -166,12 +166,12 @@ Versions already uploaded to PyPI cannot be replaced; duplicate uploads fail vis
 
 ## Package map
 
-- `phasesweep.config`: Pydantic Experiment models, strict YAML loading, and shared config `--set` path edits (`run_overrides`).
-- `phasesweep.engine`: phase orchestration, fingerprints, local persistence, immutable generation publication, and read-only status.
+- `phasesweep.config` defines the Pydantic experiment models, loads YAML and applies shared `--set` path edits in `run_overrides`.
+- `phasesweep.engine` runs the phases, manages persistence and publication, and provides read-only views.
 - `phasesweep.evidence` implements JSON, envelope, log, W&B and MLflow extraction and gates. `evidence/baseline.py` records the pre-launch file stamps for [rerun and re-read attribution](invariants.md#33-a-trials-rerun-continues-in-its-directory-alone-and-the-files-there-are-the-trials-result).
 - `phasesweep.reporting`: trainer-side JSON-envelope objective writer.
 - `phasesweep.tracking`: MLflow run bindings, supervised controller operations, result delivery, and upload retries.
-- `phasesweep.runtime`: subprocess supervision, GPU leases, locks, local storage URLs, override rendering, and the terminal primitives of human-readable output (`runtime/terminal.py`: the colour decision, terminal width, prose wrapping, display paths). Keep `runtime/supervisor.py` stdlib-only; see the [launch ordering](invariants.md#9-nothing-runs-before-its-process-identity-is-durable).
+- `phasesweep.runtime` provides subprocess supervision, GPU leases, file locks, local storage URLs and override rendering. Its `terminal` module determines colour, width, wrapping and display paths. Keep `runtime/supervisor.py` stdlib-only for the [launch ordering](invariants.md#9-nothing-runs-before-its-process-identity-is-durable).
 - `phasesweep.mcp` owns the catalog registry, stdio server, detached runner, durable run handles, frozen snapshots and operator recovery. `mcp/failures.py` builds failure payloads and `mcp/outside_sweeps.py` reads sweeps started outside MCP. See [sweeps started outside MCP](mcp.md#sweeps-started-outside-mcp).
 - `phasesweep.cli`: Click command surface.
 - `phasesweep.next_steps` builds the CLI continuation and inspection commands through `config_command` and reports the pending uploads of an idle sweep. See [Following a run](runtime.md#following-a-run).
@@ -207,14 +207,15 @@ Within `phasesweep.engine`, responsibilities map to modules as follows:
 | Resume selection and continuation preflight | `resume`, `study_policy`, `guards` |
 | The trainer environment a study's trials share, and the launch checks on it, the trainer directory and the trial program | `launch_environment` |
 | Ledger storage and read-only ledger inspection | `ledger` |
-| Locks and stale-attempt cleanup | `locking`, `attempts`, `cleanup` |
+| Experiment locks and sweep markers | `locking` |
+| Attempt registry, recovery and waiting for surviving trainers | `attempts`, `cleanup` |
 | Root ownership and retained evidence checks | `artifact_roots`, `evidence` |
 | Paths, state records, and fingerprints | `paths`, `state`, `fingerprints` |
 | Trial directory reuse and physical attempt lineage | `trial_dirs` |
 | Which phase of an earlier config each phase is, which phase owns the studies under a name, and the study a phase goes on in | `lineage` |
-| Re-reading the kept attempts of the phase's other studies into the addressed study, and projecting that for the checks and previews that write nothing | `reread`, `adoption_plan` |
-| The key of a trainer input, what the experiment trained under it, and taking another phase's result for a draw that would train it again | `trainings`, `taking` |
-| What the phases of a dry run add to that before they run | `planned` |
+| Bringing compatible recorded rows into the selected study, re-reading evidence when needed, and planning those changes for read-only commands | `reread`, `adoption_plan` |
+| Training-input identity, indexing recorded training, and borrowing another phase's result | `trainings`, `taking` |
+| Results that earlier phases could supply later in the previewed run | `planned` |
 | Advisory confound verdicts on the ranked population, frozen at selection | `confound` |
 | Publication and read-only views | `generation`, `publication`, `read` |
 | Why a recorded phase refuses a run or waits, as `status` reports it | `status_refusals` |
@@ -222,15 +223,16 @@ Within `phasesweep.engine`, responsibilities map to modules as follows:
 
 `mcp.recovery.recover_run` implements [operator recovery](mcp.md#run-state-and-recovery); the CLI owns its arguments and rendering.
 
-A run [claims the ledger](invariants.md#lock-and-ledger-order) before it [checks for surviving trainers](invariants.md#54-a-run-waits-for-a-killed-runs-trainers-before-recovery).
+On an existing tree, the run [claims the ledger](invariants.md#lock-and-ledger-order) before checking for [surviving trainers](invariants.md#54-a-run-waits-for-a-killed-runs-trainers-before-recovery). On a fresh tree, the [trainer readiness check](invariants.md#11-only-work-claims-a-generation-after-every-check-that-could-refuse-it) moves ahead of the experiment lock so a missing program leaves no artifacts.
 
 ```mermaid
 flowchart TD
     cli["CLI or detached MCP runner"] --> run["run.run_experiment"]
     run --> locks["take experiment lock and check the host sweep guard"]
     locks --> ledger["validate and claim the ledger"]
-    ledger --> left{"registered attempts?"}
-    left -->|yes| wait["check refusals and await trainers the run still needs"]
+    ledger --> readiness["existing tree only: check trainer readiness for reachable phases without studies"]
+    readiness --> left{"registered attempts?"}
+    left -->|yes| wait["check refusals, stop unused trainers and await the ones the run needs"]
     wait --> preflight["recover attempts and check continuation"]
     left -->|no| preflight
     preflight --> phase["phase._run_phase"]
@@ -264,6 +266,7 @@ The [durability invariants](invariants.md) map storage, process supervision, [pu
 - The MCP tests cover catalog validation, frozen results, detached launch and run state. See the [MCP invariants](invariants.md#mcp-runs) for cancellation and recovery cases.
 - `tests/test_terminal.py`, `tests/test_terminal_output.py`, `tests/test_trial_table.py` and `tests/test_cli_help.py` cover terminal formatting, `status --trials`, and closed-terminal and closed-pipe behavior.
 - `tests/test_run_report.py` covers live trial text, closing counts and the commands a run prints. `tests/test_run_log.py` covers the saved report and diagnostics.
+- [`test_one_training_per_input.py`](../tests/test_one_training_per_input.py) exercises result reuse and budgeting across phases. [`test_renamed_phase.py`](../tests/test_renamed_phase.py) covers ownership and continuation after an edit. [`test_left_trainers.py`](../tests/test_left_trainers.py) exercises which surviving trainers the run waits for, and [`test_prune_taken.py`](../tests/test_prune_taken.py) covers the directories and evidence required by a borrowing phase.
 - `tests/test_init.py`, `tests/test_fake_train.py` and `tests/test_reporting.py`: template creation and runs, the toy trainer's seed noise, catalog scaffolding, and the objective-envelope writer (`report_objective` and `report-objective`).
 
 ## Reference trainers
@@ -279,7 +282,7 @@ Findings about trainer behavior must be reproduced in one of these six loops. Th
 
 Each [reference trainer](../examples/reference_trainers) is `<name>/train.py` with its `experiment.yaml` (`hf_trainer` also has `experiment_mlflow.yaml`) and runs a tiny synthetic workload for a few dozen updates. The trainer takes hyperparameters from the command line and its trial directory from the environment. The base configurations read the objective file written by `report_objective`. The managed `hf_trainer` configuration reads its objective from MLflow. `trace.jsonl` in the trial directory records each optimizer update, the library step, the rate the update used and its attempt ID.
 
-For every trainer configuration, the suite uses `phasesweep run` to compare an uninterrupted sweep with an interrupted trial followed by a rerun. The uninterrupted sweep must publish a winner. After a SIGINT past a checkpoint, the rerun must reuse the trial directory and match the uninterrupted run's step and learning rate on its first update. The local Transformers and GRPO cases truncate the newest checkpoint's trainer state and check that the rerun falls back to the preceding checkpoint. The MLflow case checks that the rerun logs the evaluation step again and that its final evaluation supplies the trial's score. The suite also checks Accelerate's one-update budget and stops torchtitan and GRPO after the final checkpoint but before objective reporting. Those reruns must report without another update, and torchtitan must match the clean score within the test tolerance. See [`test_reference_trainers.py`](../tests/test_reference_trainers.py).
+For every trainer configuration, the suite uses `phasesweep run` to compare an uninterrupted sweep with an interrupted trial followed by a rerun. The uninterrupted sweep must publish a winner. After a SIGINT past a checkpoint, the rerun must reuse the trial directory and match the uninterrupted run's step and learning rate on its first update. The local Transformers and GRPO cases truncate the newest checkpoint's trainer state and check that the rerun falls back to the preceding checkpoint. The MLflow case checks that the rerun logs the evaluation step again and that its final evaluation supplies the trial's score. The suite also checks Accelerate's one-update budget and stops torchtitan and GRPO after the final checkpoint but before objective reporting. Those reruns must report without another update, and torchtitan must match the clean score within the test tolerance. The PyTorch loop checks that a fixed warmup ratio of 0.15 takes the stepped search's 0.15 trial with the expected first update rate. See [`test_reference_trainers.py`](../tests/test_reference_trainers.py).
 
 For the five CPU examples, start from a [development checkout](#source-checkout) on Python 3.12 or later for the Flax and JAX pins. Use the host's PyTorch install, add `pip install -e ".[dev-trainers]"`, and run `pytest -m reference_trainers -k 'not torchtitan'`. Include the full MLflow package from the checkout instructions to exercise the Transformers tracker variant.
 
@@ -395,7 +398,7 @@ A finding on a hand-made state is declined as a class and needs no entry of its 
 - **Dropping the underscore from engine names that `cli.py` imports.** The engine's module-level names are package-internal throughout and `cli.py` is inside the package; a rename across every import site would change no behavior.
 - **Carrying the environment-cohort warning for a reused winner in MCP run results.** It would be a new result field for an advisory note. A launch that needs new trials under a changed trainer environment is already refused with the differing variables, and [MCP setup](mcp_setup.md) says how to pin them.
 - **Leaving `WANDB_BASE_URL`, `WANDB_ENTITY` and `WANDB_PROJECT` in `env` out of the study identity when PhaseSweep does not read W&B.** The trainer can load artifacts by that endpoint, entity and project, so the value can change what a trial trains on, and a study with trials refuses a change as it does for any other `env` value; listing the name in `passthrough_env` continues the study. When PhaseSweep reads W&B, the reading's target sets the three names and the study compares that target instead.
-- **Recovering registered attempts before checking a new phase's trainer directory and program.** A phase with no study has nothing to replay, so it must be able to launch before the invocation does anything else; a launch refused there changes nothing, and the next launch that passes recovers the attempts. A phase that has a study is checked after recovery, which is what tells new work from a replay that needs no trainer. The check covers a new phase whose every draw its parent's winner could fill, since that is known only once the phases ahead have their winners. Restoring the program continues with nothing retrained.
+- **Recovering registered attempts before checking a new phase's trainer directory and program.** The [readiness check](invariants.md#11-only-work-claims-a-generation-after-every-check-that-could-refuse-it) leaves surviving trainers alone on refusal. It also covers a new phase whose draws a parent's winner could fill, since that is known only once the earlier phases have their winners. Restoring the program lets the run continue without retraining.
 - **Settling several pending trials in trainer completion order.** Recovery settles them in attempt-registry order, so with `n_jobs` above 1, pending trials of mixed verdict and a streak one short of `max_consecutive_failures`, whether the abort trips depends on that order. Parallel workers finish in a timing-dependent order in a live run too, so either order is one the run could have produced, and following completion order would mean reading every registry entry before resolving any.
 - **`validate` skipping a relative trial program when `execution.cwd` is unset.** The trainer then starts in the directory PhaseSweep was started from, so `validate` judges the program against its own directory, which is what a run started there would resolve. The refusal prints the resolved path, and `validate` prints the `trainer cwd` it used.
 - **Evaluating local gates before a trial is left pending for an unreadable tracker.** Gates run only on a result that has its objective. The pending trial keeps its training and meets its gates when a later read answers, with the same verdict and no retraining. Running them early would also need a split between local and tracker-backed gates, so that an outage is not paid for twice.
@@ -427,7 +430,7 @@ A finding on a hand-made state is declined as a class and needs no entry of its 
 - **A refusal for a regular file where the default lock directory belongs.** Nothing on one machine puts a file at `~/.cache/phasesweep/locks`. A symlink on that path that leads nowhere, as when a disk is not mounted, is named by every preview and by the run.
 - **Checking the sweep guard before the experiment lock creates the experiment directory.** A run refused with exit status 75 because another sweep is running leaves a `<workdir>/<experiment>` it created holding its `.gitignore`, `.ignore` and lock files, and adds only the lock files to one that already existed. The experiment lock comes first so that a second run of the same experiment is refused as busy rather than named as the sweep it competes with; the directory is the one the rerun uses, and every reader treats it as an experiment that never ran.
 - **A `prune` warning for tracker data inside a trial directory.** The trainer receives `MLFLOW_TRACKING_URI`, which names the configured HTTP(S) or Databricks store. PhaseSweep's records stay under `<experiment>/tracking/` so reads, delivery, top-ups and changed tracker readings can continue. Only an extra store the trainer placed in `PHASESWEEP_TRIAL_DIR` goes with the pruned directory.
-- **Telling an unchanged replay apart from no rerun in MCP `get_latest_run`.** If the current publication already matches the configuration and winners, a launch-free rerun claims no generation and leaves the pointer byte for byte as it was. The replay appears in `run.log`. An MCP launch that failed before claiming a generation can still be the latest run.
+- **Telling an unchanged CLI replay apart from no rerun in MCP `get_latest_run`.** A replay that leaves the same publication current claims no generation and appears in `run.log`. [MCP launch records](mcp.md#sweeps-started-outside-mcp) can still be the latest run even when they claim no generation.
 - **A refusal for a lock directory that can be written but not listed, a lock file that can be read but not written, or a runner lease that cannot be read.** PhaseSweep creates the default lock directory `0700` and its lock and lease files `0600` and never changes a mode afterwards, so each state takes a `chmod` by hand. The run's own refusal names a lock file the OS will not open.
 - **Tolerating a sweep marker file whose removal fails.** Its lock is released first, so no later sweep is refused as competing. The removal fails only if the lock directory loses write access while the sweep runs, which no sequence on one machine produces without a `chmod` during the run.
 - **Separate locks for journals whose names differ only by letter case.** The journal lock's name is case-folded so that two spellings of one journal share a lock on a case-insensitive macOS volume. Two such journals in one directory cannot exist there, and one config must work on both platforms.
