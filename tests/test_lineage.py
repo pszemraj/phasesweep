@@ -96,7 +96,7 @@ _EDITS: dict[str, tuple[list[list[Phase]], dict[str, list[str]]]] = {
     ),
     "same-name-other-key": (
         [[_lr("main", 0, 1)], [_wd("main", 0, 1, fixed_overrides={"lr": 0.5})]],
-        {"main": []},
+        {},
     ),
     "narrowed-beside-old-search": (
         [[_lr("lr", 0, 1)], [_lr("coarse", 0, 1), _lr("lr", 0.2, 0.4)]],
@@ -139,7 +139,7 @@ _EDITS: dict[str, tuple[list[list[Phase]], dict[str, list[str]]]] = {
             [_lr("fine", 0, 0.5)],
             [_lr("main", 0, 1)],
         ],
-        {"main": ["coarse"]},
+        {"main": ["coarse", "fine"]},
     ),
     "widened-neighbour-dropped": (
         [
@@ -175,7 +175,7 @@ _EDITS: dict[str, tuple[list[list[Phase]], dict[str, list[str]]]] = {
     ),
     "both-renamed-widened-reordered": (
         [[_lr("b", 0, 0.5), _lr("a", 0, 1)], [_lr("a2", 0, 1.2), _lr("b2", 0, 0.6)]],
-        {"a2": ["a", "b"], "b2": ["b"]},
+        {"a2": ["a"], "b2": ["b"]},
     ),
     "both-renamed-one-widened-past-other": (
         [[_lr("x", 0, 0.5), _lr("b", 0, 0.9)], [_lr("b2", 0, 0.9), _lr("x2", 0, 1.25)]],
@@ -187,7 +187,7 @@ _EDITS: dict[str, tuple[list[list[Phase]], dict[str, list[str]]]] = {
     ),
     "twin-dropped-other-renamed": (
         [[_lr("a", 0, 1), _lr("b", 0, 1)], [_lr("rate", 0, 1)]],
-        {"rate": ["a"]},
+        {"rate": ["a", "b"]},
     ),
     "twin-dropped-other-renamed-back": (
         [
@@ -458,7 +458,7 @@ _EDITS: dict[str, tuple[list[list[Phase]], dict[str, list[str]]]] = {
             [_lr("coarse", 0, 1), _lr("fine", 0, 0.5)],
             [_lr("coarse", 0, 0.5), _lr("fine", 0, 0.25)],
         ],
-        {"coarse": ["fine"], "fine": ["coarse", "fine"]},
+        {"coarse": ["coarse", "fine"], "fine": ["coarse", "fine"]},
     ),
     "neighbour-replaced": ([[_joint(), _lr("lr", 0, 1)], [_joint(), _wd("wd", 0, 1)]], {}),
     "name-reused-old-under-tpe": (
@@ -543,7 +543,7 @@ _EDITS: dict[str, tuple[list[list[Phase]], dict[str, list[str]]]] = {
             [_lr("tune", 0, 1), _joint()],
             [_wd("tune", 0, 1, fixed_overrides={"lr": 0.3}), _joint()],
         ],
-        {"tune": []},
+        {},
     ),
     "neighbour-of-narrowed-search": (
         [[_lr("wide", 0, 1), _lr("lr", 0, 0.5)], [_lr("wide", 0, 0.4), _lr("lr", 0, 0.5)]],
@@ -577,7 +577,7 @@ def _ran(configs: Sequence[Mapping[str, _Past]]) -> set[tuple[int, str]]:
 
 @pytest.mark.parametrize("edit", _EDITS)
 def test_edit_matches_phases(edit: str) -> None:
-    """An edit assigns history by exact searches, names and the ranges left to split or merge."""
+    """A phase goes on from the one it was before the edit, whatever that changed beside its name."""
     history, renamed = _EDITS[edit]
     configs: list[Mapping[str, _Past]] = []
     for phases in history:

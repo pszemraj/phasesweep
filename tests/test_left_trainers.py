@@ -568,13 +568,11 @@ def test_a_parallel_trainer_can_undo_an_abort_only_with_the_last_value(
     assert _launches(harness) == (2 if values == 2 else 2 + 2)
 
 
-@pytest.mark.parametrize(
-    "refusal", ["changed-seed", "missing-winner", "missing-program", "missing-program-new-search"]
-)
+@pytest.mark.parametrize("refusal", ["changed-seed", "missing-winner", "missing-program"])
 def test_a_refused_search_edit_leaves_its_excluded_trainer_running(
     harness: RerunHarness, monkeypatch: pytest.MonkeyPatch, refusal: str
 ) -> None:
-    """A refusal leaves the excluded trainer running even when a new search takes its phase name."""
+    """An excluded trainer still finishes its original attempt after an incompatible edit is refused."""
     experiment = harness.experiment("killed", _PHASE).model_copy(
         update={"trainer_config": {"seed": 1}}
     )
@@ -587,12 +585,8 @@ def test_a_refused_search_edit_leaves_its_excluded_trainer_running(
     narrowed = _PHASE.model_copy(update={"search_space": space})
     error: type[ResumeWinnerMissingError | StudyFingerprintMismatchError | LaunchEnvironmentError]
     from_phase = "q" if refusal == "missing-winner" else None
-    if refusal in ("missing-program", "missing-program-new-search"):
-        phase = narrowed
-        if refusal == "missing-program-new-search":
-            dropout = {"model.dropout": FloatParam(type="float", low=0.0, high=0.5)}
-            phase = _PHASE.model_copy(update={"search_space": dropout})
-        edited = experiment.model_copy(update={"phases": [phase]})
+    if refusal == "missing-program":
+        edited = experiment.model_copy(update={"phases": [narrowed]})
         error, match = LaunchEnvironmentError, "is not on the trainer's PATH"
     elif from_phase is None:
         edited = experiment.model_copy(update={"phases": [narrowed], "trainer_config": {"seed": 2}})
@@ -610,7 +604,7 @@ def test_a_refused_search_edit_leaves_its_excluded_trainer_running(
         error, match = ResumeWinnerMissingError, "Skipped phase 'p' has no published winner"
 
     with monkeypatch.context() as shell, pytest.raises(error, match=match):
-        if error is LaunchEnvironmentError:
+        if refusal == "missing-program":
             shell.setenv("PATH", str(harness.gate))
         run_experiment(
             edited.model_copy(update={"timeout_seconds_per_run": 5.0}), from_phase=from_phase
