@@ -608,7 +608,7 @@ class Registry:
     def __len__(self) -> int:
         """Count the registered experiments.
 
-        :return int: Number of catalog entries.
+        :return int: Number of successfully registered experiments.
         """
         return len(self._items)
 
