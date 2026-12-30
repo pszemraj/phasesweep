@@ -558,13 +558,13 @@ def distinct_trials(phase: Phase) -> int | None:
 
 
 def inherited_start(phase: Phase, baselines: JsonObject) -> JsonObject | None:
-    """Find the configuration a phase inherits, which it draws first when its search space is finite and holds it.
+    """Find the configuration a phase inherits, which it draws first when every searched axis holds its value.
 
     :param Phase phase: The phase.
     :param JsonObject baselines: The values its parents ran at, by searched key.
     :return JsonObject | None: The configuration, or ``None`` when the phase has none to draw first.
     """
-    if distinct_trials(phase) is None or not baselines:
+    if not baselines:
         return None
     held = all(
         key in baselines and space_draws(param, baselines[key])

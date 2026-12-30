@@ -679,22 +679,23 @@ def test_a_key_dropped_beside_a_continuous_one_trains_only_new_values(tmp_path: 
 
 @pytest.mark.integration
 def test_two_phases_renamed_at_once_each_keep_their_own_trials(tmp_path: Path) -> None:
-    """The second phase could draw the first one's winner, but it continues its own search alone."""
+    """The second phase starts at the first one's winner and keeps its own better result across the rename."""
     _trainer(tmp_path)
     rates = _drawn("random", 3.0, 3)
     decays: JsonObject = {
         **rates,
         "name": "q",
         "inherits": ["p"],
-        "search_space": {"y": {"type": "float", "low": 0.0, "high": 0.5}},
+        "search_space": {"y": {"type": "float", "low": -0.5, "high": 0.0}},
     }
-    before = run_experiment(_experiment(tmp_path, Step([rates, decays], 6)))
+    before = run_experiment(_experiment(tmp_path, Step([rates, decays], 5)))
     launched = _launched(tmp_path)
     renamed = [{**rates, "name": "rates"}, {**decays, "name": "decays", "inherits": ["rates"]}]
 
     after = run_experiment(_experiment(tmp_path, Step(renamed, 0)))
 
-    assert len(launched) == 6 and _launched(tmp_path) == launched
+    assert len(launched) == 5 and _launched(tmp_path) == launched
+    assert before["q"].metric < before["p"].metric
     assert after["rates"].attempt_id == before["p"].attempt_id
     assert after["decays"].attempt_id == before["q"].attempt_id
 
@@ -758,22 +759,19 @@ def test_a_preview_expects_the_trials_of_a_renamed_child_under_an_open_parent(
         "inherits": ["p"],
         "search_space": {"y": {"type": "float", "low": 0.0, "high": 0.5}},
     }
-    run_experiment(_experiment(tmp_path, Step([_p(1, 2, 4), child], 6)))
-    narrower: JsonObject = {
-        **child,
-        "n_trials": 1,
-        "search_space": {"y": {"type": "float", "low": 0.0, "high": 0.01}},
-    }
+    run_experiment(_experiment(tmp_path, Step([_p(1, 2, 4), child], 5)))
+    narrow: JsonObject = {"y": {"type": "float", "low": 0.001, "high": 0.01}}
+    narrower: JsonObject = {**child, "n_trials": 1, "search_space": narrow}
     phases = [_p(1, 2, 4, 5), {**child, "name": "decays"}, *([narrower] if split else [])]
     edited = _experiment(tmp_path, Step(phases, 1 + split))
 
-    assert _counted(edited, caplog) == (1, 4 + split)
+    assert _counted(edited, caplog) == (1, 3 + split)
     assert (
-        "decays  would launch 0 to 3 trials, depending on the values earlier phases draw or select"
-        in plan_lines(caplog)
+        "decays  would launch 0 to 2 trials and take 1 from p, depending on the values "
+        "earlier phases draw or select" in plan_lines(caplog)
     )
     run_experiment(edited)
-    assert len(_launched(tmp_path)) == 7 + split
+    assert len(_launched(tmp_path)) == 6 + split
 
 
 @pytest.mark.integration

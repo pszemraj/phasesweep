@@ -834,9 +834,10 @@ def test_child_added_beside_rename_searches_in_full(sweep: _Sweep) -> None:
     launched = len(sweep.launches())
     child = _range("tune", 0, 2).model_copy(update={"inherits": ["first"]})
 
-    run_experiment(sweep.experiment(_grid("first", 1, 2, search_space=space), child))
+    winners = run_experiment(sweep.experiment(_grid("first", 1, 2, search_space=space), child))
 
-    assert len(sweep.launches()) == launched + 4
+    assert len(sweep.launches()) == launched + 3
+    assert winners["tune"].attempt_id == winners["first"].attempt_id
 
 
 def test_widening_two_grids_keeps_their_own_trials(sweep: _Sweep) -> None:
@@ -1412,9 +1413,12 @@ def test_swapped_phases_share_winner(sweep: _Sweep, sampler: str) -> None:
     )
 
     run_experiment(sweep.experiment(x, second.model_copy(update={"inherits": ["x"]})))
-    run_experiment(sweep.experiment(second, x.model_copy(update={"inherits": ["width"]})))
+    assert len(sweep.launches()) == 4 + 3
+    swapped = sweep.experiment(second, x.model_copy(update={"inherits": ["width"]}))
+    run_experiment(swapped)
 
-    assert len(sweep.launches()) == (4 + 4) + (4 + 3)
+    assert len(sweep.launches()) == (4 + 3) + (4 + 2)
+    assert read_trial_tables(swapped).phases[1].taken == (("width", 2),)
 
 
 @pytest.mark.parametrize("sampler", ["tpe", "cmaes"])
@@ -1472,9 +1476,9 @@ def test_chained_search_launches_at_once(
     run_experiment(both, dry_run=True)
     run_experiment(both)
 
-    assert batches == [12]
-    assert "would launch 12 trials" in plan_total(caplog)
-    assert len(sweep.launches()) - before == 12
+    assert batches == [11]
+    assert "would launch 11 trials" in plan_total(caplog)
+    assert len(sweep.launches()) - before == 11
 
 
 def test_child_of_split_search_goes_on(sweep: _Sweep) -> None:

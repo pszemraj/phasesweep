@@ -216,7 +216,7 @@ GENERATION_ID_ATTR = "phasesweep_generation_id"
 ATTEMPT_ID_ATTR = "phasesweep_attempt_id"
 # A phase study's identity: its fingerprint, the canonical payload that fingerprint digests
 # (so a refusal can name which keys changed instead of two opaque hashes), and the
-# configuration a finite search draws first. One attr, so a crash cannot leave a fingerprint
+# inherited configuration the search draws first. One attr, so a crash cannot leave a fingerprint
 # beside a payload it does not describe.
 PHASE_IDENTITY_ATTR = "phasesweep_phase_identity"
 STUDY_SCHEMA_ATTR = "phasesweep_study_schema_version"
@@ -338,7 +338,7 @@ class PhaseIdentityRecord(TypedDict):
     fingerprint: str
     #: The canonical fingerprint payload of the config the study is bound to.
     payload: JsonObject
-    #: The configuration a finite search draws first: the one the phase inherits, or ``None``.
+    #: The inherited configuration the phase draws first, or ``None``.
     start: JsonObject | None
 
 

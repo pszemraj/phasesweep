@@ -266,11 +266,11 @@ def test_mixed_gate_results_can_reject_a_replacement_and_still_launch(
 
 @pytest.mark.integration
 @pytest.mark.parametrize("rank_changes", [False, True], ids=["same-ranking", "changed-ranking"])
-@pytest.mark.parametrize("retest_by", ["sibling", "parent", "parent-after-dropping-axis"])
+@pytest.mark.parametrize("retest_by", ["sibling", "parent", "sibling-after-dropping-axis"])
 def test_a_continuous_tpe_retest_can_fill_a_draw_after_startup(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, rank_changes: bool, retest_by: str
 ) -> None:
-    """An earlier winner retested by a parent or sibling fills a later adaptive draw if the ranking holds."""
+    """A parent supplies the first draw. A sibling's retest fills a later adaptive draw only if the ranking holds."""
     launches = tmp_path / "launches"
     trainer = write_trainer(
         tmp_path / "trainer.py",
@@ -307,7 +307,7 @@ def test_a_continuous_tpe_retest_can_fill_a_draw_after_startup(
         search_space={"x": FloatParam(type="float", low=0, high=1)},
     )
     initial = search
-    if retest_by == "parent-after-dropping-axis":
+    if retest_by == "sibling-after-dropping-axis":
         space = {**search.search_space, "z": CategoricalParam(type="categorical", choices=[0])}
         initial = search.model_copy(update={"search_space": space})
     original = make_experiment(
@@ -329,7 +329,7 @@ def test_a_continuous_tpe_retest_can_fill_a_draw_after_startup(
         n_trials=1,
         search_space={"x": CategoricalParam(type="categorical", choices=[point])},
     )
-    if retest_by != "sibling":
+    if retest_by == "parent":
         phases = [new_parent.model_copy(update={"fixed_overrides": {"x": point}})]
     else:
         phases = [new_parent, retest]
@@ -341,11 +341,16 @@ def test_a_continuous_tpe_retest_can_fill_a_draw_after_startup(
     lines = _preview(edited, tmp_path, caplog)
     winner = run_experiment(edited)["c"]
 
-    assert "c  would launch 2 to 3 trials, depending on the values its sampler draws" in lines
     after = launches.read_text().splitlines()
-    assert len(after) - len(before) == (3 if rank_changes else 2)
+    if retest_by == "parent":
+        assert "c  would launch 2 trials and take 1 from p" in lines
+        assert len(after) - len(before) == 2
+        assert winner.metric <= donor.metric
+    else:
+        assert "c  would launch 2 to 3 trials, depending on the values its sampler draws" in lines
+        assert len(after) - len(before) == (3 if rank_changes else 2)
     assert len(after) == len(set(after))
-    if not rank_changes:
+    if not rank_changes and retest_by != "parent":
         assert winner.attempt_id == donor.attempt_id
     assert run_experiment(edited)["c"].attempt_id == winner.attempt_id
     assert launches.read_text().splitlines() == after

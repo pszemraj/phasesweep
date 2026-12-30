@@ -38,6 +38,9 @@ from tests.conftest import (
     held_run,
     invoke_cli,
     invoke_cli_boundary,
+    json_key_metric,
+    make_experiment,
+    parent_child_phases,
     phase_trials,
     write_counting_trainer,
     write_experiment_config,
@@ -205,7 +208,7 @@ def test_a_stopped_take_of_a_repeat_group_ends_with_each_member_in_its_own_slot(
         ({}, 1),
         (_grid(0), 0),
         ({"sampler": {"type": "tpe", "seed": 0}}, 1),
-        ({"sampler": {"type": "tpe", "seed": 0}, "search_space": _ENDLESS}, 2),
+        ({"sampler": {"type": "tpe", "seed": 0}, "search_space": _ENDLESS}, 1),
         ({"fixed_overrides": {"x": 2}}, 1),
     ],
     ids=["grid", "only-the-take", "tpe", "endless", "fixes-the-parents-key"],
@@ -213,7 +216,7 @@ def test_a_stopped_take_of_a_repeat_group_ends_with_each_member_in_its_own_slot(
 def test_a_dry_run_before_the_parent_runs_counts_the_takes_to_come(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, child: JsonObject, counted: int
 ) -> None:
-    """Before the parent runs, a finite search takes the configuration the parent will select, whatever it is, or the one value of its key that the child fixes, which the parent trains in any case. An endless search takes nothing and counts every trial as a launch."""
+    """A child takes the configuration the parent will select, or the value the child fixes and the parent trains in any case."""
     trainer, launches = _trainer(tmp_path)
     experiment = _experiment(tmp_path, trainer, child=child)
     caplog.set_level(logging.INFO)
@@ -221,9 +224,55 @@ def test_a_dry_run_before_the_parent_runs_counts_the_takes_to_come(
     run_experiment(experiment, dry_run=True)
 
     assert most_launches(caplog, "c") == counted
-    assert plan_total(caplog).endswith(" and take 1 from p") == (counted < 2)
+    assert plan_total(caplog).endswith(" and take 1 from p")
     run_experiment(experiment)
     assert count_launches(launches) - 3 == counted
+
+
+@pytest.mark.parametrize(
+    ("seed", "source"),
+    [(0, "p"), (None, "p"), (0, "sibling")],
+    ids=["seeded", "unseeded", "sibling"],
+)
+def test_a_continuous_search_can_pass_on_its_inherited_winner(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, seed: int | None, source: str
+) -> None:
+    """A continuous search counts the inherited point once and passes it on when no new draw beats it."""
+    trainer, launches = _trainer(tmp_path)
+    space: JsonObject = {"y": {"type": "float", "low": 0.05, "high": 0.2, "log": True}}
+    child: JsonObject = {"search_space": space, "sampler": {"type": "random", "seed": seed}}
+    phases = []
+    if source == "sibling":
+        child["fixed_overrides"] = {"seed": 1}
+        phases.append(
+            Phase(
+                name="sibling", n_trials=1, gpu_policy="none", fixed_overrides={"x": 2, "seed": 1}
+            )
+        )
+    phases.extend(parent_child_phases(None, child))
+    phases.append(Phase(name="g", n_trials=1, gpu_policy="none", inherits=["c"]))
+    experiment = make_experiment(
+        workdir=tmp_path / "runs",
+        persistent=tmp_path if seed is not None else None,
+        trainer=trainer,
+        trainer_config={"y": 0.05},
+        metric=json_key_metric("loss"),
+        phases=phases,
+    )
+    caplog.set_level(logging.INFO)
+
+    run_experiment(experiment, dry_run=True)
+    winners = run_experiment(experiment)
+
+    assert count_launches(launches) == 4 + (source == "sibling")
+    if source == "sibling":
+        assert any(line.startswith("c  would launch 1 to 2 trials") for line in plan_lines(caplog))
+    else:
+        assert most_launches(caplog, "c") == 1
+    assert most_launches(caplog, "g") == 0
+    assert winners["c"].params == {"y": 0.05}
+    assert winners["c"].metric == winners[source].metric
+    assert winners["g"].attempt_id == winners["c"].attempt_id == winners[source].attempt_id
 
 
 @pytest.mark.parametrize(
@@ -376,14 +425,20 @@ def test_a_partial_grid_draws_the_cell_it_inherits_next(tmp_path: Path) -> None:
         ({}, True),
         ({"fixed_overrides": {"z": 1}}, False),
         ({**_REPEATS, "n_trials": 4}, False),
-        ({"sampler": {"type": "random", "seed": 0}, "search_space": _ENDLESS}, False),
+        (
+            {
+                "sampler": {"type": "random", "seed": 0},
+                "search_space": {"y": {"type": "float", "low": 0.1, "high": 1.0}},
+            },
+            False,
+        ),
     ],
-    ids=["phase-in-command", "fixed-override", "repeats", "endless"],
+    ids=["phase-in-command", "fixed-override", "repeats", "outside-range"],
 )
-def test_no_take_when_the_child_differs_or_its_search_is_endless(
+def test_no_take_when_the_child_differs_or_its_search_excludes_the_baseline(
     tmp_path: Path, child: JsonObject, tag_phase: bool
 ) -> None:
-    """A command reading the phase, a fixed override that changes the input, repeats of the child's own or a float range without a step each leave the child training every trial, with no refusal."""
+    """A command reading the phase, a fixed override that changes the input, different repeats or a range excluding the baseline leave the child training every trial."""
     trainer, launches = _trainer(tmp_path)
     experiment = _experiment(tmp_path, trainer, child=child, tag_phase=tag_phase)
 

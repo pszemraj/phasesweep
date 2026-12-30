@@ -780,7 +780,7 @@ class _DistinctSampler(optuna.samplers.BaseSampler):
     """Sampler of every phase that draws, whose draws do not repeat a trial.
 
     A draw first completes the repeat values of the configurations drawn so far, kept trials
-    included. A new configuration is the one a finite search inherits, else the first proposal of
+    included. A new configuration is the one the phase inherits, else the first proposal of
     the phase's own sampler unless another draw holds it, as a kept trial does that an earlier
     search drew at this position. Then the sampler proposes again from another seed, and when it
     keeps to drawn configurations of a finite search space, as TPE does around its best value or

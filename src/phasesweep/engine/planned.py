@@ -157,7 +157,7 @@ class PlannedTrainings:
         unsettled = 0
         others = [*trained, *self.chosen]
         for attempt, params in possible_takes(
-            experiment, phase, payload, others, self.pool.lineage, self.marks
+            experiment, phase, inherited, others, self.pool.lineage, self.marks
         ):
             if (
                 _trial_interrupted(attempt.owner.trial)

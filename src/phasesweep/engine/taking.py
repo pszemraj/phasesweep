@@ -156,6 +156,13 @@ def counted_takes(study: optuna.Study) -> Counter[str]:
     return Counter(taken[row.number].phase for row in finished if row.number in taken)
 
 
+def _starts_at(start: JsonObject | None, params: JsonObject) -> bool:
+    """Match the inherited configuration regardless of which repeat member was trained."""
+    return start is not None and configuration_id(start) == configuration_id(
+        {key: params[key] for key in start}
+    )
+
+
 def lend(
     experiment: Experiment,
     phase: Phase,
@@ -199,7 +206,7 @@ def lend(
         if attempt.ran_as(phase) and drawn_params(payload, phase, attempt.trained) is not None
     }
     whole = draws_whole_space(phase)
-    may_come = draws_known_points(phase)
+    known = draws_known_points(phase)
     start = inherited_start(phase, inherited_baselines(experiment, phase, inherited))
     unfinished = _unfinished_inputs(payload, phase, pool.attempts, search)
     matches: list[tuple[ExperimentAttempt, JsonObject, bool]] = []
@@ -211,13 +218,12 @@ def lend(
         unnamed = attempt.trained.unnamed
         attempt_id = _attempt_id(attempt.owner.trial)
         unasked = whole or attempt_id in search
+        first_drawn = _starts_at(start, params)
+        may_come = known or first_drawn
         if not _may_offer(
             experiment, attempt, own_search=search.get(attempt_id, False), checkpoint=may_come
         ):
             continue
-        first_drawn = start is not None and configuration_id(start) == configuration_id(
-            {key: params[key] for key in start}
-        )
         certain = (unasked or first_drawn) and not own.get(unnamed or attempt.trained.key)
         if environment is None or same_cohort(environment, attempt.owner.trial):
             if unnamed is None and (unasked or may_come or attempt.trained.key in unfinished):
@@ -305,24 +311,26 @@ def lend(
 def possible_takes(
     experiment: Experiment,
     phase: Phase,
-    payload: JsonObject,
+    inherited: Mapping[str, JsonValue],
     attempts: Sequence[ExperimentAttempt],
     lineage: StudyLineage,
     marks: Mapping[str, SearchParam],
 ) -> Iterator[tuple[ExperimentAttempt, JsonObject]]:
     """Find what the phase could take from others if the values its parents have yet to select turn out right.
 
-    Of an endless search these are the trials it goes on from (:meth:`StudyLineage.former`), those it took before and results at the input of a trial it left unfinished. That one of its draws lands on another phase's input is too rare to plan for.
+    A continuous search can take its inherited start, trials it goes on from (:meth:`StudyLineage.former`), those it took before and results at the input of a trial it left unfinished.
 
     :param Experiment experiment: The config.
     :param Phase phase: The phase.
-    :param JsonObject payload: Its identity payload, a mark in place of each value that no phase has selected yet.
+    :param Mapping[str, JsonValue] inherited: Its parent layer, a mark in place of each value that no phase has selected yet.
     :param Sequence[ExperimentAttempt] attempts: The trials to choose from.
     :param StudyLineage lineage: Study ownership for the projected attempts.
     :param Mapping[str, SearchParam] marks: The searched parameter each mark stands for a value of.
     :return Iterator[tuple[ExperimentAttempt, JsonObject]]: Each such attempt and the params the phase would draw it under.
     """
+    payload = _identity_payload(experiment, phase, inherited)
     endless = distinct_trials(phase) is None
+    start = inherited_start(phase, inherited_baselines(experiment, phase, inherited))
     checkpoints = draws_known_points(phase)
     search = _own_search(lineage.former(phase), lineage.own(phase))
     unfinished = _unfinished_inputs(payload, phase, attempts, search)
@@ -330,13 +338,20 @@ def possible_takes(
         if attempt.ran_as(phase):
             continue
         attempt_id = _attempt_id(attempt.owner.trial)
-        if endless and not (attempt_id in search or attempt.trained.key in unfinished):
+        params = may_draw(payload, phase, attempt.trained, marks)
+        if params is None:
             continue
-        if not _may_offer(
-            experiment, attempt, own_search=search.get(attempt_id, False), checkpoint=checkpoints
+        first_drawn = _starts_at(start, params)
+        if endless and not (
+            first_drawn or attempt_id in search or attempt.trained.key in unfinished
         ):
             continue
-        if (params := may_draw(payload, phase, attempt.trained, marks)) is not None:
+        if _may_offer(
+            experiment,
+            attempt,
+            own_search=search.get(attempt_id, False),
+            checkpoint=checkpoints or first_drawn,
+        ):
             yield attempt, params
 
 

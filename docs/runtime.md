@@ -577,9 +577,9 @@ The warning is not stored; a run that replays the phase logs it again, and `show
 
 ![Phase depth trains n_layers 8 and 6 at lr 0.0001, and n_layers 8 wins. Phase learning_rate keeps n_layers 8 and tries lr 0.0001 and 0.0003. It reuses the depth winner's result for lr 0.0001 and trains only lr 0.0003.](images/reuse-parent-result.svg)
 
-Within one experiment, a [finite search](config.md#search-spaces-and-samplers) or [fixed configuration](config.md#phase-composition) can reuse a finished trial from another phase, even one you removed. The phase reads the result under its own metric, constraints and gates. The reused trial keeps the original directory and evidence and counts toward `n_trials`. When you raise `n_trials` to retry a failed draw, another phase's result fills that retry only if this phase can score it.
+Within one experiment, a [search](config.md#search-spaces-and-samplers) or [fixed configuration](config.md#phase-composition) can reuse a finished trial from another phase, even one you removed. The phase reads the result under its own metric, constraints and gates. The reused trial keeps the original directory and evidence and counts toward `n_trials`. When you raise `n_trials` to retry a failed draw, another phase's result fills that retry only if this phase can score it.
 
-A child with a finite search space draws the configuration it inherits first under any sampler, when the space holds every value its parents ran at: the inherited value, or else the one in `trainer_config`. With `repeats`, the whole first group is that configuration.
+A child draws the inherited configuration first if every searched key has a value inside its range or choices. This includes continuous ranges. The starting value comes from the parent override or, if absent, `trainer_config`. With `repeats`, the whole first group is that configuration.
 
 Two trials have the same input when all of these match:
 
@@ -591,7 +591,7 @@ Two trials have the same input when all of these match:
 
 A phase keeps matching trials from its own search, including results it already took. Those trials can count toward `n_trials` even on a partial grid. Another phase can also supply a missing result for an input already drawn, including a missing member of a repeat group.
 
-For a new draw, the sampler decides which results from other searches count. When `n_trials` covers the whole space, the phase can take all matching results before launching a trainer. Otherwise a finite search or a continuous search with a sampler `seed` takes a result when it draws that input.
+For a new draw, the sampler decides which results from other searches count. When `n_trials` covers the whole space, the phase can take all matching results before launching a trainer. Otherwise a finite search or a seeded continuous search takes a result when it draws that input. An unseeded continuous search can still take its inherited starting point.
 
 #### Rename, split or merge a search
 

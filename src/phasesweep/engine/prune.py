@@ -949,7 +949,7 @@ def _keep_pending_takes(
             owners = [
                 attempt.owner
                 for attempt, _ in possible_takes(
-                    experiment, phase, payloads[phase.name], pool.attempts, lineage, marks
+                    experiment, phase, layer, pool.attempts, lineage, marks
                 )
                 if all(
                     may_draw(payloads[name], experiment.phase(name), attempt.trained, marks) is None
@@ -967,11 +967,10 @@ def _keep_pending_takes(
                 # A seeded draw can need an unread gate on another phase's checkpoint. Keep the
                 # directory when that gate needs artifacts that won't be copied by prune.
                 artifact_gates = any(path.kind != "value" for path in trial_read_paths(phase.gates))
-                payload = _identity_payload(experiment, phase, inherited)
                 planned = {
                     _attempt_id(attempt.owner.trial)
                     for attempt, _ in possible_takes(
-                        experiment, phase, payload, pool.attempts, lineage, marks
+                        experiment, phase, inherited, pool.attempts, lineage, marks
                     )
                 }
                 lending = lending._replace(
