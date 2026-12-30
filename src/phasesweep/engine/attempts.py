@@ -1026,6 +1026,37 @@ def _recorded_gate_results(trial: optuna.trial.FrozenTrial) -> list[GateResult] 
     return results
 
 
+def _gate_key(gate: Gate) -> tuple[Gate, type[object]]:
+    """Match the evaluator's numeric equality, including signed zero and JSON scalar types."""
+    from phasesweep.evidence.models import JsonEqualsGate
+
+    return gate, type(gate.value) if isinstance(gate, JsonEqualsGate) else type(None)
+
+
+def recorded_artifact_gates(
+    measurements: Sequence[GateMeasurement],
+) -> dict[tuple[Gate, type[object]], GateResult]:
+    """Collect the verdicts that will stand in for artifacts after pruning.
+
+    :param Sequence[GateMeasurement] measurements: Readings of one physical attempt.
+    :return dict: Original verdicts followed by passes on gates only later readings checked.
+    """
+    from phasesweep.evidence.baseline import artifact_path
+
+    judged: dict[tuple[Gate, type[object]], GateResult] = {}
+    for row in sorted(measurements, key=lambda row: not row.original):
+        recorded = _recorded_gate_results(row.trial)
+        if recorded is None or len(recorded) != len(row.definitions):
+            continue
+        pairs = list(zip(row.definitions, recorded, strict=True))
+        if any(gate.type != result.gate_type for gate, result in pairs):
+            continue
+        for gate, result in pairs:
+            if (row.original or result.passed) and artifact_path(gate) is not None:
+                judged.setdefault(_gate_key(gate), result)
+    return judged
+
+
 def artifact_gate_verdicts(
     record: _AttemptRecord,
     *,
@@ -1050,7 +1081,7 @@ def artifact_gate_verdicts(
     from phasesweep.engine.trial_dirs import _unavailable_trial_directory
     from phasesweep.evidence.baseline import artifact_path
     from phasesweep.evidence.evaluation import retained_evidence_files
-    from phasesweep.evidence.models import ArtifactSizeGate, JsonEqualsGate
+    from phasesweep.evidence.models import ArtifactSizeGate
 
     artifacts = [(gate, path) for gate in gates if (path := artifact_path(gate)) is not None]
     if not artifacts or record.trial_dir is None:
@@ -1058,32 +1089,14 @@ def artifact_gate_verdicts(
     if _unavailable_trial_directory(record.trial_dir) is None:
         return None
 
-    def key(gate: Gate) -> tuple[Gate, type[object]]:
-        """Match the evaluator's numeric equality, including signed zero and JSON scalar types.
-
-        :param Gate gate: A gate on a trainer artifact.
-        :return tuple[Gate, type[object]]: The gate and the type its equality test requires.
-        """
-        return gate, type(gate.value) if isinstance(gate, JsonEqualsGate) else type(None)
-
-    judged: dict[tuple[Gate, type[object]], GateResult] = {}
-    for row in sorted(measurements, key=lambda row: not row.original):
-        recorded = _recorded_gate_results(row.trial)
-        if recorded is None or len(recorded) != len(row.definitions):
-            continue
-        pairs = list(zip(row.definitions, recorded, strict=True))
-        if any(gate.type != result.gate_type for gate, result in pairs):
-            continue
-        for gate, result in pairs:
-            if (row.original or result.passed) and artifact_path(gate) is not None:
-                judged.setdefault(key(gate), result)
+    judged = recorded_artifact_gates(measurements)
     measured: list[tuple[Gate, GateResult]] = []
     untested: list[Gate] = []
     for gate, path in artifacts:
         directory = isinstance(gate, ArtifactSizeGate) and gate.source == "directory"
         if not directory and retained_evidence_files(record.attempt_dir, path):
             continue
-        verdict = judged.get(key(gate))
+        verdict = judged.get(_gate_key(gate))
         if verdict is not None:
             measured.append((gate, verdict))
         else:

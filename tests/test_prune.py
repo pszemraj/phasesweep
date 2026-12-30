@@ -878,6 +878,41 @@ def test_pruned_trial_file_gates_use_the_retained_bytes(
     )
 
 
+@pytest.mark.parametrize(
+    "gate",
+    [
+        RequiredFileGate(type="required_file", path="ckpt.bin"),
+        ArtifactSizeGate(type="artifact_size", source="file", path="ckpt.bin", min_bytes=100),
+    ],
+    ids=["missing", "truncated"],
+)
+def test_prune_cannot_pair_a_replacement_score_with_a_stale_checkpoint_pass(
+    tmp_path: Path, gate: RequiredFileGate | ArtifactSizeGate
+) -> None:
+    """A rerun that clears the checkpoint cannot win a new reading just because prune ran."""
+    experiment = _experiment(tmp_path, gates=[gate], **_full_grid(3))
+    replaced, ordinary = _losers(experiment)
+    directory = _directory(replaced)
+    if isinstance(gate, RequiredFileGate):
+        (directory / "ckpt.bin").unlink()
+    else:
+        (directory / "ckpt.bin").write_bytes(b"partial")
+    (directory / "r.json").write_text(json.dumps({"aux": {"double": -1}}), encoding="utf-8")
+
+    plan = _prune(experiment)
+    rekeyed = _experiment(tmp_path, key="aux.double", gates=[gate], **_full_grid(3))
+    winner = run_experiment(rekeyed)["p"]
+
+    assert (winner.params, winner.metric) == ({"x": 1}, 2.0)
+    assert [entry.path for entry in plan.deletions] == [_directory(ordinary)]
+    kept = {entry.path: entry.kept for entry in plan.phases[0].entries}
+    assert kept[directory] == f"{gate.type} on ckpt.bin passed but now fails"
+    assert directory.is_dir()
+    assert {row.user_attrs[ATTEMPT_ID_ATTR] for row in _rows(rekeyed)} == {
+        row.user_attrs[ATTEMPT_ID_ATTR] for row in _rows(experiment)
+    }
+
+
 def test_pruned_trials_reread_gates_on_captured_streams(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

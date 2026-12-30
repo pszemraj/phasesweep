@@ -42,6 +42,7 @@ from phasesweep.config.search import SearchParam, distinct_trials
 from phasesweep.engine.adoption_plan import plan_adoption
 from phasesweep.engine.artifact_roots import refuse_copy_sharing_original
 from phasesweep.engine.artifacts import read_yaml_or_none
+from phasesweep.engine.attempts import recorded_artifact_gates
 from phasesweep.engine.bounds import selection_bounds
 from phasesweep.engine.cleanup import project_stale_trials, unread_result_refusal
 from phasesweep.engine.errors import PublicationIntegrityError, StudyFingerprintMismatchError
@@ -78,6 +79,7 @@ from phasesweep.engine.optuna import (
     study_named,
 )
 from phasesweep.engine.paths import (
+    _attempt_dir,
     _experiment_dir,
     _generation_record_path,
     _generation_reproducibility_path,
@@ -111,6 +113,7 @@ from phasesweep.engine.selection import (
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     GENERATION_ID_ATTR,
+    TRAINER_INPUT_ATTR,
     TRIAL_TARGET_ATTR,
     _finished_trials,
     _recorded_identity,
@@ -125,7 +128,14 @@ from phasesweep.engine.study_policy import (
     _standing_abort,
     _tripped_streak,
 )
-from phasesweep.engine.taking import NOTHING_LENT, _attempt_id, lend, possible_takes
+from phasesweep.engine.taking import (
+    NOTHING_LENT,
+    _attempt_id,
+    attempt_readings,
+    gate_measurements,
+    lend,
+    possible_takes,
+)
 from phasesweep.engine.trainings import (
     ExperimentAttempt,
     may_draw,
@@ -138,10 +148,13 @@ from phasesweep.engine.trial_dirs import (
 from phasesweep.errors import OperatorAction, PhaseSweepError
 from phasesweep.evidence.baseline import (
     ReadPath,
+    artifact_path,
     read_paths,
     trial_read_paths,
     walk_directory,
 )
+from phasesweep.evidence.evaluation import TrialContext, evaluate_gates
+from phasesweep.evidence.models import ArtifactSizeGate
 from phasesweep.runtime.files import entry_exists, fsync_directory
 from phasesweep.runtime.json import JsonObject, json_text
 from phasesweep.runtime.terminal import plural
@@ -1003,6 +1016,57 @@ def _keep_pending_takes(
                 rows[phase.name].keep(_trial_dir_reference(directory), "can still take this trial")
 
 
+def _keep_changed_artifacts(
+    listed: Mapping[str, Sequence[tuple[Path, int]]],
+    kept: dict[str, str],
+    attempts: Sequence[ExperimentAttempt],
+    studies: Sequence[optuna.Study],
+    saved_values: frozenset[str],
+) -> None:
+    """Keep a directory if deleting it would change a gate's verdict on a new reading.
+
+    :param Mapping listed: Trial directories in the current tree.
+    :param dict kept: Reasons to keep directories, keyed by trial directory reference.
+    :param Sequence attempts: Attempts made in this experiment.
+    :param Sequence studies: Studies that checked the artifacts, including borrowers.
+    :param frozenset saved_values: Files prune will retain for later readings.
+    """
+    directories = {
+        _trial_dir_reference(path): path for entries in listed.values() for path, _ in entries
+    }
+    owners = {_attempt_id(each.owner.trial): each.owner for each in attempts if each.finished}
+    readings = attempt_readings(studies, set(owners))
+    for attempt_id, rows in readings.items():
+        owner = owners[attempt_id]
+        trial = owner.trial
+        reference = _trial_dir_reference(_required_trial_dir(trial))
+        directory = directories.get(reference)
+        if reference in kept or directory is None:
+            continue
+        verdicts = recorded_artifact_gates(gate_measurements(owner, rows))
+        for (gate, _), recorded in verdicts.items():
+            path = artifact_path(gate)
+            assert path is not None
+            # A retained value file is tested again. Only a gate without its bytes
+            # will fall back to the old verdict once prune deletes the directory.
+            tree = isinstance(gate, ArtifactSizeGate) and gate.source == "directory"
+            if not tree and path in saved_values and (directory / path).is_file():
+                continue
+            ctx = TrialContext(
+                phase=owner.phase,
+                trial_id=trial.number,
+                generation_id=trial.user_attrs[GENERATION_ID_ATTR],
+                attempt_id=attempt_id,
+                overrides_sha256=trial.user_attrs[TRAINER_INPUT_ATTR]["sha256"],
+                trial_dir=directory,
+                attempt_dir=_attempt_dir(directory.parent, attempt_id),
+            )
+            if evaluate_gates(ctx, [gate])[0].passed != recorded.passed:
+                change = "passed but now fails" if recorded.passed else "failed but now passes"
+                kept[reference] = f"{gate.type} on {path} {change}"
+                break
+
+
 def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
     """Judge every trial directory of every configured phase from one lock-free ledger capture, writing nothing.
 
@@ -1060,9 +1124,12 @@ def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
             raise
         # The run in progress may be the one that re-reads or selects first.
         raise PruneRefusedError(str(exc), action=OperatorAction.RETRY) from exc
+    gated_studies = []
     for readings in studies.values():
         for study in readings:
-            gate_paths |= trial_read_paths(recorded_gates(recorded_reading(study)))
+            if paths := trial_read_paths(recorded_gates(recorded_reading(study))):
+                gated_studies.append(study)
+                gate_paths |= paths
     # A child's study can select a row whose directory is under its parent, so every phase's
     # reasons are read before any phase's directories are judged.
     rows = {
@@ -1133,6 +1200,8 @@ def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
     saved_values = frozenset(path.relative for path in gate_paths if path.kind == "value")
     kept = _kept_directories(rows, winners)
     listed = _list_directories(experiment, rows, kept, successors)
+    if gated_studies:
+        _keep_changed_artifacts(listed, kept, pool.attempts, gated_studies, saved_values)
     leftovers = {
         phase.name: _stopped_prune(_phase_dir(experiment, phase.name), rows[phase.name])
         for phase in experiment.phases
