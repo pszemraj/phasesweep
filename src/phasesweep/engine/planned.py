@@ -78,7 +78,7 @@ class PlannedTrainings:
     """The ledger's attempts and what the previewed phases add to them."""
 
     #: What the ledger holds.
-    pool: TrainingPool = TrainingPool()
+    pool: TrainingPool
     #: Trials the run has whatever its results are.
     certain: list[ExperimentAttempt] = field(default_factory=list)
     #: The trials each phase's winner will stand on, which are among the phase's own under other values.
@@ -156,7 +156,7 @@ class PlannedTrainings:
         unsettled = 0
         others = [*trained, *self.chosen]
         for attempt, params in possible_takes(
-            experiment, phase, payload, others, self.pool.studies, self.marks
+            experiment, phase, payload, others, self.pool.lineage, self.marks
         ):
             if (
                 _trial_interrupted(attempt.owner.trial)

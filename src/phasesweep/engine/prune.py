@@ -927,7 +927,7 @@ def _keep_pending_takes(
     exports: dict[str, JsonObject] = {}
     # The searched parameter each mark stands for a value of.
     marks: dict[str, SearchParam] = {}
-    lineage = StudyLineage(experiment, pool.studies)
+    lineage = pool.lineage
     above: dict[str, set[str]] = {}
     for phase in experiment.phases:
         above[phase.name] = set(phase.inherits).union(*(above[name] for name in phase.inherits))
@@ -959,7 +959,7 @@ def _keep_pending_takes(
             owners = [
                 attempt.owner
                 for attempt, _ in possible_takes(
-                    experiment, phase, payloads[phase.name], pool.attempts, pool.studies, marks
+                    experiment, phase, payloads[phase.name], pool.attempts, lineage, marks
                 )
                 if all(
                     may_draw(payloads[name], experiment.phase(name), attempt.trained, marks) is None
@@ -981,7 +981,7 @@ def _keep_pending_takes(
                 planned = {
                     _attempt_id(attempt.owner.trial)
                     for attempt, _ in possible_takes(
-                        experiment, phase, payload, pool.attempts, pool.studies, marks
+                        experiment, phase, payload, pool.attempts, lineage, marks
                     )
                 }
                 lending = lending._replace(
@@ -1091,7 +1091,7 @@ def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
     _keep_pending_takes(judge, recovered, replayed, pool, rows)
     # Only a successor that actually holds the directory can judge it. A loan
     # alone says nothing about what a removed phase would select.
-    lineage = StudyLineage(judge, pool.studies)
+    lineage = pool.lineage
     successors: dict[str, str] = {}
     former = {
         phase.name: {study.study_name for study in lineage.former(phase)}

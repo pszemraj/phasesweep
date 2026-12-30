@@ -1351,7 +1351,7 @@ def _reached_study_refusals(
     from phasesweep.engine.selection import effective_budget
 
     try:
-        lineage = StudyLineage(experiment, pool.studies)
+        lineage = pool.lineage
         reached = _verify_reached_identities(
             experiment,
             checked,

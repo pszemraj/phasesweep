@@ -70,7 +70,6 @@ from phasesweep.engine.ledger import (
     read_every_phase_study,
     validate_ledger,
 )
-from phasesweep.engine.lineage import StudyLineage
 from phasesweep.engine.optuna import (
     DrawHistory,
     _phase_namespace,
@@ -134,7 +133,7 @@ class RecordedStudies:
     #: The studies under each configured phase's name.
     studies: Mapping[str, Sequence[optuna.Study]]
     #: What the whole ledger trained, which each previewed phase adds its trials to.
-    trainings: PlannedTrainings = field(default_factory=PlannedTrainings)
+    trainings: PlannedTrainings
     #: The verified winners of the phases a resume skips.
     skipped: dict[str, Winner] = field(default_factory=dict)
     #: The trainers of each phase that a killed run left running and the next one waits for.
@@ -142,15 +141,14 @@ class RecordedStudies:
     #: The phases judged on a result that no run has, in a replay (:func:`replay_addresses`).
     waiting: set[str] = field(default_factory=set)
 
-    def own(self, experiment: Experiment, phase: Phase) -> list[optuna.Study]:
+    def own(self, phase: Phase) -> list[optuna.Study]:
         """Return the studies a phase itself ran under its name.
 
-        :param Experiment experiment: The config.
         :param Phase phase: The phase.
         :return list[optuna.Study]: The studies, oldest first.
         """
         found = self.studies.get(phase.name, ())
-        return StudyLineage(experiment, self.trainings.pool.studies).own(phase, found)
+        return self.trainings.pool.lineage.own(phase, found)
 
 
 @dataclass(frozen=True, slots=True)
@@ -291,8 +289,8 @@ def _addressed_study(
     :param RecordedStudies recorded: Single read-only snapshot of the recorded studies.
     :return _AddressedStudy: The study and what it takes, or the selection its launch count waits for.
     """
-    lineage = StudyLineage(experiment, recorded.trainings.pool.studies)
-    siblings = lineage.own(phase, recorded.studies.get(phase.name, ()))
+    lineage = recorded.trainings.pool.lineage
+    siblings = recorded.own(phase)
     stand_ins = _inherited_placeholder_keys(phase, inherited_winners)
     unnamed = _phase_namespace(experiment.experiment, phase.name)
     if stand_ins and siblings:
@@ -854,13 +852,17 @@ def _replay_phases(
     for phase in experiment.phases:
         inherited_winners = {parent: winners[parent] for parent in phase.inherits}
         layers[phase.name] = trainings.layer(phase, inherited_winners)
-        for name, found in captured.items() if phase.inherits else ():
-            studies[name] = project_left_trials(
-                experiment, name, captured, {**roots, **layers}, reached=reached
-            )
-            if studies[name] is not found:
-                everything = [*itertools.chain(*studies.values())]
-                trainings.pool = training_pool(experiment, everything)
+        if phase.inherits:
+            changed = False
+            for name in captured:
+                projected_trials = project_left_trials(
+                    experiment, name, captured, {**roots, **layers}, reached=reached
+                )
+                if projected_trials is not studies[name]:
+                    studies[name] = projected_trials
+                    changed = True
+            if changed:
+                trainings.pool = training_pool(experiment, [*itertools.chain(*studies.values())])
         if phase.name in skipped:
             winners[phase.name] = skipped[phase.name]
             continue
@@ -872,9 +874,7 @@ def _replay_phases(
             unresolved[phase.name] = tuple(stand_ins)
         if not missing_values:
             inherited = _inherited_override_payload(phase, inherited_winners)
-            name = StudyLineage(experiment, [*itertools.chain(*studies.values())]).phase_study_name(
-                phase, inherited
-            )
+            name = trainings.pool.lineage.phase_study_name(phase, inherited)
             addresses[phase.name] = StudyAddress(name, inherited)
         observed = latest.get(phase.name, {})
         samples = _placeholder_values_for(phase.search_space)
@@ -929,7 +929,7 @@ def _replay_phases(
                 if _trial_count_state(row, experiment) == "INFEASIBLE"
             ]
             if stand_ins:
-                found = recorded.own(experiment, phase)
+                found = recorded.own(phase)
                 outside += _ruled_out(
                     experiment,
                     phase,
@@ -975,7 +975,7 @@ def _ruled_out(
         ):
             continue
         inherited = layer.supposing(ran)
-        name = StudyLineage(experiment, pool.studies).phase_study_name(phase, inherited)
+        name = pool.lineage.phase_study_name(phase, inherited)
         if name in checked:
             continue
         checked.add(name)
@@ -1104,7 +1104,7 @@ def _settled_winner(
     if winner is None or plan.unread:
         return None
     if any_shell:
-        siblings = recorded.own(experiment, phase)
+        siblings = recorded.own(phase)
         others = reusable_studies(experiment, phase, inherited, study, siblings, any_shell=True)
         if others.environment is None:
             return None

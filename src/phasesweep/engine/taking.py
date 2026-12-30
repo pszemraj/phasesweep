@@ -182,7 +182,7 @@ def lend(
     :return Lending: The attempts, and what a changed variable or the phase's name in the input leaves out.
     """
     payload = _identity_payload(experiment, phase, inherited)
-    lineage = StudyLineage(experiment, pool.studies)
+    lineage = pool.lineage
     former = lineage.former(phase)
     mine = lineage.own(phase)
     search = _own_search(former, mine)
@@ -245,7 +245,7 @@ def lend(
             "{trial_id}), which keeps a result within its phase; {run_name} does not."
         )
     if not matches:
-        return Lending(studies=pool.studies, former=former, left_out=left_out)
+        return Lending(studies=lineage.studies, former=former, left_out=left_out)
     # Keep the order in which the inputs last ran. Within an input the stable
     # sort keeps every fallback newest first, after any chosen parent.
     newest = {attempt.trained.key: i for i, (attempt, _, _) in enumerate(matches)}
@@ -257,7 +257,7 @@ def lend(
         )
     )
     readings = attempt_readings(
-        pool.studies, {_attempt_id(match[0].owner.trial) for match in matches}
+        lineage.studies, {_attempt_id(match[0].owner.trial) for match in matches}
     )
     history = {study.study_name for study in (*mine, *former)}
     lent = (
@@ -297,8 +297,8 @@ def lend(
     held.update(study.study_name for study in former)
     return Lending(
         attempts,
-        pool.studies,
-        [study for study in pool.studies if study.study_name in held],
+        lineage.studies,
+        [study for study in lineage.studies if study.study_name in held],
         left_out,
     )
 
@@ -308,7 +308,7 @@ def possible_takes(
     phase: Phase,
     payload: JsonObject,
     attempts: Sequence[ExperimentAttempt],
-    studies: Sequence[optuna.Study],
+    lineage: StudyLineage,
     marks: Mapping[str, SearchParam],
 ) -> Iterator[tuple[ExperimentAttempt, JsonObject]]:
     """Find what the phase could take from others if the values its parents have yet to select turn out right.
@@ -319,13 +319,12 @@ def possible_takes(
     :param Phase phase: The phase.
     :param JsonObject payload: Its identity payload, a mark in place of each value that no phase has selected yet.
     :param Sequence[ExperimentAttempt] attempts: The trials to choose from.
-    :param Sequence[optuna.Study] studies: Every study of the experiment.
+    :param StudyLineage lineage: Study ownership for the projected attempts.
     :param Mapping[str, SearchParam] marks: The searched parameter each mark stands for a value of.
     :return Iterator[tuple[ExperimentAttempt, JsonObject]]: Each such attempt and the params the phase would draw it under.
     """
     endless = distinct_trials(phase) is None
     checkpoints = draws_known_points(phase)
-    lineage = StudyLineage(experiment, studies)
     search = _own_search(lineage.former(phase), lineage.own(phase))
     unfinished = _unfinished_inputs(payload, phase, attempts, search)
     for attempt in attempts:

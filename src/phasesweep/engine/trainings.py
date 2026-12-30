@@ -294,9 +294,9 @@ class TrainingPool(NamedTuple):
     """What an experiment trained so far, whichever phase launched it."""
 
     #: Every settled attempt, oldest first.
-    attempts: Sequence[ExperimentAttempt] = ()
-    #: Every study of every phase name, whose rows hold the attempts' results.
-    studies: Sequence[optuna.Study] = ()
+    attempts: Sequence[ExperimentAttempt]
+    #: Study ownership for this same snapshot. Projection and settlement build a new pool.
+    lineage: StudyLineage
 
 
 def training_pool(experiment: Experiment, studies: Sequence[optuna.Study]) -> TrainingPool:
@@ -304,10 +304,10 @@ def training_pool(experiment: Experiment, studies: Sequence[optuna.Study]) -> Tr
 
     :param Experiment experiment: The current config, whose layout names a moved trainer directory.
     :param Sequence[optuna.Study] studies: Every study of every phase name in the ledger.
-    :return TrainingPool: The attempts and the studies.
+    :return TrainingPool: The attempts and their study ownership.
     """
     payloads = {study.study_name: _payload_today(experiment, study) for study in studies}
-    others = StudyLineage(experiment, studies).others
+    lineage = StudyLineage(experiment, studies)
     attempts = []
     for owner in producing_attempts(studies, root=_experiment_dir(experiment)).values():
         payload = payloads[owner.study.study_name]
@@ -315,10 +315,10 @@ def training_pool(experiment: Experiment, studies: Sequence[optuna.Study]) -> Tr
             continue
         trained = trained_input(payload, json_object(owner.trial.params))
         if trained is not None:
-            renamed = owner.study.study_name in others
+            renamed = owner.study.study_name in lineage.others
             attempts.append(ExperimentAttempt(owner, owner.phase, trained, renamed))
     return TrainingPool(
-        sorted(attempts, key=lambda attempt: _launched_at(attempt.owner.trial)), studies
+        sorted(attempts, key=lambda attempt: _launched_at(attempt.owner.trial)), lineage
     )
 
 
