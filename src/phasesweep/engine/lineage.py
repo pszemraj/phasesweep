@@ -497,7 +497,7 @@ class _Edit:
 
         - Each phase is the one that the cheapest reading makes it, and where that leaves a doubt another one as well (:meth:`_goes_on_too`).
         - It takes over an earlier search that was split or merged into it (:meth:`_takes_over`).
-        - A phase left without a match can continue the unclaimed search of its name even across a change of keys. The trainer base can supply the keys that only one searches. The resolved trainer inputs decide which trials actually fit.
+        - A phase without a direct match can continue the unclaimed search of its name even across a change of keys. The trainer base can supply the keys that only one searches. The resolved trainer inputs decide which trials actually fit.
 
         :return dict[str, list[_Place]]: The earlier phases by phase name.
         """
@@ -519,13 +519,17 @@ class _Edit:
                 if past.place not in taken and self._takes_over(past, name, reading, lines):
                     found.append(past)
                     taken |= past.line
+        held = {past.place for past in chain.from_iterable(formers.values())}
         for name, found in formers.items():
-            if not found:
-                held = [*chain(*formers.values())]
-                named = [past for past in self.last if past.place[1] == name]
-                found += [
-                    past for past in named[:1] if past not in held and self._meets(past, name)
-                ]
+            if lines[name]:
+                continue
+            recent = next((past for past in self.last if past.place[1] == name), None)
+            if recent is None or recent.place in held or not self._meets(recent, name):
+                continue
+            # Restoring an older search can take it over above. Its successor
+            # carries those same trials plus any measured under the other keys.
+            found[:] = [past for past in found if past.place not in recent.line]
+            found.append(recent)
         return {name: [past.place for past in found] for name, found in formers.items()}
 
     def _goes_on_too(

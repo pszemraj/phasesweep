@@ -1083,6 +1083,24 @@ def test_switching_search_keys_keeps_the_matching_base_configuration(
         assert sweep.launches() == [*before, (3, False), (3, False)]
 
 
+def test_restoring_a_partial_search_keeps_the_intervening_winner(sweep: _Sweep) -> None:
+    """Restoring the two-trial search of x also ranks x=0 measured by the intervening width search."""
+    first = sweep.experiment(_grid("p", 0, 1, 2, n_trials=2, allow_partial_grid=True))
+    assert run_experiment(first)["p"].params == {"x": 1}
+    width = _grid(
+        "p", n_trials=2, search_space={"width": {"type": "categorical", "choices": [0, -1]}}
+    )
+    measured = run_experiment(sweep.experiment(width))["p"]
+    assert measured.params == {"width": 0}
+    before = sweep.launches()
+
+    for _ in range(2):
+        restored = run_experiment(first)["p"]
+        assert restored.params == {"x": 0}
+        assert restored.attempt_id == measured.attempt_id
+        assert sweep.launches() == before
+
+
 def test_reintroduced_seeded_search_continues_its_matching_draw(sweep: _Sweep) -> None:
     """A seeded draw under a reused name can continue a checkpoint owned by the renamed search."""
     original = _range("lr", 1, 9)
