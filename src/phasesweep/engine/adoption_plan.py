@@ -316,7 +316,7 @@ def _project(
     # target's remainder pays for.
     launches = 0
     kept = {trial.number for trial in mirror.get_trials(deepcopy=False)}
-    adaptive = draws_by_result(phase, (each.owner for each in pool))
+    adaptive = draws_by_result(phase, pool)
     unknown_result = open_draws = False
     for step in walk(experiment, phase, mirror, pool, read, through_launches=True, origin=origin):
         if isinstance(step, Adopt):

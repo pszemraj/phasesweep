@@ -48,6 +48,8 @@ class _Candidate(NamedTuple):
     measurements: Sequence[GateMeasurement]
     #: Whether another phase trained it, or this one under a former name.
     lent: bool = False
+    #: Whether a lender tested a point this phase previously sampled.
+    retested: bool = False
     #: The retry threshold carried by this attempt after discounting removed grid values.
     left_under: int = 0
     #: First position in this phase, including interruptions that spent no trial.

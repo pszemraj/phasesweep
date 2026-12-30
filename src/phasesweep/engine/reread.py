@@ -462,15 +462,16 @@ def kept_attempts(
         present.update(trial.user_attrs.get(PASSED_OVER_ATTR, ()))
     taken = [
         _Candidate(
-            owner=owner,
-            draw=configuration_id(owner.trial.params),
-            recorded=recorded,
-            measurements=measurements,
-            lent=not continued,
-            unasked=unasked,
+            owner=each.owner,
+            draw=configuration_id(each.owner.trial.params),
+            recorded=each.recorded,
+            measurements=each.measurements,
+            lent=not each.continued,
+            unasked=each.unasked,
+            retested=each.retested,
         )
-        for owner, recorded, unasked, measurements, continued in lending.attempts
-        if owner.trial.user_attrs[ATTEMPT_ID_ATTR] not in present
+        for each in lending.attempts
+        if each.owner.trial.user_attrs[ATTEMPT_ID_ATTR] not in present
     ]
     lent = [kept for kept in taken if kept.lent]
     record = _recorded_identity(study)
@@ -1104,7 +1105,7 @@ def walk(
         if isinstance(step, Launch) and step.slot.rerun is not None:
             launching.add(step.slot.rerun.number)
     offers = [kept for kept in pool if kept.lent and not kept.counted]
-    adaptive = draws_by_result(phase, (each.owner for each in offers))
+    adaptive = draws_by_result(phase, offers)
     abort, retired = _standing_abort(phase, mirror, _load_phase_policy_state(mirror, experiment))
     if not retired:
         return
@@ -1738,7 +1739,7 @@ def launch_batch(
             launches += 1
         else:
             return min(max(1, launches), remaining)
-    asked = [each.owner for each in pool if not each.unasked]
+    asked = [each for each in pool if not each.unasked]
     if not asked or not draws_by_result(phase, asked):
         return remaining
     sampler = study.sampler

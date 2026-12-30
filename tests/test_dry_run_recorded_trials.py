@@ -223,10 +223,11 @@ def test_the_dry_run_bounds_the_launches_of_every_outcome_of_the_re_reads(
 
 @pytest.mark.integration
 @pytest.mark.parametrize("rank_changes", [False, True], ids=["same-ranking", "changed-ranking"])
+@pytest.mark.parametrize("parent_retests", [False, True], ids=["sibling", "parent"])
 def test_a_continuous_tpe_retest_can_fill_a_draw_after_startup(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, rank_changes: bool
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, rank_changes: bool, parent_retests: bool
 ) -> None:
-    """A retested winner can fill an adaptive draw, and the preview covers a changed ranking."""
+    """An earlier winner retested by a parent or sibling fills a later adaptive draw if the ranking holds."""
     launches = tmp_path / "launches"
     trainer = write_trainer(
         tmp_path / "trainer.py",
@@ -278,9 +279,13 @@ def test_a_continuous_tpe_retest_can_fill_a_draw_after_startup(
         n_trials=1,
         search_space={"x": CategoricalParam(type="categorical", choices=[point])},
     )
-    retested = original.model_copy(update={"phases": [new_parent, retest]})
-    donor = run_experiment(retested)["q"]
-    edited = retested.model_copy(update={"phases": [new_parent, retest, search]})
+    if parent_retests:
+        phases = [new_parent.model_copy(update={"fixed_overrides": {"x": point}})]
+    else:
+        phases = [new_parent, retest]
+    retested = original.model_copy(update={"phases": phases})
+    donor = run_experiment(retested)[phases[-1].name]
+    edited = retested.model_copy(update={"phases": [*phases, search]})
     before = launches.read_text().splitlines()
 
     lines = _preview(edited, tmp_path, caplog)

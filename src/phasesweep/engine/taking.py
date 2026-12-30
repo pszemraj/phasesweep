@@ -11,7 +11,7 @@ import copy
 import json
 from collections import Counter, defaultdict
 from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import optuna
 
@@ -85,6 +85,9 @@ from phasesweep.runtime.json import (
 )
 from phasesweep.runtime.terminal import and_list, plural
 
+if TYPE_CHECKING:
+    from phasesweep.engine.candidates import _Candidate
+
 #: A study, the reading settings it records and one of its rows.
 _Reading = tuple[optuna.Study, JsonObject, optuna.trial.FrozenTrial]
 
@@ -102,6 +105,8 @@ class LentAttempt(NamedTuple):
     measurements: Sequence[GateMeasurement] = ()
     #: Whether it belongs to the phase's own search under a former name, which preserves its trial spending and interrupted draws.
     continued: bool = False
+    #: Whether this phase previously sampled the offered parameters under another input.
+    retested: bool = False
 
 
 class Lending(NamedTuple):
@@ -119,13 +124,15 @@ class Lending(NamedTuple):
 NOTHING_LENT = Lending()
 
 
-def draws_by_result(phase: Phase, lenders: Iterable[ProducingAttempt] | None = None) -> bool:
+def draws_by_result(
+    phase: Phase, lenders: Iterable[LentAttempt | _Candidate] | None = None
+) -> bool:
     """Say whether results to come decide which known points the sampler draws.
 
-    A seeded search can revisit a winner retested elsewhere after startup. A continuous search with only the parent's baseline to borrow can project its startup and then keep all workers busy.
+    A seeded search can revisit a winner retested by its parent or another phase after startup. A continuous search with only a parent's ordinary baseline can keep all workers busy.
 
     :param Phase phase: The phase.
-    :param Iterable[ProducingAttempt] | None lenders: Candidates offering results, or None for the sampler alone.
+    :param Iterable[LentAttempt | _Candidate] | None lenders: Candidates offering results, or None for the sampler alone.
     :return bool: Whether they do.
     """
     if not draws_adaptively(phase) or draws_whole_space(phase):
@@ -135,9 +142,9 @@ def draws_by_result(phase: Phase, lenders: Iterable[ProducingAttempt] | None = N
     return phase.sampler.seed is not None and (
         lenders is None
         or any(
-            source.phase not in phase.inherits
+            each.retested or source.phase not in phase.inherits
             for each in lenders
-            if (source := taken_from(each.trial)) is not None
+            if (source := taken_from(each.owner.trial)) is not None
         )
     )
 
@@ -268,6 +275,18 @@ def lend(
         for attempt, params, unasked in matches
     )
     attempts = [each for each in lent if each is not None]
+    if attempts and draws_by_result(phase) and distinct_trials(phase) is None:
+        # A parent can fix an earlier winner while searching a different axis.
+        # The child's seed can reproduce that point if the new ranking holds.
+        sampled = {
+            configuration_id(row.params)
+            for study in (*mine, *former)
+            for row in study.get_trials(deepcopy=False)
+        }
+        attempts = [
+            each._replace(retested=configuration_id(each.owner.trial.params) in sampled)
+            for each in attempts
+        ]
     # Also those that only an earlier search of the phase went on from.
     held = {
         each.owner.study.study_name

@@ -322,7 +322,7 @@ def _addressed_study(
     plan = plan_adoption(
         experiment, phase, inherited, study, others, study_name=name, lending=lending
     )
-    if draws_by_result(phase, (each.owner for each in lending.attempts)):
+    if draws_by_result(phase, lending.attempts):
         # The search asks for the rest of these only if its results lead it there. What it takes
         # without asking fills none of them.
         unasked = sum(each.unasked for each in lending.attempts)
