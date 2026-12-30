@@ -23,7 +23,6 @@ from phasesweep.mcp.tools import PhaseSweepMCP
 from phasesweep.runtime import shutdown
 from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.shutdown import signal_name
-from phasesweep.tracking import mlflow as worker
 from phasesweep.tracking import publication, session
 from phasesweep.tracking.mlflow import OperationUnavailableError
 from phasesweep.tracking.session import read_record, tracking_root
@@ -44,6 +43,7 @@ from tests.tracking_helpers import (
     leak_tracking_worker,
     leave_cleanup_uncertain_attempt,
     one_trial_mlflow_example,
+    patch_mlflow_requests,
     signal_when_uploads_start,
 )
 
@@ -190,14 +190,13 @@ def _logged_requests(monkeypatch: pytest.MonkeyPatch, *, down: bool) -> list[str
     respond = session.request_operation
     requests: list[str] = []
 
-    def logged(request: dict[str, object], **kwargs: object) -> object:
+    def logged(request: dict[str, object], **kwargs: object) -> JsonObject:
         requests.append(str(request["action"]))
         if down:
             raise OperationUnavailableError("tracking server unreachable")
         return respond(request, **kwargs)
 
-    monkeypatch.setattr(session, "request_operation", logged)
-    monkeypatch.setattr(worker, "request_operation", logged)
+    patch_mlflow_requests(monkeypatch, logged)
     return requests
 
 
@@ -325,8 +324,7 @@ def test_recover_run_leaves_outcomes_pending_while_mlflow_is_down(
     assert delivery["pending"] == 2
     assert f"`phasesweep sync-tracking CONFIG --generation {_RUN_ID}`" in delivery["remedy"]
 
-    monkeypatch.setattr(session, "request_operation", respond)
-    monkeypatch.setattr(worker, "request_operation", respond)
+    patch_mlflow_requests(monkeypatch, respond)
     publication.sync_tracking(run.experiment)
     publication.sync_tracking(run.experiment)
     assert (run.sent(), run.summaries()) == (["KILLED"], ["KILLED"])
@@ -582,8 +580,7 @@ def test_recover_run_cleans_worker_before_finalizing_pending_publication(
             except UnsafeProcessCleanupError:
                 os._exit(crash_code)
 
-        crash.setattr(session, "request_operation", die_during_upload)
-        crash.setattr(worker, "request_operation", die_during_upload)
+        patch_mlflow_requests(crash, die_during_upload)
         if target == "recovered-attempt":
             silent: list[str] = []
 
@@ -595,8 +592,7 @@ def test_recover_run_cleans_worker_before_finalizing_pending_publication(
                     raise OperationUnavailableError("tracking server unreachable")
                 return die_during_upload(request, **kwargs)
 
-            crash.setattr(session, "request_operation", silent_before_training)
-            crash.setattr(worker, "request_operation", silent_before_training)
+            patch_mlflow_requests(crash, silent_before_training)
         child = os.fork()
         if child == 0:
             try:

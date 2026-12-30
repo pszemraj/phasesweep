@@ -54,6 +54,7 @@ from tests.tracking_helpers import (
     killed_sweep,
     mlflow_run,
     one_trial_mlflow_example,
+    patch_mlflow_requests,
     remote_mlflow_example,
     signal_when_uploads_start,
 )
@@ -161,8 +162,7 @@ def _interrupted_sweep(
 
     reports: list[TerminalReport] = []
     with monkeypatch.context() as patch:
-        patch.setattr(session, "request_operation", ctrl_c_at_first_upload)
-        patch.setattr(worker, "request_operation", ctrl_c_at_first_upload)
+        patch_mlflow_requests(patch, ctrl_c_at_first_upload)
         with pytest.raises(PhaseSweepShutdown):
             run_experiment(experiment, terminal_callback=reports.append)
     assert uploads == []
@@ -264,8 +264,7 @@ def test_the_pass_before_the_first_trial_never_outlasts_the_run_deadline(
             raise TimeoutError("MLflow operation exceeded its deadline.")
         return respond(request, deadline=deadline, **kwargs)
 
-    monkeypatch.setattr(session, "request_operation", silent_once)
-    monkeypatch.setattr(worker, "request_operation", silent_once)
+    patch_mlflow_requests(monkeypatch, silent_once)
     started = time.monotonic()
 
     with pytest.raises(
@@ -382,8 +381,7 @@ def test_a_run_refused_before_its_target_check_never_waits_on_the_tracker(
 
     caplog.set_level(logging.INFO)
     with monkeypatch.context() as patch:
-        patch.setattr(session, "request_operation", no_request)
-        patch.setattr(worker, "request_operation", no_request)
+        patch_mlflow_requests(patch, no_request)
         # The trainer environment is part of the kept trial's cohort, so the changed config is
         # refused before it allocates anything or checks its target.
         with pytest.raises(StudyFingerprintMismatchError):
@@ -457,8 +455,7 @@ def test_sync_tracking_names_what_keeps_its_records_pending(
             raise OperationRejectedError("MLflow run r is deleted.")
         return respond(request, **kwargs)
 
-    monkeypatch.setattr(session, "request_operation", failing)
-    monkeypatch.setattr(worker, "request_operation", failing)
+    patch_mlflow_requests(monkeypatch, failing)
     config = write_experiment_config(Path.cwd() / "experiment.yaml", experiment)
     capsys.readouterr()
     arguments = [str(config), "--set", "phases.0.n_trials=2", "--generation", sweep.generation]
@@ -552,8 +549,7 @@ def test_recovery_delivers_the_outcome_it_records_for_a_pending_trial(
                 return worker._capture(SimpleNamespace(get_run=lambda _: run), request)
         return respond(request, **kwargs)
 
-    monkeypatch.setattr(session, "request_operation", tracker)
-    monkeypatch.setattr(worker, "request_operation", tracker)
+    patch_mlflow_requests(monkeypatch, tracker)
     with pytest.raises(TrackingTargetUnavailableError):
         run_experiment(experiment)
     (pending,) = addressed_phase_study(experiment, "depth").get_trials()

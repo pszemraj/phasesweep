@@ -88,6 +88,7 @@ from tests.tracking_helpers import (
     mlflow_run,
     native_experiment,
     one_trial_mlflow_example,
+    patch_mlflow_requests,
     remote_mlflow_example,
 )
 
@@ -266,8 +267,7 @@ def test_a_result_that_went_with_a_store_given_up_is_trained_again(
             held.add(answer["run_id"])
         return answer
 
-    monkeypatch.setattr(session, "request_operation", tracker)
-    monkeypatch.setattr(worker, "request_operation", tracker)
+    patch_mlflow_requests(monkeypatch, tracker)
     with pytest.raises(TrackingTargetUnavailableError, match="finished training, but"):
         run_experiment(experiment)
     lost.update(held)

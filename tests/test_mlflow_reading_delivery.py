@@ -21,7 +21,7 @@ from phasesweep.tracking.records import RunBinding
 from phasesweep.tracking.session import summary_binding_path
 from tests.conftest import read_status, write_experiment_config
 from tests.mcp_helpers import make_mcp_app, stage_dead_run, write_run_status, write_srv_catalog
-from tests.tracking_helpers import mlflow_run, remote_mlflow_example
+from tests.tracking_helpers import mlflow_run, patch_mlflow_requests, remote_mlflow_example
 
 
 def _reread_setup(
@@ -66,8 +66,7 @@ def _silent_tracker(outage: pytest.MonkeyPatch) -> None:
             return respond(request, **kwargs)
         raise OperationUnavailableError("tracking server did not answer in time")
 
-    outage.setattr(session, "request_operation", silent)
-    outage.setattr(worker, "request_operation", silent)
+    patch_mlflow_requests(outage, silent)
 
 
 @pytest.mark.integration
@@ -154,8 +153,7 @@ def test_the_winner_tag_moves_with_the_newest_reading(
             return _publish(client(request["binding"]), request)
         return respond(request, **kwargs)
 
-    monkeypatch.setattr(worker, "request_operation", tracker)
-    monkeypatch.setattr(session, "request_operation", tracker)
+    patch_mlflow_requests(monkeypatch, tracker)
     reports: list[TerminalReport] = []
     original = Experiment.model_validate(config)
     first = run_experiment(original, terminal_callback=reports.append)

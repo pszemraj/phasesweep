@@ -340,6 +340,18 @@ def leave_cleanup_uncertain_attempt(experiment, monkeypatch, **run_kwargs):
     return trial.user_attrs[ATTEMPT_ID_ATTR]
 
 
+def patch_mlflow_requests(
+    monkeypatch: pytest.MonkeyPatch, respond: Callable[..., JsonObject]
+) -> None:
+    """Install one fake for the MLflow session and worker request entry points.
+
+    :param pytest.MonkeyPatch monkeypatch: Patch scope for the fake.
+    :param Callable[..., JsonObject] respond: Callback that answers the requests.
+    """
+    monkeypatch.setattr(session, "request_operation", respond)
+    monkeypatch.setattr(worker, "request_operation", respond)
+
+
 def remote_mlflow_example(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -392,8 +404,7 @@ def remote_mlflow_example(
         uploads.append(request)
         return {}
 
-    monkeypatch.setattr(session, "request_operation", respond)
-    monkeypatch.setattr(worker, "request_operation", respond)
+    patch_mlflow_requests(monkeypatch, respond)
     return config, uploads
 
 
@@ -462,8 +473,7 @@ def leak_tracking_worker(monkeypatch, *, action="publish", name=None):
             f"The MLflow worker of attempt {operation_id!r} could not be confirmed gone."
         )
 
-    monkeypatch.setattr(session, "request_operation", leaky)
-    monkeypatch.setattr(worker, "request_operation", leaky)
+    patch_mlflow_requests(monkeypatch, leaky)
     return leaked
 
 
@@ -527,8 +537,7 @@ def hang_uploads_until_killed(monkeypatch: pytest.MonkeyPatch, started: list[str
             )
         raise OperationOutcomeUnknownError(f"MLflow worker failed (exit {result.return_code}).")
 
-    monkeypatch.setattr(session, "request_operation", upload_until_killed)
-    monkeypatch.setattr(worker, "request_operation", upload_until_killed)
+    patch_mlflow_requests(monkeypatch, upload_until_killed)
 
 
 class RunnerKilled(BaseException):

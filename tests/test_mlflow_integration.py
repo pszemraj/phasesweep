@@ -29,7 +29,7 @@ from phasesweep.engine.run import run_experiment
 from phasesweep.runtime.json import JsonObject
 from phasesweep.tracking.publication import delivery_counts, sync_tracking
 from tests.conftest import console_script, read_status
-from tests.tracking_helpers import migrated_mlflow_store, mlflow_http_server
+from tests.tracking_helpers import migrated_mlflow_store, mlflow_http_server, patch_mlflow_requests
 
 pytestmark = pytest.mark.integration
 
@@ -1227,7 +1227,6 @@ def test_a_creation_left_pending_in_a_store_given_up_is_retired_without_a_search
 ):
     """A run creation that got no answer before the store was lost is retired without a search once ``--new-store`` moves the study to an experiment with another ID, so a plain sync then ends with nothing pending."""
     from phasesweep.engine.errors import TrackingTargetUnavailableError
-    from phasesweep.tracking import mlflow as worker
     from phasesweep.tracking import session
     from phasesweep.tracking.session import pending_creation_records
 
@@ -1243,8 +1242,7 @@ def test_a_creation_left_pending_in_a_store_given_up_is_retired_without_a_search
 
     topped_up = addressed(2)
     with monkeypatch.context() as patch:
-        patch.setattr(session, "request_operation", attempt_creation_unanswered)
-        patch.setattr(worker, "request_operation", attempt_creation_unanswered)
+        patch_mlflow_requests(patch, attempt_creation_unanswered)
         with pytest.raises(TrackingTargetUnavailableError, match="did not answer within"):
             run_experiment(topped_up)
     [intent] = pending_creation_records(topped_up)
