@@ -121,6 +121,17 @@ def test_macos_validate_and_dry_run_accept_devices_for_the_host_that_runs_the_sw
         GpuPool.for_phase(load_experiment(config).phases[0])
 
 
+def _cuda_mask_previews(tmp_path: Path, mask: str, **phase: object) -> tuple[list[str], list[str]]:
+    """Build the validation and dry-run commands for one configured CUDA mask."""
+    config = write_experiment(
+        tmp_path / "experiment.yaml",
+        workdir=str(tmp_path / "runs"),
+        env={"CUDA_VISIBLE_DEVICES": mask},
+        phases=[phase_payload(**phase)],
+    )
+    return ["validate", str(config)], ["run", str(config), "--dry-run"]
+
+
 @pytest.mark.parametrize("machine", ["x86_64", "arm64"])
 @pytest.mark.parametrize(
     ("mask", "note"),
@@ -135,13 +146,7 @@ def test_macos_previews_use_the_configured_cuda_mask(
 ) -> None:
     """Both Mac architectures preview the configured Linux pool or CUDA disable decision."""
     monkeypatch.setattr("phasesweep.runtime.gpu.platform.machine", lambda: machine)
-    config = write_experiment(
-        tmp_path / "experiment.yaml",
-        workdir=str(tmp_path / "runs"),
-        env={"CUDA_VISIBLE_DEVICES": mask},
-        phases=[phase_payload(name="train", n_jobs=2, n_trials=2)],
-    )
-    for command in (["validate", str(config)], ["run", str(config), "--dry-run"]):
+    for command in _cuda_mask_previews(tmp_path, mask, name="train", n_jobs=2, n_trials=2):
         output = invoke_cli(command, env={"COLUMNS": "200"}).output
         assert note in output
         assert ("CUDA inventory check is deferred" in output) is (mask == "2,0")
@@ -150,13 +155,7 @@ def test_macos_previews_use_the_configured_cuda_mask(
 
 def test_macos_whole_node_cuda_preview_needs_explicit_gpu_ids(tmp_path: Path) -> None:
     """An environment mask alone cannot specify a Linux whole-node world size."""
-    config = write_experiment(
-        tmp_path / "experiment.yaml",
-        workdir=str(tmp_path / "runs"),
-        env={"CUDA_VISIBLE_DEVICES": "0,1"},
-        phases=[phase_payload(gpu_policy="whole_node")],
-    )
-    for command in (["validate", str(config)], ["run", str(config), "--dry-run"]):
+    for command in _cuda_mask_previews(tmp_path, "0,1", gpu_policy="whole_node"):
         result = CliRunner().invoke(cli, command)
         assert isinstance(result.exception, GpuConfigurationError), result.output
         assert "whole_node needs gpu_ids" in str(result.exception)
@@ -177,12 +176,7 @@ def test_macos_previews_check_configured_cuda_mask_syntax(
     tmp_path: Path, mask: str, message: str
 ) -> None:
     """Mac previews give the Linux syntax refusal for a configured CUDA mask without GPU probes."""
-    config = write_experiment(
-        tmp_path / "experiment.yaml",
-        workdir=str(tmp_path / "runs"),
-        env={"CUDA_VISIBLE_DEVICES": mask},
-    )
-    for command in (["validate", str(config)], ["run", str(config), "--dry-run"]):
+    for command in _cuda_mask_previews(tmp_path, mask):
         result = CliRunner().invoke(cli, command)
         assert isinstance(result.exception, GpuConfigurationError), result.output
         assert message in str(result.exception)
