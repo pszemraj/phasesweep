@@ -516,6 +516,7 @@ def kept_attempts(
     pool = [*lent, *_allocation_order(pool)]
     retained = present | {each.owner.trial.user_attrs[ATTEMPT_ID_ATTR] for each in pool}
     left_under: Counter[object] = Counter()
+    projected_in: dict[object, int] = {}
     allocations: dict[object, int] = {}
     independent: dict[object, str] = {}
     spent: set[object] = set()
@@ -540,12 +541,16 @@ def kept_attempts(
         for row in draws.finished:
             attrs = row.user_attrs
             threshold = max(target, left_target(phase, row))
+            if threshold > phase.n_trials:
+                threshold = max(phase.n_trials, threshold - removed)
             for attempt in (attrs.get(ATTEMPT_ID_ATTR), *attrs.get(PASSED_OVER_ATTR, ())):
-                # Same-search studies come first. Once the narrower grid has
-                # recorded a target, a new reading must preserve a raise above it.
-                floor = left_under.get(attempt, phase.n_trials)
-                adjusted = max(threshold - removed, min(floor, threshold))
-                left_under[attempt] = max(left_under[attempt], adjusted)
+                # Same-search studies come first. They already discounted earlier
+                # wide grids, but a later expansion spent its raise on new values.
+                if same_search[other.study_name]:
+                    projected_in[attempt] = other._study_id
+                elif removed and projected_in.get(attempt, -1) > other._study_id:
+                    continue
+                left_under[attempt] = max(left_under[attempt], threshold)
         # A loan's launch time belongs to its producer. Only the borrower's row
         # says which draw came first, and a later replay must not move it.
         for row in trials:
