@@ -40,7 +40,7 @@ from phasesweep.engine.fingerprints import (
     same_extraction,
 )
 from phasesweep.engine.launch_environment import (
-    _left_training,
+    _may_resume_training,
     environment_changes,
     same_cohort,
 )
@@ -59,10 +59,10 @@ from phasesweep.engine.state import (
     TAKEN_FROM_ATTR,
     TRIAL_OUTCOME_ATTR,
     TRIAL_TARGET_ATTR,
+    TrainerLaunch,
     Winner,
     _finished_trials,
     _parsed_trial_outcome,
-    _trainer_never_started,
     _trial_interrupted,
     _trial_outcome_payload,
     _winning_trials,
@@ -361,13 +361,9 @@ def _may_offer(
     if _trial_interrupted(trial):
         return True
     outcome = _parsed_trial_outcome(trial.user_attrs.get(TRIAL_OUTCOME_ATTR))
-    root = _experiment_dir(experiment)
-    return (
-        outcome is not None
-        and outcome.outcome == "failure"
-        and not _trainer_never_started(trial, root)
-        and _left_training(trial, root)
-    )
+    if outcome is None or outcome.outcome != "failure":
+        return False
+    return _may_resume_training(TrainerLaunch(trial, _experiment_dir(experiment)))
 
 
 def _unfinished_inputs(

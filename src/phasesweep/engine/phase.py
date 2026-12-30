@@ -110,6 +110,7 @@ from phasesweep.engine.state import (
     TRIAL_OUTCOME_ABORT_KEY,
     TRIAL_OUTCOME_ATTR,
     TRIAL_TARGET_ATTR,
+    TrainerLaunch,
     Winner,
     _completed_trainer_duration,
     _parsed_trial_outcome,
@@ -1064,7 +1065,7 @@ def _finish_phase(run: _PhaseExecution, *, phase_fingerprint: str) -> Winner:
             and not finished
             and any(
                 run.recorded_outcomes.get(trial.number) == "interrupted"
-                and _left_training(trial, root)
+                and _left_training(TrainerLaunch(trial, root))
                 for trial in _pending_reruns(study, phase, root)
             )
         )

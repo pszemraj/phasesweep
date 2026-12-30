@@ -32,11 +32,11 @@ from phasesweep.engine.state import (
     GENERATION_ID_ATTR,
     RERUN_OF_ATTR,
     TRIAL_DIR_ATTR,
+    TrainerLaunch,
     Winner,
     _recorded_identity,
     _recorded_trial_dir,
     _required_trial_dir,
-    _trainer_never_started,
     _trainer_seconds,
     _trial_attempt_dir,
     _trial_lifecycle,
@@ -204,7 +204,7 @@ def directory_launches(
             continue
         if path is None or not isinstance(gen, str) or (directory and path.name != directory.name):
             continue
-        may_have_started = not _trainer_never_started(row, root)
+        may_have_started = not TrainerLaunch(row, root).never_started
         order = float("-inf")
         if identity != opener:
             launched_at = None

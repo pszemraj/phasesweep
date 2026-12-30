@@ -10,6 +10,7 @@ import shutil
 import signal
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -20,6 +21,7 @@ from phasesweep.engine.errors import (
     StudyFingerprintMismatchError,
 )
 from phasesweep.engine.launch_environment import _validate_environment_cohort
+from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.state import (
     TRAINER_ENV_ATTR,
     TRAINER_ENV_DIGEST_ATTR,
@@ -27,6 +29,7 @@ from phasesweep.engine.state import (
 )
 from phasesweep.engine.trial import _environment_identity
 from phasesweep.errors import OperatorAction, PhaseSweepError
+from phasesweep.runtime import process
 from tests.conftest import (
     addressed_phase_study,
     announce_start,
@@ -414,6 +417,18 @@ def test_a_trainer_stopped_while_it_loads_starts_over_under_a_corrected_value(
     monkeypatch.setenv("DATASET", "right")
     raised = _one_cell(tmp_path, trainer, 2)
     if written:
+        study = addressed_phase_study(raised)
+        current = _environment_identity(raised, "p")
+        # Each check must base its refusal and recovery advice on the same observation.
+        with patch.object(
+            process, "read_attempt_lifecycle", wraps=process.read_attempt_lifecycle
+        ) as read:
+            for check in (1, 2):
+                with pytest.raises(StudyFingerprintMismatchError, match="continue what was saved"):
+                    _validate_environment_cohort(
+                        study, raised.phases[0], current, root=_experiment_dir(raised)
+                    )
+                assert read.call_count == check
         for dry_run in (True, False):
             with pytest.raises(StudyFingerprintMismatchError) as refusal:
                 run_experiment(raised, dry_run=dry_run)

@@ -32,12 +32,11 @@ from phasesweep.engine.state import (
     RERUN_OF_ATTR,
     RETURN_CODE_ATTR,
     TRAINER_ENV_ATTR,
+    TrainerLaunch,
     _failure_reason_starts,
     _required_trial_dir,
-    _trainer_never_started,
     _trainer_seconds,
     _trial_interrupted,
-    _trial_lifecycle,
 )
 from phasesweep.engine.trial import (
     EnvironmentIdentity,
@@ -232,35 +231,29 @@ def _trainer_failed(trial: optuna.trial.FrozenTrial) -> bool:
     )
 
 
-def _end_recorded(trial: optuna.trial.FrozenTrial, root: Path) -> bool:
-    """Say whether a launched trial's trainer is known to have ended, so that it writes no more files.
-
-    :param optuna.trial.FrozenTrial trial: A trial that launched.
-    :param Path root: The artifact root where the tree is now, which holds the attempt records.
-    :return bool: Whether its attempt record gives an end, as one left running by a killed run does not.
-    """
-    try:
-        lifecycle = _trial_lifecycle(trial, root)
-    except ValueError:
-        return False
-    return lifecycle is not None and lifecycle.state == "exited"
-
-
-def _left_training(trial: optuna.trial.FrozenTrial, root: Path) -> bool:
+def _left_training(launch: TrainerLaunch) -> bool:
     """Say whether a stopped trial's directory may hold training that its retry would continue.
 
-    :param optuna.trial.FrozenTrial trial: A trial that launched and has no result.
-    :param Path root: The artifact root where the tree is now.
+    :param TrainerLaunch launch: A trial that launched and has no result.
     :return bool: Whether its trainer left a file with content there, or may still write one.
     """
-    if not _end_recorded(trial, root):
+    if not launch.exited:
         return True
-    directory = _required_trial_dir(trial, root)
+    directory = _required_trial_dir(launch.trial, launch.root)
     ours = {directory / trainer_input.filename for trainer_input in TRAINER_INPUTS.values()}
     return any(
         path not in ours and not S_ISDIR((info := path.lstat()).st_mode) and info.st_size > 0
         for path in directory.rglob("*")
     )
+
+
+def _may_resume_training(launch: TrainerLaunch) -> bool:
+    """Check whether another attempt could continue work from this launch.
+
+    :param TrainerLaunch launch: The trial offering a checkpoint.
+    :return bool: Whether the trainer may have started and left work to continue.
+    """
+    return not launch.never_started and _left_training(launch)
 
 
 def _environment_holders(
@@ -269,7 +262,7 @@ def _environment_holders(
     later: Sequence[optuna.trial.FrozenTrial] = (),
     *,
     launching: bool = True,
-) -> list[optuna.trial.FrozenTrial]:
+) -> list[TrainerLaunch]:
     """Name the trials that tie a study to a trainer environment: the one rule for what it may join and launch.
 
     A trial whose trainer finished has a result a reading ranks, or can rank once corrected. One
@@ -283,20 +276,26 @@ def _environment_holders(
     :param Path root: The artifact root where the tree is now, which holds the attempt records.
     :param Sequence[optuna.trial.FrozenTrial] later: Kept trials the study takes after a launch.
     :param bool launching: Whether the study launches trials, defaults to True.
-    :return list[optuna.trial.FrozenTrial]: The trials with a result, then those stopped with training to continue.
+    :return list[TrainerLaunch]: Launches with a result, then those stopped with training to continue.
     """
-    holders = [trial for trial in (*trials, *later) if _trainer_finished(trial)]
+    own = [TrainerLaunch(trial, root) for trial in trials]
+    kept = [TrainerLaunch(trial, root) for trial in later]
+    holders = [launch for launch in (*own, *kept) if _trainer_finished(launch.trial)]
     if launching:
-        launched = [trial for trial in trials if not _trainer_never_started(trial, root)]
-        retried = {trial.user_attrs.get(RERUN_OF_ATTR) for trial in launched}
-        holders += [
-            trial
-            for trial in (*(trial for trial in launched if trial.number not in retried), *later)
-            if not _trainer_finished(trial)
-            and not _trainer_failed(trial)
-            and not _trainer_never_started(trial, root)
-            and _left_training(trial, root)
-        ]
+        # Trial numbers in a kept study do not refer to this study's retries.
+        retried = {
+            launch.trial.user_attrs[RERUN_OF_ATTR]
+            for launch in own
+            if RERUN_OF_ATTR in launch.trial.user_attrs and not launch.never_started
+        }
+        remaining = (launch for launch in own if launch.trial.number not in retried)
+        holders.extend(
+            launch
+            for launch in (*remaining, *kept)
+            if not _trainer_finished(launch.trial)
+            and not _trainer_failed(launch.trial)
+            and _may_resume_training(launch)
+        )
     return holders
 
 
@@ -340,8 +339,8 @@ def phase_environment(
         ``None`` when only a launch from a shell this invocation cannot know decides it.
     """
     for study in studies:
-        for trial in _environment_holders(study.get_trials(deepcopy=False), root):
-            recorded = _recorded_environment(current, trial)
+        for launch in _environment_holders(study.get_trials(deepcopy=False), root):
+            recorded = _recorded_environment(current, launch.trial)
             if recorded is not None:
                 return replace(current, digest=environment_digest(recorded), tracked=recorded)
     return None if any_shell else current
@@ -373,11 +372,11 @@ def _validate_environment_cohort(
         or to more than one.
     """
     recorded: list[dict[str, str]] = []
-    elsewhere: list[optuna.trial.FrozenTrial] = []
-    for trial in _environment_holders(
+    elsewhere: list[TrainerLaunch] = []
+    for launch in _environment_holders(
         study.get_trials(deepcopy=False), root, later, launching=launching
     ):
-        environment = _recorded_environment(current, trial)
+        environment = _recorded_environment(current, launch.trial)
         if environment is None:
             raise StudySchemaMismatchError(
                 f"Study {study.study_name!r} holds records this PhaseSweep cannot use."
@@ -385,7 +384,7 @@ def _validate_environment_cohort(
         if environment not in recorded:
             recorded.append(environment)
         if environment != current.tracked:
-            elsewhere.append(trial)
+            elsewhere.append(launch)
     if len(recorded) > 1:
         first, *others = recorded
         mixed = {name for other in others for name in _environment_entries(first, other)}
@@ -398,18 +397,20 @@ def _validate_environment_cohort(
         )
     if launching and elsewhere:
         # Each of these trials recorded an environment that differs, so there is a change to name.
-        change = _environment_difference(current, elsewhere)
+        change = _environment_difference(current, [launch.trial for launch in elsewhere])
         assert change is not None
         otherwise = FRESH_STUDY
         if all(
-            row.state.is_finished() and not _trainer_finished(row) and _end_recorded(row, root)
-            for row in elsewhere
+            launch.trial.state.is_finished()
+            and not _trainer_finished(launch.trial)
+            and launch.exited
+            for launch in elsewhere
         ):
             # Only what these left in their directories ties the study to their environment. One
             # that no run has settled yet may have finished there.
-            saved = and_list([str(_required_trial_dir(row, root)) for row in elsewhere])
+            saved = and_list([str(_required_trial_dir(launch.trial, root)) for launch in elsewhere])
             change += f" A rerun would continue what was saved in {saved}."
-            numbers = and_list([str(row.number) for row in elsewhere])
+            numbers = and_list([str(launch.trial.number) for launch in elsewhere])
             otherwise = (
                 f"start trial {numbers} over by deleting its directory"
                 if len(elsewhere) == 1

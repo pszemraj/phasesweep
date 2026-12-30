@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Container, Iterable, Mapping
 from dataclasses import dataclass, field
+from functools import cached_property
 from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypedDict
@@ -665,34 +666,51 @@ def _trial_interrupted(trial: FrozenTrial) -> bool:
     return parsed is not None and parsed.outcome == "interrupted"
 
 
-def _trainer_never_started(trial: FrozenTrial, root: Path) -> bool:
-    """Check whether the trial records rule out a trainer launch.
+@dataclass(frozen=True)
+class TrainerLaunch:
+    """One observation of a trial's launch for a recovery or checkpoint decision.
 
-    :param FrozenTrial trial: Trial to classify.
-    :param Path root: The artifact root where the tree is now, which holds the attempt records.
-    :return bool: Whether allocation or supervisor setup stopped before the trainer started.
+    The supervisor can still be writing. Read at most once for this decision and
+    construct a fresh observation on the next pass.
     """
-    if TRIAL_DIR_ATTR not in trial.user_attrs:
-        return True
-    # A successful trainer can leave its process slot to a tracker worker.
-    code = trial.user_attrs.get(RETURN_CODE_ATTR)
-    if code == 0 or (type(code) is int and not _trial_interrupted(trial)):
-        return False
-    try:
-        lifecycle = _trial_lifecycle(trial, root)
-    except ValueError:
-        return False
-    if lifecycle is None:
-        return False
-    if lifecycle.ended_by == "not_started":
-        return True
-    from phasesweep.engine.attempts import _attempt_process_resolution
 
-    directory = _trial_attempt_dir(trial, root)
-    return directory is not None and _attempt_process_resolution(directory, lifecycle) in {
-        "allocated",
-        "payload_withheld",
-    }
+    trial: FrozenTrial
+    root: Path
+
+    @cached_property
+    def _lifecycle(self) -> AttemptLifecycle | None:
+        """Missing or unreadable evidence proves neither a withheld launch nor an exit."""
+        try:
+            return _trial_lifecycle(self.trial, self.root)
+        except ValueError:
+            return None
+
+    @property
+    def exited(self) -> bool:
+        """Whether the trainer is known to have stopped writing files."""
+        return self._lifecycle is not None and self._lifecycle.state == "exited"
+
+    @cached_property
+    def never_started(self) -> bool:
+        """Whether allocation or supervisor setup stopped before the trainer started."""
+        if TRIAL_DIR_ATTR not in self.trial.user_attrs:
+            return True
+        # A successful trainer can leave its process slot to a tracker worker.
+        code = self.trial.user_attrs.get(RETURN_CODE_ATTR)
+        if code == 0 or (type(code) is int and not _trial_interrupted(self.trial)):
+            return False
+        lifecycle = self._lifecycle
+        if lifecycle is None:
+            return False
+        if lifecycle.ended_by == "not_started":
+            return True
+        from phasesweep.engine.attempts import _attempt_process_resolution
+
+        directory = _trial_attempt_dir(self.trial, self.root)
+        return directory is not None and _attempt_process_resolution(directory, lifecycle) in {
+            "allocated",
+            "payload_withheld",
+        }
 
 
 def _stopped_before_launch(trial: FrozenTrial, root: Path) -> bool:
@@ -702,7 +720,7 @@ def _stopped_before_launch(trial: FrozenTrial, root: Path) -> bool:
     :param Path root: The artifact root where the tree is now.
     :return bool: Whether the interrupted trial trained nothing.
     """
-    return _trial_interrupted(trial) and _trainer_never_started(trial, root)
+    return _trial_interrupted(trial) and TrainerLaunch(trial, root).never_started
 
 
 def _rerun_source(trials: Mapping[int, FrozenTrial], trial: FrozenTrial, root: Path) -> int | None:
@@ -812,7 +830,7 @@ def _interrupted_reruns(
         for trial in _finished_trials(by_number.values())
         if (counted is None or trial.number in counted)
         and any(
-            _trial_interrupted(source) and not _trainer_never_started(source, root)
+            _trial_interrupted(source) and not TrainerLaunch(source, root).never_started
             for source in islice(_rerun_chain(by_number, trial, attempts=producers), 1, None)
         )
     ]
