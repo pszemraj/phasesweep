@@ -80,6 +80,24 @@ def _finish_during_the_wait(harness: RerunHarness, config: Path, *, waiting: int
     assert run.wait(timeout=60) == 0, harness.log.read_text()
 
 
+def _run_under_tracked_mode(
+    harness: RerunHarness, monkeypatch: pytest.MonkeyPatch, phase: Phase
+) -> Experiment:
+    """Train the first results under the original value of the tracked variable.
+
+    :param RerunHarness harness: Trainer and ledger for the interrupted rerun.
+    :param pytest.MonkeyPatch monkeypatch: Set the original ``MODE`` value.
+    :param Phase phase: Initial phase to complete before the edit.
+    :return Experiment: Completed experiment that the rerun will extend.
+    """
+    monkeypatch.setenv("MODE", "a")
+    experiment = harness.experiment("killed", phase).model_copy(
+        update={"execution": ExecutionContext(inherit_env=["MODE"])}
+    )
+    run_experiment(experiment)
+    return experiment
+
+
 def _rates(*choices: float, name: str = "p", n_trials: int | None = None) -> Phase:
     """Search a grid of learning rates, one trial each unless ``n_trials`` covers only some."""
     space = {"optimizer.lr": CategoricalParam(type="categorical", choices=list(choices))}
@@ -667,11 +685,8 @@ def test_another_phases_trainer_fills_the_last_draw_from_another_shell(
     harness: RerunHarness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A phase has one value left, which the trainer of an added earlier phase holds when the run is killed. Under another value of a tracked variable nothing is left to launch, so neither the dry run nor the run refuses the phase for its environment."""
-    monkeypatch.setenv("MODE", "a")
-    execution = {"execution": ExecutionContext(inherit_env=["MODE"])}
     rates = (3e-4, 1e-4)
-    first = harness.experiment("killed", _rates(*rates, n_trials=1)).model_copy(update=execution)
-    run_experiment(first)
+    first = _run_under_tracked_mode(harness, monkeypatch, _rates(*rates, n_trials=1))
     (last,) = {*rates} - {phase_trials(first)[0].params["optimizer.lr"]}
     raised = _rates(*rates, n_trials=2)
     experiment = first.model_copy(update={"phases": [_rates(last, name="a"), raised]})
@@ -686,26 +701,35 @@ def test_another_phases_trainer_fills_the_last_draw_from_another_shell(
     assert _launches(harness) == 2
 
 
+def _repeated_rates(n_trials: int, seeds: list[JsonValue]) -> Phase:
+    """Vary the group size and target of the seeded learning-rate search.
+
+    :param int n_trials: Total trials, counting all members of a repeat group.
+    :param list[JsonValue] seeds: Seed values in each group.
+    :return Phase: The learning-rate phase with the requested repeats and target.
+    """
+    return _PHASE.model_copy(
+        update={"n_trials": n_trials, "repeats": Repeats(key="seed", values=seeds)}
+    )
+
+
+_REPEATS_BEFORE_EDIT = _repeated_rates(6, [1, 2, 3])
+
+
 @pytest.mark.parametrize("target", [2, 4, 8], ids=["tied", "outnumbered", "both"])
 def test_a_surviving_repeat_must_fit_a_group_the_edit_can_finish(
     harness: RerunHarness, target: int
 ) -> None:
     """Wait if the survivor can win a tie or both groups fit, but never if it cannot catch up."""
 
-    def search(n_trials: int, seeds: list[JsonValue]) -> Experiment:
-        """Vary the group size and target of the same seeded search."""
-        phase = _PHASE.model_copy(
-            update={"n_trials": n_trials, "repeats": Repeats(key="seed", values=seeds)}
-        )
-        experiment = harness.experiment("killed", phase)
-        # A projected zero loses to every actual score in this maximization.
-        metric = experiment.metric.model_copy(update={"goal": "maximize"})
-        return experiment.model_copy(update={"metric": metric})
-
-    first = search(6, [1, 2, 3])
+    initial = harness.experiment("killed", _REPEATS_BEFORE_EDIT)
+    # A projected zero loses to every actual score in this maximization.
+    metric = initial.metric.model_copy(update={"goal": "maximize"})
+    first = initial.model_copy(update={"metric": metric})
     harness.interrupt(harness.config(first), 3, signal.SIGKILL)
     survivor = addressed_phase_study(first).trials[3]
-    edited = search(target, [1, 4] if target == 2 else [1, 2, 3, 4])
+    phase = _repeated_rates(target, [1, 4] if target == 2 else [1, 2, 3, 4])
+    edited = first.model_copy(update={"phases": [phase]})
     assert read_trial_tables(edited).unsettled_trials.wanted == int(target != 4)
     if target != 4:
         _finish_during_the_wait(harness, harness.config(edited), waiting=1)
@@ -726,8 +750,13 @@ def test_a_parent_top_up_does_not_open_an_extra_repeat_group(
 ) -> None:
     """The survivor can only help if its parent wins again and its own group fits."""
 
-    def search(layers: list[JsonValue], n_trials: int, seeds: list[JsonValue]) -> Experiment:
-        """Search learning rates under the winning model size."""
+    def search(layers: list[JsonValue], rates: Phase) -> Experiment:
+        """Search learning rates under the winning model size.
+
+        :param list[JsonValue] layers: Layer counts searched in the parent phase.
+        :param Phase rates: Learning-rate phase that inherits the parent's winner.
+        :return Experiment: The parent and child search.
+        """
         parent = Phase(
             name="parent",
             gpu_policy="none",
@@ -735,19 +764,13 @@ def test_a_parent_top_up_does_not_open_an_extra_repeat_group(
             sampler=Sampler(type="grid"),
             search_space={"model.n_layers": CategoricalParam(type="categorical", choices=layers)},
         )
-        child = _PHASE.model_copy(
-            update={
-                "inherits": ["parent"],
-                "n_trials": n_trials,
-                "repeats": Repeats(key="seed", values=seeds),
-            }
-        )
+        child = rates.model_copy(update={"inherits": ["parent"]})
         return harness.experiment("killed", parent).model_copy(update={"phases": [parent, child]})
 
-    first = search([8], 6, [1, 2, 3])
+    first = search([8], _REPEATS_BEFORE_EDIT)
     harness.interrupt(harness.config(first), 3, signal.SIGKILL)
     original = phase_trials(first)[0].params["optimizer.lr"]
-    edited = search([8, 10], target, [1, 2, 3, 4])
+    edited = search([8, 10], _repeated_rates(target, [1, 2, 3, 4]))
     assert read_trial_tables(edited).unsettled_trials.wanted == int(target == 8)
     if target == 8:
         _finish_during_the_wait(harness, harness.config(edited), waiting=1)
@@ -1217,10 +1240,7 @@ def test_status_does_not_refuse_another_shell_that_only_waits(
     harness: RerunHarness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A raise under a corrected metric is killed during its one launch, and the metric is changed back. The trainer that is left fills the raise under the old metric too, so ``status`` from another shell names no refusal, since the run makes none."""
-    monkeypatch.setenv("MODE", "a")
-    execution = ExecutionContext(inherit_env=["MODE"])
-    first = harness.experiment("killed", _PHASE).model_copy(update={"execution": execution})
-    run_experiment(first)
+    first = _run_under_tracked_mode(harness, monkeypatch, _PHASE)
     extractor = first.metric.extractor.model_copy(update={"objective_name": "eval_acc"})
     raised = first.model_copy(update={"phases": [_PHASE.model_copy(update={"n_trials": 3})]})
     corrected = raised.model_copy(
