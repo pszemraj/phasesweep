@@ -380,11 +380,25 @@ def test_a_lowered_target_gives_no_trial_back(
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("edit", ["same-reading", "new-gate", "reorder", "range"])
+@pytest.mark.parametrize(
+    ("edit", "sampler"),
+    [
+        ("same-reading", "grid"),
+        ("new-gate", "grid"),
+        ("reorder", "grid"),
+        ("range", "grid"),
+        ("same-reading", "random"),
+        ("same-reading", "tpe"),
+        ("switch-sampler", "tpe"),
+    ],
+)
 def test_a_raise_after_narrowing_retries_the_retained_failure(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, edit: str
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    edit: str,
+    sampler: Literal["grid", "random", "tpe"],
 ) -> None:
-    """After six values shrink to three, the fourth slot retries the failed value across equivalent grids and gate edits."""
+    """After six values shrink to three, the fourth slot retries the failed value across samplers, equivalent grids and gate edits."""
     trainer, calls = write_launching_trainer(
         tmp_path,
         """
@@ -409,6 +423,7 @@ def test_a_raise_after_narrowing_retries_the_retained_failure(
             high=cells,
             metric=json_key_metric("loss"),
             space=space,
+            sampler="grid" if edit == "switch-sampler" and target != 4 else sampler,
             gates=(_STDOUT,) if edit == "new-gate" and target == 4 else (),
         )
         before = count_launches(calls)

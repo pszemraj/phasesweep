@@ -399,7 +399,7 @@ def _retry_thresholds(
 ) -> Counter[object]:
     """Find the target each retained attempt must pass before another retry.
 
-    A study covering the current grid has already discounted earlier, wider grids.
+    A study covering the current finite space has already discounted earlier, wider searches.
     Read newest first so a later expansion still spends its raise on new values.
     Coverage depends on the inputs, independently of sampler syntax or draw order.
 
@@ -408,7 +408,7 @@ def _retry_thresholds(
     :param set[object] retained: Attempts that still fit the search.
     :return Counter[object]: Retry threshold by attempt ID.
     """
-    cells = distinct_trials(phase) if phase.sampler.type == "grid" else None
+    cells = distinct_trials(phase)
     projected: set[object] = set()
     left_under: Counter[object] = Counter()
     for other in sorted(histories, key=lambda study: study._study_id, reverse=True):
