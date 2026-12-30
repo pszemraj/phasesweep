@@ -743,18 +743,6 @@ def open_registry_study(locator: str, study_name: str) -> optuna.Study | None:
     return None if study is None else _open_live(locator, [study])[0]
 
 
-def log_storage_read_failure(
-    phase: Phase, exc: BaseException, *, logger: logging.Logger = log
-) -> None:
-    """Log a failed read of a phase's trial data in the words a run refuses it with.
-
-    :param Phase phase: Phase whose trial data is unavailable.
-    :param BaseException exc: The read failure.
-    :param logging.Logger logger: Logger to write to, defaults to this module's.
-    """
-    logger.warning("the trials of phase %r cannot be read: %s", phase.name, exc)
-
-
 def phase_trial_stats(
     study: optuna.Study | None,
     experiment: Experiment,

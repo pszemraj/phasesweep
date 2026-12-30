@@ -50,7 +50,6 @@ from phasesweep.engine.fingerprints import (
 from phasesweep.engine.ledger import (
     ValidatedLedger,
     experiment_studies_for,
-    log_storage_read_failure,
     phase_trial_stats,
     producer_studies_for,
     read_every_phase_study,
@@ -1132,6 +1131,15 @@ def _addressed_phase_studies(
     return _AddressedPhases(addressed, pending, unsettled, replayed)
 
 
+def _log_storage_read_failure(phase: Phase, exc: BaseException) -> None:
+    """Use the same warning for unavailable trial data in status and trial tables.
+
+    :param Phase phase: Phase whose trial data is unavailable.
+    :param BaseException exc: The read failure.
+    """
+    log.warning("the trials of phase %r cannot be read: %s", phase.name, exc)
+
+
 def _read_status(
     experiment: Experiment,
     *,
@@ -1302,7 +1310,7 @@ def _read_status(
         except StudySchemaMismatchError:
             raise
         except Exception as exc:
-            log_storage_read_failure(phase, exc)
+            _log_storage_read_failure(phase, exc)
         notice = pending.get(phase.name)
         study = addressed.get(phase.name) if stats.available else None
         phases.append(
@@ -1848,7 +1856,7 @@ def read_trial_tables(experiment: Experiment) -> TrialTables:
     }
     for phase in experiment.phases:
         if unreadable is not None:
-            log_storage_read_failure(phase, unreadable, logger=log)
+            _log_storage_read_failure(phase, unreadable)
             tables.append(_trial_table(experiment, phase, None, None, available=False))
             continue
         study = studies.get(phase.name)
