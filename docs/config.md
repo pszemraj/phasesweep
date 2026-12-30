@@ -149,6 +149,8 @@ Paths inside `--set` retain the YAML file's directory as their base, including `
 
 `search_space` maps dotted trainer-config paths to `float`, `int`, or `categorical` parameter objects. A key whose last dotted component is `seed`, `data_seed` or `random_state` is refused: a searched seed lets seed noise win as if it were a configuration. Fix it in `fixed_overrides` or `trainer_config`. To compare finalists across seeds, use [repeats](#repeats).
 
+Use a trainer that rejects unknown settings. PhaseSweep passes search keys through to the trainer, and [equal scores](runtime.md#confound-verdicts) alone cannot prove a misspelled key was ignored.
+
 > [!IMPORTANT]
 > YAML determines the types of `trainer_config`, `fixed_overrides`, categorical `choices` and `repeats.values`. Bare `1e-3` and `1.0e3` are strings. Write `0.001` or `1.0e-3` for a float. Quote strings such as `"yes"`, `"off"` and `"~"` to keep their types. Numeric schema fields such as `low`, `high` and `step` accept `1e-5`. The [plan warnings](runtime.md#validate-and-preview) flag a string such as `1e-3` and give the spelling YAML reads as a number, `1.0e-3`, even for a deliberately quoted string. Quote text containing a colon followed by a space. Parse errors name the file and line.
 
@@ -419,7 +421,7 @@ For plain keys, exact history matches take priority. With no exact match, the re
 
 For shared W&B targets and polling, use `phasesweep explain metric.extractor` or see the [W&B target reference](../src/phasesweep/config_reference.yaml). Polling settings can change [within a study](runtime.md#correct-a-reading-setting).
 
-PhaseSweep sets `WANDB_BASE_URL`, `WANDB_ENTITY`, and `WANDB_PROJECT` from the configured destination. Each run uses its attempt ID as `WANDB_RUN_ID` with `WANDB_RESUME=never`. Call `wandb.init()` without project, entity, ID, or resume arguments and call `wandb.finish()` after the last log. Conflicting configured identity settings, explicit `WANDB_RUN_ID` or `WANDB_RESUME`, and offline or disabled modes are refused before training. Each attempt stores its destination. Changing targets affects future attempts, while earlier runs are read at their recorded destinations.
+`validate` and `run --dry-run` check the local W&B settings without contacting the server or testing write access. PhaseSweep sets `WANDB_BASE_URL`, `WANDB_ENTITY`, and `WANDB_PROJECT` from the configured destination. Each run uses its attempt ID as `WANDB_RUN_ID` with `WANDB_RESUME=never`. Call `wandb.init()` without project, entity, ID, or resume arguments and call `wandb.finish()` after the last log. Conflicting configured identity settings, explicit `WANDB_RUN_ID` or `WANDB_RESUME`, and offline or disabled modes are refused before training. Each attempt stores its destination. Changing targets affects future attempts, while earlier runs are read at their recorded destinations.
 
 A first attempt uses its own run. An attempt whose own run ends `failed`, `crashed`, `killed` or `preempted` fails the read at once. A checkpoint retry may use runs from earlier launches in the same trial directory. The reader skips attempts that never initialized W&B and records which run supplied the objective.
 

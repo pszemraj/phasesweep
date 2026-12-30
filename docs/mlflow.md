@@ -96,7 +96,7 @@ Transformers' MLflow callback ends its run at the end of training, so call `mlfl
 
 Each [checkpoint retry](runtime.md#interrupted-trials-rerun) gets a new managed run and retains the display name when it reuses the training directory. PhaseSweep finishes a run the trainer left open before reading it. A run the trainer ended `FAILED` or `KILLED` fails capture. A corrected reader can recover a run PhaseSweep ended after a read failure. Publishing that reading finishes the run and drops `phasesweep.outcome` and `phasesweep.status_before_delivery`.
 
-In **trainer** mode, your logger creates and finishes the run. PhaseSweep supplies `MLFLOW_TRACKING_URI` and the resolved `MLFLOW_EXPERIMENT_ID` in both modes. Bind the run your logger opens in that experiment.
+In **trainer** mode, your logger creates and finishes the run. PhaseSweep supplies `MLFLOW_TRACKING_URI` and the resolved `MLFLOW_EXPERIMENT_ID` in both modes. Bind a new run in that experiment for each attempt, including when the trainer restores a checkpoint. The run ID identifies the attempt that produced its metrics.
 
 ```python
 import mlflow
@@ -136,7 +136,7 @@ gates:
 
 Set at least one nonempty namespace. PhaseSweep polls an unfinished run every `poll_seconds` and names its last state on timeout. The budget includes worker startup and reserves the final `min(5, timeout_seconds / 2)` seconds to report the result. A finished first attempt missing required evidence fails immediately and names the missing and available keys. Accepted evidence preserves the selected value, step, timestamp, run identity, and required metadata locally.
 
-A checkpoint retry's first step for each metric replaces earlier history at and above that step. With sparse evaluations, the kept prefix can extend beyond the checkpoint. MLflow can still serve a soft-deleted attempt's history, which PhaseSweep reads after verifying its identity. Uploads to that run wait until you restore it. A gate reads the merged metric history, and an omitted param or tag can come from the newest earlier run that logged it. A constraint can also use an earlier metric the retry omits.
+Log the training step with each metric. A checkpoint retry's first step for each metric replaces earlier history at and above that step. If both attempts log everything at step zero, even `min` and `max` see only the retry's points. With sparse evaluations, the kept prefix can extend beyond the checkpoint. MLflow can still serve a soft-deleted attempt's history, which PhaseSweep reads after verifying its identity. Uploads to that run wait until you restore it. A gate reads the merged metric history, and an omitted param or tag can come from the newest earlier run that logged it. A constraint can also use an earlier metric the retry omits.
 
 - A bound retry with no trainer metrics can use the objective's selected point from earlier runs. Evidence names the run holding that point, and the retry's own run receives the outcome projection.
 - A bound retry that logged other metrics, MLflow's `system/` ones aside, but omitted the objective has nothing to score. An empty retry also has nothing to score if the earlier history lacks the selected point.

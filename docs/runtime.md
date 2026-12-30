@@ -294,7 +294,7 @@ Keep the same `experiment` name. Update `workdir` to point to the directory cont
 
 | What moved | How to continue |
 | --- | --- |
-| The project, including its runs | Keep relative paths as they are. A journal inside the tree, including `storage: auto`, moves with it. |
+| The project, including its runs | Use relative trainer paths in `trial_command` so the command stays unchanged. Editing an absolute path changes the [training identity](#resolve-a-changed-study-or-trainer-environment). A journal inside the tree, including `storage: auto`, moves with it. |
 | The tree and an explicit journal beside it | Keep the same relative layout. PhaseSweep checks the studies in the journal, even if a new project occupies the old path. |
 | Only the tree | Point `storage` at the original journal if it lives outside the tree. If the configured journal is missing or belongs to another project, the refusal names the original journal when it still holds the studies and lay where the config's `storage` puts one relative to the tree; otherwise it says only that `storage` differs. |
 | Only the project, with an external `workdir` | Keep pointing at the same runs. Check the trainer directory below. |
@@ -338,7 +338,7 @@ The host lock directory holds [GPU leases](#gpu-isolation) and sweep markers nam
 - If access fails, run on the host or create a writable directory with `mkdir -p -m 700 /absolute/path`. Set `PHASESWEEP_LOCK_DIR` to that absolute path in every shell, server and sandbox that launches work. PhaseSweep leaves this directory's permissions alone. Paths resolving to the same directory share locks. [Separate directories cannot coordinate](development.md#single-node-assumptions).
 - With the override set, `validate`, `run --dry-run`, `mcp check` and the run log identify the directory and warn about separate locks. The checks also report unwritable artifact roots and journal directories. A broken symlink on a lock, root or journal path is reported with its target. No command creates the missing target.
 
-**Missing journal.** Mount or restore the drive holding the journal. If the project moved together with a journal that `storage:` names by absolute path, set `storage:` to the journal's new path and the study continues. If you deleted it, set a new `experiment` name to start a fresh study. When the journal for an existing run is missing, `run`, its dry run, `status`, both prune modes, `sync-tracking`, MCP recovery and MCP reads by experiment ID refuse. `show-winners` can still read an existing publication. If the first run stopped before its first trial, the journal directory can exist without a journal and the next run continues normally.
+**Missing journal.** Mount or restore the drive holding the journal. If `storage` names an absolute path and the journal moved with the project in the [same relative layout](#moving-a-project-or-its-runs), set `storage` to its new path. If you moved just the journal, restore it to its recorded path. If you deleted it, set a new `experiment` name to start a fresh study. When the journal for an existing run is missing, `run`, its dry run, `status`, both prune modes, `sync-tracking`, MCP recovery and MCP reads by experiment ID refuse. `show-winners` can still read an existing publication. If the first run stopped before its first trial, the journal directory can exist without a journal and the next run continues normally.
 
 ### Inspect the ledger with Optuna
 
@@ -468,7 +468,7 @@ See [generation claims](invariants.md#11-only-work-claims-a-generation-after-eve
 
 `--from-phase NAME` skips the phases before `NAME` and uses their published winners, without retraining them even with `storage: null`. Every ancestor of the phases it runs needs a published winner; an unpublished one can be inspected but does not count. Winners of unrelated earlier phases are carried too. Each is checked against its evidence and keeps its original provenance.
 
-A refusal names the first skipped phase that has to run. With persistent storage, starting there reuses its recorded trials; with `storage: null`, that phase and those after it train again.
+If the first run stopped in a later phase before publishing, rerun the original command. A `--from-phase` refusal names the first skipped phase that has to run. With persistent storage, starting there reuses its recorded trials; with `storage: null`, that phase and those after it train again.
 
 - **A skipped phase has no published winner.** Start from that phase. If the experiment has earlier results, check the `workdir` first: a mistyped `--set workdir=...` is the usual cause. Nothing is written. See [moving a project or its runs](#moving-a-project-or-its-runs).
 - **Bounds or a skipped phase's `repeats.reduce` changed.** Started there, the phase reselects from its recorded trials.
