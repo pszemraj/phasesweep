@@ -208,6 +208,10 @@ class PlannedTrainings:
                 None, (), name, experiment, phase, inherited, recorded_root=None
             ).record
         study = mirror_study(experiment, phase, before_launch, study_name=name, record=record)
+        # Build the mirror first to preserve seed allocation for unseeded samplers.
+        # Only later phases borrow projected trials. A replay with a known winner adds none.
+        if phase is experiment.phases[-1] or (launches == 0 and winner.trial_number >= 0):
+            return
         value, verdict = _assumed_verdict(experiment, study, _COMPLETE)
         attrs = {
             TRAINER_ENV_DIGEST_ATTR: environment.digest,

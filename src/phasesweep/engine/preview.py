@@ -406,10 +406,13 @@ def _preview_ledger(
     surviving: Counter[str] = Counter()
     for each in left.values():
         surviving.update(each.surviving)
-    # A trainer still running can fail, so the launches count its trial as one that runs again.
-    trainings = PlannedTrainings(
-        training_pool(experiment, [study for each in recovered.values() for study in each.studies])
-    )
+    pool = replayed.recorded.trainings.pool
+    if any(each.running for each in recovered.values()):
+        # A surviving trainer can fail, so count its trial without assuming a measurement.
+        pool = training_pool(
+            experiment, [study for each in recovered.values() for study in each.studies]
+        )
+    trainings = PlannedTrainings(pool)
     return replace(replayed.recorded, studies=studies, trainings=trainings, surviving=surviving)
 
 
