@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import shlex
 import shutil
+import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -19,6 +21,7 @@ from phasesweep.engine.read import inspect_status, read_result
 from phasesweep.engine.state import _trial_attempt_dir
 from phasesweep.evidence.models import JsonExtractor, WandbExtractor
 from tests.conftest import (
+    addressed_phase_study,
     count_launches,
     make_experiment,
     phase_trials,
@@ -151,6 +154,81 @@ def test_a_trial_without_its_directory_keeps_its_rank_in_every_command(
 
     assert count_launches(launches) == 3
     assert [trial.value for trial in phase_trials(topup)] == [1.0, 1.0, 1.0]
+
+
+def test_a_trainer_that_clears_its_output_directory_keeps_each_score(tmp_path: Path) -> None:
+    """The trainer can recreate its output directory without losing scores or costing new trials."""
+    trainer, launches = write_call_indexed_trainer(
+        tmp_path,
+        """
+        import json, os, shutil
+
+        directory = Path(os.environ["PHASESWEEP_TRIAL_DIR"])
+        shutil.rmtree(directory)
+        directory.mkdir()
+        (directory / "r.json").write_text(json.dumps({"loss": seen + 1}), encoding="utf-8")
+        """,
+    )
+    extractor = JsonExtractor(type="json", path="r.json", key="loss")
+    experiment = make_experiment(
+        persistent=tmp_path, trainer=trainer, metric=Metric(extractor=extractor), n_trials=2
+    )
+
+    winner = run_experiment(experiment)["p"]
+
+    assert not (_trial_dir(experiment, 0) / "overrides_resolved.json").exists()
+    assert (winner.trial_number, winner.metric) == (0, 1.0)
+    run_experiment(experiment, dry_run=True)
+    assert inspect_status(experiment, validate_ledger(experiment)).refusals == {}
+    assert run_experiment(experiment)["p"].attempt_id == winner.attempt_id
+    assert count_launches(launches) == 2
+    assert [trial.value for trial in phase_trials(experiment)] == [1.0, 2.0]
+
+
+def test_rerunning_the_winner_command_keeps_the_original_reading(tmp_path: Path) -> None:
+    """Replaying the command changes trainer outputs, while only a new reading extracts their new values."""
+    trainer, launches = write_call_indexed_trainer(
+        tmp_path,
+        """
+        import argparse, json
+
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--out", type=Path, required=True)
+        args, _ = parser.parse_known_args()
+        values = [(0.30, 0.20), (0.777, 0.60), (0.95, 0.01)]
+        loss, error = values[seen]
+        args.out.write_text(json.dumps({"loss": loss, "error": error}), encoding="utf-8")
+        """,
+    )
+    extractor = JsonExtractor(type="json", path="r.json", key="loss")
+    experiment = make_experiment(
+        persistent=tmp_path, trainer=trainer, metric=Metric(extractor=extractor), n_trials=2
+    )
+    winner = run_experiment(experiment)["p"]
+    recorded, other = phase_trials(experiment)
+    attempt = _trial_attempt_dir(recorded, _experiment_dir(experiment))
+    assert attempt is not None
+    command = (attempt / "command.txt").read_text(encoding="utf-8")
+    subprocess.run(shlex.split(command), cwd=tmp_path, check=True, timeout=10)
+    metrics = (_trial_dir(experiment, 0) / "r.json").read_text(encoding="utf-8")
+    assert json.loads(metrics) == {"loss": 0.95, "error": 0.01}
+
+    run_experiment(experiment, dry_run=True)
+    assert inspect_status(experiment, validate_ledger(experiment)).refusals == {}
+    replayed = run_experiment(experiment)["p"]
+    assert (replayed.attempt_id, replayed.metric) == (winner.attempt_id, 0.30)
+    assert [trial.value for trial in phase_trials(experiment)] == [0.30, 0.777]
+
+    changed = experiment.model_copy(
+        update={"metric": Metric(extractor=extractor.model_copy(update={"key": "error"}))}
+    )
+    changed_winner = run_experiment(changed)["p"]
+    assert (changed_winner.attempt_id, changed_winner.metric) == (winner.attempt_id, 0.01)
+    reread, untouched = addressed_phase_study(changed).get_trials(deepcopy=False)
+    assert (reread.params, reread.value) == (recorded.params, 0.01)
+    assert (untouched.params, untouched.value) == (other.params, 0.60)
+    assert run_experiment(experiment)["p"].metric == 0.30
+    assert count_launches(launches) == 3
 
 
 def test_a_winner_whose_log_changed_is_never_published_again(tmp_path: Path) -> None:

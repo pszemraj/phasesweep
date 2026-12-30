@@ -473,15 +473,15 @@ def _verify_objective_source_evidence(
     subject: str,
     verify_digest: bool,
 ) -> None:
-    """Verify the files an objective's provenance records, the objective's source and each constraint file.
+    """Verify the objective and constraint files in the attempt records or trainer directory.
 
     :param Path trial_dir: The trial directory.
     :param Path attempt_dir: The producing attempt's directory.
     :param Mapping[str, object] provenance: Objective provenance that passed ``_validate_objective_provenance``.
     :param str subject: Trial label for a refusal.
-    :param bool verify_digest: Also hash each file.
-    :raises TrialEvidenceMissingError: A recorded file is missing, unreadable, outside the
-        attempt, or no longer the recorded bytes.
+    :param bool verify_digest: Also hash the captured streams and retained copies.
+    :raises TrialEvidenceMissingError: Retained evidence or a captured stream was lost or
+        altered, or a file resolves outside its directory.
     """
     source = provenance["source"]
     constraint_files = provenance.get("local_constraint_files", [])
@@ -515,7 +515,7 @@ def _verify_recorded_file(
     digest: str,
     verify_digest: bool,
 ) -> None:
-    """Refuse a recorded file that is gone, outside its directory, or no longer as recorded.
+    """Check containment and verify any bytes that PhaseSweep itself kept.
 
     :param Path trial_dir: The trial directory.
     :param Path attempt_dir: The producing attempt's directory.
@@ -524,14 +524,18 @@ def _verify_recorded_file(
     :param str what: What the file is, such as ``objective file``, for a refusal.
     :param int size: Recorded size in bytes.
     :param str digest: Recorded SHA-256, which also selects a retained copy.
-    :param bool verify_digest: Also hash the file and compare it with ``digest``.
-    :raises TrialEvidenceMissingError: The file is missing, not regular, unreadable,
-        outside its directory, or of another size or digest.
+    :param bool verify_digest: Also hash a captured stream or retained copy.
+    :raises TrialEvidenceMissingError: A file resolves outside its directory, or a captured
+        stream or retained copy is missing, unreadable, or altered.
     """
     try:
-        path, _ = resolve_evidence_file(trial_dir, attempt_dir, relative, digest=digest)
+        path, retained = resolve_evidence_file(trial_dir, attempt_dir, relative, digest=digest)
     except TrialPathError as exc:
         raise TrialEvidenceMissingError(f"{subject}: {exc}") from exc
+    if not retained and not is_captured_stream(relative):
+        # A trainer can clear its output directory or run again outside the sweep. The ledger
+        # holds this measurement, and a different reading can extract the new output.
+        return
     named = f"{subject}: its {what} {path}"
     try:
         info = path.stat()
@@ -586,14 +590,14 @@ def _verify_trainer_input_evidence(
     *,
     subject: str,
 ) -> None:
-    """Verify the generated input a trial recorded, independently of the current config.
+    """Verify a recorded trainer input and any copy PhaseSweep kept of it.
 
     :param Path trial_dir: The trial directory.
     :param Path attempt_dir: The producing attempt's directory.
     :param object record: Raw ``TRAINER_INPUT_ATTR`` Optuna user attribute.
     :param str subject: Trial label for a refusal.
-    :raises TrialEvidenceMissingError: The record is absent or malformed, or the file is
-        missing, outside the trial, or changed.
+    :raises TrialEvidenceMissingError: The record is absent or malformed, the file is outside
+        the trial, or its retained copy is damaged.
     """
     filename, digest, size = _trainer_input_fields(record, subject=subject)
     _verify_recorded_file(
@@ -673,7 +677,7 @@ def _verify_trial_evidence_dir(
     metric_value: float,
     constraints: Mapping[str, object],
 ) -> None:
-    """Require a trial's directories, recorded artifacts and evidence to match its record.
+    """Verify the attempt records and evidence bindings of a selected trial.
 
     A lifecycle record's state is not checked: completed trials may still read ``launching``.
 
@@ -684,13 +688,12 @@ def _verify_trial_evidence_dir(
     :param Mapping[str, object] provenance: Objective provenance already validated by
         ``_validate_objective_provenance``.
     :param object trainer_input: Versioned historical generated-input record.
-    :param bool verify_objective_digest: Re-hash the objective source and constraint files as well.
+    :param bool verify_objective_digest: Re-hash captured streams and retained objective and constraint files.
     :param _EvidenceVerification verification: Phase evidence bindings.
     :param float metric_value: Selected scalar recorded by the study or winner.
     :param Mapping[str, object] constraints: Saved constraint measurements.
-    :raises TrialEvidenceMissingError: The directory, an audit artifact, the
-        generated trainer input, or recorded objective source is missing,
-        foreign, or altered.
+    :raises TrialEvidenceMissingError: The directory or a managed record is missing or altered,
+        or a recorded file resolves outside its directory.
     """
     attempt_dir = _attempt_dir(trial_dir.parent, attempt_id)
     for directory in (trial_dir, attempt_dir):
@@ -702,12 +705,7 @@ def _verify_trial_evidence_dir(
         read_attempt_lifecycle(attempt_dir, expected_attempt_id=attempt_id)
     except ValueError as exc:
         raise TrialEvidenceMissingError(f"{subject}: {as_sentence(exc)}") from exc
-    # The resolved overrides are the trial's input; the others are the attempt's own records.
-    for record in (
-        attempt_dir / ATTEMPT_LIFECYCLE_FILE,
-        trial_dir / "overrides_resolved.json",
-        attempt_dir / "command.txt",
-    ):
+    for record in (attempt_dir / ATTEMPT_LIFECYCLE_FILE, attempt_dir / "command.txt"):
         if not record.is_file():
             raise TrialEvidenceMissingError(f"{subject}: {record} is missing.")
     _verify_trainer_input_evidence(trial_dir, attempt_dir, trainer_input, subject=subject)
@@ -856,8 +854,8 @@ def _selection_evidence(
     :param optuna.Study study: The phase study a run would select from.
     :param Sequence[optuna.Study] | None siblings: The phase's other studies, given for a projection held in memory apart from them, so a trial it carried under a new number resolves to the attempt that opened its directory; defaults to the studies stored beside ``study`` (:func:`~phasesweep.engine.ledger.phase_studies_for`).
     :raises TrialEvidenceMissingError: A selection-eligible trial records an unusable trial
-        directory name, or its directory exists but its attempt records, audit artifacts,
-        generated trainer input, or recorded objective source are no longer in this tree.
+        directory name, a damaged attempt record, or a recorded file that resolves outside
+        its directory.
     :raises PhaseSweepError: A trial directory's path could not be inspected.
     """
     from phasesweep.engine.ledger import phase_studies_for, producer_studies_for
@@ -946,8 +944,8 @@ def _verify_winner_evidence(
     :param Phase phase: Phase whose winner is selected or carried into the publication.
     :param Winner winner: Fresh selection or authenticated carried winner.
     :raises TrialEvidenceMissingError: The directory of the winner or of any member of its
-        group exists, but its audit artifacts, generated trainer input, or objective source
-        are missing, foreign, or altered.
+        group exists, but a managed record is missing or altered or a file resolves outside
+        its directory.
     :raises PhaseSweepError: A trial directory's path could not be inspected.
     """
     phase_name = phase.name if winner.source is None else winner.source.phase

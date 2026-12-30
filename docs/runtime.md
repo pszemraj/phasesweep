@@ -51,7 +51,7 @@ demo/
       retained-evidence-v2/     # copies of measured files that prune deletes or a rerun overwrites
 ```
 
-Keeping process records beside the trainer's directory preserves process identity when the trainer clears its output. In `trials.csv`, `user_attr:phasesweep_trial_dir` identifies the trainer's directory and `attempt_dir` identifies PhaseSweep's records for that attempt.
+PhaseSweep keeps the attempt records separately so a trainer can clear its output directory, including `overrides_resolved.json`. Replaying the same reading uses the recorded score even if a manual run changed the trainer's files. A [different reading](#correct-a-reading-setting) can use the changed files. In `trials.csv`, `user_attr:phasesweep_trial_dir` identifies the trainer's directory and `attempt_dir` identifies PhaseSweep's records for that attempt.
 
 `last_successful_generation.yaml` points to the immutable generation that represents the latest successful result. Use its `generation_id` to find the generation's `summary.yaml` and per-phase `winner.yaml` in the tree above. The summary lists each winner's `name`, `metric` and `effective_overrides`, plus the top-level `trainer_config` for argparse. Each `winner.yaml` adds the full record, including `observed`, `repeats` and `confound`. Its `trial_dir`, and each repeat member's, names the trial directory as `<phase>/trial_00000__<attempt-id>`, relative to the experiment directory. Use the [inspection commands](#inspection-commands) to read published or unfinished results.
 

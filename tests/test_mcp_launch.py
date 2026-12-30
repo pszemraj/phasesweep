@@ -18,7 +18,7 @@ from phasesweep.cli import cli as cli_main
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import FloatParam, IntParam, Repeats, Sampler
 from phasesweep.engine.locking import _experiment_lock, sweep_marker
-from phasesweep.engine.paths import _artifact_root_identity, _experiment_dir
+from phasesweep.engine.paths import _artifact_root_identity, _attempt_dir, _experiment_dir
 from phasesweep.engine.run import run_experiment
 from phasesweep.mcp.errors import (
     ExperimentBusyError,
@@ -144,7 +144,7 @@ def test_launch_result_warns_that_a_sandboxed_run_ends_with_the_sandbox(
 
 @pytest.mark.integration
 def test_resume_gate_refuses_a_skipped_winner_whose_directory_lost_a_record(tmp_path: Path) -> None:
-    """A phase appended after a record went missing from the winner's trial directory cannot start from that winner."""
+    """A phase appended after a record went missing from the winning attempt cannot start from that winner."""
     trainer = write_constant_trainer(tmp_path)
     p = Phase(
         name="p",
@@ -170,7 +170,9 @@ def test_resume_gate_refuses_a_skipped_winner_whose_directory_lost_a_record(tmp_
     )
     config = tmp_path / "srv.yaml"
     write_experiment_config(config, drift_experiment(tmp_path, trainer, phases=[p, q, r]))
-    (_experiment_dir(published) / str(winner.trial_dir) / "overrides_resolved.json").unlink()
+    assert winner.attempt_id is not None and winner.trial_dir is not None
+    trial_dir = _experiment_dir(published) / winner.trial_dir
+    (_attempt_dir(trial_dir.parent, winner.attempt_id) / "command.txt").unlink()
     _, app, _registry, store = side_effect_app(tmp_path, config=config)
 
     with pytest.raises(ResumeNotReadyError, match="phase 'q'"):
