@@ -128,24 +128,16 @@ def _environment_difference(
 ) -> str | None:
     """Show what differs between this invocation's environment and another cohort's trial.
 
-    Compares the tracked mapping against the last of ``trials`` that recorded one, leaving out
-    the names the current config passes through and, for a trainer that failed, the names it
-    did not record (:func:`_validate_environment_cohort`).
+    Report the most recent difference among the trials holding a cohort or supplying a result.
 
     :param EnvironmentIdentity current: Environment this invocation composes.
     :param Sequence[optuna.trial.FrozenTrial] trials: Trials from other cohorts.
     :return str | None: The differences as one sentence, or ``None`` when no trial recorded any.
     """
     for trial in reversed(trials):
-        recorded = _recorded_environment(current, trial)
-        if recorded is None:
-            continue
-        composed = current.tracked
-        if _trainer_failed(trial):
-            composed = {name: value for name, value in composed.items() if name in recorded}
-        changes = _environment_entries(recorded, composed)
+        changes = environment_changes(current, trial)
         if changes:
-            return f"Compared with trial {trial.number}: {capped_listing(list(changes.values()))}."
+            return f"Compared with trial {trial.number}: {changes}."
     return None
 
 
@@ -203,7 +195,7 @@ def environment_changes(current: EnvironmentIdentity, trial: optuna.trial.Frozen
     """List the tracked variables that differ from a trial's, with old and new value.
 
     :param EnvironmentIdentity current: Semantic environment this invocation composes.
-    :param optuna.trial.FrozenTrial trial: The trial, whose trainer finished.
+    :param optuna.trial.FrozenTrial trial: The trial whose recorded environment is being compared.
     :return str: The variables, empty when the trial recorded no environment to compare.
     """
     recorded = _recorded_environment(current, trial)

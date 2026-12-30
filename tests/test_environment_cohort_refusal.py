@@ -471,6 +471,24 @@ def test_a_failed_trials_checkpoint_never_continues_in_another_environment(
     assert first.user_attrs[TRIAL_DIR_ATTR] != retry.user_attrs[TRIAL_DIR_ATTR]
 
 
+def _resume_after_dataset_refusal(
+    experiment: Experiment, launches: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Refuse a changed dataset before launch, then resume in the original environment.
+
+    :param Experiment experiment: Retry of a trainer stopped with a checkpoint.
+    :param Path launches: Log written by the trainer on each launch.
+    :param pytest.MonkeyPatch monkeypatch: Test environment with the dataset initially unset.
+    """
+    monkeypatch.setenv("DATASET", "b")
+    for dry_run in (True, False):
+        with pytest.raises(StudyFingerprintMismatchError, match='DATASET not recorded -> "b"'):
+            run_experiment(experiment, dry_run=dry_run)
+    assert count_launches(launches) == 1
+    monkeypatch.delenv("DATASET")
+    run_experiment(experiment)
+
+
 @pytest.mark.integration
 def test_a_trainer_stopped_while_training_continues_only_in_its_exact_environment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -494,15 +512,8 @@ def test_a_trainer_stopped_while_training_continues_only_in_its_exact_environmen
     monkeypatch.delenv("DATASET", raising=False)
     with pytest.raises(PhaseSweepError):
         run_experiment(experiment)
-    monkeypatch.setenv("DATASET", "b")
     raised = _with_targets(experiment, 2)
-
-    with pytest.raises(StudyFingerprintMismatchError, match='DATASET not recorded -> "b"'):
-        run_experiment(raised)
-
-    assert count_launches(launches) == 1
-    monkeypatch.delenv("DATASET")
-    run_experiment(raised)
+    _resume_after_dataset_refusal(raised, launches, monkeypatch)
     first, retry = phase_trials(raised, "p")
     assert (retry.value, retry.user_attrs[TRIAL_DIR_ATTR]) == (2, first.user_attrs[TRIAL_DIR_ATTR])
 
@@ -539,15 +550,7 @@ def test_a_trainer_killed_after_its_runner_continues_only_in_its_exact_environme
         assert time.monotonic() < deadline, "the trainer's exit was never recorded"
         time.sleep(0.05)
     assert ending["return_code"] in (-signal.SIGKILL, 128 + signal.SIGKILL)
-    monkeypatch.setenv("DATASET", "b")
-
-    for dry_run in (True, False):
-        with pytest.raises(StudyFingerprintMismatchError, match='DATASET not recorded -> "b"'):
-            run_experiment(_one_cell(tmp_path, trainer, 2), dry_run=dry_run)
-
-    assert count_launches(launches) == 1
-    monkeypatch.delenv("DATASET")
-    run_experiment(_one_cell(tmp_path, trainer, 2))
+    _resume_after_dataset_refusal(_one_cell(tmp_path, trainer, 2), launches, monkeypatch)
     (result,) = tmp_path.rglob("r.json")
     assert json.loads(result.read_text())["history"] == ["default", "default"]
 
