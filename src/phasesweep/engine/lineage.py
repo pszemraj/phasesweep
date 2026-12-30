@@ -308,7 +308,7 @@ def _match(
 ) -> dict[str, list[_Place]]:
     """Find the earlier phases that each phase of an edited config goes on from.
 
-    A parent that was renamed still is the parent, and one whose name went to another phase no longer is, so a child is compared once its parents are matched. Each round settles the phases below those the round before settled.
+    A parent that was renamed still is the parent, and one whose name went to another phase no longer is. Only parent matches affect the next round of comparisons.
 
     :param Sequence[Mapping[str, _Past]] configs: The configs that ran, oldest first.
     :param Mapping[str, JsonObject] drawing: What each phase of the edited one draws.
@@ -316,14 +316,16 @@ def _match(
     :param Mapping[_Place, JsonObject] | None bases: Configured trainer defaults at each edit, empty if omitted.
     :return dict[str, list[_Place]]: The earlier phases by phase name.
     """
+    if not configs:
+        return {name: [] for name in drawing}
+    parents = {parent for drew in drawing.values() for parent in _names(drew["inherits"])}
     was: dict[str, list[_Place]] = {
-        name: [configs[-1][name].place] if configs and name in configs[-1] else []
-        for name in drawing
+        name: [configs[-1][name].place] if name in configs[-1] else [] for name in drawing
     }
     for _ in drawing:
         settled = _Edit(configs, drawing, ran, was).match(bases or {})
-        if settled == was:
-            break
+        if all(settled[name] == was[name] for name in parents):
+            return settled
         was = settled
     return was
 
@@ -405,12 +407,12 @@ class _Edit:
         #: The phases of the last config that the edit left alone. Each is itself, and no other phase is.
         self.kept = {
             name: past
-            for name, past in (configs[-1].items() if configs else ())
+            for name, past in configs[-1].items()
             if name in drawing and self._same(past, name)
         }
         #: The phases that have trials, the latest first.
         self.ran = [past for past in every if not past.line.isdisjoint(ran)]
-        continued = {place for past in every for place in past.line if place != past.place}
+        continued = {place for past in every for place in past.was}
         #: The phases of the last config, and those with trials that left before it.
         self.last = [
             past
@@ -513,7 +515,7 @@ class _Edit:
         :param tuple[_Past, str] | None fixed: An earlier phase and the name it has now, which the reading must contain, defaults to None.
         :return tuple[float, dict[str, _Past]]: What it costs, and the earlier phase that each name was, without the names of new phases.
         """
-        added = len(self.drawing.keys() - (self.configs[-1].keys() if self.configs else ()))
+        added = len(self.drawing.keys() - self.configs[-1].keys())
         readings = []
         for moved in (False, True):
             costs = {
@@ -708,6 +710,7 @@ def _assign(names: Sequence[str], costs: Mapping[tuple[_Place, str], float]) -> 
     :param Mapping[tuple[_Place, str], float] costs: The cost of each pair that is possible.
     :return dict[_Place, str]: The names by place.
     """
+    places = dict.fromkeys(place for place, _ in costs)
     holders: dict[_Place, str] = {}
     for new in names:
         # Each name that has to look for a place if this one is added: what that costs so far, and the places that change hands for it.
@@ -725,7 +728,7 @@ def _assign(names: Sequence[str], costs: Mapping[tuple[_Place, str], float]) -> 
         ends = [(spent + _NEW, moves) for spent, moves in looking.values()] + [
             (spent + costs[place, name], {**moves, place: name})
             for name, (spent, moves) in looking.items()
-            for place in dict.fromkeys(place for place, _ in costs)
+            for place in places
             if place not in holders and (place, name) in costs
         ]
         holders.update(min(ends, key=lambda end: end[0])[1])

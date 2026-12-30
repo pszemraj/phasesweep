@@ -816,6 +816,25 @@ def test_child_added_beside_rename_searches_in_full(sweep: _Sweep) -> None:
     assert len(sweep.launches()) == launched + 4
 
 
+def test_widening_two_grids_keeps_their_own_trials(sweep: _Sweep) -> None:
+    """Reaching a neighbour's old range keeps each grid's own results even with phase-specific inputs."""
+
+    def grids(high: int) -> Experiment:
+        wide = _grid("wide", *range(1, high + 1))
+        probe = _grid("probe", *range(1, high))
+        experiment = sweep.experiment(wide, probe)
+        command = f"RUN_GROUP={{phase}} {experiment.trial_command}"
+        return experiment.model_copy(update={"trial_command": command})
+
+    first = run_experiment(grids(3))
+    before = sweep.launches()
+    assert len(before) == 5
+    for _ in range(2):
+        grown = run_experiment(grids(4))
+        assert sweep.launches() == [*before, (4, False), (3, False)]
+        assert grown["probe"].attempt_id == first["probe"].attempt_id
+
+
 def test_rename_leaves_equal_search_alone(sweep: _Sweep) -> None:
     """``a`` and ``b`` search one range, and the run is stopped in ``a``. Once ``a`` has a new name, ``b`` still trains the values it draws itself, as it does beside ``a``."""
     pair = _range("a", 1, 9), _range("b", 1, 9)
