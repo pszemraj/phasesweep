@@ -24,6 +24,7 @@ from phasesweep.engine.errors import (
 )
 from phasesweep.engine.ledger import _resolve_storage, validate_ledger
 from phasesweep.engine.optuna import _trial_run_state
+from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.read import inspect_status, read_trial_tables
 from phasesweep.engine.reread import launch_batch
 from phasesweep.engine.taking import Lending
@@ -213,7 +214,8 @@ def test_extending_repeats_waits_only_for_the_missing_member(
         return [parent, search] if top_up else [search]
 
     pair = phases(0, 1)
-    x = run_experiment(sweep.experiment(*pair))["search"].params["x"]
+    original = run_experiment(sweep.experiment(*pair))["search"]
+    x = original.params["x"]
     assert isinstance(x, float)
     inherits = source == "parent"
     wanted = source != "other"
@@ -237,11 +239,20 @@ def test_extending_repeats_waits_only_for_the_missing_member(
     else:
         sweep.release()
         run_experiment(edited)
-    assert sweep.launches().count((x, False)) == 3
-    assert len(sweep.launches()) == (3 if wanted else 4) + 2 * top_up
     before = sweep.launches()
-    run_experiment(edited)
+    assert len(before) == (3 if wanted else 4) + 2 * top_up
+    assert not any(found for _, found in before)
+    extended = run_experiment(edited)["search"]
     assert sweep.launches() == before
+    assert original.repeats is not None and extended.repeats is not None
+    members = {member["repeat"]: member for member in extended.repeats["members"]}
+    assert members.keys() == {0, 1, 2}
+    for member in original.repeats["members"]:
+        assert members[member["repeat"]]["attempt_id"] == member["attempt_id"]
+    assert Path(members[2]["trial_dir"]).parent.name == ("extra" if wanted else "search")
+    for seed, member in members.items():
+        path = _experiment_dir(edited) / member["trial_dir"] / "overrides_resolved.json"
+        assert json.loads(path.read_text()) == {"x": x, "width": 8 if top_up else 0, "seed": seed}
 
 
 @pytest.mark.parametrize("name", ["lr", "rate"], ids=["same-name", "renamed"])
@@ -749,10 +760,11 @@ def test_dropped_neighbour_lends_no_trials(sweep: _Sweep, joined: bool) -> None:
     """The run stopped in the last trial of ``coarse``, two of which had crashed, before it reached ``fine``. No edit touched ``fine``, so without ``coarse`` it draws its four trials, whether both came in one config or ``fine`` joined later."""
     fine = _over(0.9, "fine")
     *_, held = values = _order(sweep, _over(1, "coarse", 5))
-    for value in values[:2]:
+    # A raise after a checkpointed crash would retry it instead of drawing the fifth value.
+    for value in values[2:4]:
         (sweep.root / f"crash-{value}").touch()
     if joined:
-        run_experiment(sweep.experiment(_over(1, "coarse", 4)))
+        run_experiment(sweep.experiment(_over(1, "coarse", 2)))
     sweep.stop_at(sweep.experiment(_over(1, "coarse", 5), fine), signal.SIGINT, held)
     sweep.release()
     before = sweep.launches()
