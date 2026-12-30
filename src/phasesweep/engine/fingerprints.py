@@ -1106,6 +1106,33 @@ def _judge_study(
     )
 
 
+def _draw_identity(
+    experiment: Experiment,
+    phase: Phase,
+    inherited: Mapping[str, JsonValue],
+    *,
+    projecting: optuna.Study | None = None,
+) -> PhaseIdentityRecord:
+    """Bind the next draw to the current parent value, even on an unchanged study.
+
+    :param Experiment experiment: Current config.
+    :param Phase phase: Phase about to draw.
+    :param Mapping[str, JsonValue] inherited: Parent overrides before the child replaces any.
+    :param optuna.Study | None projecting: Keep this study's recorded training identity in a preview.
+    :return PhaseIdentityRecord: Identity with the current starting configuration.
+    """
+    start = inherited_start(phase, inherited_baselines(experiment, phase, inherited))
+    if projecting is not None and (record := _recorded_identity(projecting)) is not None:
+        return {**record, "start": start}
+    payload = _identity_payload(experiment, phase, inherited)
+    return {
+        "schema_version": PHASE_IDENTITY_SCHEMA_VERSION,
+        "fingerprint": canonical_json_sha256(payload),
+        "payload": payload,
+        "start": start,
+    }
+
+
 def _judge_record(
     record: PhaseIdentityRecord | None,
     trials: Sequence[optuna.trial.FrozenTrial],
@@ -1140,14 +1167,8 @@ def _judge_record(
         experiment = judged_as_recorded(
             experiment, _recorded_trainer_directory(record), recorded_root
         )
-    payload = _identity_payload(experiment, phase, inherited)
-    fingerprint = canonical_json_sha256(payload)
-    fresh: PhaseIdentityRecord = {
-        "schema_version": PHASE_IDENTITY_SCHEMA_VERSION,
-        "fingerprint": fingerprint,
-        "payload": payload,
-        "start": inherited_start(phase, inherited_baselines(experiment, phase, inherited)),
-    }
+    fresh = _draw_identity(experiment, phase, inherited)
+    fingerprint, payload = fresh["fingerprint"], fresh["payload"]
     if record is None:
         if trials:
             raise StudyFingerprintMismatchError(
@@ -1156,7 +1177,10 @@ def _judge_record(
             )
         return _IdentityVerdict(fingerprint, fresh)
     if record["fingerprint"] == fingerprint:
-        return _IdentityVerdict(fingerprint, None)
+        # A key the child searches is absent from its fingerprint but still sets its next draw.
+        return _IdentityVerdict(
+            fingerprint, None if _same_value(record["start"], fresh["start"]) else fresh
+        )
     # The payload leaves out every name the config now passes through (``_trainer_core``); a
     # record made while one was a tracked ``env`` value is compared without it too.
     passthrough = frozenset(experiment.execution.effective_passthrough_env())

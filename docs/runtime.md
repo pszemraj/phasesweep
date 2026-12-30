@@ -579,7 +579,7 @@ The warning is not stored; a run that replays the phase logs it again, and `show
 
 Within one experiment, a [search](config.md#search-spaces-and-samplers) or [fixed configuration](config.md#phase-composition) can reuse a finished trial from another phase, even one you removed. The phase reads the result under its own metric, constraints and gates. The reused trial keeps the original directory and evidence and counts toward `n_trials`. When you raise `n_trials` to retry a failed draw, another phase's result fills that retry only if this phase can score it.
 
-A child draws the inherited configuration first if every searched key has a value inside its range or choices. This includes continuous ranges. The starting value comes from the parent override or, if absent, `trainer_config`. With `repeats`, the whole first group is that configuration.
+A child draws the inherited configuration first if every searched key has a value inside its range or choices. This includes continuous ranges. The starting value comes from the parent override or, if absent, `trainer_config`. With `repeats`, the whole first group is that configuration. If you change a parent's fixed value for a key the child searches, the child keeps its earlier draws and tries the new starting point at the next free slot if it is in range and untried.
 
 Two trials have the same input when all of these match:
 

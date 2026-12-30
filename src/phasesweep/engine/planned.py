@@ -29,7 +29,7 @@ from phasesweep.config.search import (
     sampler_search_space,
 )
 from phasesweep.engine.adoption_plan import AdoptionPlan
-from phasesweep.engine.fingerprints import _identity_payload, _judge_record
+from phasesweep.engine.fingerprints import _draw_identity, _identity_payload
 from phasesweep.engine.launch_environment import same_cohort
 from phasesweep.engine.optuna import _phase_namespace
 from phasesweep.engine.paths import _experiment_dir
@@ -203,11 +203,7 @@ class PlannedTrainings:
             if before_launch is None
             else before_launch.study_name
         )
-        record = None
-        if before_launch is None:
-            record = _judge_record(
-                None, (), name, experiment, phase, inherited, recorded_root=None
-            ).record
+        record = _draw_identity(experiment, phase, inherited, projecting=before_launch)
         study = mirror_study(experiment, phase, before_launch, study_name=name, record=record)
         # Build the mirror first to preserve seed allocation for unseeded samplers.
         # Only later phases borrow projected trials. A replay with a known winner adds none.

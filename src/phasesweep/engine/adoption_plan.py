@@ -23,7 +23,7 @@ from phasesweep.engine.errors import TrialEvidenceMissingError
 from phasesweep.engine.evidence import _selection_evidence
 from phasesweep.engine.fingerprints import (
     StudyAddress,
-    _judge_record,
+    _draw_identity,
     reading_settings,
     refuse_changed_training,
 )
@@ -134,13 +134,10 @@ def plan_adoption(
     """
     if not others and not lending.attempts:
         return None
-    record = None
     rows = () if study is None else study.get_trials(deepcopy=False)
     if not rows:
         refuse_changed_training(experiment, phase, inherited, others)
-        record = _judge_record(
-            None, (), study_name, experiment, phase, inherited, recorded_root=None
-        ).record
+    record = _draw_identity(experiment, phase, inherited, projecting=study if rows else None)
     mirror = mirror_study(experiment, phase, study, study_name=study_name, record=record)
     pool = kept_attempts(experiment, phase, mirror, others, lending)
     if not pool:

@@ -407,6 +407,41 @@ def test_a_take_due_after_the_first_launch_is_taken(
     assert winners["c"].params == {"y": 0}
 
 
+@pytest.mark.parametrize("sampler", ["tpe", "grid"])
+def test_a_top_up_draws_the_changed_parent_value_in_the_same_study(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, sampler: str
+) -> None:
+    """A parent edit changes the next free draw without displacing the child's earlier measurements."""
+    trainer, launches = _trainer(tmp_path)
+
+    def sweep(y: float, target: int) -> Experiment:
+        child: JsonObject = {
+            "sampler": {"type": sampler, "seed": 2},
+            "n_trials": target,
+            "search_space": _ENDLESS,
+        }
+        if sampler == "grid":
+            child["search_space"] = {"y": {"type": "float", "low": 0.0, "high": 1.0, "step": 0.01}}
+            child["allow_partial_grid"] = True
+        return _experiment(
+            tmp_path,
+            trainer,
+            parent={"n_trials": 1, "search_space": {}, "fixed_overrides": {"x": 2, "y": y}},
+            child=child,
+        )
+
+    run_experiment(sweep(0.8, 1))
+    enlarged = sweep(0.01, 2)
+    with caplog.at_level(logging.INFO):
+        run_experiment(enlarged, dry_run=True)
+    winners = run_experiment(enlarged)
+
+    assert winners["c"].attempt_id == winners["p"].attempt_id
+    assert [row.params["y"] for row in phase_trials(enlarged, "c")] == [0.8, 0.01]
+    assert most_launches(caplog, "c") == 0
+    assert count_launches(launches) == 2
+
+
 def test_a_partial_grid_draws_the_cell_it_inherits_next(tmp_path: Path) -> None:
     """When a partial grid gains its starting cell among others, its one more trial is the take, so nothing launches."""
     trainer, launches = _trainer(tmp_path)
