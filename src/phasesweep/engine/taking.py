@@ -105,7 +105,7 @@ class LentAttempt(NamedTuple):
     measurements: Sequence[GateMeasurement] = ()
     #: Whether it belongs to the phase's own search under a former name, which preserves its trial spending and interrupted draws.
     continued: bool = False
-    #: Whether this phase previously sampled the offered parameters under another input.
+    #: Whether this phase previously sampled the offered continuous values under another input.
     retested: bool = False
 
 
@@ -276,17 +276,18 @@ def lend(
     )
     attempts = [each for each in lent if each is not None]
     if attempts and draws_by_result(phase) and distinct_trials(phase) is None:
-        # A parent can fix an earlier winner while searching a different axis.
-        # The child's seed can reproduce that point if the new ranking holds.
+        # A seed can reproduce a continuous point even if a fixed choice moved
+        # out of the search. drawn_params already checked the full trainer input.
+        continuous = [key for key, param in phase.search_space.items() if param.size() is None]
+
+        def point(row: optuna.trial.FrozenTrial) -> tuple[object, ...]:
+            """Project a draw onto the current continuous axes."""
+            return tuple(row.params.get(key) for key in continuous)
+
         sampled = {
-            configuration_id(row.params)
-            for study in (*mine, *former)
-            for row in study.get_trials(deepcopy=False)
+            point(row) for study in (*mine, *former) for row in study.get_trials(deepcopy=False)
         }
-        attempts = [
-            each._replace(retested=configuration_id(each.owner.trial.params) in sampled)
-            for each in attempts
-        ]
+        attempts = [each._replace(retested=point(each.owner.trial) in sampled) for each in attempts]
     # Also those that only an earlier search of the phase went on from.
     held = {
         each.owner.study.study_name

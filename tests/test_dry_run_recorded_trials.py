@@ -223,9 +223,9 @@ def test_the_dry_run_bounds_the_launches_of_every_outcome_of_the_re_reads(
 
 @pytest.mark.integration
 @pytest.mark.parametrize("rank_changes", [False, True], ids=["same-ranking", "changed-ranking"])
-@pytest.mark.parametrize("parent_retests", [False, True], ids=["sibling", "parent"])
+@pytest.mark.parametrize("retest_by", ["sibling", "parent", "parent-after-dropping-axis"])
 def test_a_continuous_tpe_retest_can_fill_a_draw_after_startup(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, rank_changes: bool, parent_retests: bool
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, rank_changes: bool, retest_by: str
 ) -> None:
     """An earlier winner retested by a parent or sibling fills a later adaptive draw if the ranking holds."""
     launches = tmp_path / "launches"
@@ -239,7 +239,9 @@ def test_a_continuous_tpe_retest_can_fill_a_draw_after_startup(
         parser.add_argument("--out", type=Path, required=True)
         parser.add_argument("--x", type=float, default=0.5)
         parser.add_argument("--y", type=int, required=True)
+        parser.add_argument("--z", type=int, required=True)
         args = parser.parse_args()
+        assert args.z == 0
         with Path({str(launches)!r}).open("a", encoding="utf-8") as log:
             log.write(f"{{args.y}} {{args.x!r}}\\n")
         loss = -args.x if {rank_changes!r} and args.y == 0 else args.x
@@ -261,11 +263,16 @@ def test_a_continuous_tpe_retest_can_fill_a_draw_after_startup(
         n_trials=3,
         search_space={"x": FloatParam(type="float", low=0, high=1)},
     )
+    initial = search
+    if retest_by == "parent-after-dropping-axis":
+        space = {**search.search_space, "z": CategoricalParam(type="categorical", choices=[0])}
+        initial = search.model_copy(update={"search_space": space})
     original = make_experiment(
         persistent=tmp_path,
         trainer=trainer,
+        trainer_config={"z": 0},
         metric=json_key_metric("loss"),
-        phases=[parent, search],
+        phases=[parent, initial],
     )
     point = run_experiment(original)["c"].params["x"]
     new_parent = parent.model_copy(
@@ -279,7 +286,7 @@ def test_a_continuous_tpe_retest_can_fill_a_draw_after_startup(
         n_trials=1,
         search_space={"x": CategoricalParam(type="categorical", choices=[point])},
     )
-    if parent_retests:
+    if retest_by != "sibling":
         phases = [new_parent.model_copy(update={"fixed_overrides": {"x": point}})]
     else:
         phases = [new_parent, retest]
