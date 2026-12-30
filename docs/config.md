@@ -74,9 +74,9 @@ Each exported key has an origin. Two paths can carry a key from the same origin.
 
 A local fixed, sampled or repeat value replaces the inherited value and removes it from the study's inherited inputs. A child can search a new key or one it inherits as fixed. It cannot search a key it inherits as sampled, even through several phases. If an intermediate phase fixes that key, it becomes the new origin and its children can search the key again.
 
-To compare a child's search with its parent, include the parent's value from `fixed_overrides` or `trainer_config` and use the same type. See [when a child reuses the parent's result](runtime.md#reuse-the-parents-result).
+To make the parent's result eligible for reuse in a child's search, include the value the parent received for each key the child searches. See [which trainer inputs match](runtime.md#reuse-the-parents-result).
 
-The plan warns when a search excludes an inherited value or draws it with a different number type. It skips repeat axes and values that need runtime substitution. If unknown trainer defaults alone prevent reuse, the plan lists the missing keys. Set those defaults explicitly. Nest `lr` under `optimizer` in `trainer_config`. A literal `optimizer.lr` key that a phase also sets is refused.
+The plan warns when a search excludes an inherited value or a finite search draws the same nonzero number with a different type. It skips repeat axes and values that need runtime substitution. If unknown trainer defaults alone prevent reuse, the plan lists the missing keys. Set those defaults explicitly. For example, nest `lr` under `optimizer` in `trainer_config`. A literal `optimizer.lr` key that a phase also sets is refused.
 
 `phasesweep explain phases` prints the load-time rules on which keys a phase may fix, search or inherit, such as that `optimizer` and `optimizer.lr` cannot coexist, and `phasesweep explain 'phases[].name'` the naming rules.
 
@@ -164,12 +164,12 @@ With persistent storage, a phase that draws with `random`, `tpe` or `cmaes` need
 
 Most phases run one trial per configuration; [Noisy objectives and small budgets](#noisy-objectives-and-small-budgets) explains when `repeats` is worth its cost.
 
-`repeats` runs one trial per value of a key, often a trainer seed. It ranks complete, feasible groups by their configured mean or median. `N` configurations with `R` repeat values need `N * R` initial trials. An empty `search_space` is one configuration.
+`repeats` assigns one trial per value of a key, often a trainer seed. It ranks complete, feasible groups by their configured mean or median. Set a target of `N * R` to cover `N` configurations with `R` repeat values. An empty `search_space` is one configuration.
 
 - With `grid`, the target must cover every cell and repeat.
-- With seeded `random`, the target must be at least `R`.
+- With seeded `random`, the target must be at least `R`. A remainder beyond whole groups can pay for retries.
 
-Only these two samplers support repeats, and both reject `allow_partial_grid` with them. See [how retries and new groups spend extra slots](runtime.md#retry-fixed-configurations-and-grids).
+Only these two samplers support repeats, and both disallow `allow_partial_grid: true` with them. See [how retries and new groups spend extra slots](runtime.md#retry-fixed-configurations-and-grids).
 
 A comparison of three architecture finalists, ranked by their mean over three seeds, then a single-seed learning-rate search on the winner (nine trials for the comparison, then eight):
 
@@ -328,7 +328,7 @@ Use trial-relative evidence paths. PhaseSweep normalizes them, so `./stdout.log`
 
 Write local result files only when their values are final. A successful checkpoint retry in a reused directory has no score when its value file is missing, an earlier attempt's value file does not parse, or its log has no `log_regex` match. See [what happens when a retry has no score](runtime.md#interrupted-trials-rerun). A file that parses but lacks the requested key fails the trial. A corrected key can [re-read that file](runtime.md#correct-a-reading-setting).
 
-PhaseSweep uses each launch's [evidence baseline](runtime.md#correct-a-reading-setting) to attribute shared files and measured directories. A change in size or modification time marks a file as new, as does a change in inode change time (ctime) while its hard-link count is unchanged. Truncate a shared log when starting over because the reader scores every line across attempts.
+PhaseSweep uses each launch's [evidence baseline](runtime.md#trial-execution-and-evidence) to attribute shared files and measured directories. A change in size or modification time marks a file as new, as does a change in inode change time (ctime) while its hard-link count is unchanged. Truncate a shared log when starting over because the reader scores every line across attempts.
 
 If you correct how the trainer computes its metric in the middle of a sweep, set a [new `experiment` name](runtime.md#storage-and-locks) to train everything again. Under the old name finished trials keep their scores, and `min`, `max` and `first` can still pick one that a stopped or failed trial logged before the correction.
 
@@ -387,7 +387,7 @@ report_objective(
 
 With the `wandb` reader, keep that reader and set `metric.extractor.evaluation_axis: schedule_fraction`. Log `schedule_fraction: actual_steps / planned_steps` in the same `wandb.log()` call as the objective so the reader can bind both to the same history row.
 
-For [MLflow](mlflow.md#select-metrics-and-require-evidence), log the objective under a separate metric key at `step=int(10000 * actual_steps / planned_steps)`. Set `metric.extractor` to `{type: mlflow, metric_key: objective_schedule_fraction, select: last}` if you used `objective_schedule_fraction` as the key. Keep native-step history under its original key so a native step above 10000 cannot displace the relative-completion observation.
+For [MLflow](mlflow.md#select-metrics-and-require-evidence), log the objective as `objective_schedule_fraction` at `step=int(10000 * actual_steps / planned_steps)`. Set `metric.extractor` to `{type: mlflow, metric_key: objective_schedule_fraction, select: last}`. Keep native-step history under its original key so a native step above 10000 cannot displace the relative-completion observation.
 
 After changing a tracker axis or key, see [how PhaseSweep re-reads finished trials](runtime.md#correct-a-reading-setting).
 

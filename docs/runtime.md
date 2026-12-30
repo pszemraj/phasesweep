@@ -44,6 +44,7 @@ demo/
       process_identity.json
       evidence_baseline.json    # evidence paths and stamps, launch time, and W&B destination
       command.txt
+      environment.json          # with execution.record_env
       stdout.log
       stderr.log
       wandb-worker.stderr.log   # or mlflow-worker.stderr.log: a failed tracker worker's stderr
@@ -141,7 +142,7 @@ PhaseSweep restricts access to these records when it creates them.
 The parent directories of `config.snapshot.yaml` and `environment.json` keep ordinary permissions. A reader who cannot open the private snapshot gets a permission error. Run the check as the publishing user or restore read permission. PhaseSweep leaves existing modes alone.
 
 > [!WARNING]
-> `command.txt` and `run.log` expose the trainer command even when the config snapshot is private. Keep outputs, ledgers and MCP state out of commits. PhaseSweep writes a `.gitignore` containing `*` and a `.ignore` that permits ripgrep searches into the experiment directory when it creates the directory or a run claims it, leaving existing files in place. A launch refused because an existing directory holds files that are not this experiment's writes neither, so they stay visible to Git.
+> `command.txt` and `run.log` expose the trainer command even when the config snapshot is private. Keep outputs, ledgers and MCP state out of commits. When PhaseSweep creates or claims an experiment directory, it writes a `.gitignore` containing `*` and a `.ignore` that permits ripgrep searches into the directory. It keeps existing ignore files. If a directory's unrelated contents cause launch to refuse, those files stay visible to Git.
 
 ## Following a run
 
@@ -382,6 +383,8 @@ No environment variable sets a config key, and the YAML has no `${VAR}` interpol
 
 Each attempt has its own process group and records directory. PhaseSweep verifies [trainer input](config.md#trainer-inputs) using its recorded format. Scoring starts after trainer cleanup and GPU release.
 
+On a reused trial directory, `evidence_baseline.json` records the configured read paths and the stamps of files present before launch. A later read uses these stamps to distinguish fresh files from an earlier attempt's output. See [objective evidence](config.md#objective-evidence-constraints-and-gates) for what counts as a file change and [pruning](#pruning-trial-directories) for what remains readable after the directory is deleted.
+
 W&B polling uses the trainer attempt's process slot so recovery can find its worker after a killed controller, even if the phase was removed. The deadline covers startup, SDK calls, retries and visibility, with separate time for process cleanup. Phase or run deadlines may shorten the polling window. See [deadline recovery](#timeouts-cleanup-and-continuation) for a read that outlasts the outer budget.
 
 W&B can report a run as `finished` before its summary and history agree. A closed run's summary counts once its `_step` matches the last indexed history step and, when the run has several rows, its history holds every row W&B counts. A directly assigned summary may have no history step. Persistent trials stay pending when the summary and history are still inconsistent at the deadline. Run the same config again to read the finished work. A run or key W&B lacks fails the read once `timeout_seconds` have passed since the trainer ended, so re-reading older trials takes the first answer. A run still `running` keeps the full wait, since a session may be adding to it. See [W&B evidence](config.md#wb-evidence) for missing keys, presence gates and which earlier attempts a retry can use.
@@ -438,7 +441,7 @@ The run, preview, `status` and MCP give the same recovery advice for an aborted 
 
 If a trainer defect invalidated recorded results, [start a fresh experiment](#storage-and-locks).
 
-When no feasible trial remains at the target, `NoFeasibleTrialError` gives failure and infeasibility counts and identifies what ruled out the best measurement. `status --trials` lists each violated bound and measured value under the trial's `reason:`. Selection, status, the CSV and the failure streak use the [current bounds](config.md#objective-evidence-constraints-and-gates).
+When a phase reaches its target without a winner, the error reports trial failures, infeasible results or incomplete [repeat groups](#repeat-groups). For out-of-bounds results it gives the metric bounds and best value, or the constraint the best trial violated if its metric was in bounds. `status --trials` lists each violated bound and measured value under the trial's `reason:`. Selection, status, the CSV and the failure streak use the [current bounds](config.md#objective-evidence-constraints-and-gates).
 
 If every configuration was measured and none is inside the bounds, correct the bounds, or add values to the search space and raise `n_trials` to cover them. For a measured fixed configuration that is not feasible, change `fixed_overrides`.
 
@@ -455,7 +458,7 @@ You can lower a persistent phase's `n_trials` at any time. At or below the trial
 
 Continuation [checks the binding and ledger](#storage-and-locks), [reconciles stale attempts](#interrupted-trials-rerun) and then verifies the recorded evidence.
 
-A run writes a generation when it launches a trial or needs a new publication. A refusal before the first launch leaves both pointers unchanged. When the publication already matches the winners and config, replay restores it as current if an intervening run failed.
+A run writes a generation when a phase starts its launch work or when the run needs a new publication. A preflight refusal leaves both pointers unchanged. When the publication already matches the winners and config, replay restores it as current if an intervening run failed.
 
 A run can publish without training. This happens if there is no publication, the winners changed, or the recorded experiment fingerprint changed. For example, editing a bound or `repeats.reduce` can leave the winner unchanged, and editing `metric.name` or a phase `comment` changes its label. The summary prints `No trial launched; generation <id> publishes these winners under the current config.` The new publication becomes current for `status` and `show-winners`.
 
@@ -637,6 +640,8 @@ If SIGKILL or the out-of-memory killer stops only the controller, its trainer ca
 - For a trial that still fits, also in a renamed phase, PhaseSweep reports the wait, waits before new launches and reads the result. The producing phase's trial timeout runs from the original launch, even when another phase will take the result. If the producing phase was removed, its saved timeout applies. Reaching it fails the trial. Ctrl-C or the run deadline interrupts the trial for a rerun. The phase budget starts after the wait.
 - Before waiting for surviving trainers, PhaseSweep stops any whose input the current phases cannot use. A trainer from a removed phase can supply a matching draw in another search, even at a full target if it can replace a failed attempt from an earlier study. A seeded continuous search can use it when the plan matches the exact input, for example when you add its seed to a repeat group. For a partial grid or a seeded random search whose remaining draws are known, the run waits only when those draws reach the matching input.
 
+When an earlier phase still has work, its next winner may change which of the surviving inputs a later phase can use. The run considers the parent selections that can still win and the remaining draws under each. This includes a trainer from a different phase that searched or fixed a value the later phase now inherits. A settled parent supplies its actual winner. See [recovery of surviving trainers](invariants.md#54-a-run-waits-for-a-killed-runs-trainers-before-recovery) for how this interacts with repeat groups.
+
 After a hard kill, a stale trial stays `RUNNING` until recovery checks its process identity and confirms cleanup. Recovery preserves a recorded rejection or failure, verifies the evidence of a recorded score, or reads an exited trainer's output under its producing config. Restore missing or changed evidence before resuming, or use a [fresh experiment](#storage-and-locks) if it cannot be restored. Recovery does not infer success from a result file alone. When no ending is known, as after some reboots, the trial reruns. Settled measurements and failures appear with `recovered` on their trial lines. [Pending tracker evidence](#trial-execution-and-evidence) is polled once per recovery pass.
 
 The trial's recorded cause distinguishes a run stopped by a signal (`stopped by SIGINT`) from one that died (`the run ended while this trial was running`). Before predicting launches, the dry run and status diagnostics project the recoverable trial states in the addressed study and its siblings. Status continues to display the recorded states. A dry run is refused while a completed trainer's result is still unread, since only a run reads it, unless the run would refuse whatever that result is: the dry run then gives that refusal.
@@ -712,7 +717,7 @@ A dry run's `plan` section gives each phase's verdict, such as `would launch 4 t
 
 When launch counts depend on unresolved parent selections or sampler draws, the plan gives a range such as `would launch 1 to 3 trials, depending on the values earlier phases draw or select`. It includes possible reuse when a parent or sibling retested an earlier draw, even after a single choice moved into `trainer_config`.
 
-Below the verdict are the study name, notes and warnings. Each preview warning appears once, under its phase or with the plan's warnings. The `total` counts launches and reruns, as in `would launch 30 trials (2 reruns) across 3 phases`, and names takes last: `would launch 3 trials across 2 phases and take 1 from depth`. Phases marked `skipped` by `--from-phase` stay out of the total. Both previews warn when another process holds the experiment lock, and the dry run adds that its counts can change until that process ends. When the lock probe fails, both warn that a launch would be refused. If a finished trainer's result still needs reading, the dry run refuses (exit 75 while an active run can read it). On refusal, both previews print warnings collected before the error. If the run would launch trials in earlier phases first, the dry run prints the plan of those phases, then the error, and exits with its status. Otherwise it prints no plan.
+Below the verdict are the study name, notes and warnings. Each preview warning appears once, under its phase or with the plan's warnings. The `total` counts settled launches, reruns and takes, as in `would launch 3 trials across 2 phases and take 1 from depth`. It reports how many phases still have unresolved launch counts separately. Phases marked `skipped` by `--from-phase` stay out of the total. Both previews warn when another process holds the experiment lock, and the dry run adds that its counts can change until that process ends. When the lock probe fails, both warn that a launch would be refused. If a finished trainer's result still needs reading, the dry run refuses (exit 75 while an active run can read it). On refusal, both previews print warnings collected before the error. If the run would launch trials in earlier phases first, the dry run prints the plan of those phases, then the error, and exits with its status. Otherwise it prints no plan.
 
 When `n_trials` leaves room for [retries](#retry-fixed-configurations-and-grids), the phase's plan gives the planned launches and a note says how many retries could follow, at most one per launch. If none were needed, a later plan counts what finished, such as `nothing to run, 3 trials already finished` for three measurements with `n_trials: 4`. When re-reads make the launch count conditional, the upper bound covers re-read outcomes and retries together. A rerun that exits 0 in its trial's directory with nothing to score spends no trial and [starts again in a fresh one](#interrupted-trials-rerun), a launch the plan does not count unless a re-read can cause it.
 

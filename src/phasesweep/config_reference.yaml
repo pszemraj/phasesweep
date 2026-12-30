@@ -64,7 +64,7 @@ metric: object (required)
 # grid takes no log parameter: list log-spaced values as categorical choices. A float needs a step. The grid size is at most 4096, even with allow_partial_grid.
 # With repeats under seeded random, n_trials is at least the number of repeat values, and only its whole multiples of that number draw new groups.
 # A search_space without a continuous float range is finite: no sampler draws a configuration twice, and an inherited one comes first.
-# Finite searches, fixed configurations and seeded draws reuse matching trainer inputs across phases. Numeric types must match even at zero.
+# Finite searches, fixed configurations and seeded draws reuse matching trainer inputs across phases. Numeric types must match except at zero.
 # Warning: {phase}, {trial_id}, $PHASESWEEP_PHASE or $PHASESWEEP_TRIAL_ID in the command or trainer input limits reuse to one phase. Use {run_name} for names.
 # A fixed configuration (empty search_space, no repeats) is one trial. Trials above it, a finite space's size or whole repeat groups only retry failures.
 # Such a trial retries a failed trainer once. After n_trials is raised again, it also retries one that finished without a usable result.

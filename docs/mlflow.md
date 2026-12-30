@@ -47,11 +47,11 @@ metric:
   extractor: {type: mlflow, metric_key: eval/loss, select: last}
 ```
 
-Use `phasesweep explain mlflow` for the [connection and polling settings](../src/phasesweep/config_reference.yaml). The trainer needs the native MLflow API and needs PhaseSweep only if it calls `bind_mlflow_run`.
+The `mlflow` block requires an MLflow objective and one existing active experiment. Use an HTTP(S) tracking server or a [Databricks target](#databricks-status). Local constraints and gates can accompany MLflow evidence. W&B readers and gates are incompatible with this block. Use `phasesweep explain mlflow` for the [connection and polling settings](../src/phasesweep/config_reference.yaml).
 
-The controller needs permission to create and end runs, log metrics, parameters and tags, and upload artifacts.
+The controller needs permission to create and end runs, log metrics, parameters and tags, and upload artifacts. The trainer needs the native MLflow API and needs PhaseSweep only if it calls `bind_mlflow_run`. Pass credentials through the [trainer environment](config.md#trainer-contract).
 
-Before allocating the first trial, PhaseSweep resolves the experiment and binds a summary run for the generation. It checks the target before each phase and trial launch. A publication with no launches creates its summary during delivery.
+`validate` and `run --dry-run` check the configuration locally. A live run resolves the experiment and binds a summary run for the generation before allocating the first trial. It checks the target before each phase and trial launch. A publication with no launches creates its summary during delivery.
 
 If a check fails or MLflow does not answer a run creation request, a persistent sweep stops without spending the trial slot. Before the first launch, the current generation stays unchanged. Run again to try the same values. An explicit rejection of the run, such as an invalid name, fails that trial. With `storage: null`, an unanswered creation also fails the trial.
 
@@ -61,7 +61,7 @@ After PhaseSweep binds a summary run, the tracking store must contain the most r
 
 A new `run_mode` applies to new attempts. Existing runs keep their original ownership. Retries use the current polling settings. If the config no longer uses MLflow, recovery of finished training still uses the launching config's address and polling settings.
 
-Leave the tracking URI and experiment selector in the `mlflow` block. If you duplicate them in `env`, change both together. Matching values in `env` do not bind the study to the old name or address. HTTP(S) comparison ignores scheme and host case and trailing slashes.
+Set the tracking URI and experiment selector in the `mlflow` block. If you also set them in `env`, keep both declarations in sync. PhaseSweep lowercases the scheme and host of HTTP(S) URLs and removes trailing slashes from the path.
 
 To opt out of telemetry in the trainer with `inherit_env: none`, set `MLFLOW_DISABLE_TELEMETRY` or `DO_NOT_TRACK` in `env` or `execution.passthrough_env` before the first run. See [worker inheritance](runtime.md#trial-execution-and-evidence) and [tracked environment values](config.md#trainer-contract).
 
@@ -81,7 +81,7 @@ If the server still holds the latest summary, `--new-store` changes nothing. If 
 
 ## Choose run ownership
 
-In **managed** mode, PhaseSweep creates and binds the run before acquiring a GPU. Its name comes from `PHASESWEEP_RUN_NAME`. Keep training and final evaluation in the supplied run. To reopen it, follow `phasesweep explain mlflow.run_mode`. In distributed training, [log from one rank](config.md#multi-process-and-multi-gpu-trainers).
+In **managed** mode, PhaseSweep creates and binds the run before acquiring a GPU. It sets `MLFLOW_RUN_ID` and names the run from `PHASESWEEP_RUN_NAME`. Keep training and final evaluation in the supplied run. To reopen it, save the active run ID and pass it to `mlflow.start_run(run_id=...)` because the first open consumes the environment value. In distributed training, [log from one rank](config.md#multi-process-and-multi-gpu-trainers).
 
 ```python
 import mlflow
@@ -120,7 +120,7 @@ Set `select` explicitly on each extractor. It chooses a point within a trial, in
 | `max` | Highest value; ties use earliest step then earliest timestamp |
 | `step` | Latest timestamp at the required exact `step` |
 
-`metric_key` is the trainer's native name. `select: step` requires a target such as `step: 100` and reports available steps when it is missing. Other selectors reject `step`. See [training-length comparison](config.md#training-length-comparison) for how the selector affects the evaluation-position check.
+`metric_key` is the trainer's native name. Use `step` only with `select: step`, which requires a target such as `step: 100` and reports available steps if the metric history lacks it. The [evaluation-position check](runtime.md#confound-verdicts) uses the selected step for `last` and `step` and reports `n/a` for `min` and `max`. For a worked example using relative progress, see [training-length comparison](config.md#training-length-comparison).
 
 At the same step and timestamp, identical observations count once, including repeated NaNs. The trial fails if those values conflict or MLflow scopes the metric to a model or dataset. `last` and `step` require a finite selected value, so an earlier NaN can coexist with a valid final score. `min` and `max` reject any non-finite value in the history.
 
@@ -152,7 +152,7 @@ The attempt run receives objective, constraint, observation, feasibility, durati
 
 ### Shared runs and winner tags
 
-A [trial taken from another phase](runtime.md#reuse-the-parents-result) creates no run and adds no `phasesweep.inherits.<parent>` tag to the original run. The `phasesweep.phase` tag identifies the phase that trained it. In the [CPU example](#run-the-cpu-example-locally), the only run tagged with phase `rate` has the MLflow parameter `rate=3`. The winning `depth` run supplies the score for `rate=0`.
+A [reused trial](runtime.md#reuse-the-parents-result) keeps its original run. The `phasesweep.phase` tag identifies the phase that trained it, and `phasesweep.inherits.<parent>` tags name that launch's parent winners even after a phase rename or a launch-free re-read. In the [CPU example](#run-the-cpu-example-locally), the only run tagged with phase `rate` has the MLflow parameter `rate=3`. The winning `depth` run supplies the score for `rate=0`.
 
 The run shows the values read by the phase that trained it. If only another phase still holds the result, for example after a rename or a gate change, the run shows that phase's values and `phasesweep.winner` reflects its selection. If the same run represents both winners, it keeps both artifacts and its `phasesweep.winner_generation.<generation>` tag lists both phases in config order, separated by a comma. A child that lists repeat values in a different order can select a different member's run even when it reuses the whole group.
 
@@ -176,7 +176,7 @@ When a run ends with results pending, the console counts them and names `phasesw
 phasesweep sync-tracking mlflow.yaml
 ```
 
-Use the original config and `--set` overrides. `sync-tracking` checks the [experiment lock and formats](runtime.md#storage-and-locks), confirms tracking-worker cleanup across generations, and sends each record by run ID at the configured address.
+Use the sweep config and include any `--set` overrides needed to locate its artifacts and journal. `sync-tracking` checks the [experiment lock and formats](runtime.md#storage-and-locks), confirms tracking-worker cleanup across generations, and sends each record by run ID at the configured address.
 
 - To deliver one generation, add `--generation GENERATION_ID`. For a detached MCP run, use its run ID. A known generation with nothing pending succeeds. A scope with no tracking activity or no `mlflow` block is refused. See [exit statuses](runtime.md#following-a-run).
 - Before creating a run or reconciling an unconfirmed creation, PhaseSweep [checks the target](#configure-the-source-experiment). It also checks once after MLflow refuses a record or a send fails for a run recorded at a different address.

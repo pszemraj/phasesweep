@@ -31,7 +31,9 @@ phasesweep show-winners examples/tiny_decoder_enwik8/gpu_smoke.yaml
 
 The smoke requires final evaluation on CUDA or MPS. The recorded device type in `result.json` distinguishes them.
 
-Use the full three-phase example only when you want the longer experiment:
+## Full CLI sweep
+
+On a fresh study, the dry run for [`experiment.yaml`](experiment.yaml) should say `would launch 7 trials across 3 phases`. The learning-rate phase launches three trials. Weight decay and gradient clipping each [reuse their parent's result](../../docs/runtime.md#reuse-the-parents-result) and launch two more. Each launch trains for 1,000 batches. The full sweep accepts CPU results.
 
 ```bash
 phasesweep validate examples/tiny_decoder_enwik8/experiment.yaml
@@ -40,7 +42,7 @@ phasesweep run examples/tiny_decoder_enwik8/experiment.yaml
 phasesweep show-winners examples/tiny_decoder_enwik8/experiment.yaml
 ```
 
-The full [`experiment.yaml`](experiment.yaml) records three trials per phase and trains 1,000 batches for each, except that the second and third phases [take](../../docs/runtime.md#reuse-the-parents-result) the cell their parent's winner already trained, so seven trials train. It also accepts CPU results. Its journal is `examples/tiny_decoder_enwik8/runs/phases.journal`. Trial directories and [attempt logs](../../docs/runtime.md#output-layout) are under `runs/trials/tiny_decoder_enwik8_hparams/` beside the journal.
+The journal is `examples/tiny_decoder_enwik8/runs/phases.journal`. Trial directories and [attempt logs](../../docs/runtime.md#output-layout) are under `runs/trials/tiny_decoder_enwik8_hparams/` beside the journal.
 
 The example sweeps only supported trainer controls. The upstream template does not expose warmup ratio or grouped-query attention, and its SwiGLU feedforward rounds hidden width to a multiple of 256. At `dim: 128`, `ffn_dim_multiplier` values up to 2.0 therefore build the same 256-wide feedforward layer.
 
@@ -65,9 +67,9 @@ The last command replays the finished study under `/tmp/phasesweep-tiny-decoder-
 
 ## Continue one checkpoint
 
-On an [interrupted trial's retry](../../docs/runtime.md#interrupted-trials-rerun), `run_trial.py` starts training from scratch even if the trial directory contains a checkpoint.
+When PhaseSweep [reruns an interrupted trial](../../docs/runtime.md#interrupted-trials-rerun), `run_trial.py` starts training from scratch even if the trial directory contains a checkpoint.
 
-Choose a member from `show-winners` and substitute its `trial_dir/trainer/final.pt` below. The upstream trainer's `--resume` counts `num_batches` as additional optimizer updates. Starting from step 80, set it to 5 to finish at step 85. Setting it to 85 would finish at step 165.
+Choose a seed from `repeats.members` in [`show-winners`](../../docs/runtime.md#read-winners). Use the path to `trainer/final.pt` inside that member's `trial_dir` below. The upstream trainer's `--resume` counts `num_batches` as additional optimizer updates. Starting from step 80, set it to 5 to finish at step 85. Setting it to 85 would finish at step 165.
 
 ```bash
 python - /absolute/path/to/selected-member/trainer/final.pt /tmp/phasesweep-decoder-continued <<'PY'
@@ -112,7 +114,7 @@ phasesweep status examples/tiny_decoder_enwik8/mlflow_gpu_smoke.yaml
 
 The smoke uses [managed run ownership](../../docs/mlflow.md#choose-run-ownership). To exercise trainer ownership, copy the config, set `mlflow.run_mode: trainer`, and choose a fresh local `experiment` and `workdir`. You can keep the existing remote `mlflow.experiment_name`. Open `http://127.0.0.1:5000` to inspect the native metrics and `phasesweep.*` results.
 
-To change servers, [configure the source experiment](../../docs/mlflow.md#configure-the-source-experiment).
+With `storage: auto`, running this smoke again [reuses completed trials](../../docs/runtime.md#timeouts-cleanup-and-continuation). To change servers, [configure the source experiment](../../docs/mlflow.md#configure-the-source-experiment).
 
 ## MCP smoke
 
@@ -141,7 +143,7 @@ phasesweep validate /tmp/phasesweep-tiny-decoder-mcp-smoke/experiment.yaml
 phasesweep mcp init-catalog --from /tmp/phasesweep-tiny-decoder-mcp-smoke/experiment.yaml -o /tmp/phasesweep-tiny-decoder-mcp-smoke/catalog.yaml
 ```
 
-Enable `allow.launch` in the catalog. Set `visible_params: all` if the agent should report the winning learning rate. [Connect your client](../../docs/mcp_setup.md#3-configure-your-client), authorize the smoke and [check its status](../../docs/mcp.md#reading-status-responses). For two fresh trials, choose a new experiment name and scratch directory.
+Enable `allow.launch` on the generated catalog entry. Set `visible_params: all` if the agent should report the winning learning rate. [Check the catalog](../../docs/mcp_setup.md#2-create-and-review-the-catalog), [connect your client](../../docs/mcp_setup.md#3-configure-your-client), authorize the smoke and [check its status](../../docs/mcp.md#reading-status-responses). For two fresh trials, choose a new experiment name and scratch directory.
 
 ## MCP full sweep
 
