@@ -34,7 +34,6 @@ from phasesweep.runtime.process import ATTEMPT_LIFECYCLE_FILE
 from tests.conftest import (
     ManualClock,
     addressed_phase_study,
-    install_manual_clock,
     make_experiment,
     make_trial_context,
     phase_trials,
@@ -42,6 +41,7 @@ from tests.conftest import (
 )
 from tests.tracking_helpers import (
     attach_wandb_transport,
+    serve_wandb_lookups,
     serve_wandb_runs,
     switchable_wandb,
     wandb_objective_experiment,
@@ -242,29 +242,18 @@ def _serve(
     :param Callable[[int], Answer] answers: State, summary and last history step per read.
     :return tuple[ManualClock, list[str]]: The clock and the paths looked up.
     """
-    public = pytest.importorskip("wandb.apis.public")
-    clock = install_manual_clock(monkeypatch, wandb_reader)
-    paths: list[str] = []
 
-    class Api:
-        def __init__(self, **kwargs: object) -> None:
-            self.used = False
+    def lookup(_path: str, read: int) -> SimpleNamespace:
+        state, summary, last_step = answers(read)
+        return SimpleNamespace(
+            state=state,
+            summary_metrics=summary,
+            history_keys=_history_index(last_step),
+            history=lambda **_: [],
+            scan_history=lambda **_: [],
+        )
 
-        def run(self, path: str) -> SimpleNamespace:
-            assert not self.used, "a client served a second lookup"
-            self.used = True
-            paths.append(path)
-            state, summary, last_step = answers(len(paths) - 1)
-            return SimpleNamespace(
-                state=state,
-                summary_metrics=summary,
-                history_keys=_history_index(last_step),
-                history=lambda **_: [],
-                scan_history=lambda **_: [],
-            )
-
-    monkeypatch.setattr(public, "Api", Api)
-    return clock, paths
+    return serve_wandb_lookups(monkeypatch, lookup, one_lookup_per_client=True)
 
 
 @pytest.mark.parametrize("unindexed", [-1, None], ids=["no-keys", "null"])

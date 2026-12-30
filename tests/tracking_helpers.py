@@ -242,21 +242,30 @@ def mlflow_trial_context(tmp_path: Path) -> TrialContext:
     )
 
 
-def bind_mlflow_attempt(tmp_path: Path) -> tuple[dict[str, str | int], TrialContext]:
-    """Write the expected record and the binding of the native example's attempt.
+def bind_mlflow_attempt(
+    tmp_path: Path, *, run_mode: str = "managed", bound: bool = True
+) -> tuple[dict[str, str | int], TrialContext]:
+    """Write the expected record and, for a bound attempt, the native example's binding.
 
     :param Path tmp_path: The attempt directory.
-    :return tuple[dict[str, str | int], TrialContext]: The binding and the attempt's context.
+    :param str run_mode: Who owns the run, defaults to ``managed``.
+    :param bool bound: Whether the attempt recorded its run ID, defaults to True.
+    :return tuple[dict[str, str | int], TrialContext]: The fake run's binding data and the attempt's context.
     """
     ctx = mlflow_trial_context(tmp_path)
     # The run is recorded at the address the example configures, so a missing run is a deleted one.
-    binding = {**mlflow_binding(), "tracking_uri": ctx.mlflow_settings["tracking_uri"]}
+    binding = {
+        **mlflow_binding(),
+        "tracking_uri": ctx.mlflow_settings["tracking_uri"],
+        "run_mode": run_mode,
+    }
     directory = session.attempt_tracking_dir(tmp_path, ctx.generation_id, ctx.attempt_id)
     session.write_record(
         directory / session.EXPECTED_BINDING_FILE,
         {k: v for k, v in binding.items() if k != "run_id"},
     )
-    session.write_record(directory / session.BINDING_FILE, binding)
+    if bound:
+        session.write_record(directory / session.BINDING_FILE, binding)
     return binding, ctx
 
 
@@ -659,6 +668,37 @@ def wandb_run(
     )
 
 
+def serve_wandb_lookups(
+    monkeypatch: pytest.MonkeyPatch,
+    lookup: Callable[[str, int], object],
+    *,
+    one_lookup_per_client: bool = False,
+) -> tuple[ManualClock, list[str]]:
+    """Serve public API lookups on a manual clock.
+
+    :param pytest.MonkeyPatch monkeypatch: Fixture replacing the SDK client and clock.
+    :param Callable[[str, int], object] lookup: Answers a run path and its zero-based lookup index.
+    :param bool one_lookup_per_client: Require a new client for every lookup, defaults to False.
+    :return tuple[ManualClock, list[str]]: The clock and the paths looked up.
+    """
+    public = pytest.importorskip("wandb.apis.public")
+    clock = install_manual_clock(monkeypatch, wandb_reader)
+    paths: list[str] = []
+
+    class Api:
+        def __init__(self, **kwargs: object) -> None:
+            self.used = False
+
+        def run(self, path: str) -> object:
+            assert not (one_lookup_per_client and self.used), "a client served a second lookup"
+            self.used = True
+            paths.append(path)
+            return lookup(path, len(paths) - 1)
+
+    monkeypatch.setattr(public, "Api", Api)
+    return clock, paths
+
+
 def serve_wandb_runs(
     monkeypatch: pytest.MonkeyPatch, runs: Mapping[str, object]
 ) -> tuple[ManualClock, list[str]]:
@@ -670,23 +710,14 @@ def serve_wandb_runs(
     :param Mapping[str, object] runs: The runs W&B holds, by run ID.
     :return tuple[ManualClock, list[str]]: The clock and the paths looked up.
     """
-    public = pytest.importorskip("wandb.apis.public")
-    clock = install_manual_clock(monkeypatch, wandb_reader)
-    paths: list[str] = []
 
-    class Api:
-        def __init__(self, **kwargs: object) -> None:
-            pass
+    def lookup(path: str, _read: int) -> object:
+        run_id = path.rsplit("/", 1)[-1]
+        if run_id not in runs:
+            raise ValueError(f"Could not find run {path}")
+        return runs[run_id]
 
-        def run(self, path: str) -> object:
-            paths.append(path)
-            run_id = path.rsplit("/", 1)[-1]
-            if run_id not in runs:
-                raise ValueError(f"Could not find run {path}")
-            return runs[run_id]
-
-    monkeypatch.setattr(public, "Api", Api)
-    return clock, paths
+    return serve_wandb_lookups(monkeypatch, lookup)
 
 
 def attach_wandb_transport(api: object, transport: object) -> None:
