@@ -1317,7 +1317,7 @@ def test_an_unseeded_preview_leaves_partial_search_takes_open(
     seed = 1
     monkeypatch.setattr(optuna_ops, "getrandbits", lambda _: seed)
     _trainer(tmp_path)
-    search = _part(2, 1, sampler={"type": "random"})
+    search = _part(2, 1, sampler={"type": "random", "seed": None})
     experiment = _experiment(tmp_path, Step([_p(1), search], 1, open=True), persistent=False)
 
     assert _counted(experiment, caplog) == (1, 2)
@@ -1520,7 +1520,7 @@ def test_an_unseeded_finite_search_takes_the_draw_its_mirrors_project(
     seeds = itertools.chain([1], itertools.repeat(0))
     monkeypatch.setattr(optuna_ops, "getrandbits", lambda _: next(seeds))
     _trainer(tmp_path)
-    search = _part(2, 1, sampler={"type": "random"})
+    search = _part(2, 1, sampler={"type": "random", "seed": None})
     experiment = _experiment(tmp_path, Step([_p(1), search], 1, open=True), persistent=False)
 
     winners = run_experiment(experiment)

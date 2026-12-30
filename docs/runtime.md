@@ -280,7 +280,7 @@ With [`cost_key`](config.md#repeats), selection advises the cheapest complete fe
 
 ## Storage and locks
 
-To resume or top up a study across invocations, [configure persistent storage](config.md#experiment-yaml). The journal supports parallel trials on one host. An in-memory run still binds `<workdir>/<experiment>` to in-memory storage. Give that run its own `experiment` or `workdir` before using the same config for persistent work.
+By default, `storage: auto` saves trials to `<workdir>/<experiment>/study.journal`. Rerun the same config to resume or raise `n_trials` to top up. The journal supports parallel trials on one host. Set [`storage: null`](config.md#experiment-yaml) to run in memory. An in-memory run still binds `<workdir>/<experiment>` to in-memory storage. Give that run its own `experiment` or `workdir` before using the same config for persistent work.
 
 A new `experiment` name or, with `storage: auto`, a new `workdir` trains every phase again. Changing only `workdir` leaves an explicit journal's studies in place. The old study stays in its ledger, readable under the config that created it.
 

@@ -374,7 +374,7 @@ class Sampler(_Frozen):
     """Optuna sampler configuration."""
 
     type: Literal["tpe", "random", "grid", "cmaes"] = "tpe"
-    seed: ConfigInt | None = Field(default=None, ge=0, le=2**32 - 1)
+    seed: ConfigInt | None = Field(default=0, ge=0, le=2**32 - 1)
     n_startup_trials: ConfigInt = Field(default=10, ge=0)
 
     @model_validator(mode="after")

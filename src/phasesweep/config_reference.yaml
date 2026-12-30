@@ -173,9 +173,8 @@ phases: list[object] (required)
       type: "tpe" | "random" | "grid" | "cmaes" = "tpe"
 
       # Sampler seed, an integer from 0 to 4294967295, independent of any trainer seed.
-      # Requires: set when the phase draws with random, tpe or cmaes on persistent storage.
-      # Unset: random, tpe and cmaes draw unseeded, and grid orders as seed 0 does.
-      seed: int | null = null
+      # Use null for unseeded random, tpe or cmaes draws only with storage: null. Grid treats null as 0.
+      seed: int | null = 0
 
       # Random startup trials before the tpe model is fitted, an integer >= 0. Only COMPLETE and INFEASIBLE trials count toward it. Changing it keeps the study.
       # Only used when: sampler.type is tpe. Any other type must leave it at 10, or config load fails.
@@ -367,7 +366,7 @@ override_format: "yaml_file" | "argparse" | "hydra" | "json_file" = "yaml_file"
 # Three slashes start a relative path and four an absolute one, as in journal:///./runs/s.journal and journal:////tmp/s.journal. ~ expands after three slashes.
 # The scheme is lowercase journal and the URL names a file. A ? or # in the URL, or in a relative path's config directory, fails config load, so use auto then.
 # Warning: null starts each phase it runs from scratch. --from-phase can still reuse published winners of earlier phases.
-storage: string | null = null
+storage: string | null = "auto"
 
 # Directory for per-experiment generations, attempt directories, logs and winner files. Write . for the config file's directory; "" fails config load.
 # Warning: changing execution.cwd does not move it. Give trainer outputs a trial-specific path through trainer_config or trial_command.

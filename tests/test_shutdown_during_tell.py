@@ -78,7 +78,10 @@ def _counting_experiment(tmp_path: Path) -> tuple[Experiment, Path]:
         print(f"x={{args.x}}")
         """,
     )
-    return make_experiment(persistent=tmp_path, trainer=trainer, n_trials=2), starts
+    # A handwritten config can omit both the storage and the entire sampler.
+    experiment = make_experiment(workdir=tmp_path / "runs", trainer=trainer, n_trials=2)
+    settings = experiment.model_dump(exclude={"storage": True, "phases": {0: {"sampler"}}})
+    return Experiment.model_validate(settings), starts
 
 
 def _assert_completed_with_one_start_each(experiment: Experiment, starts: Path) -> None:
@@ -154,4 +157,7 @@ def test_sigint_during_optuna_tell_exits_130_and_the_rerun_completes(
         check=False,
     )
     assert resumed.returncode == 0, resumed.stdout + resumed.stderr
+    run_experiment(experiment)
+    assert experiment.storage == "auto"
+    assert experiment.phases[0].sampler.seed == 0
     _assert_completed_with_one_start_each(experiment, starts)

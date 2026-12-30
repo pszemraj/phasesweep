@@ -754,7 +754,7 @@ class Experiment(_Frozen):
     """Top-level experiment: trial command, metric, constraints, and ordered phases."""
 
     experiment: str
-    storage: str | None = None
+    storage: str | None = "auto"
     # The default is relative too, so it must be anchored like a written value.
     workdir: ConfigPath = Field(default="./runs", validate_default=True)
     trial_command: str

@@ -778,8 +778,7 @@ def make_experiment(
         )
         base.update(phase_overrides)
         if storage is not None and "sampler" not in base:
-            # Persistent storage rejects an unseeded stochastic sampler, so the
-            # default unseeded tpe sampler cannot be the fixture default here.
+            # Keep the fixture's random draw sequence independent of TPE startup.
             base["sampler"] = Sampler(type="random", seed=0)
         phases = [Phase.model_validate(base)]
 
@@ -789,13 +788,13 @@ def make_experiment(
         override_format=override_format,
         metric=metric or bounded_metric(),
         phases=phases,
+        storage=storage,
     )
     if trainer_config is not None:
         kwargs["trainer_config"] = trainer_config
     if workdir is not None:
         kwargs["workdir"] = str(workdir)
     if storage is not None:
-        kwargs["storage"] = storage
         kwargs["provenance"] = provenance or {"revision": "test-fixture-v1"}
     elif provenance is not None:
         kwargs["provenance"] = provenance

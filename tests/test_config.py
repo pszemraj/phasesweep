@@ -508,18 +508,8 @@ def test_lone_surrogate_escape_is_rejected_at_load(tmp_path: Path, env_line: str
     assert str(config_path) in str(excinfo.value)
 
 
-@pytest.mark.parametrize(
-    ("sampler", "kind"),
-    [
-        pytest.param(None, "tpe", id="default_tpe_unseeded"),
-        pytest.param({"type": "tpe"}, "tpe", id="tpe_unseeded"),
-        pytest.param({"type": "cmaes"}, "cmaes", id="cmaes_unseeded"),
-        pytest.param({"type": "random"}, "random", id="random_unseeded"),
-    ],
-)
-def test_persistent_storage_rejects_unseeded_samplers(
-    tmp_path: Path, sampler: JsonObject | None, kind: str
-) -> None:
+@pytest.mark.parametrize("kind", ["tpe", "cmaes", "random"])
+def test_persistent_storage_rejects_unseeded_samplers(tmp_path: Path, kind: str) -> None:
     """Persistent storage refuses an unseeded stochastic sampler at config load.
 
     The seed keys every draw by its position in the study, which is what lets
@@ -531,8 +521,9 @@ def test_persistent_storage_rejects_unseeded_samplers(
         "n_trials": 2,
         "search_space": {"lr": {"type": "float", "low": 0.1, "high": 1.0}},
     }
-    if sampler is not None:
-        phase["sampler"] = sampler
+    phase["sampler"] = {"type": kind}
+    assert make_experiment(storage=storage, phases=[phase]).phases[0].sampler.seed == 0
+    phase["sampler"] = {"type": kind, "seed": None}
     with pytest.raises(
         ValueError,
         match=rf"phases\[lr\]\.sampler\.type {kind} needs sampler\.seed on persistent storage\.",

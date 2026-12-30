@@ -62,7 +62,7 @@ phases:
       optimizer.lr: {type: float, low: 0.00001, high: 0.001, log: true}
 ```
 
-Set `storage: auto` for a [resumable local study](runtime.md#storage-and-locks). Use `phasesweep explain storage` for journal path syntax. See [concurrent sweeps](runtime.md#journal-access-and-host-locks) before setting `allow_concurrent_sweeps: true`.
+The default `storage: auto` creates a [resumable local study](runtime.md#storage-and-locks). Set `storage: null` for a disposable run. Use `phasesweep explain storage` for journal path syntax. See [concurrent sweeps](runtime.md#journal-access-and-host-locks) before setting `allow_concurrent_sweeps: true`.
 
 Use `provenance` for inputs the [recorded Git state](runtime.md#trainer-code-state) misses, including dataset and dependency versions, untracked files and code outside the trainer's work tree. Update a value when its input changes. See [which settings the study compares](runtime.md#resolve-a-changed-study-or-trainer-environment) and the [`code_revision` verdict](runtime.md#confound-verdicts).
 
@@ -158,7 +158,7 @@ A search space is finite if each key is categorical, an integer range or a float
 
 See `phasesweep explain 'phases[].sampler'` for valid settings and [Noisy objectives and small budgets](#noisy-objectives-and-small-budgets) for choosing a sampler.
 
-With persistent storage, a phase that draws with `random`, `tpe` or `cmaes` needs `sampler.seed`. See [what a search edit or rename keeps](runtime.md#rename-split-or-merge-a-search) and [how to budget for new values](runtime.md#retry-fixed-configurations-and-grids). Adding a key with one choice that matches every trial's input requires no extra training.
+`sampler.seed` defaults to `0` and controls the search, independently of the trainer seed. Set it to `null` for unseeded `random`, `tpe` or `cmaes` draws only with `storage: null`. See [what a search edit or rename keeps](runtime.md#rename-split-or-merge-a-search) and [how to budget for new values](runtime.md#retry-fixed-configurations-and-grids). Adding a key with one choice that matches every trial's input requires no extra training.
 
 ### Repeats
 
