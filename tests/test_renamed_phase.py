@@ -1083,7 +1083,8 @@ def test_switching_search_keys_keeps_the_matching_base_configuration(
         assert sweep.launches() == [*before, (3, False), (3, False)]
 
 
-def test_restoring_a_partial_search_keeps_the_intervening_winner(sweep: _Sweep) -> None:
+@pytest.mark.parametrize("name", ["p", "renamed"])
+def test_restoring_a_partial_search_keeps_the_intervening_winner(sweep: _Sweep, name: str) -> None:
     """Restoring the two-trial search of x also ranks x=0 measured by the intervening width search."""
     first = sweep.experiment(_grid("p", 0, 1, 2, n_trials=2, allow_partial_grid=True))
     assert run_experiment(first)["p"].params == {"x": 1}
@@ -1094,11 +1095,42 @@ def test_restoring_a_partial_search_keeps_the_intervening_winner(sweep: _Sweep) 
     assert measured.params == {"width": 0}
     before = sweep.launches()
 
+    back = sweep.experiment(first.phases[0].model_copy(update={"name": name}))
     for _ in range(2):
-        restored = run_experiment(first)["p"]
+        restored = run_experiment(back)[name]
         assert restored.params == {"x": 0}
         assert restored.attempt_id == measured.attempt_id
         assert sweep.launches() == before
+
+
+@pytest.mark.parametrize("edit", ["fixed", "widened", "outside"])
+def test_a_partial_search_ranks_all_matching_fixed_values(sweep: _Sweep, edit: str) -> None:
+    """A search of width ranks the matching inputs from every earlier grid, even across a disjoint edit."""
+    first = _grid("p", 0, 1, fixed_overrides={} if edit == "outside" else {"width": 0})
+    original = run_experiment(sweep.experiment(first))["p"]
+
+    def widths(*values: int) -> Phase:
+        """Draw two widths with x set by the base."""
+        return _grid(
+            "p",
+            n_trials=2,
+            allow_partial_grid=True,
+            search_space={"width": {"type": "categorical", "choices": [*values]}},
+        )
+
+    middle = (
+        widths(-1, -2)
+        if edit == "widened"
+        else _grid("p", 0, 1, fixed_overrides={"width": 1 if edit == "outside" else -1})
+    )
+    run_experiment(sweep.experiment(middle))
+    before = sweep.launches()
+    expanded = sweep.experiment(widths(0, -1, -2))
+    for _ in range(2):
+        winner = run_experiment(expanded)["p"]
+        assert winner.params == {"width": 0}
+        assert winner.attempt_id == original.attempt_id
+        assert len(sweep.launches()) == len(before) + (edit == "outside")
 
 
 def test_reintroduced_seeded_search_continues_its_matching_draw(sweep: _Sweep) -> None:

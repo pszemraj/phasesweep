@@ -497,7 +497,7 @@ class _Edit:
 
         - Each phase is the one that the cheapest reading makes it, and where that leaves a doubt another one as well (:meth:`_goes_on_too`).
         - It takes over an earlier search that was split or merged into it (:meth:`_takes_over`).
-        - A phase without a direct match can continue the unclaimed search of its name even across a change of keys. The trainer base can supply the keys that only one searches. The resolved trainer inputs decide which trials actually fit.
+        - Across a change of keys the trainer base can supply the values that only one side searches. Keep the unclaimed history of the matched phases and let the resolved trainer inputs decide which trials fit.
 
         :return dict[str, list[_Place]]: The earlier phases by phase name.
         """
@@ -519,17 +519,24 @@ class _Edit:
                 if past.place not in taken and self._takes_over(past, name, reading, lines):
                     found.append(past)
                     taken |= past.line
-        held = {past.place for past in chain.from_iterable(formers.values())}
+        held = {place for past in chain.from_iterable(formers.values()) for place in past.line}
         for name, found in formers.items():
-            if lines[name]:
+            if name in self.kept:
                 continue
-            recent = next((past for past in self.last if past.place[1] == name), None)
-            if recent is None or recent.place in held or not self._meets(recent, name):
-                continue
-            # Restoring an older search can take it over above. Its successor
-            # carries those same trials plus any measured under the other keys.
-            found[:] = [past for past in found if past.place not in recent.line]
-            found.append(recent)
+            # Use the names before the edit, so a rename keeps the same trials.
+            # A restored search also owns the work done by its successors.
+            sources = {past.place for past in found}
+            names = {old for _, old in sources} or {name}
+            covered = held.copy()
+            for past in self.ran:
+                if past.place in covered or (past.place, name) in self.like:
+                    continue
+                if past.place[1] not in names and past.line.isdisjoint(sources):
+                    continue
+                if self._meets(past, name):
+                    found[:] = [old for old in found if old.place not in past.line]
+                    found.append(past)
+                    covered.update(past.line)
         return {name: [past.place for past in found] for name, found in formers.items()}
 
     def _goes_on_too(
