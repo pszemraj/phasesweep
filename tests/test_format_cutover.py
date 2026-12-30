@@ -9,7 +9,6 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
-from types import SimpleNamespace
 
 import optuna
 import pytest
@@ -54,6 +53,7 @@ from phasesweep.formats import STUDY_SCHEMA_VERSION
 from phasesweep.mcp.recovery import _load_recovery_studies, _RecoveryNeeds
 from tests.conftest import (
     JOURNAL_CREATE_STUDY,
+    ClockFactory,
     add_synthetic_trial,
     make_experiment,
     new_phase_study,
@@ -581,20 +581,6 @@ def test_repair_leaves_an_append_that_finished_while_it_awaited_the_lock(
     assert journal.read_bytes() == complete
 
 
-def _manual_lock_clock(monkeypatch: pytest.MonkeyPatch) -> dict[str, float]:
-    """Replace the repair's lock-wait clock with a manual one each pause advances."""
-    clock = {"now": 0.0, "pauses": 0.0}
-
-    def pause(seconds: float) -> None:
-        clock["now"] += seconds
-        clock["pauses"] += 1
-
-    monkeypatch.setattr(
-        engine_ledger, "time", SimpleNamespace(monotonic=lambda: clock["now"], sleep=pause)
-    )
-    return clock
-
-
 def _assert_journal_unlocked(journal: Path) -> None:
     """Confirm another descriptor can acquire the journal inode immediately."""
     lock = engine_ledger._JournalLock(journal, timeout=0)
@@ -607,7 +593,7 @@ def _assert_journal_unlocked(journal: Path) -> None:
 
 
 def test_repair_refuses_a_journal_lock_that_is_never_released(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, manual_clock: ClockFactory
 ) -> None:
     """Repair refuses bounded contention without releasing the writer's inode lock."""
     materialized = materialize("current-journal", tmp_path, mode="tree")
@@ -616,7 +602,7 @@ def test_repair_refuses_a_journal_lock_that_is_never_released(
     holder = engine_ledger._JournalLock(journal)
     holder.acquire()
     ledger = validate_ledger(materialized.experiment)
-    clock = _manual_lock_clock(monkeypatch)
+    clock = manual_clock(engine_ledger)
 
     raised: list[BaseException] = []
 
@@ -631,7 +617,7 @@ def test_repair_refuses_a_journal_lock_that_is_never_released(
         worker.start()
         worker.join(timeout=10.0)
         assert not worker.is_alive()
-        assert clock["now"] == pytest.approx(engine_ledger._JOURNAL_LOCK_WAIT_SECONDS)
+        assert clock.now == pytest.approx(engine_ledger._JOURNAL_LOCK_WAIT_SECONDS)
         assert len(raised) == 1
         assert isinstance(raised[0], IncompleteJournalRecordError)
         assert raised[0].action == OperatorAction.RETRY
@@ -680,7 +666,7 @@ def test_journal_kernel_lock_is_released_when_its_owner_dies(tmp_path: Path) -> 
 
 
 def test_journal_hard_link_names_share_lock_and_repair(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, manual_clock: ClockFactory
 ) -> None:
     """Hard-linked journal names contend for the same inode lock."""
     materialized = materialize("current-journal", tmp_path, mode="tree")
@@ -690,7 +676,7 @@ def test_journal_hard_link_names_share_lock_and_repair(
     os.link(journal, alias)
     holder = engine_ledger._JournalLock(alias)
     holder.acquire()
-    _manual_lock_clock(monkeypatch)
+    manual_clock(engine_ledger)
     try:
         with pytest.raises(IncompleteJournalRecordError, match="another process held its lock"):
             repair_incomplete_journal_record(validate_ledger(materialized.experiment))
