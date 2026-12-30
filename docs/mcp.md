@@ -121,7 +121,7 @@ echo "$out" | jq '.run'
 
 A live `get_run_results` can show winners recorded before final publication. Check completion with `get_run_status` or `await_run`. A terminal MCP read uses that run's frozen snapshot when available. A killed runner that left no snapshot can still report winners from phases its generation completed while that generation is current. If confirmed recovery settles a trial in a frozen snapshot, the verdict comes from the study that launched the attempt. `catalog_status` and the config-match check reflect the current catalog.
 
-After a refused or cancelled launch, `get_run_results` can report no winners even when an earlier publication stands. Pass its `published_generation_id` back to `get_run_results` with the same run ID or the experiment ID to read that publication while it stands. The response uses the publication's generation, configuration and visibility policy. If it has been superseded, read status by experiment ID for the current published ID.
+After a refusal, cancellation or runner death before a generation is claimed, `get_run_results` can report no winners even when an earlier publication stands. Pass its `published_generation_id` back to `get_run_results` with the same run ID or the experiment ID to read that publication while it stands. The response uses the publication's generation, configuration and visibility policy. If it has been superseded, read status by experiment ID for the current published ID.
 
 | Field | Interpretation |
 | --- | --- |

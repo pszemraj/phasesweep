@@ -761,16 +761,18 @@ def test_an_mcp_launch_refused_before_a_generation_stays_newer_than_the_cli_swee
     assert app.latest_run("srv")["run"]["run_id"] == "srv"
 
 
+@pytest.mark.parametrize("claimed", [False, True], ids=["before-claim", "after-claim"])
 def test_a_later_cli_generation_supersedes_a_killed_mcp_run(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, claimed: bool
 ) -> None:
-    """A later CLI sweep supersedes the killed runner, whose historical snapshot remains unavailable."""
+    """A killed runner can point to the standing publication until a later CLI sweep supersedes it."""
     app, experiment, store, handle = _launch_after_cli_sweep(tmp_path, monkeypatch)
     assert handle.pid_starttime is not None
     store.update(replace(handle, pid_starttime=handle.pid_starttime + 1))
-    InvocationGeneration(
-        experiment, requested_id=handle.run_id, from_phase=None, config_file=None
-    ).claim()
+    if claimed:
+        InvocationGeneration(
+            experiment, requested_id=handle.run_id, from_phase=None, config_file=None
+        ).claim()
 
     latest = GetLatestRunResult.model_validate(app.latest_run("srv")).run
     assert latest is not None
@@ -780,6 +782,13 @@ def test_a_later_cli_generation_supersedes_a_killed_mcp_run(
         False,
     )
 
+    published = handle.prior_generation_id
+    assert published is not None
+    for reference in ("srv", handle.run_id):
+        assert app.status(reference)["published_generation_id"] == published
+        assert app.winners(reference)["published_generation_id"] == published
+        assert app.winners(reference, published_generation_id=published)["winner_count"] == 1
+
     _top_up(experiment)
 
     latest = GetLatestRunResult.model_validate(app.latest_run("srv")).run
@@ -788,6 +797,7 @@ def test_a_later_cli_generation_supersedes_a_killed_mcp_run(
     old = app.winners(handle.run_id)
     assert old["result_source"] == "terminal_snapshot_unavailable"
     assert old["winner_count"] == 0
+    assert old["published_generation_id"] is None
 
 
 def test_an_experiment_that_never_ran_has_no_run_and_no_sweep_to_read(tmp_path: Path) -> None:

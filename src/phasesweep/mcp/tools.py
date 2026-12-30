@@ -746,7 +746,17 @@ class PhaseSweepMCP:
                         live_status, views, represented_config_fingerprint=None
                     )
             if snapshot is None:
-                snapshot = capture_pre_generation_result_snapshot(experiment)
+                # A runner killed before claiming the tree can still name the standing
+                # publication. Never attribute a later run's publication to this handle.
+                prior = handle.prior_generation_id
+                snapshot = capture_pre_generation_result_snapshot(
+                    experiment,
+                    published_generation_id=(
+                        selection.published_id
+                        if prior is not None and selection.current_id == prior
+                        else None
+                    ),
+                )
         else:
             # A frozen result survives a missing config, but delivery and visibility still
             # need the config to identify the experiment it belongs to.
