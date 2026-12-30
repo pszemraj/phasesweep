@@ -720,6 +720,44 @@ def test_a_surviving_repeat_must_fit_a_group_the_edit_can_finish(
     assert _launches(harness) == (8 if target == 8 else 5)
 
 
+@pytest.mark.parametrize("target", [4, 8])
+def test_a_parent_top_up_does_not_open_an_extra_repeat_group(
+    harness: RerunHarness, target: int
+) -> None:
+    """The survivor can only help if its parent wins again and its own group fits."""
+
+    def search(layers: list[JsonValue], n_trials: int, seeds: list[JsonValue]) -> Experiment:
+        """Search learning rates under the winning model size."""
+        parent = Phase(
+            name="parent",
+            gpu_policy="none",
+            n_trials=len(layers),
+            sampler=Sampler(type="grid"),
+            search_space={"model.n_layers": CategoricalParam(type="categorical", choices=layers)},
+        )
+        child = _PHASE.model_copy(
+            update={
+                "inherits": ["parent"],
+                "n_trials": n_trials,
+                "repeats": Repeats(key="seed", values=seeds),
+            }
+        )
+        return harness.experiment("killed", parent).model_copy(update={"phases": [parent, child]})
+
+    first = search([8], 6, [1, 2, 3])
+    harness.interrupt(harness.config(first), 3, signal.SIGKILL)
+    original = phase_trials(first)[0].params["optimizer.lr"]
+    edited = search([8, 10], target, [1, 2, 3, 4])
+    assert read_trial_tables(edited).unsettled_trials.wanted == int(target == 8)
+    if target == 8:
+        _finish_during_the_wait(harness, harness.config(edited), waiting=1)
+    else:
+        result = run_experiment(edited.model_copy(update={"timeout_seconds_per_run": 5.0}))
+        assert result["p"].params["optimizer.lr"] == original
+    assert run_experiment(edited)["parent"].params == {"model.n_layers": 8}
+    assert _launches(harness) == 2 + (5 if target == 4 else 8)
+
+
 @pytest.mark.parametrize("restore", [False, True], ids=["new", "restored"])
 def test_a_wider_search_does_not_wait_past_its_lower_target(
     harness: RerunHarness, restore: bool

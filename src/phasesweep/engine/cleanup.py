@@ -702,9 +702,12 @@ def _drawn_running(
     name = lineage.phase_study_name(phase, inherited)
     addressed = study_named(siblings, name)
     draws = DrawHistory(() if addressed is None else addressed.get_trials(deepcopy=False))
+    # A continuing group's trainer can only help if its recorded parent values
+    # win again. Test the room for its group under that selection.
+    known_input = not layer.marks or (not borrowed and inherited.keys() == layer.values.keys())
     project_draws = (
         (borrowed or draws_whole_groups(phase))
-        and not layer.marks
+        and known_input
         and (addressed is None or needs_results(addressed, experiment, phase, draws))
     )
     if layer.marks or study.study_name != name:
