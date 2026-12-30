@@ -112,6 +112,7 @@ def _write_trials_csv(
     experiment: Experiment,
     *,
     repeats: RepeatAxis | None = None,
+    current: Mapping[str, optuna.Study] | None = None,
 ) -> None:
     """Snapshot every trial in ``study`` to ``path`` as stdlib CSV, with run-log state labels and every user attribute but the environment and a take's source, which the ``taken_from`` column names.
 
@@ -119,6 +120,7 @@ def _write_trials_csv(
     :param Path path: Destination CSV path.
     :param Experiment experiment: Config whose bounds judge each measured trial.
     :param RepeatAxis | None repeats: The phase's repeat axis, or ``None`` without repeats.
+    :param Mapping[str, optuna.Study] | None current: The studies already addressed for source labels, resolved from ``study`` by default.
     """
     from phasesweep.engine.read import source_labels
 
@@ -133,7 +135,7 @@ def _write_trials_csv(
     )
     # The highest trial number in each trial's repeat group so far, grouped as selection groups.
     labels = group_labels_for(trials, repeats)
-    taken = source_labels(experiment, study)
+    taken = source_labels(experiment, study, current)
     fieldnames = [
         "number",
         "state",
@@ -189,6 +191,7 @@ def _refresh_recovered_trials_csv(
     from phasesweep.engine.read import study_addresses
 
     projected: dict[str, optuna.Study] = {}
+    current: Mapping[str, optuna.Study] | None = None
     if studies:
         try:
             addressed = study_addresses(experiment, studies).addresses
@@ -202,6 +205,7 @@ def _refresh_recovered_trials_csv(
                 study = study_named(studies.get(phase.name, ()), address.name)
                 if study is not None:
                     projected[phase.name] = study
+            current = projected.copy()
     configured = {phase.name: phase for phase in experiment.phases}
     # A configured phase shows the study status addresses; a renamed or removed one shows the
     # study the registry settled a trial in.
@@ -216,6 +220,7 @@ def _refresh_recovered_trials_csv(
                 path_ops._trials_csv_path(experiment, phase_name),
                 experiment,
                 repeats=study_repeat_axis(study, configured.get(phase_name)),
+                current=current,
             )
         except Exception as exc:
             log.warning(PhaseWarning(phase_name, f"Could not refresh trials.csv: {exc}"))
