@@ -423,7 +423,7 @@ def _environment_wording(error: PhaseSweepError, run_id: str) -> str:
     """
     if isinstance(error, GpuConfigurationError):
         if error.nvidia_smi_blind:
-            return "nvidia-smi lists no GPU for this MCP server."
+            return "nvidia-smi provided no usable GPU inventory for this MCP server."
         if isinstance(error, AmbientCudaVisibilityError):
             return (
                 "`CUDA_VISIBLE_DEVICES` in this MCP server's environment does not name GPUs that "

@@ -38,7 +38,9 @@ def test_hardware_nvidia_smi_cannot_list_refuses_all_but_a_cpu_phase(
     monkeypatch.setattr("phasesweep.runtime.gpu._detect_gpu_indices", lambda: [])
     monkeypatch.setattr("phasesweep.runtime.gpu._nvidia_driver_reports_gpus", lambda: True)
 
-    with pytest.raises(GpuConfigurationError, match="lists no GPU here, but the driver"):
+    with pytest.raises(
+        GpuConfigurationError, match="provided no usable GPU inventory, but the driver"
+    ):
         GpuPool.for_phase(make_experiment().phases[0])
 
     cpu = make_experiment(gpu_policy="none").phases[0]
@@ -50,8 +52,13 @@ def test_hardware_nvidia_smi_cannot_list_refuses_all_but_a_cpu_phase(
 @pytest.mark.parametrize(
     ("phase_settings", "inventory", "driver_gpus", "fact"),
     [
-        ({}, [], True, "nvidia-smi lists no GPU for this MCP server."),
-        ({"gpu_ids": [0]}, [], True, "nvidia-smi lists no GPU for this MCP server."),
+        ({}, [], True, "nvidia-smi provided no usable GPU inventory for this MCP server."),
+        (
+            {"gpu_ids": [0]},
+            [],
+            True,
+            "nvidia-smi provided no usable GPU inventory for this MCP server.",
+        ),
         ({"n_jobs": 4}, [], False, "needs a GPU or `allow_no_gpu_isolation: true`"),
         ({"gpu_ids": [7]}, ["0"], True, "The phase's `gpu_ids` or `CUDA_VISIBLE_DEVICES`"),
     ],

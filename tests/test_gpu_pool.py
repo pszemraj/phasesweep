@@ -166,7 +166,9 @@ def test_cuda_discovery_fails_when_nvidia_smi_is_broken_on_gpu_host(
 
     with pytest.raises(GpuConfigurationError) as refused:
         GpuPool.for_phase(make_experiment().phases[0])
-    assert str(refused.value) == "nvidia-smi lists no GPU here, but the driver reports one."
+    assert str(refused.value) == (
+        "nvidia-smi provided no usable GPU inventory, but the driver reports a GPU."
+    )
     assert refused.value.remediation is None
 
     with caplog.at_level(logging.WARNING, logger="phasesweep.runtime.gpu"):
@@ -203,7 +205,7 @@ def test_ambient_cuda_visibility_refuses_unresolved_mask_on_gpu_host(
         GpuPool.for_phase(make_experiment(allow_no_gpu_isolation=True).phases[0])
 
     assert f"Ambient CUDA_VISIBLE_DEVICES={ambient!r}" in str(refused.value)
-    assert ("nvidia-smi lists no GPU" in str(refused.value)) is (not inventory)
+    assert ("nvidia-smi provided no usable GPU inventory" in str(refused.value)) is (not inventory)
     assert refused.value.remediation is None
     failure = terminal_failure_payload(
         refused.value, run_id="r0", stage="preflight", cleanup_confirmed=True
@@ -212,7 +214,7 @@ def test_ambient_cuda_visibility_refuses_unresolved_mask_on_gpu_host(
         "`CUDA_VISIBLE_DEVICES` in this MCP server's environment does not name GPUs that "
         "nvidia-smi lists."
         if inventory
-        else "nvidia-smi lists no GPU for this MCP server."
+        else "nvidia-smi provided no usable GPU inventory for this MCP server."
     )
 
 

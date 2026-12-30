@@ -385,6 +385,28 @@ def test_an_unknown_key_names_the_documented_key_it_resembles(
     assert capsys.readouterr().err.endswith(f"{location}: unknown key{suggestion}\n")
 
 
+def test_a_key_from_another_extractor_is_not_suggested_to_itself(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A documented field of another extractor gets an unknown-key error without a self-suggestion."""
+
+    def add_foreign_key(data: dict) -> None:
+        data["metric"]["extractor"] = {
+            "type": "json",
+            "path": "result.json",
+            "key": "loss",
+            "objective_name": "validation_loss",
+        }
+
+    config = tmp_path / "wrong_extractor_field.yaml"
+    config.write_text(_example_config_text(add_foreign_key), encoding="utf-8")
+
+    assert invoke_cli_boundary(["validate", str(config)], monkeypatch) == 2
+    streams = capsys.readouterr()
+    assert streams.out == ""
+    assert streams.err.endswith("metric.extractor.json.objective_name: unknown key\n")
+
+
 def test_both_previews_report_a_busy_experiment(tmp_path: Path) -> None:
     """Both previews name a held experiment lock without creating study state."""
     experiment = make_experiment(persistent=tmp_path)

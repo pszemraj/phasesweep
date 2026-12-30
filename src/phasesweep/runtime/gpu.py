@@ -39,7 +39,7 @@ log = logging.getLogger("phasesweep.runtime.gpu")
 report = logging.getLogger(REPORT_LOGGER)
 _HOST_LOCK_WAIT = ReportText("Waiting for a GPU: another process holds its lock.")
 
-_NVIDIA_SMI_BLIND = "nvidia-smi lists no GPU here, but the driver reports one"
+_NVIDIA_SMI_NO_INVENTORY = "nvidia-smi provided no usable GPU inventory"
 _CUDA_INDEX = re.compile(r"0|[1-9][0-9]*")
 
 
@@ -150,7 +150,8 @@ def _check_indices(tokens: list[str], *, check_inventory: bool = True) -> None:
 
     :param list[str] tokens: Configured or ambient ``CUDA_VISIBLE_DEVICES`` entries.
     :param bool check_inventory: Check these indices against the GPUs ``nvidia-smi`` lists.
-    :raises GpuConfigurationError: A token is not an index, ``nvidia-smi`` lists no GPU, or the index is absent.
+    :raises GpuConfigurationError: A token is not an index, the GPU inventory is unavailable,
+        or the index is absent from it.
     """
     if "" in tokens:
         raise GpuConfigurationError(
@@ -168,7 +169,7 @@ def _check_indices(tokens: list[str], *, check_inventory: bool = True) -> None:
     indices = _detect_gpu_indices()
     if not indices:
         raise GpuConfigurationError(
-            f"nvidia-smi lists no GPU, so {tokens} cannot be checked.", nvidia_smi_blind=True
+            f"{_NVIDIA_SMI_NO_INVENTORY}, so {tokens} cannot be checked.", nvidia_smi_blind=True
         )
     absent = [token for token in tokens if token not in indices]
     if absent:
@@ -317,15 +318,15 @@ class GpuPool:
                 log.info("CUDA_VISIBLE_DEVICES=%r hides every GPU from the trials.", user_cvd)
                 return cls(devices=[], pinned_visible_devices=user_cvd)
             if _nvidia_driver_reports_gpus():
+                fact = f"{_NVIDIA_SMI_NO_INVENTORY}, but the driver reports a GPU"
                 if not allow_no_gpu:
                     raise GpuConfigurationError(
-                        f"{_NVIDIA_SMI_BLIND}.", opt_in_cures=True, nvidia_smi_blind=True
+                        f"{fact}.", opt_in_cures=True, nvidia_smi_blind=True
                     )
                 log.warning(
                     PhaseWarning(
                         phase.name,
-                        f"{_NVIDIA_SMI_BLIND}; trials run without GPU leases "
-                        "(allow_no_gpu_isolation: true).",
+                        f"{fact}; trials run without GPU leases (allow_no_gpu_isolation: true).",
                     )
                 )
                 return cls(devices=[])

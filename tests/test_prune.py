@@ -1509,8 +1509,8 @@ def test_prune_refuses_until_a_run_reads_a_killed_runners_finished_trials(
     The runner is killed while trial 0 trains and after trials 1 and 2 complete; trial 0 and
     trial 3 finish afterwards. A corrected goal and a new checkpoint gate make the next run
     re-read every trial and select trial 1. Prune and its preview refuse, as the dry run does,
-    naming the phase and deleting nothing, and after that run prune keeps its winner. While
-    another operation holds the lock, the preview exits 75 to be run again.
+    naming the phase and deleting nothing, and after that run prune keeps its winner. Both
+    previews say whether to run the config or to wait for the operation holding the lock.
     """
     release, later = tmp_path / "release", tmp_path / "later"
     write_trainer(
@@ -1576,9 +1576,21 @@ def test_prune_refuses_until_a_run_reads_a_killed_runners_finished_trials(
             attempt(corrected)
         assert str(refused.value) == unknown
     config = write_experiment_config(tmp_path / "corrected.yaml", corrected)
+    fix = (
+        "Wait for the operation holding the experiment lock to finish, then retry."
+        if busy
+        else "Run the same configuration with `phasesweep run` to read the result, then retry."
+    )
     with _experiment_lock(corrected) if busy else contextlib.nullcontext():
-        assert invoke_cli_boundary(["prune", str(config)], monkeypatch) == (75 if busy else 1)
-    assert capsys.readouterr().err.splitlines()[-1] == f"phasesweep: {unknown}"
+        for command, diagnosis in (
+            (["prune", str(config)], unknown),
+            (["run", str(config), "--dry-run"], str(uncounted.value)),
+        ):
+            assert invoke_cli_boundary(command, monkeypatch) == (75 if busy else 1)
+            assert capsys.readouterr().err.splitlines()[-2:] == [
+                f"phasesweep: {diagnosis}",
+                f"fix: {fix}",
+            ]
     assert sorted(_experiment_dir(corrected).glob("p/trial_*")) == directories
 
     assert run_experiment(corrected)["p"].metric == 1

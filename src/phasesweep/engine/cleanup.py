@@ -95,13 +95,18 @@ def unread_result_refusal(phase_name: str, unable: str, *, active: bool) -> Phas
 
     :param str phase_name: Phase holding the trial.
     :param str unable: What the command cannot do without that result.
-    :param bool active: Whether another operation holds the experiment's lock. It reads the
-        result itself, so the same command then works unchanged.
+    :param bool active: Whether another operation holds the experiment's lock and must finish
+        before the result can be checked again.
     :return PhaseSweepError: The refusal.
     """
     return PhaseSweepError(
         f"Phase {phase_name!r} has a finished trial whose result no run has read yet, so {unable}.",
         action=OperatorAction.RETRY if active else OperatorAction.RUN_RECOVER_RUN,
+        remediation=(
+            "Wait for the operation holding the experiment lock to finish, then retry."
+            if active
+            else "Run the same configuration with `phasesweep run` to read the result, then retry."
+        ),
     )
 
 

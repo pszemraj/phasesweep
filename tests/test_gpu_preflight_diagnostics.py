@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from click.testing import CliRunner
@@ -14,11 +16,23 @@ from tests.experiments import phase_payload, write_experiment
 
 
 @pytest.mark.parametrize("command", ["validate", "dry-run"])
+@pytest.mark.parametrize("probe", ["timeout", "empty"])
 def test_gpu_preflight_refuses_ids_nvidia_smi_does_not_list(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str, probe: str
 ) -> None:
-    """A read-only check of gpu_ids that nvidia-smi cannot list is refused and leases nothing."""
-    monkeypatch.setattr("phasesweep.runtime.gpu._detect_gpu_indices", lambda: [])
+    """An empty or timed-out inventory makes a read-only check refuse gpu_ids without a lease."""
+
+    def run_smi(argv: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+        assert argv == ["nvidia-smi", "--query-gpu=index", "--format=csv,noheader"]
+        assert options["timeout"] == 5
+        if probe == "timeout":
+            raise subprocess.TimeoutExpired(argv, 5)
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(
+        "phasesweep.runtime.gpu.subprocess",
+        SimpleNamespace(run=run_smi, SubprocessError=subprocess.SubprocessError),
+    )
 
     def refuse_lease(*args: object, **kwargs: object) -> None:
         pytest.fail("read-only GPU preflight attempted to acquire a host lease")
@@ -38,6 +52,6 @@ def test_gpu_preflight_refuses_ids_nvidia_smi_does_not_list(
             run_experiment(load_experiment(config), dry_run=True)
         error = failure.value
 
-    assert str(error) == "nvidia-smi lists no GPU, so ['0'] cannot be checked."
+    assert str(error) == "nvidia-smi provided no usable GPU inventory, so ['0'] cannot be checked."
     assert error.remediation is None
     assert not workdir.exists()
