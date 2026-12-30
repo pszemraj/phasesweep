@@ -1094,6 +1094,36 @@ def test_switching_search_keys_keeps_the_matching_base_configuration(
         assert sweep.launches() == [*before, (base["x"], False), (base["x"], False)]
 
 
+@pytest.mark.parametrize("optimizer", ["adam", "sgd"])
+def test_a_sibling_covers_only_inputs_it_can_train(sweep: _Sweep, optimizer: str) -> None:
+    """A sibling taking the x grid covers its baseline only under the width search's optimizer."""
+
+    def experiment(*phases: Phase) -> Experiment:
+        """Hold the trainer base fixed while splitting the grid."""
+        return sweep.experiment(*phases).model_copy(
+            update={"trainer_config": {"x": 0, "width": 128, "optimizer": "adam"}}
+        )
+
+    first = run_experiment(experiment(_grid("p", 0, 1)))["p"]
+    sibling = _grid("coarse", 0, 1, fixed_overrides={"optimizer": optimizer})
+    changed = _grid(
+        "p",
+        n_trials=2,
+        search_space={"width": {"type": "categorical", "choices": [128, 64, 32]}},
+        allow_partial_grid=True,
+    )
+    for _ in range(2):
+        winners = run_experiment(experiment(sibling, changed))
+        if optimizer == "sgd":
+            assert winners["p"].attempt_id == first.attempt_id
+            assert winners["p"].params == {"width": 128}
+            assert len(sweep.launches()) == 5
+        else:
+            assert winners["coarse"].attempt_id == first.attempt_id
+            assert winners["p"].params == {"width": 64}
+            assert len(sweep.launches()) == 4
+
+
 @pytest.mark.parametrize("name", ["p", "renamed"])
 def test_restoring_a_partial_search_keeps_the_intervening_winner(sweep: _Sweep, name: str) -> None:
     """Restoring the two-trial search of x also ranks x=0 measured by the intervening width search."""

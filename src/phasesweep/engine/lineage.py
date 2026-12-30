@@ -12,6 +12,7 @@ from typing import NamedTuple
 
 import optuna
 
+from phasesweep.config.composition import _configured_value, local_keys
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import (
     CategoricalParam,
@@ -33,6 +34,7 @@ from phasesweep.runtime.json import (
     JsonValue,
     json_object,
     json_text,
+    json_value,
     strict_json_loads,
 )
 
@@ -140,12 +142,19 @@ class StudyLineage:
             elif isinstance(opened := attrs.get(OPENED_ATTR), int):
                 ran[study.study_name] = (opened, named[1])
         drawing = {phase.name: _drawing(phase) for phase in experiment.phases}
+        base: JsonObject = {}
+        for key in {key for phase in experiment.phases for key in local_keys(phase)}:
+            try:
+                base[key] = json_value(_configured_value(experiment, {}, key))
+            except (KeyError, TypeError):
+                continue
         configs = _history(
             json_text(
                 {str(number): recorded[number] for number in sorted(recorded)}, sort_keys=False
             ),
             json_text(drawing, sort_keys=False),
             frozenset(ran.values()),
+            json_text(base),
         )
         now = configs[-1]
         others = {
@@ -215,12 +224,15 @@ class StudyLineage:
 
 
 @lru_cache(maxsize=8)
-def _history(recorded: str, current: str, ran: frozenset[_Place]) -> Sequence[Mapping[str, _Past]]:
+def _history(
+    recorded: str, current: str, ran: frozenset[_Place], base: str
+) -> Sequence[Mapping[str, _Past]]:
     """Read the edit once for each state of the ledger, which every reader asks about.
 
     :param str recorded: The recorded configs by number as JSON, oldest first.
     :param str current: What each phase of the current one draws, as JSON.
     :param frozenset[_Place] ran: The phases that have trials.
+    :param str base: Trainer base values at keys overridden by at least one phase, as JSON.
     :return Sequence[Mapping[str, _Past]]: The configs by phase name, the current one last.
     """
     configs: list[Mapping[str, _Past]] = []
@@ -236,7 +248,9 @@ def _history(recorded: str, current: str, ran: frozenset[_Place]) -> Sequence[Ma
     }
     if configs and {name: past.drew for name, past in configs[-1].items()} == drawing:
         return configs
-    return _with_config(configs, drawing, _match(configs, drawing, ran))
+    return _with_config(
+        configs, drawing, _match(configs, drawing, ran, json_object(strict_json_loads(base)))
+    )
 
 
 def record_config(study: optuna.Study, experiment: Experiment) -> None:
@@ -264,6 +278,7 @@ def _match(
     configs: Sequence[Mapping[str, _Past]],
     drawing: Mapping[str, JsonObject],
     ran: Collection[_Place],
+    base: JsonObject | None = None,
 ) -> dict[str, list[_Place]]:
     """Find the earlier phases that each phase of an edited config goes on from.
 
@@ -272,6 +287,7 @@ def _match(
     :param Sequence[Mapping[str, _Past]] configs: The configs that ran, oldest first.
     :param Mapping[str, JsonObject] drawing: What each phase of the edited one draws.
     :param Collection[_Place] ran: The phases that have trials.
+    :param JsonObject | None base: Values the trainer config supplies, defaults to none.
     :return dict[str, list[_Place]]: The earlier phases by phase name.
     """
     was: dict[str, list[_Place]] = {
@@ -279,7 +295,7 @@ def _match(
         for name in drawing
     }
     for _ in drawing:
-        settled = _Edit(configs, drawing, ran, was).match()
+        settled = _Edit(configs, drawing, ran, was).match(base or {})
         if settled == was:
             break
         was = settled
@@ -491,13 +507,14 @@ class _Edit:
         total, pairs = min(readings, key=lambda reading: reading[0])
         return total, {name: self.configs[at][old] for (at, old), name in pairs.items()}
 
-    def match(self) -> dict[str, list[_Place]]:
+    def match(self, base: JsonObject) -> dict[str, list[_Place]]:
         """Find the earlier phases that each phase goes on from.
 
         - Each phase is the one that the cheapest reading makes it, and where that leaves a doubt another one as well (:meth:`_goes_on_too`).
         - It takes over an earlier search that was split or merged into it (:meth:`_takes_over`).
         - Across a change of keys the trainer base can supply the values that only one side searches. Keep the unclaimed history of the matched phases and let the resolved trainer inputs decide which trials fit.
 
+        :param JsonObject base: Trainer base values that a sibling may override.
         :return dict[str, list[_Place]]: The earlier phases by phase name.
         """
         total, reading = self._cheapest()
@@ -536,7 +553,9 @@ class _Edit:
                 if any(
                     other != name
                     and past.place in history
-                    and _covers(self.boxes[other], self.old_boxes[past.place], self.boxes[name])
+                    and _covers(
+                        self.boxes[other], self.old_boxes[past.place], self.boxes[name], base=base
+                    )
                     for other, history in histories.items()
                 ):
                     continue
@@ -782,21 +801,29 @@ def _covers_axis(axis: SearchParam, one: SearchParam, two: SearchParam) -> bool:
 
 
 def _covers(
-    box: Mapping[str, SearchParam], one: Mapping[str, SearchParam], two: Mapping[str, SearchParam]
+    box: Mapping[str, SearchParam],
+    one: Mapping[str, SearchParam],
+    two: Mapping[str, SearchParam],
+    *,
+    base: JsonObject | None = None,
 ) -> bool:
     """Say whether a phase can train all that two others both can.
 
-    A key that a phase does not set has the trainer config's value, which is taken for one that the others can train.
+    When the second search switches keys, a sibling must be able to train the values it leaves to the trainer base. Comparing searches over shared keys uses only their declared axes.
 
     :param Mapping[str, SearchParam] box: What the phase can train (:func:`_box`).
     :param Mapping[str, SearchParam] one: What one of the others can.
     :param Mapping[str, SearchParam] two: What the other can.
+    :param JsonObject | None base: Trainer base for a change of search keys, otherwise None.
     :return bool: Whether it can.
     """
     for key in box.keys() | one.keys() | two.keys():
         theirs = [each[key] for each in (one, two) if key in each]
         if key not in box:
             if len(theirs) == 2:
+                return False
+        elif base is not None and key not in two and (key in base or not theirs):
+            if key not in base or not _holds(box[key], base[key]):
                 return False
         elif theirs and not _covers_axis(box[key], theirs[0], theirs[-1]):
             return False
