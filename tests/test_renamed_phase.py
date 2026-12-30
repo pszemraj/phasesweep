@@ -1058,9 +1058,19 @@ def test_split_mixed_search_keeps_the_best_matching_measurement(sweep: _Sweep) -
     assert sweep.launches() == before
 
 
-@pytest.mark.parametrize("base", [{"x": 0, "width": 0}, {"x": 0}, {"x": 3}])
+@pytest.mark.parametrize(
+    ("base", "sibling"),
+    [
+        ({"x": 0, "width": 0}, ()),
+        ({"x": 0}, ()),
+        ({"x": 3}, ()),
+        ({"x": 0, "width": 0}, (1,)),
+        ({"x": 0, "width": 0}, (0, 1)),
+    ],
+    ids=["base", "removed", "different", "split", "renamed-beside-new"],
+)
 def test_switching_search_keys_keeps_the_matching_base_configuration(
-    sweep: _Sweep, base: dict[str, int]
+    sweep: _Sweep, base: dict[str, int], sibling: tuple[int, ...]
 ) -> None:
     """A partial search over a different key keeps only the trial matching the new trainer input."""
     original = run_experiment(sweep.experiment(_grid("p", 0, 1)))["p"]
@@ -1072,15 +1082,16 @@ def test_switching_search_keys_keeps_the_matching_base_configuration(
         allow_partial_grid=True,
     )
 
-    edited = sweep.experiment(changed).model_copy(update={"trainer_config": base})
+    phases = [_grid("coarse", *sibling), changed] if sibling else [changed]
+    edited = sweep.experiment(*phases).model_copy(update={"trainer_config": base})
     winner = run_experiment(edited)["p"]
-    if base["x"] == 0:
+    if base["x"] == 0 and 0 not in sibling:
         assert winner.params == {"width": 0}
         assert winner.attempt_id == original.attempt_id
         assert sweep.launches() == [*before, (0, False)]
     else:
         assert winner.attempt_id != original.attempt_id
-        assert sweep.launches() == [*before, (3, False), (3, False)]
+        assert sweep.launches() == [*before, (base["x"], False), (base["x"], False)]
 
 
 @pytest.mark.parametrize("name", ["p", "renamed"])
@@ -1103,7 +1114,7 @@ def test_restoring_a_partial_search_keeps_the_intervening_winner(sweep: _Sweep, 
         assert sweep.launches() == before
 
 
-@pytest.mark.parametrize("edit", ["fixed", "widened", "outside"])
+@pytest.mark.parametrize("edit", ["fixed", "widened", "outside", "renamed"])
 def test_a_partial_search_ranks_all_matching_fixed_values(sweep: _Sweep, edit: str) -> None:
     """A search of width ranks the matching inputs from every earlier grid, even across a disjoint edit."""
     first = _grid("p", 0, 1, fixed_overrides={} if edit == "outside" else {"width": 0})
@@ -1125,9 +1136,12 @@ def test_a_partial_search_ranks_all_matching_fixed_values(sweep: _Sweep, edit: s
     )
     run_experiment(sweep.experiment(middle))
     before = sweep.launches()
-    expanded = sweep.experiment(widths(0, -1, -2))
+    name = "renamed" if edit == "renamed" else "p"
+    if edit == "renamed":
+        run_experiment(sweep.experiment(middle.model_copy(update={"name": name})))
+    expanded = sweep.experiment(widths(0, -1, -2).model_copy(update={"name": name}))
     for _ in range(2):
-        winner = run_experiment(expanded)["p"]
+        winner = run_experiment(expanded)[name]
         assert winner.params == {"width": 0}
         assert winner.attempt_id == original.attempt_id
         assert len(sweep.launches()) == len(before) + (edit == "outside")

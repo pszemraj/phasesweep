@@ -8,7 +8,6 @@ from __future__ import annotations
 import math
 from collections.abc import Collection, Mapping, Sequence
 from functools import lru_cache
-from itertools import chain
 from typing import NamedTuple
 
 import optuna
@@ -513,30 +512,40 @@ class _Edit:
             name: frozenset[_Place]().union(*(past.line for past in found))
             for name, found in formers.items()
         }
+        histories: dict[str, frozenset[_Place]] = {}
         for name, found in formers.items():
             taken = lines[name]
             for past in self.ran:
                 if past.place not in taken and self._takes_over(past, name, reading, lines):
                     found.append(past)
                     taken |= past.line
-        held = {place for past in chain.from_iterable(formers.values()) for place in past.line}
+            histories[name] = taken
         for name, found in formers.items():
             if name in self.kept:
                 continue
-            # Use the names before the edit, so a rename keeps the same trials.
-            # A restored search also owns the work done by its successors.
-            sources = {past.place for past in found}
-            names = {old for _, old in sources} or {name}
-            covered = held.copy()
+            # Follow the names a search ran under. A restored search can also
+            # own work done by its successors under a different name.
+            covered = histories[name]
+            names = {old for _, old in covered} or {name}
             for past in self.ran:
                 if past.place in covered or (past.place, name) in self.like:
                     continue
-                if past.place[1] not in names and past.line.isdisjoint(sources):
+                if past.place[1] not in names and past.line.isdisjoint(histories[name]):
                     continue
-                if self._meets(past, name):
-                    found[:] = [old for old in found if old.place not in past.line]
-                    found.append(past)
-                    covered.update(past.line)
+                # A split only assigns the inputs the other phase covers.
+                if any(
+                    other != name
+                    and past.place in history
+                    and _covers(self.boxes[other], self.old_boxes[past.place], self.boxes[name])
+                    for other, history in histories.items()
+                ):
+                    continue
+                names.update(old for _, old in past.line)
+                if not self._meets(past, name):
+                    continue
+                found[:] = [old for old in found if old.place not in past.line]
+                found.append(past)
+                covered |= past.line
         return {name: [past.place for past in found] for name, found in formers.items()}
 
     def _goes_on_too(
