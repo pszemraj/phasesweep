@@ -16,14 +16,14 @@ In a checkout, the reference and template links open the matching local guides. 
 
 `phasesweep init --template NAME` writes `NAME.yaml`. Use `-o PATH` to choose a file or directory. An existing directory or a path ending in `/` receives `NAME.yaml`; missing directories are created. Existing files are never overwritten. `phasesweep init --list` lists the templates. Most run as written with `phasesweep run NAME.yaml` on the packaged CPU trainer. The `mlflow` template needs a [tracking server and an experiment](mlflow.md#run-the-cpu-example-locally). Replace the command, trainer keys, and extractor for your trainer. Templates set `execution.cwd: .` to anchor the trainer working directory to the YAML file.
 
-| Template | Purpose | Command |
-| --- | --- | --- |
-| `starter` | Two chained phases, depth then learning rate, on the toy trainer. The default. | `phasesweep init --template starter` |
-| `argparse` | A trainer that takes `--key=value` flags: `override_format: argparse`, `trainer_config` as the base, a seeded random learning-rate search. | `phasesweep init --template argparse` |
-| `architectures` | Independent phases that fix each architecture's model keys and run a small learning-rate grid. See [comparing options](#comparing-options-and-handing-the-best-on). | `phasesweep init --template architectures` |
-| `chained` | A seeded random learning-rate search, then a phase that inherits it and searches a key the first phase only fixed. | `phasesweep init --template chained` |
-| `mlflow` | Native MLflow metrics, managed run ownership and two chained CPU phases. | `phasesweep init --template mlflow` |
-| `noisy` | Eight log-spaced learning rates, a viability bound and a report-only observation. See [noisy objectives](#noisy-objectives-and-small-budgets). | `phasesweep init --template noisy` |
+| Template | Purpose |
+| --- | --- |
+| `starter` | Two chained phases, depth then learning rate, on the toy trainer. The default. |
+| `argparse` | A trainer that takes `--key=value` flags, with a seeded random learning-rate search. |
+| `architectures` | Independent phases that fix each architecture's model keys and run a small learning-rate grid. See [comparing options](#comparing-options-and-handing-the-best-on). |
+| `chained` | A seeded random learning-rate search, then a phase that inherits it and searches a key the first phase only fixed. |
+| `mlflow` | Native MLflow metrics, managed run ownership and two chained CPU phases. |
+| `noisy` | Eight log-spaced learning rates, a viability bound and a report-only observation. See [noisy objectives](#noisy-objectives-and-small-budgets). |
 
 ## Experiment YAML
 
@@ -62,11 +62,9 @@ phases:
       optimizer.lr: {type: float, low: 0.00001, high: 0.001, log: true}
 ```
 
-Set `storage: auto` for a [resumable local study](runtime.md#storage-and-locks). Use `phasesweep explain storage` for journal path syntax.
+Set `storage: auto` for a [resumable local study](runtime.md#storage-and-locks). Use `phasesweep explain storage` for journal path syntax. See [concurrent sweeps](runtime.md#journal-access-and-host-locks) before setting `allow_concurrent_sweeps: true`.
 
-The optional `provenance` mapping names inputs outside the YAML and the trainer's git work tree, such as the dataset revision or a dependency version; update a value whenever its input changes. The study compares `provenance` on continuation. Use `provenance` for inputs the [recorded Git state](runtime.md#trainer-code-state) misses, including untracked files and code outside that work tree. See [storage and locks](runtime.md#storage-and-locks) for starting a fresh study and the [`code_revision` verdict](runtime.md#confound-verdicts) for comparisons across code states.
-
-Set `allow_concurrent_sweeps: true` to start beside a running sweep. See [storage and locks](runtime.md#storage-and-locks) for the host guard and GPU pool setup.
+Use `provenance` for inputs the [recorded Git state](runtime.md#trainer-code-state) misses, including dataset and dependency versions, untracked files and code outside the trainer's work tree. Update a value when its input changes. See [which settings the study compares](runtime.md#resolve-a-changed-study-or-trainer-environment) and the [`code_revision` verdict](runtime.md#confound-verdicts).
 
 ## Phase composition
 
@@ -160,7 +158,7 @@ A search space is finite if each key is categorical, an integer range or a float
 
 See `phasesweep explain 'phases[].sampler'` for valid settings and [Noisy objectives and small budgets](#noisy-objectives-and-small-budgets) for choosing a sampler.
 
-With persistent storage, a phase that draws with `random`, `tpe` or `cmaes` needs `sampler.seed`. See [what a search edit or rename keeps](runtime.md#reuse-the-parents-result) and [how to budget for new values](runtime.md#retry-fixed-configurations-and-grids). Adding a key with one choice that matches every trial's input requires no extra training. Check coverage with the [numeric-edge advisory](runtime.md#a-winner-at-the-edge-of-the-search) and [survivorship check](runtime.md#confound-verdicts).
+With persistent storage, a phase that draws with `random`, `tpe` or `cmaes` needs `sampler.seed`. See [what a search edit or rename keeps](runtime.md#reuse-the-parents-result) and [how to budget for new values](runtime.md#retry-fixed-configurations-and-grids). Adding a key with one choice that matches every trial's input requires no extra training.
 
 ### Repeats
 
@@ -205,7 +203,7 @@ phases:
 
 Both samplers assign each group's repeat values consecutive [draw positions](runtime.md#interrupted-trials-rerun) in listed order. With `n_jobs: 1`, a deadline can cut short at most one group that is still running its initial draws.
 
-Use [viability bounds](#objective-evidence-constraints-and-gates) to disqualify collapsed trials. When comparing multiple configurations, set `max_consecutive_failures` above the group size so one failed group cannot abort the phase by itself. The plan warns if the limit is too low. A winner exports no repeat key, so its child uses its own repeat, fixed, or default value. See [repeat groups](runtime.md#repeat-groups) for ranking and reporting and [which edits keep the study](runtime.md#resolve-a-changed-study-or-trainer-environment) for `reduce`.
+When comparing multiple configurations, set `max_consecutive_failures` above the group size so one failed group cannot abort the phase by itself. The plan warns if the limit is too low. A winner exports no repeat key, so its child uses its own repeat, fixed, or default value. See [repeat groups](runtime.md#repeat-groups) for ranking and reporting and [which edits keep the study](runtime.md#resolve-a-changed-study-or-trainer-environment) for `reduce`.
 
 For a mean-repeats comparison, `cost_key` can name a numeric sampled parameter whose smaller values cost less, for example `cost_key: num_train_epochs`. See the [cost advisory](runtime.md#confound-verdicts).
 
@@ -219,7 +217,7 @@ Add a value while the promising region, its slope or curvature, or an interactio
 
 - **Read the trend across distinct values.** Ten learning rates with one trial each can expose a peak that two rates with five seeds cannot locate. Look for worse values on both sides of the promising region. See the [numeric-edge advisory](runtime.md#a-winner-at-the-edge-of-the-search).
 
-  Use a dense log-spaced `grid` or a seeded `random` search over a `log: true` range. `phasesweep status CONFIG --trials` sorts by parameters, and `trials.csv` keeps trial order. PhaseSweep publishes the best measured trial without smoothing. Inspect whether neighboring values support that winner.
+  Use a dense log-spaced `grid` or seeded `random` with `log: true`, a positive `low` and no custom `step`. Inspect [trial results](runtime.md#read-status) to see whether neighboring values support the winner. PhaseSweep ranks the measurements directly, and `trials.csv` keeps them in trial order.
 
 - **Replicate when noise limits the decision.** Use [repeats](#repeats) to compare close discrete finalists or measure a chosen configuration's spread. Repeats spend trials that could go to new values. The standard error of a mean is `sd / sqrt(R)` for `R` independent repeats.
 
@@ -230,7 +228,6 @@ Add a value while the promising region, its slope or curvature, or an interactio
   When the tie check flags a gap inside the noise band, use cost to choose between options. [Stop between stages](#stopping-between-stages) to decide before a child runs. Choosing by a held-out observation makes it a selection signal.
 
 - **Audit one baseline if its noise affects a decision.** Leave `search_space` empty, set `sampler: {type: grid}`, and set `repeats` with `n_trials` equal to the number of values. Compare the group's score and spread in `phasesweep show-winners CONFIG`. The audit samples no parameters for a child to inherit.
-- **Use a log range for scale parameters.** Seeded `random` can cover orders of magnitude with `log: true`, a positive `low`, and no custom `step`. See [grid limits](#search-spaces-and-samplers) and [draw reproducibility](runtime.md#interrupted-trials-rerun).
 - **Size TPE startup to the budget.** TPE starts with `n_startup_trials` random measurements, ten by default. COMPLETE and INFEASIBLE trials count, so failures extend startup. Use seeded `random` or lower `n_startup_trials` if the budget leaves no adaptive draws. TPE and CMA-ES learn from single trials, so pin the trainer seed if its variation would obscure the search.
 - **Give TPE a score for a diverged run.** TPE learns nothing from a failed trial, and a NaN score fails the trial, so a search whose best values lie near divergence can spend its remaining trials on values that diverge. Have the trainer write a large finite loss for such a run. `metric.max` below that loss marks it `INFEASIBLE`, which TPE also steers away from. Do not do this for CMA-ES: it ignores failed trials safely, but a flat penalty can hold it in the diverging region.
 - **Set a time limit.** Use `timeout_seconds_per_phase` with a trial ceiling you would accept running in full. Use `allow_incomplete_on_timeout: true` only if a [partial winner](runtime.md#timeouts-cleanup-and-continuation) is useful.
@@ -390,7 +387,7 @@ report_objective(
 
 With the `wandb` reader, keep that reader and set `metric.extractor.evaluation_axis: schedule_fraction`. Log `schedule_fraction: actual_steps / planned_steps` in the same `wandb.log()` call as the objective so the reader can bind both to the same history row.
 
-With MLflow's `last` and `step` selectors, the check uses the selected observation's integer `step`. With `min` or `max`, the check reports `n/a` because the step locates a best value in history. To compare relative completion, log the objective under a separate metric key, such as `objective_schedule_fraction`, at `step=int(10000 * actual_steps / planned_steps)`, and set `metric.extractor` to `{type: mlflow, metric_key: objective_schedule_fraction, select: last}`. Keep native-step history under its original metric key so a native step above 10000 cannot displace the relative-completion observation. Retain lower positions for early stops. See [MLflow's history selectors](mlflow.md#select-metrics-and-require-evidence).
+For [MLflow](mlflow.md#select-metrics-and-require-evidence), log the objective under a separate metric key at `step=int(10000 * actual_steps / planned_steps)`. Set `metric.extractor` to `{type: mlflow, metric_key: objective_schedule_fraction, select: last}` if you used `objective_schedule_fraction` as the key. Keep native-step history under its original key so a native step above 10000 cannot displace the relative-completion observation.
 
 After changing a tracker axis or key, see [how PhaseSweep re-reads finished trials](runtime.md#correct-a-reading-setting).
 
@@ -451,7 +448,7 @@ PhaseSweep sets `PHASESWEEP_TRIAL_DIR`, `PHASESWEEP_TRIAL_ID`, `PHASESWEEP_PHASE
 
 Before the trainer exits, follow the [result file rules](#objective-evidence-constraints-and-gates) and wait for every child, including data loaders and helpers. Start services that must outlive the trial outside its command. See [process cleanup](runtime.md#timeouts-cleanup-and-continuation) for the grace period and failure rules.
 
-The plan shows the trainer directory and environment contract. See [when PhaseSweep checks trainer executables](runtime.md#validate-and-preview). A replay that only reads retained results needs no trainer.
+See [when PhaseSweep checks trainer executables](runtime.md#validate-and-preview).
 
 `inherit_env: none` starts with the base variables listed by `phasesweep explain execution.inherit_env`. Use `inherit_env: [NAME, ...]` to add selected ambient variables or `inherit_env: all` for the whole environment. In every mode, `execution.passthrough_env` adds the listed variables when set, then explicit `env` values take precedence. Quote `env` values so they remain strings. If the trainer cannot import a package or find a program, inspect its [recorded reason and stderr](runtime.md#following-a-run) before widening inheritance.
 
@@ -461,7 +458,7 @@ A persistent study tracks explicit `env` values and names listed in `execution.i
 
 `TMPDIR` and names in `execution.passthrough_env` stay out of comparisons even when set in `env`. The ledger stores tracked values in plain text and `config.snapshot.yaml` includes explicit `env` values. Export rotating credentials, list their names in `execution.passthrough_env` and leave `execution.record_env` off. Enabling it writes the entire trainer environment to `environment.json`.
 
-An absolute executable in `trial_command` avoids relying on ambient `PATH`. If a launch refuses a changed value or a replay warns about an earlier environment, follow the [environment-mismatch remedy](runtime.md#resolve-a-changed-study-or-trainer-environment).
+An absolute executable in `trial_command` avoids relying on ambient `PATH`.
 
 See [GPU isolation](runtime.md#gpu-isolation) for discovery precedence and how device visibility interacts with environment inheritance.
 
@@ -589,7 +586,7 @@ To test resume, repeat the smoke with `experiment: resume_check` and `storage: a
 04:23:00  contract_check  trial 1  RUNNING  in trial 0's directory
 ```
 
-The retry's `RUNNING` line names the original trial's directory, and `phasesweep status resume_check.yaml --trials` lists it as a rerun of that trial. The trainer log should show it loading the checkpoint and continuing from its saved step; a log that starts from step 0 means the trainer does not resume, and each rerun trains from the beginning. See [rerun rules](runtime.md#interrupted-trials-rerun).
+Look for the rerun in `phasesweep status resume_check.yaml --trials` and check that the trainer log shows its saved checkpoint loading. See [rerun and checkpoint rules](runtime.md#interrupted-trials-rerun).
 
 ### Source-checkout preflight
 

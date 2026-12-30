@@ -14,7 +14,7 @@ For tracked experiments, install `phasesweep[mcp,wandb]` for W&B or `phasesweep[
 
 ### 2. Create and review the catalog
 
-If you need an experiment, `phasesweep init` writes `starter.yaml` without overwriting files. See [templates](config.md#templates) and [reference lookups](config.md#reference-lookups), including `explain_config`.
+If you need an experiment, start with a [config template](config.md#templates). `phasesweep init` writes `starter.yaml`.
 
 Before cataloging a source-checkout trainer, follow the [trainer environment preflight](config.md#source-checkout-preflight) to verify its imported library and supported arguments under the configured environment. Then create the catalog:
 
@@ -61,7 +61,7 @@ codex mcp list
 
 To keep a client from connecting the server at all, disable it in that client's own MCP settings.
 
-The client supplies the server's environment. If the runner cannot find the trainer program, set `PATH` in the client's server entry or in the experiment's [trainer environment](config.md#trainer-contract). You can also use an absolute program path such as `/absolute/path/to/python train.py --config {config_path}`. The runner log under `state_dir/logs/` names the failed program. When switching between a shell and the server, match the [trainer directory and tracked environment](config.md#trainer-contract). A variable such as `PATH` or `LANG` can affect training even when the experiment does not track its value. For a refusal or a replay warning, see [changed study or trainer environment](runtime.md#resolve-a-changed-study-or-trainer-environment).
+The client supplies the server's environment. If the runner cannot find the trainer program, set `PATH` in the client entry or use an [absolute executable in the trainer command](config.md#trainer-contract). The [runner log](mcp.md#run-state-and-recovery) names the failed program. When switching between a shell and the server, match the [trainer directory and tracked environment](runtime.md#resolve-a-changed-study-or-trainer-environment). Ambient `PATH` and `LANG` can also affect training.
 
 #### Over SSH
 
@@ -86,7 +86,7 @@ The dry run names a missing program when the study still needs trials. Confirm t
 
 The server starts each runner in a new process session. On hosts that put SSH logins in a systemd session scope, the runner and trainer stay in that scope. Check the server's logout policy with `loginctl show-session --property=KillUserProcesses --property=KillOnlyUsers --property=KillExcludeUsers`. Omit a session ID to query the login manager's settings. If the policy applies to the server account, logind stops the scope on logout. The systemd build sets the default. Lingering keeps the user service manager running while the SSH scope still follows the logout policy. See [logind.conf](https://www.freedesktop.org/software/systemd/man/latest/logind.conf.html#KillUserProcesses=).
 
-After disconnecting, use the [reconnection workflow](mcp.md#tool-workflow). Check `run.recovery_required` before launching again and run [recovery](mcp.md#run-state-and-recovery) on the remote machine as the server's user. For warnings about a replayed winner, see [environment cohorts](runtime.md#resolve-a-changed-study-or-trainer-environment).
+After disconnecting, use the [reconnection workflow](mcp.md#tool-workflow) and run any [recovery](mcp.md#run-state-and-recovery) on the remote machine as the server's user.
 
 ### 4. Verify the connection
 
@@ -107,6 +107,6 @@ Use the [catalog check](#2-create-and-review-the-catalog) after edits. If you re
 - For `the MCP package is not installed`, follow [installation](#1-install-the-mcp-extra) in the server's environment.
 - If the client cannot start the server, check the [stdio entry](#3-configure-your-client) or [SSH command](#over-ssh), then run [the catalog check](#2-create-and-review-the-catalog).
 - For `catalog_status` failures, use the [catalog diagnostics](mcp.md#the-catalog).
-- For a missing trainer program, check the [client](#3-configure-your-client) or [SSH](#over-ssh) environment. For a changed cohort, follow [the environment remedy](runtime.md#resolve-a-changed-study-or-trainer-environment).
+- For a missing trainer program, check the [client](#3-configure-your-client) or [SSH](#over-ssh) environment.
 
 For launch, lock or recovery failures, use the [operator recovery guide](mcp.md#run-state-and-recovery). For a sandboxed launch, see [PID namespaces](mcp.md#pid-namespaces). Follow `failure.remediation` when a [terminal snapshot is unavailable](mcp.md#reading-status-responses).

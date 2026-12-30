@@ -1,6 +1,6 @@
 # Golden ledger fixture
 
-`current-journal.zip` contains a publication produced through PhaseSweep's public API. The generator packs the files in a fixed order with fixed zip metadata. Generated identities, timestamps, paths and SCM metadata can vary between runs.
+`current-journal.zip` contains a publication produced through PhaseSweep's public API. The ZIP layout is reproducible, while generated identities, timestamps, paths and SCM metadata can vary between runs.
 
 ```text
 manifest.json          inventory record: backend, modes, expected verdicts, provenance
@@ -18,7 +18,7 @@ Use [`golden_publication`](../../ledger_fixtures.py) for a temporary copy and it
 
 `tree` extracts both the artifact root and the journal, then relocates their bindings before taking the snapshot. Its generation has a schema 6 `reproducibility.json` with `visible_params_at_launch: null`. `ledger-only` extracts the journal and its lock files and points the config at a workdir that has never existed. The journal passes the format scan in both modes. In `ledger-only`, `run --dry-run` and `mcp recover-run` without `--confirm` refuse because the studies still belong to the original artifact root.
 
-The [read-path matrix](../../test_ledger_read_paths.py) checks the [read-path invariant](../../../docs/invariants.md#6-read-paths-construct-and-write-nothing) and verifies that recovery preflight leaves the fixture and MCP state untouched.
+See the [read-path and recovery-preview tests](../../test_ledger_read_paths.py) and the [read-path invariant](../../../docs/invariants.md#6-read-paths-construct-and-write-nothing).
 
 The manifest records the generating toolchain: PhaseSweep Git revision, Optuna, SQLite library version, Python, and working directory.
 

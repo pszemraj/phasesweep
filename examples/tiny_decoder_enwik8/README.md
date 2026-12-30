@@ -11,7 +11,7 @@ git submodule update --init examples/tiny_decoder_enwik8/upstream
 pip install -e examples/tiny_decoder_enwik8/upstream
 ```
 
-The submodule includes [the dataset](https://github.com/pszemraj/decoder-pytorch-template/blob/9c90a551ae79061f0ed797e035462539c8a08403/data/README.md) at `upstream/data/enwik8.gz`. Install the trainer from that checkout so the imported `decoder_pytorch` package matches its `train.py`. The trainer runs from `upstream/`, where its relative `data_path` resolves.
+The editable install pairs `decoder_pytorch` with the pinned `train.py`. The trainer runs from `upstream/`, where `data_path` resolves to the bundled [dataset](https://github.com/pszemraj/decoder-pytorch-template/blob/9c90a551ae79061f0ed797e035462539c8a08403/data/README.md) at `data/enwik8.gz`.
 
 For MCP runs, install the [MCP extra](../../docs/mcp_setup.md#1-install-the-mcp-extra) as well.
 
@@ -48,7 +48,7 @@ In the full sweep, training logs validation after updates labelled 0, 100, ..., 
 
 ## Learning rates over seeds
 
-The runnable [`repeats.yaml`](repeats.yaml) compares three learning rates over seeds 7, 17, and 27. See [when to use repeats](../../docs/config.md#noisy-objectives-and-small-budgets) for the trade-off between trying more values and repeating a few finalists.
+[`repeats.yaml`](repeats.yaml) compares three learning rates over seeds 7, 17 and 27. See [when to use repeats](../../docs/config.md#noisy-objectives-and-small-budgets).
 
 ```bash
 phasesweep validate examples/tiny_decoder_enwik8/repeats.yaml
@@ -65,11 +65,9 @@ The last command replays the finished study under `/tmp/phasesweep-tiny-decoder-
 
 ## Continue one checkpoint
 
-When PhaseSweep [reruns an interrupted trial](../../docs/runtime.md#interrupted-trials-rerun), it can reuse the trial directory. This example's [`run_trial.py`](run_trial.py) starts training from the config on each attempt, even when the directory contains a checkpoint.
+On an [interrupted trial's retry](../../docs/runtime.md#interrupted-trials-rerun), `run_trial.py` starts training from scratch even if the trial directory contains a checkpoint.
 
-To continue one model, choose a member from `show-winners` and pass `trainer/final.pt` under that member's `trial_dir` to the upstream trainer's `--resume` option.
-
-Replace the checkpoint path with the chosen member's file. The recipe reads the checkpoint's own trainer config and requests five additional optimizer updates. A step-80 checkpoint therefore finishes at step 85. The pinned trainer treats `num_batches` as additional updates on resume. Setting it to 85 would finish at step 165.
+Choose a member from `show-winners` and substitute its `trial_dir/trainer/final.pt` below. The upstream trainer's `--resume` counts `num_batches` as additional optimizer updates. Starting from step 80, set it to 5 to finish at step 85. Setting it to 85 would finish at step 165.
 
 ```bash
 python - /absolute/path/to/selected-member/trainer/final.pt /tmp/phasesweep-decoder-continued <<'PY'
@@ -114,7 +112,7 @@ phasesweep status examples/tiny_decoder_enwik8/mlflow_gpu_smoke.yaml
 
 The smoke uses [managed run ownership](../../docs/mlflow.md#choose-run-ownership). To exercise trainer ownership, copy the config, set `mlflow.run_mode: trainer`, and choose a fresh local `experiment` and `workdir`. You can keep the existing remote `mlflow.experiment_name`. Open `http://127.0.0.1:5000` to inspect the native metrics and `phasesweep.*` results.
 
-The smoke [reuses completed trials](../../docs/runtime.md#timeouts-cleanup-and-continuation). To change servers, [configure the source experiment](../../docs/mlflow.md#configure-the-source-experiment).
+To change servers, [configure the source experiment](../../docs/mlflow.md#configure-the-source-experiment).
 
 ## MCP smoke
 
@@ -143,7 +141,7 @@ phasesweep validate /tmp/phasesweep-tiny-decoder-mcp-smoke/experiment.yaml
 phasesweep mcp init-catalog --from /tmp/phasesweep-tiny-decoder-mcp-smoke/experiment.yaml -o /tmp/phasesweep-tiny-decoder-mcp-smoke/catalog.yaml
 ```
 
-Review the generated catalog, enable `allow.launch`, and set `visible_params: all` if the agent should report the winning learning rate. Follow the [MCP client setup](../../docs/mcp_setup.md), authorize the two-trial smoke, then use the [status response workflow](../../docs/mcp.md#reading-status-responses). For two fresh trials, choose a new experiment name and scratch directory.
+Enable `allow.launch` in the catalog. Set `visible_params: all` if the agent should report the winning learning rate. [Connect your client](../../docs/mcp_setup.md#3-configure-your-client), authorize the smoke and [check its status](../../docs/mcp.md#reading-status-responses). For two fresh trials, choose a new experiment name and scratch directory.
 
 ## MCP full sweep
 
