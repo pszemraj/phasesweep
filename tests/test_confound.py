@@ -6,6 +6,7 @@ import copy
 import json
 import logging
 import math
+import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
@@ -416,9 +417,9 @@ def test_summary_exposes_the_evaluation_axis_without_checkpoint_paths() -> None:
 
 @pytest.mark.integration
 def test_retrying_a_failed_configuration_keeps_compatible_dependent_studies(
-    tmp_path: Path,
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A raised ``n_trials`` retries the failed grid cell, and every study whose inherited values still match is reused."""
+    """The survivorship warning names the target that retries a failed grid cell without retraining its dependent phases."""
     ready = tmp_path / "ready"
     trainer = write_trainer(
         tmp_path,
@@ -448,8 +449,12 @@ def test_retrying_a_failed_configuration_keeps_compatible_dependent_studies(
     winners = run_experiment(experiment)
     assert list(winners) == ["parent", "child", "grandchild"]
     assert winners["parent"].params == {"x": 1}
+    warnings = [line for line in _confound_warnings(caplog) if "survivorship:" in line]
+    (warning,) = warnings
+    named = re.search(r"phases\[parent\].n_trials=(\d+) runs the 1 missing result", warning)
+    assert named is not None, warning
     ready.touch()
-    enlarged = parent.model_copy(update={"n_trials": 3})
+    enlarged = parent.model_copy(update={"n_trials": int(named[1])})
     topup = experiment.model_copy(update={"phases": [enlarged, child, grandchild]})
     result = run_experiment(topup)
     assert result["child"].source == winners["child"].source

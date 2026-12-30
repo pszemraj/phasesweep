@@ -1056,6 +1056,43 @@ def test_a_streak_that_left_trials_names_the_limit_that_runs_them(
 
 @pytest.mark.integration
 @pytest.mark.parametrize(
+    ("sampler", "configured", "cells", "repeats"),
+    [("tpe", 15, 14, 0), ("random", 15, 14, 0), ("random", 10, 2, 5)],
+    ids=["tpe", "random", "five-repeats"],
+)
+def test_an_all_crash_streak_names_the_cheapest_way_to_finish_its_target(
+    tmp_path: Path,
+    sampler: Literal["tpe", "random"],
+    configured: int,
+    cells: int,
+    repeats: int,
+) -> None:
+    """A repaired trainer can finish the original target without paying for every failed draw."""
+    trainer, calls = _scripted_trainer(tmp_path, "FFFFF")
+    shaped = partial(
+        _shaped, tmp_path, trainer, configured, sampler=sampler, high=cells, repeats=repeats
+    )
+    for error in (NoFeasibleTrialError, PhaseAbortRefusedError):
+        with pytest.raises(error) as stopped:
+            run_experiment(shaped(limit=5))
+        assert (
+            "After fixing the trainer, phases[p].max_consecutive_failures=6 "
+            f"runs the {configured - 5} remaining trials." in str(stopped.value)
+        )
+        requested = cells * (repeats or 1)
+        assert (
+            f"To cover all {requested} results instead, set phases[p].n_trials={requested + 5}."
+            in str(stopped.value)
+        )
+    assert count_launches(calls) == 5
+
+    assert run_experiment(shaped(limit=6))["p"].metric == 0.5
+
+    assert count_launches(calls) == configured
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
     ("script", "judged"), [("II", "them"), ("FI", "the 1 outside it")], ids=["all", "and-a-crash"]
 )
 def test_results_outside_the_bounds_of_a_random_search_are_offered_a_corrected_bound(

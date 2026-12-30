@@ -482,7 +482,15 @@ def select_winner(
             confound, winner_trial=best.number, trials=trials, groups=groups
         )
         if flagged:
-            log.warning(PhaseWarning(phase_name or study.study_name, "; ".join(flagged)))
+            text = "; ".join(flagged)
+            if (
+                phase is not None
+                and experiment.persistent
+                and confound["checks"]["survivorship"]["verdict"] == "heterogeneous"
+                and accepted_partial(study, experiment, phase) is None
+            ):
+                text = with_next_launch(f"{text}.", experiment, phase, study, None)
+            log.warning(PhaseWarning(phase_name or study.study_name, text))
     environment_digest = str(best.user_attrs[TRAINER_ENV_DIGEST_ATTR])
     trial_dir = _trial_dir_reference(_required_trial_dir(best))
     winner = Winner(

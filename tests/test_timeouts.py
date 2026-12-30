@@ -390,6 +390,31 @@ def test_a_partial_result_no_trial_can_win_any_more_lets_the_phase_finish(
 
 
 @pytest.mark.integration
+def test_an_accepted_timeout_names_how_to_finish_the_search(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A longer deadline keeps the accepted result until the caller disables the opt-in."""
+    grid, launches, _ = _cut_grid(tmp_path, monkeypatch, (1, 2), score="launch")
+    longer = grid(timeout=120)
+    caplog.clear()
+    assert run_experiment(longer)["p"].completion["incomplete"] is True
+    assert count_launches(launches) == 2
+    override = "phases[p].allow_incomplete_on_timeout=false"
+    assert f"rerun with --set '{override}'" in caplog.text
+
+    config = write_experiment_config(tmp_path / "exp.yaml", longer)
+    command = ["run", str(config), "--set", override]
+    preview = invoke_cli([*command, "--dry-run"])
+    assert preview.exit_code == 0, preview.output
+    assert "launch 1 trial" in preview.output
+    completed = invoke_cli(command)
+    assert completed.exit_code == 0, completed.output
+    assert "INCOMPLETE" not in completed.output
+    assert phase_study(longer).user_attrs[PHASE_DECISION_ATTR] is None
+    assert count_launches(launches) == 3
+
+
+@pytest.mark.integration
 def test_kept_results_replace_an_accepted_partial_one_that_a_new_bound_rejects(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

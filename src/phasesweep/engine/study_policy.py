@@ -1162,7 +1162,7 @@ def with_next_launch(
     study: optuna.Study,
     abort: Mapping[str, object] | None,
 ) -> str:
-    """Close a text about a phase that stopped, or has no winner, with what lets it continue.
+    """Close a text about an aborted phase or missing results with what lets it continue.
 
     The live stop, the refusal of a later run, the dry run, ``status`` and MCP all give the same
     text, and add nothing when the reader has to do nothing or the phase has no trial left to launch.
@@ -1199,8 +1199,8 @@ def with_next_launch(
         failed = [trial for trial in ended if trial.state == optuna.trial.TrialState.FAIL]
         key = f"phases[{phase.name}].n_trials"
         # A higher limit runs what the target has left, to which a raised n_trials adds a trial.
-        open_target = len(finished) < draws.target(phase)
-        streak = _tripped_streak(abort or {}) if open_target else None
+        remaining = draws.budget(phase).remaining
+        streak = _tripped_streak(abort or {}) if remaining else None
         limit = f"phases[{phase.name}].max_consecutive_failures above {streak} runs the rest."
         if any(_failure_reason_starts(trial, LOST_RUN_REASON_PREFIX) for trial in failed):
             text = (
@@ -1240,10 +1240,19 @@ def with_next_launch(
                 if failed:
                     judged = f"the {outside} outside it"
                 text = f"{text} A {_corrected_bound(judged)}"
-            if failed and all(
+            timed_out = bool(failed) and all(
                 _failure_reason_starts(trial, TIMEOUT_REASON_PREFIX) for trial in failed
-            ):
+            )
+            if timed_out:
                 text = f"{text} timeout_seconds_per_trial stopped every failed trial; raise it too."
+            if streak is not None and not draws.measured and raised.missing > remaining:
+                # The existing budget can still measure untried values after the trainer is fixed.
+                after_fix = "Then" if timed_out else "After fixing the trainer,"
+                return (
+                    f"{text} {after_fix} phases[{phase.name}].max_consecutive_failures"
+                    f"={streak + 1} runs the {plural(remaining, 'remaining trial')}. "
+                    f"To cover all {raised.missing} results instead, set {key}={raised.n_trials}."
+                )
         if raised.missing:
             return f"{text} {key}={raised.n_trials} runs the {plural(raised.missing, 'missing result')}."
         if streak is not None:

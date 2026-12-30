@@ -724,6 +724,19 @@ def _run_experiment_inner(
         if generation is not None:
             generation.save_winner(phase.name, winner)
             report.info(winner_line(experiment, phase, winner))
+            if experiment.persistent and winner.completion.get("incomplete") is True:
+                timeout = (
+                    "timeout_seconds_per_run"
+                    if winner.completion.get("timeout_scope") == "run"
+                    else f"phases[{phase.name}].timeout_seconds_per_phase"
+                )
+                log.warning(
+                    PhaseWarning(
+                        phase.name,
+                        f"To finish the search, increase {timeout} if needed and rerun with "
+                        f"--set 'phases[{phase.name}].allow_incomplete_on_timeout=false'.",
+                    )
+                )
         winners[phase.name] = winner
 
     if generation is None:
