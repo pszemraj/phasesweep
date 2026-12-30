@@ -706,6 +706,30 @@ def test_a_raised_per_trial_timeout_continues_a_study_its_timeouts_stopped(
     ]
 
 
+def _failure_limited_grid(
+    tmp_path: Path, trainer: Path, *, allow_incomplete_on_timeout: bool
+) -> Experiment:
+    """Give two workers enough grid cells to reach the failure limit before the phase deadline.
+
+    :param Path tmp_path: Directory holding the ledger and trial artifacts.
+    :param Path trainer: Trainer to launch in each cell.
+    :param bool allow_incomplete_on_timeout: Whether the deadline can publish a partial winner.
+    :return Experiment: The experiment with the failure-limited grid.
+    """
+    phase = Phase(
+        name="p",
+        n_trials=8,
+        n_jobs=2,
+        allow_no_gpu_isolation=True,
+        max_consecutive_failures=2,
+        timeout_seconds_per_phase=600,
+        allow_incomplete_on_timeout=allow_incomplete_on_timeout,
+        sampler=Sampler(type="grid", seed=0),
+        search_space={"x": IntParam(type="int", low=1, high=8)},
+    )
+    return make_experiment(persistent=tmp_path, trainer=trainer, phases=[phase])
+
+
 @pytest.mark.integration
 def test_a_deadline_beside_the_last_trainer_leaves_the_failure_limits_stop_standing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -729,17 +753,7 @@ def test_a_deadline_beside_the_last_trainer_leaves_the_failure_limits_stop_stand
         time.sleep(60)
         """,
     )
-    phase = Phase(
-        name="p",
-        n_trials=8,
-        n_jobs=2,
-        allow_no_gpu_isolation=True,
-        max_consecutive_failures=2,
-        timeout_seconds_per_phase=600,
-        sampler=Sampler(type="grid", seed=0),
-        search_space={"x": IntParam(type="int", low=1, high=8)},
-    )
-    experiment = make_experiment(persistent=tmp_path, trainer=trainer, phases=[phase])
+    experiment = _failure_limited_grid(tmp_path, trainer, allow_incomplete_on_timeout=False)
     cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=0, started=started)
 
     for _ in range(2):
@@ -776,25 +790,13 @@ def test_the_failure_limits_stop_stands_once_a_partial_result_is_no_longer_accep
         """,
     )
 
-    def experiment(partial: bool) -> Experiment:
-        phase = Phase(
-            name="p",
-            n_trials=8,
-            n_jobs=2,
-            allow_no_gpu_isolation=True,
-            max_consecutive_failures=2,
-            timeout_seconds_per_phase=600,
-            allow_incomplete_on_timeout=partial,
-            sampler=Sampler(type="grid", seed=0),
-            search_space={"x": IntParam(type="int", low=1, high=8)},
-        )
-        return make_experiment(persistent=tmp_path, trainer=trainer, phases=[phase])
-
+    accepts_partial = _failure_limited_grid(tmp_path, trainer, allow_incomplete_on_timeout=True)
+    refuses_partial = _failure_limited_grid(tmp_path, trainer, allow_incomplete_on_timeout=False)
     cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=1, started=started)
-    assert run_experiment(experiment(True))["p"].completion["incomplete"] is True
+    assert run_experiment(accepts_partial)["p"].completion["incomplete"] is True
     assert killed_while_training(cut) and count_launches(launches) == 4
 
     with pytest.raises(PhaseAbortRefusedError, match="2 consecutive trials failed"):
-        run_experiment(experiment(False))
-    assert run_experiment(experiment(True))["p"].completion["incomplete"] is True
+        run_experiment(refuses_partial)
+    assert run_experiment(accepts_partial)["p"].completion["incomplete"] is True
     assert count_launches(launches) == 4
