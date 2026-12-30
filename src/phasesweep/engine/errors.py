@@ -30,20 +30,18 @@ class ResumeSelectionChangedError(StudyFingerprintMismatchError):
     def __init__(
         self,
         *args: object,
-        action: OperatorAction | None = None,
         remediation: str | None = None,
         changed: tuple[str, ...],
     ) -> None:
         """Create the refusal with what changed, which its MCP wording names as the message does.
 
         :param object args: Exception arguments; the first is the message.
-        :param OperatorAction | None action: Action for this raise, defaults to the class's.
         :param str | None remediation: The one next step, defaults to none.
         :param tuple[str, ...] changed: Each selection input the config changed since the
             selection, as a clause after "selected under" that names no path or environment
             value, such as ``different metric or constraint bounds``.
         """
-        super().__init__(*args, action=action, remediation=remediation)
+        super().__init__(*args, remediation=remediation)
         self.changed = changed
 
     @property
