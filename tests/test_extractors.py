@@ -7,6 +7,7 @@ import time
 import tracemalloc
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Literal
 
 import pytest
 
@@ -570,13 +571,29 @@ def test_file_extractors_report_invalid_utf8_as_trial_evidence_failure(tmp_path,
         run_extractor(make_trial_context(tmp_path), cfg)
 
 
+def _raw_log(
+    tmp_path: Path,
+    raw: bytes,
+    select: Literal["first", "last"],
+    *,
+    pattern: str = r"eval_loss=(?P<value>[0-9.eE+-]+)",
+) -> LogRegexExtractor:
+    """Write the exact log bytes and configure the reader for them.
+
+    :param Path tmp_path: Trial directory containing stdout.log.
+    :param bytes raw: Original bytes used to verify the reader's digest.
+    :param Literal["first", "last"] select: Match to read.
+    :param str pattern: Pattern capturing the objective.
+    :return LogRegexExtractor: Configured reader.
+    """
+    (tmp_path / "stdout.log").write_bytes(raw)
+    return LogRegexExtractor(type="log_regex", file="stdout.log", pattern=pattern, select=select)
+
+
 def test_log_regex_matches_around_an_invalid_byte_and_digests_the_original_bytes(tmp_path):
     """The log reader replaces invalid bytes when matching and records the original bytes and reader revision."""
     content = b"\xff progress\nvalue=0.5 \xfe\n"
-    (tmp_path / "stdout.log").write_bytes(content)
-    cfg = LogRegexExtractor(
-        type="log_regex", file="stdout.log", pattern=r"value=(?P<value>[0-9.]+)"
-    )
+    cfg = _raw_log(tmp_path, content, "last", pattern=r"value=(?P<value>[0-9.]+)")
     provenance: dict[str, object] = {}
     assert run_extractor(make_trial_context(tmp_path), cfg, provenance=provenance) == 0.5
     assert provenance["extractor"] == {
@@ -713,18 +730,12 @@ def test_log_regex_min_max_fails_on_any_non_finite_match(
 def test_log_regex_streams_carriage_return_progress_lines(tmp_path):
     """CR-only progress output must not be accumulated as one binary line."""
     raw = b"eval_loss=1.0\r" * 10_000
-    (tmp_path / "stdout.log").write_bytes(raw)
-    cfg = LogRegexExtractor(
-        type="log_regex",
-        file="stdout.log",
-        pattern=r"eval_loss=(?P<value>[0-9.eE+-]+)",
-        select="last",
-    )
-
+    cfg = _raw_log(tmp_path, raw, "last")
+    ctx = make_trial_context(tmp_path)
     provenance: dict = {}
     tracemalloc.start()
     try:
-        value = run_extractor(make_trial_context(tmp_path), cfg, provenance=provenance)
+        value = run_extractor(ctx, cfg, provenance=provenance)
         _, peak_bytes = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
@@ -740,13 +751,7 @@ def test_log_regex_streams_carriage_return_progress_lines(tmp_path):
 def test_log_regex_first_hashes_invalid_utf8_suffix_without_decoding_it(tmp_path):
     """First-match selection still hashes later bytes without validating them."""
     raw = b"eval_loss=1.0\n\xff"
-    (tmp_path / "stdout.log").write_bytes(raw)
-    cfg = LogRegexExtractor(
-        type="log_regex",
-        file="stdout.log",
-        pattern=r"eval_loss=(?P<value>[0-9.eE+-]+)",
-        select="first",
-    )
+    cfg = _raw_log(tmp_path, raw, "first")
 
     provenance: dict = {}
     assert run_extractor(make_trial_context(tmp_path), cfg, provenance=provenance) == 1.0
