@@ -5,14 +5,12 @@ An edit is the difference between two configs, so a rename shows only there. The
 
 from __future__ import annotations
 
-import math
 from collections.abc import Collection, Mapping, Sequence
 from functools import lru_cache
 from typing import NamedTuple
 
 import optuna
 
-from phasesweep.config.composition import _configured_value, local_keys
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import (
     CategoricalParam,
@@ -29,7 +27,7 @@ from phasesweep.engine.fingerprints import addressed_by, current_draws, study_ad
 from phasesweep.engine.ledger import experiment_studies_for
 from phasesweep.engine.optuna import _study_phase
 from phasesweep.engine.repeats import _SEARCH_SPACE
-from phasesweep.engine.state import CONFIG_ATTR, OPENED_ATTR, _recorded_identity
+from phasesweep.engine.state import CONFIG_ATTR, OPENED_ATTR
 from phasesweep.runtime.json import (
     JsonObject,
     JsonValue,
@@ -125,21 +123,8 @@ class StudyLineage:
         :param Experiment experiment: Current config.
         :param Sequence[optuna.Study] studies: All studies of the experiment, oldest first under each name.
         """
-        keys = {key for phase in experiment.phases for key in local_keys(phase)}
-
-        def defaults(config: Experiment) -> str:
-            """Keep only the trainer defaults that an edited phase can override."""
-            base: JsonObject = {}
-            for key in keys:
-                try:
-                    base[key] = json_value(_configured_value(config, {}, key))
-                except (KeyError, TypeError):
-                    continue
-            return json_text(base)
-
         recorded = {}
         ran = {}
-        bases: dict[_Place, str] = {}
         by_phase: dict[str, list[optuna.Study]] = {}
         empty: set[str] = set()
         for study in studies:
@@ -154,29 +139,14 @@ class StudyLineage:
             if not study.get_trials(deepcopy=False):
                 empty.add(study.study_name)
             elif isinstance(opened := attrs.get(OPENED_ATTR), int):
-                place = (opened, named[1])
-                ran[study.study_name] = place
-                if place not in bases:
-                    record = _recorded_identity(study)
-                    if record is None:
-                        bases[place] = "{}"
-                    else:
-                        payload = record["payload"]
-                        original = experiment.model_copy(
-                            update={
-                                "trainer_config": payload["trainer_config"],
-                                "override_format": payload["override_format"],
-                            }
-                        )
-                        bases[place] = defaults(original)
+                ran[study.study_name] = (opened, named[1])
         drawing = {phase.name: _drawing(phase) for phase in experiment.phases}
         configs = _history(
             json_text(
                 {str(number): recorded[number] for number in sorted(recorded)}, sort_keys=False
             ),
             json_text(drawing, sort_keys=False),
-            frozenset(bases.items()),
-            defaults(experiment),
+            frozenset(ran.values()),
         )
         now = configs[-1]
         others = {
@@ -246,15 +216,12 @@ class StudyLineage:
 
 
 @lru_cache(maxsize=8)
-def _history(
-    recorded: str, current: str, ran: frozenset[tuple[_Place, str]], base: str
-) -> Sequence[Mapping[str, _Past]]:
+def _history(recorded: str, current: str, ran: frozenset[_Place]) -> Sequence[Mapping[str, _Past]]:
     """Read the edit once for each state of the ledger, which every reader asks about.
 
     :param str recorded: The recorded configs by number as JSON, oldest first.
     :param str current: What each phase of the current one draws, as JSON.
-    :param frozenset[tuple[_Place, str]] ran: The phases with trials and the defaults they trained under.
-    :param str base: Trainer base values at keys overridden by at least one phase, as JSON.
+    :param frozenset[_Place] ran: The phases with trials.
     :return Sequence[Mapping[str, _Past]]: The configs by phase name, the current one last.
     """
     configs: list[Mapping[str, _Past]] = []
@@ -270,13 +237,7 @@ def _history(
     }
     if configs and {name: past.drew for name, past in configs[-1].items()} == drawing:
         return configs
-    bases = {place: json_object(strict_json_loads(values)) for place, values in ran}
-    current_base = json_object(strict_json_loads(base))
-    for name in drawing:
-        bases[len(configs), name] = current_base
-    return _with_config(
-        configs, drawing, _match(configs, drawing, {place for place, _ in ran}, bases)
-    )
+    return _with_config(configs, drawing, _match(configs, drawing, ran))
 
 
 def record_config(study: optuna.Study, experiment: Experiment) -> None:
@@ -304,432 +265,130 @@ def _match(
     configs: Sequence[Mapping[str, _Past]],
     drawing: Mapping[str, JsonObject],
     ran: Collection[_Place],
-    bases: Mapping[_Place, JsonObject] | None = None,
 ) -> dict[str, list[_Place]]:
-    """Find the earlier phases that each phase of an edited config goes on from.
+    """Link searches by unchanged draws, name and uncovered parts of a split or merge.
 
-    A parent that was renamed still is the parent, and one whose name went to another phase no longer is, so a child is compared once its parents are matched. Each round settles the phases below those the round before settled.
-
-    :param Sequence[Mapping[str, _Past]] configs: The configs that ran, oldest first.
-    :param Mapping[str, JsonObject] drawing: What each phase of the edited one draws.
-    :param Collection[_Place] ran: The phases that have trials.
-    :param Mapping[_Place, JsonObject] | None bases: Configured trainer defaults at each edit, empty if omitted.
+    :param Sequence[Mapping[str, _Past]] configs: Recorded configs, oldest first.
+    :param Mapping[str, JsonObject] drawing: The edited config's phases.
+    :param Collection[_Place] ran: Places with trials.
     :return dict[str, list[_Place]]: The earlier phases by phase name.
     """
-    was: dict[str, list[_Place]] = {
-        name: [configs[-1][name].place] if configs and name in configs[-1] else []
-        for name in drawing
-    }
-    for _ in drawing:
-        settled = _Edit(configs, drawing, ran, was).match(bases or {})
-        if settled == was:
-            break
-        was = settled
+    was: dict[str, list[_Place]] = {name: [] for name in drawing}
+    if not configs:
+        return was
+
+    boxes = {name: _box(drawing, name) for name in drawing}
+    old: dict[_Place, dict[str, SearchParam]] = {}
+    candidates: dict[_Place, list[str]] = {}
+    exact: dict[_Place, list[str]] = {}
+    for config in reversed(configs):
+        previous = {name: past.drew for name, past in config.items()}
+        for former, past in config.items():
+            if config is not configs[-1] and past.line.isdisjoint(ran):
+                continue
+            place = past.place
+            old[place] = _box(previous, former)
+            candidates[place] = [
+                name
+                for name in drawing
+                if _overlap(past.drew, drawing[name], old[place], boxes[name])
+            ]
+            exact[place] = [
+                name
+                for name in candidates[place]
+                if old[place] == boxes[name]
+                and all(
+                    past.drew[key] == drawing[name][key]
+                    for key in ("search_space", "sampler", "repeats")
+                )
+            ]
+
+    # An unchanged search keeps its history. Pair exact renames (including
+    # swaps) next. Equivalent copies pair in declaration order so one crash
+    # cannot spend the budget of every copy added beside it.
+    last = len(configs) - 1
+    continued = {p for config in configs for past in config.values() for p in past.was}
+    paired = {name: past.place for name, past in configs[-1].items() if name in exact[past.place]}
+    for place, same in exact.items():
+        if place in continued or place in paired.values():
+            continue
+        for name in same:
+            if name not in paired:
+                paired[name] = place
+                break
+    for name, place in paired.items():
+        was[name].append(place)
+    for name, past in configs[-1].items():
+        if name not in candidates[past.place]:
+            continue
+        # A name that survives a renumbering follows its new search. If the
+        # other name disappeared, a range edit can also be a merge.
+        if name not in paired or (
+            paired[name][1] not in drawing and past.place not in paired.values()
+        ):
+            was[name].append(past.place)
+
+    # A split or merge can span several edits. Only assume a split where
+    # the continuing search leaves some of the shared inputs uncovered.
+    lines = {name: _line(configs, places) for name, places in was.items()}
+    for place, matches in candidates.items():
+        at, former = place
+        past = configs[at][former]
+        if past.line.isdisjoint(ran):
+            continue
+        owners = [name for name in matches if place in lines[name]]
+        if any(other in exact[place] for other in owners):
+            continue
+        # If the whole search moved, a probe inside it starts independently.
+        keys = json_object(past.drew["search_space"]).keys()
+        whole = [
+            name
+            for name in matches
+            if not lines[name]
+            and keys == json_object(drawing[name]["search_space"]).keys()
+            and _covers(boxes[name], old[place], old[place])
+        ]
+        for name in matches:
+            if name in paired or place in _line(configs, was[name]):
+                continue
+            restored = not was[name] and (name == former or name in exact[place])
+            if not restored:
+                if any(_covers(boxes[other], old[place], boxes[name]) for other in owners):
+                    continue
+                if not owners and whole and name not in whole and not lines[name]:
+                    continue
+                if (at < last or past.drew["sampler"] != drawing[name]["sampler"]) and any(
+                    _covers(old[p], old[place], boxes[name])
+                    for p in was[name]
+                    if p[0] > at or p in lines[name]
+                ):
+                    continue
+            was[name].append(place)
     return was
 
 
-class _Likeness(NamedTuple):
-    """How a phase differs from an earlier one, whatever their names. The least is the closest."""
+def _overlap(
+    before: JsonObject,
+    after: JsonObject,
+    old: Mapping[str, SearchParam],
+    new: Mapping[str, SearchParam],
+) -> bool:
+    """Start a new budget when every search key changes, even if the name stays.
 
-    #: Whether it has other parents.
-    parents: bool
-    #: Whether it has other repeats, or one of the two fixes a key that the other leaves to the trainer config.
-    fixed: bool
-    #: The part of the earlier search that it does not draw.
-    lacks: float
-    #: The part of its own search that the earlier one did not draw.
-    adds: float
-    #: Whether its search reads otherwise in any way.
-    space: bool
-    sampler: bool
+    Matching resolved inputs still lend their results and checkpoints at a draw.
+    Trainer defaults therefore play no part in assigning search history.
 
-    @property
-    def exact(self) -> bool:
-        """Say whether both run the same search."""
-        return self.same_search and not self.sampler
-
-    @property
-    def same_search(self) -> bool:
-        """Say whether both search the same values, under any sampler."""
-        return not (self.parents or self.fixed or self.space)
-
-    @property
-    def cost(self) -> float:
-        """Count the edits that lead from the one to the other. An edited search costs more the less of the old one it draws, and other parents or a value that only one of them sets, which few earlier trials fit, cost the most."""
-        space = 1 + 0.6 * self.lacks + 0.15 * self.adds if self.space else 0.0
-        return 2 * self.parents + 2 * self.fixed + space + 1.25 * self.sampler
-
-
-#: The cost of a new phase. It is more than most pairs cost, so that one edit explains a search that went and another that came where it can. A pair that differs in more is none.
-_NEW = 4.5
-#: The cost of a new name, also of any number of them when phases only trade names or move up a number, and of a phase that comes back after a config without it.
-_RENAMED = 1.0
-
-
-class _Edit:
-    """The step from the configs that ran to an edited one.
-
-    A config says what its phases draw, not which phase became which, and most edits can be read in more than one way: a phase was narrowed and its neighbour dropped, or the phase was dropped and its neighbour took its name. The reading with the fewest edits is taken (:meth:`_cheapest`).
+    :param JsonObject before: The earlier phase's draws.
+    :param JsonObject after: The edited phase's draws.
+    :param Mapping[str, SearchParam] old: The earlier phase's possible inputs.
+    :param Mapping[str, SearchParam] new: The edited phase's possible inputs.
+    :return bool: Whether the searches can share history.
     """
-
-    def __init__(
-        self,
-        configs: Sequence[Mapping[str, _Past]],
-        drawing: Mapping[str, JsonObject],
-        ran: Collection[_Place],
-        was: Mapping[str, list[_Place]],
-    ) -> None:
-        """Compare the phases of both sides.
-
-        :param Sequence[Mapping[str, _Past]] configs: The configs that ran, oldest first.
-        :param Mapping[str, JsonObject] drawing: What each phase of the edited one draws.
-        :param Collection[_Place] ran: The phases that have trials.
-        :param Mapping[str, list[_Place]] was: The former phases of each phase as far as they are known.
-        """
-        self.configs = configs
-        self.drawing = drawing
-        self.lines = {name: _line(configs, formers) for name, formers in was.items()}
-        every = [past for config in reversed(configs) for past in config.values()]
-        self.boxes = {name: _box(drawing, name) for name in drawing}
-        self.old_boxes = {
-            (at, name): _box({each: past.drew for each, past in config.items()}, name)
-            for at, config in enumerate(configs)
-            for name in config
-        }
-        self.like = {
-            (past.place, name): self._likeness(past, name)
-            for past in every
-            for name in drawing
-            if self._can_be(past, name)
-        }
-        #: The phases of the last config that the edit left alone. Each is itself, and no other phase is.
-        self.kept = {
-            name: past
-            for name, past in (configs[-1].items() if configs else ())
-            if name in drawing and self._same(past, name)
-        }
-        #: The phases that have trials, the latest first.
-        self.ran = [past for past in every if not past.line.isdisjoint(ran)]
-        continued = {place for past in every for place in past.line if place != past.place}
-        #: The phases of the last config, and those with trials that left before it.
-        self.last = [
-            past
-            for past in every
-            if self._in_last_config(past) or (past in self.ran and past.place not in continued)
-        ]
-
-    def _in_last_config(self, past: _Past) -> bool:
-        """Say whether a phase was in the last config that ran.
-
-        :param _Past past: The phase.
-        :return bool: Whether it was.
-        """
-        return past.place[0] == len(self.configs) - 1
-
-    def _can_be(self, past: _Past, name: str) -> bool:
-        """Say whether a phase of the edited config can be an earlier one: both search a common key, or none, and they fix no key to different values, their parents included.
-
-        :param _Past past: The earlier phase.
-        :param str name: The name in the edited one.
-        :return bool: Whether it can.
-        """
-        had = json_object(past.drew["search_space"]).keys()
-        has = json_object(self.drawing[name]["search_space"]).keys()
-        return (not had.isdisjoint(has) or had == has) and self._agrees(past, name)
-
-    def _agrees(self, past: _Past, name: str) -> bool:
-        """Say whether a phase and an earlier one, with their parents, fix no key to different values.
-
-        :param _Past past: The earlier phase.
-        :param str name: The name of the phase.
-        :return bool: Whether they do not.
-        """
-        old, new = self.old_boxes[past.place], self.boxes[name]
-        return all(
-            _share(old[key], new[key])
-            for key in old.keys() & new.keys()
-            if isinstance(old[key], _Fixed) and isinstance(new[key], _Fixed)
-        )
-
-    def _likeness(self, past: _Past, name: str) -> _Likeness:
-        """Compare an earlier phase with one of the edited config.
-
-        :param _Past past: The earlier phase.
-        :param str name: The other's name.
-        :return _Likeness: How they differ.
-        """
-        drew, at = self.drawing[name], past.place[0]
-        parents_had, parents_has = _names(past.drew["inherits"]), _names(drew["inherits"])
-        old, new = self.old_boxes[past.place], self.boxes[name]
-        spaces = [json_object(each["search_space"]) for each in (past.drew, drew)]
-        fixed = [json_object(each["fixed_overrides"]) for each in (past.drew, drew)]
-        searched = spaces[0].keys() | spaces[1].keys()
-        return _Likeness(
-            parents=len(parents_had) != len(parents_has)
-            or any(
-                (at, one) not in self.lines[other]
-                for one, other in zip(parents_had, parents_has, strict=True)
-            ),
-            fixed=past.drew["repeats"] != drew["repeats"]
-            or any(key not in new for key in fixed[0])
-            or any(key not in old for key in fixed[1]),
-            lacks=_lacks(old, new, searched),
-            adds=_lacks(new, old, searched),
-            space=spaces[0] != spaces[1],
-            sampler=past.drew["sampler"] != drew["sampler"],
-        )
-
-    def _continues(self, past: _Past, name: str) -> bool:
-        """Say whether an edit can lead from an earlier phase to one of the edited config. One that left the config before the last one comes back by its name or its search.
-
-        :param _Past past: The earlier phase.
-        :param str name: The name in the edited config.
-        :return bool: Whether it can.
-        """
-        mine = self.kept.get(name)
-        if mine or self.kept.get(past.place[1]) is past:
-            return past is mine
-        like = self.like.get((past.place, name))
-        return like is not None and (
-            self._in_last_config(past) or past.place[1] == name or like.same_search
-        )
-
-    def _cost(self, past: _Past, name: str, *, moved: bool) -> float:
-        """Count the edits that made an earlier phase the one of a name.
-
-        :param _Past past: The earlier phase.
-        :param str name: The name in the edited config.
-        :param bool moved: Whether phases traded names or moved up a number, so that no name costs anything here.
-        :return float: The cost.
-        """
-        known = moved or any(name == each for _, each in past.line)
-        return self.like[past.place, name].cost + _RENAMED * (
-            (not known) + (not self._in_last_config(past))
-        )
-
-    def _cheapest(self, fixed: tuple[_Past, str] | None = None) -> tuple[float, dict[str, _Past]]:
-        """Read the edit in the way that needs the fewest changes.
-
-        :param tuple[_Past, str] | None fixed: An earlier phase and the name it has now, which the reading must contain, defaults to None.
-        :return tuple[float, dict[str, _Past]]: What it costs, and the earlier phase that each name was, without the names of new phases.
-        """
-        added = len(self.drawing.keys() - (self.configs[-1].keys() if self.configs else ()))
-        readings = []
-        for moved in (False, True):
-            costs = {
-                (past.place, name): self._cost(past, name, moved=moved)
-                for past in self.last
-                for name in self.drawing
-                if self._continues(past, name)
-                and (fixed is None or (past is fixed[0]) == (name == fixed[1]))
-            }
-            pairs = _assign([*self.drawing], costs)
-            new = len(self.drawing) - len(pairs)
-            total = sum(costs[place, name] for place, name in pairs.items()) + _NEW * new
-            if moved:
-                # Each new phase brings a name of its own.
-                total += _RENAMED * (1 + max(added - new, 0))
-            readings.append((round(total, 6), pairs))
-        total, pairs = min(readings, key=lambda reading: reading[0])
-        return total, {name: self.configs[at][old] for (at, old), name in pairs.items()}
-
-    def match(self, bases: Mapping[_Place, JsonObject]) -> dict[str, list[_Place]]:
-        """Find the earlier phases that each phase goes on from.
-
-        - Each phase is the one that the cheapest reading makes it, and where that leaves a doubt another one as well (:meth:`_goes_on_too`).
-        - It takes over an earlier search that was split or merged into it (:meth:`_takes_over`).
-        - Across a change of keys the trainer base can supply the values that only one side searches. Keep the unclaimed history of the matched phases and let the resolved trainer inputs decide which trials fit.
-
-        :param Mapping[_Place, JsonObject] bases: The defaults each phase leaves to its trainer config.
-        :return dict[str, list[_Place]]: The earlier phases by phase name.
-        """
-        total, reading = self._cheapest()
-        formers = {
-            name: [
-                *([reading[name]] if name in reading else []),
-                *(past for past in self.last if self._goes_on_too(past, name, reading, total)),
-            ]
-            for name in self.drawing
-        }
-        lines = {
-            name: frozenset[_Place]().union(*(past.line for past in found))
-            for name, found in formers.items()
-        }
-        histories: dict[str, frozenset[_Place]] = {}
-
-        # A split across search keys compares the inputs each side can train.
-        # An explicit override and the same trainer default cover the same point.
-        def resolved(place: _Place, box: dict[str, SearchParam]) -> dict[str, SearchParam]:
-            return _fixed(bases.get(place, {})) | box
-
-        current = {
-            name: resolved((len(self.configs), name), box) for name, box in self.boxes.items()
-        }
-        for name, found in formers.items():
-            taken = lines[name]
-            for past in self.ran:
-                if past.place not in taken and self._takes_over(past, name, reading, lines):
-                    found.append(past)
-                    taken |= past.line
-            histories[name] = taken
-        for name, found in formers.items():
-            if name in self.kept:
-                continue
-            # Follow the names a search ran under. A restored search can also
-            # own work done by its successors under a different name.
-            covered = histories[name]
-            names = {old for _, old in covered} or {name}
-            for past in self.ran:
-                if past.place in covered or (past.place, name) in self.like:
-                    continue
-                if past.place[1] not in names and past.line.isdisjoint(histories[name]):
-                    continue
-                # A split only assigns the inputs the other phase covers.
-                if any(
-                    other != name
-                    and past.place in history
-                    and _covers(
-                        current[other],
-                        resolved(past.place, self.old_boxes[past.place]),
-                        current[name],
-                        resolved=True,
-                    )
-                    for other, history in histories.items()
-                ):
-                    continue
-                names.update(old for _, old in past.line)
-                if not self._meets(past, name):
-                    continue
-                found[:] = [old for old in found if old.place not in past.line]
-                found.append(past)
-                covered |= past.line
-        return {name: [past.place for past in found] for name, found in formers.items()}
-
-    def _goes_on_too(
-        self, past: _Past, name: str, reading: Mapping[str, _Past], total: float
-    ) -> bool:
-        """Say whether a phase goes on from another earlier one than the cheapest reading makes it.
-
-        It does where another reading that says so is less than a new name dearer: from the one of its name, from one that became no phase, and as a new phase from one with its search under another sampler.
-
-        :param _Past past: The other one.
-        :param str name: The name of the phase.
-        :param Mapping[str, _Past] reading: The cheapest reading.
-        :param float total: What it costs.
-        :return bool: Whether it does.
-        """
-        best = reading.get(name)
-        if past is best or past not in self.ran or not self._continues(past, name):
-            return False
-        like = self.like[past.place, name]
-        heir = next((each for each, old in reading.items() if old is past), None)
-        return (
-            self._meets(past, name)
-            and not (like.parents or like.fixed)
-            and (
-                heir is None
-                or past.place[1] == name
-                or (best is None and like.same_search and not self.like[past.place, heir].exact)
-            )
-            and self._cheapest((past, name))[0] - total < _RENAMED
-        )
-
-    def _takes_over(
-        self,
-        past: _Past,
-        name: str,
-        reading: Mapping[str, _Past],
-        lines: Mapping[str, frozenset[_Place]],
-    ) -> bool:
-        """Say whether an edited or added phase takes over an earlier search that it is not the cheapest reading of, so that no result is lost when a search is split, merged or put back.
-
-        - It takes over the very search it runs, and the last one of its name if the reading makes it no other phase of the last config, unless another phase runs exactly that and inherits the same.
-        - It takes over any other if the two share a part that neither the phase before the edit nor another phase that goes on from that search draws.
-
-        :param _Past past: The phase that ran the search.
-        :param str name: The name of the phase.
-        :param Mapping[str, _Past] reading: The cheapest reading.
-        :param Mapping[str, frozenset[_Place]] lines: The lines of all phases from that reading.
-        :return bool: Whether it does.
-        """
-        like, best = self.like.get((past.place, name)), reading.get(name)
-        kept = best and self._in_last_config(best) and self._same(best, name)
-        if like is None or not self._meets(past, name) or kept:
-            return False
-        heirs = [
-            heir
-            for heir, line in lines.items()
-            if heir != name and past.place in line and self._meets(past, heir)
-        ]
-        named = [config[name] for config in self.configs if name in config]
-        back = past in named[-1:] and not (best and self._in_last_config(best))
-        old, new = self.old_boxes[past.place], self.boxes[name]
-        if like.exact or back:
-            return not any(
-                (past.place, heir) in self.like
-                and self.like[past.place, heir].exact
-                and _covers(self.boxes[heir], old, new)
-                for heir in heirs
-            )
-        others = [self.boxes[heir] for heir in heirs]
-        # Which of two phases of the last config a new name was is a guess, which must not cost a result.
-        known = best and (
-            best.place[1] == name or (self._in_last_config(best) and not self._in_last_config(past))
-        )
-        if best and known:
-            others.append(self.old_boxes[best.place])
-        return not any(_covers(other, old, new) for other in others)
-
-    def _same(self, past: _Past, name: str) -> bool:
-        """Say whether a phase trains what an earlier one did, so that at most its name was edited.
-
-        :param _Past past: The earlier phase.
-        :param str name: The name of the phase.
-        :return bool: Whether it does.
-        """
-        like = self.like.get((past.place, name))
-        return like is not None and like.exact and self.old_boxes[past.place] == self.boxes[name]
-
-    def _meets(self, past: _Past, name: str) -> bool:
-        """Say whether a phase and an earlier one can train the same input.
-
-        :param _Past past: The earlier phase.
-        :param str name: The name of the phase.
-        :return bool: Whether they can.
-        """
-        old, new = self.old_boxes[past.place], self.boxes[name]
-        return all(_share(old[key], new[key]) for key in old.keys() & new.keys())
-
-
-def _assign(names: Sequence[str], costs: Mapping[tuple[_Place, str], float]) -> dict[_Place, str]:
-    """Pair names with places at the least cost in total, where a name without a place costs :data:`_NEW`.
-
-    :param Sequence[str] names: The names.
-    :param Mapping[tuple[_Place, str], float] costs: The cost of each pair that is possible.
-    :return dict[_Place, str]: The names by place.
-    """
-    holders: dict[_Place, str] = {}
-    for new in names:
-        # Each name that has to look for a place if this one is added: what that costs so far, and the places that change hands for it.
-        looking: dict[str, tuple[float, dict[_Place, str]]] = {new: (0.0, {})}
-        found = True
-        while found:
-            found = False
-            for place, holder in holders.items():
-                for name, (spent, moves) in [*looking.items()]:
-                    if name != holder and (place, name) in costs:
-                        less = spent + costs[place, name] - costs[place, holder]
-                        if holder not in looking or less < looking[holder][0] - 1e-9:
-                            looking[holder] = (less, {**moves, place: name})
-                            found = True
-        ends = [(spent + _NEW, moves) for spent, moves in looking.values()] + [
-            (spent + costs[place, name], {**moves, place: name})
-            for name, (spent, moves) in looking.items()
-            for place in dict.fromkeys(place for place, _ in costs)
-            if place not in holders and (place, name) in costs
-        ]
-        holders.update(min(ends, key=lambda end: end[0])[1])
-    return holders
+    had = json_object(before["search_space"]).keys()
+    has = json_object(after["search_space"]).keys()
+    return (had == has or not had.isdisjoint(has)) and all(
+        _common(old[key], new[key]) for key in old.keys() & new.keys()
+    )
 
 
 class _Fixed(CategoricalParam):
@@ -803,16 +462,6 @@ def _common(one: SearchParam, two: SearchParam) -> Sequence[object]:
     return (low, high) if low <= high else ()
 
 
-def _share(one: SearchParam, two: SearchParam) -> bool:
-    """Say whether two parameters both draw some value.
-
-    :param SearchParam one: A parameter.
-    :param SearchParam two: The other one.
-    :return bool: Whether they do.
-    """
-    return bool(_common(one, two))
-
-
 def _covers_axis(axis: SearchParam, one: SearchParam, two: SearchParam) -> bool:
     """Prove that an axis draws the shared values of two searches.
 
@@ -847,17 +496,12 @@ def _covers(
     box: Mapping[str, SearchParam],
     one: Mapping[str, SearchParam],
     two: Mapping[str, SearchParam],
-    *,
-    resolved: bool = False,
 ) -> bool:
     """Say whether a phase can train all that two others both can.
-
-    With trainer defaults resolved, a value that only the sibling sets cannot cover the trainer's own unspecified default.
 
     :param Mapping[str, SearchParam] box: What the phase can train (:func:`_box`).
     :param Mapping[str, SearchParam] one: What one of the others can.
     :param Mapping[str, SearchParam] two: What the other can.
-    :param bool resolved: Whether the axes include trainer defaults, defaults to False.
     :return bool: Whether it can.
     """
     for key in box.keys() | one.keys() | two.keys():
@@ -865,39 +509,6 @@ def _covers(
         if key not in box:
             if len(theirs) == 2:
                 return False
-        elif not theirs:
-            if resolved:
-                return False
-        elif not _covers_axis(box[key], theirs[0], theirs[-1]):
+        elif theirs and not _covers_axis(box[key], theirs[0], theirs[-1]):
             return False
     return True
-
-
-def _lacks(
-    box: Mapping[str, SearchParam], other: Mapping[str, SearchParam], keys: Collection[str]
-) -> float:
-    """Measure the part of a search that another phase does not draw, from 0 for none of it to 1 for all.
-
-    :param Mapping[str, SearchParam] box: What the phase can train (:func:`_box`).
-    :param Mapping[str, SearchParam] other: What the other one can.
-    :param Collection[str] keys: The keys that either searches.
-    :return float: The part.
-    """
-    held = 1.0
-    for key in keys & box.keys():
-        one, two = box[key], other.get(key)
-        if two is None:
-            return 1.0
-        kept: float
-        size: float
-        if isinstance(one, CategoricalParam):
-            size = len(one.choices)
-            kept = sum(_holds(two, value) for value in one.choices)
-        elif isinstance(two, CategoricalParam):
-            size, kept = 1.0, float(one.low == one.high and _share(one, two))
-        else:
-            scale = math.log if one.log and two.log else float
-            size = scale(one.high) - scale(one.low)
-            kept = min(scale(one.high), scale(two.high)) - max(scale(one.low), scale(two.low))
-        held *= max(kept, 0.0) / size if size else float(_share(one, two))
-    return 1 - held

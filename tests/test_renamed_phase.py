@@ -1084,52 +1084,46 @@ def test_split_mixed_search_keeps_the_best_matching_measurement(sweep: _Sweep) -
     assert sweep.launches() == before
 
 
-@pytest.mark.parametrize(
-    ("base", "sibling"),
-    [
-        ({"x": 0, "width": 0}, ()),
-        ({"x": 0}, ()),
-        ({"x": 3}, ()),
-        ({"x": 0, "width": 0}, (1,)),
-        ({"x": 0, "width": 0}, (0, 1)),
-    ],
-    ids=["base", "removed", "different", "split", "renamed-beside-new"],
-)
-def test_switching_search_keys_keeps_the_matching_base_configuration(
-    sweep: _Sweep, base: dict[str, int], sibling: tuple[int, ...]
-) -> None:
-    """A partial search over a different key keeps only the trial matching the new trainer input."""
-    original = run_experiment(sweep.experiment(_grid("p", 0, 1)))["p"]
+@pytest.mark.parametrize("edit", ["same-name", "renamed", "renamed-first"])
+def test_replacing_all_search_keys_reuses_only_drawn_inputs(sweep: _Sweep, edit: str) -> None:
+    """A rename before or during a key change makes the same draws and reuses the same measurement."""
+    first = _grid("p", 0, 1)
+    original = run_experiment(sweep.experiment(first))["p"]
     before = sweep.launches()
+    name = "p" if edit == "same-name" else "rate"
+    if edit == "renamed-first":
+        run_experiment(sweep.experiment(first.model_copy(update={"name": name})))
     changed = _grid(
-        "p",
+        name,
         n_trials=2,
         search_space={"width": {"type": "categorical", "choices": [0, -1, -2]}},
         allow_partial_grid=True,
     )
+    for _ in range(2):
+        winner = run_experiment(sweep.experiment(changed))[name]
+        assert winner.params == {"width": -1}
+        assert sweep.launches() == [*before, (0, False), (0, False)]
 
-    phases = [_grid("coarse", *sibling), changed] if sibling else [changed]
-    edited = sweep.experiment(*phases).model_copy(update={"trainer_config": base})
-    winner = run_experiment(edited)["p"]
-    if base["x"] == 0 and 0 not in sibling:
-        assert winner.params == {"width": 0}
-        assert winner.attempt_id == original.attempt_id
-        assert sweep.launches() == [*before, (0, False)]
-    else:
-        assert winner.attempt_id != original.attempt_id
-        assert sweep.launches() == [*before, (base["x"], False), (base["x"], False)]
+    expanded = sweep.experiment(changed.model_copy(update={"n_trials": 3}))
+    winner = run_experiment(expanded)[name]
+    assert winner.params == {"width": 0}
+    assert winner.attempt_id == original.attempt_id
+    assert sweep.launches() == [*before, (0, False), (0, False)]
+    if edit == "same-name":
+        rows = read_trial_tables(expanded).phases[0].rows
+        assert rows[-1]["taken_from"] == "p (earlier study)"
 
 
 @pytest.mark.parametrize(
     ("before", "after", "x", "width", "covered", "launches"),
     [
         ({}, {"optimizer": "adam"}, 0, 128, True, 4),
-        ({}, {"optimizer": "sgd"}, 0, 128, False, 5),
+        ({}, {"optimizer": "sgd"}, 0, 128, False, 6),
         ({}, {"width": 128}, 0, 128, True, 4),
         ({"width": 128}, {}, 0, 128, True, 4),
         ({}, {"width": 64}, 0, 128, False, 5),
         ({}, {}, 0, 64, False, 5),
-        ({}, {}, 1.0, 128, False, 4),
+        ({}, {}, 1.0, 128, False, 5),
         ({}, {}, -0.0, 128, True, 4),
     ],
     ids=[
@@ -1143,7 +1137,7 @@ def test_switching_search_keys_keeps_the_matching_base_configuration(
         "zero",
     ],
 )
-def test_a_sibling_covers_only_inputs_it_can_train(
+def test_sibling_searches_reuse_only_matching_draws(
     sweep: _Sweep,
     before: dict[str, object],
     after: dict[str, object],
@@ -1152,7 +1146,7 @@ def test_a_sibling_covers_only_inputs_it_can_train(
     covered: bool,
     launches: int,
 ) -> None:
-    """A split assigns the baseline to the sibling only if its resolved inputs match, however written."""
+    """Both grids can use the baseline when their resolved inputs match, however written."""
 
     def experiment(*phases: Phase, base_width: int) -> Experiment:
         """Supply the defaults in force when each grid ran."""
@@ -1165,24 +1159,20 @@ def test_a_sibling_covers_only_inputs_it_can_train(
     sibling = _grid("coarse", int(x), 2, fixed_overrides=after)
     changed = _grid(
         "p",
-        n_trials=2,
+        n_trials=3,
         search_space={"width": {"type": "categorical", "choices": [128, 64, 32]}},
-        allow_partial_grid=True,
     )
     for _ in range(2):
         winners = run_experiment(experiment(sibling, changed, base_width=width))
         assert len(sweep.launches()) == launches
-        if not covered:
-            assert winners["p"].attempt_id == first.attempt_id
-            assert winners["p"].params == {"width": 128}
-        else:
-            assert winners["coarse"].attempt_id == first.attempt_id
-            assert winners["p"].params == {"width": 64}
+        assert winners["p"].attempt_id == first.attempt_id
+        assert winners["p"].params == {"width": 128}
+        assert (winners["coarse"].attempt_id == first.attempt_id) == covered
 
 
 @pytest.mark.parametrize("name", ["p", "renamed"])
-def test_restoring_a_partial_search_keeps_the_intervening_winner(sweep: _Sweep, name: str) -> None:
-    """Restoring the two-trial search of x also ranks x=0 measured by the intervening width search."""
+def test_restoring_a_partial_search_keeps_its_own_draws(sweep: _Sweep, name: str) -> None:
+    """Only the third draw of x uses the measurement from the intervening width search."""
     first = sweep.experiment(_grid("p", 0, 1, 2, n_trials=2, allow_partial_grid=True))
     assert run_experiment(first)["p"].params == {"x": 1}
     width = _grid(
@@ -1195,13 +1185,17 @@ def test_restoring_a_partial_search_keeps_the_intervening_winner(sweep: _Sweep, 
     back = sweep.experiment(first.phases[0].model_copy(update={"name": name}))
     for _ in range(2):
         restored = run_experiment(back)[name]
-        assert restored.params == {"x": 0}
-        assert restored.attempt_id == measured.attempt_id
+        assert restored.params == {"x": 1}
         assert sweep.launches() == before
+    expanded = sweep.experiment(back.phases[0].model_copy(update={"n_trials": 3}))
+    winner = run_experiment(expanded)[name]
+    assert winner.params == {"x": 0}
+    assert winner.attempt_id == measured.attempt_id
+    assert sweep.launches() == before
 
 
 @pytest.mark.parametrize("edit", ["fixed", "widened", "outside", "renamed"])
-def test_a_partial_search_ranks_all_matching_fixed_values(sweep: _Sweep, edit: str) -> None:
+def test_a_grid_reuses_all_matching_fixed_values(sweep: _Sweep, edit: str) -> None:
     """A search of width ranks the matching inputs from every earlier grid, even across a disjoint edit."""
     first = _grid("p", 0, 1, fixed_overrides={} if edit == "outside" else {"width": 0})
     original = run_experiment(sweep.experiment(first))["p"]
@@ -1225,12 +1219,12 @@ def test_a_partial_search_ranks_all_matching_fixed_values(sweep: _Sweep, edit: s
     name = "renamed" if edit == "renamed" else "p"
     if edit == "renamed":
         run_experiment(sweep.experiment(middle.model_copy(update={"name": name})))
-    expanded = sweep.experiment(widths(0, -1, -2).model_copy(update={"name": name}))
+    expanded = sweep.experiment(widths(0, -1, -2).model_copy(update={"name": name, "n_trials": 3}))
     for _ in range(2):
         winner = run_experiment(expanded)[name]
         assert winner.params == {"width": 0}
         assert winner.attempt_id == original.attempt_id
-        assert len(sweep.launches()) == len(before) + (edit == "outside")
+        assert len(sweep.launches()) == len(before) + {"outside": 2, "widened": 0}.get(edit, 1)
 
 
 def test_reintroduced_seeded_search_continues_its_matching_draw(sweep: _Sweep) -> None:

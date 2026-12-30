@@ -1069,6 +1069,8 @@ def source_labels(
     numbers = {
         (name, trial.user_attrs.get(ATTEMPT_ID_ATTR)): trial.number
         for name, addressed in current.items()
+        # A new search can borrow from an earlier study under its own name.
+        if addressed.study_name != study.study_name
         for trial in addressed.get_trials(deepcopy=False)
     }
     rows = study.get_trials(deepcopy=False)

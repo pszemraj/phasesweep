@@ -1318,7 +1318,9 @@ def _verify_reached_identities(
             refuse_changed_training(experiment, phase, inherited, found)
         if study is not None:
             _verify_recorded_identity(study, experiment, phase)
-        if found:
+        # A reused name can have recorded studies but no owned trials. Its
+        # launch still needs checking before recovery can stop a trainer.
+        if studies.get(phase.name):
             reached.append((phase, study))
     return reached
 
