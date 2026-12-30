@@ -1265,7 +1265,11 @@ def _run_phase(
     if experiment.mlflow is not None:
         from phasesweep.tracking.session import require_tracking_target
 
-        log.info("phase=%s checking MLflow target %s", phase.name, experiment.mlflow.tracking_uri)
+        report.info(
+            "%s  checking MLflow target (up to %g s per request)",
+            phase.name,
+            experiment.mlflow.timeout_seconds,
+        )
         bound, _ = require_tracking_target(
             experiment,
             generation_id=generation.generation_id,

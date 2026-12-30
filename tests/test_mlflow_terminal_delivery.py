@@ -6,6 +6,8 @@ import errno
 import json
 import os
 import signal
+import sys
+import threading
 from collections.abc import Mapping
 from pathlib import Path
 from types import SimpleNamespace
@@ -77,7 +79,14 @@ from phasesweep.tracking.session import (
     tracking_root,
     write_record,
 )
-from tests.conftest import addressed_phase_study, lose_record_writes, read_status, study_name
+from tests.conftest import (
+    addressed_phase_study,
+    interrupt_self_after,
+    lose_record_writes,
+    read_status,
+    study_name,
+    write_trainer,
+)
 from tests.tracking_helpers import (
     RunnerKilled,
     attempt_finish_statuses,
@@ -231,6 +240,107 @@ def test_an_outage_between_two_trials_stops_the_phase_and_spends_no_value(
     assert sorted(measured) == [1, 2, 3, 4]
     assert [t.number for t in trials if t.state != TrialState.COMPLETE] == [unlaunched.number]
     assert len(created) == len(set(created))
+
+
+@pytest.mark.integration
+@pytest.mark.signals_own_pid
+def test_a_deleted_interrupted_mlflow_run_does_not_discard_the_completed_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A retry keeps its checkpoint and wins with three total launches even if its earlier MLflow run was soft-deleted."""
+    import mlflow
+
+    config, _ = remote_mlflow_example(tmp_path, monkeypatch)
+    config["storage"] = "auto"
+    config["phases"] = config["phases"][:1]
+    config["phases"][0]["gates"] = []
+    config["constraints"] = []
+    launches = tmp_path / "launches"
+    waiting = tmp_path / "waiting"
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        f"""
+        import os, time
+        from pathlib import Path
+
+        launches = Path({str(launches)!r})
+        with launches.open("a") as log:
+            print(os.environ["MLFLOW_RUN_ID"], file=log)
+        checkpoint = Path(os.environ["PHASESWEEP_TRIAL_DIR"]) / "checkpoint"
+        if len(launches.read_text().splitlines()) == 2:
+            checkpoint.touch()
+            Path({str(waiting)!r}).touch()
+            time.sleep(60)
+        if len(launches.read_text().splitlines()) == 3:
+            assert checkpoint.is_file()
+        """,
+    )
+    config["trial_command"] = f"{sys.executable} {trainer} {{config_path}}"
+    experiment = Experiment.model_validate(config)
+    respond = session.request_operation
+    runs: dict[str, SimpleNamespace] = {}
+
+    def get_run(run_id: str) -> SimpleNamespace:
+        run = runs[run_id]
+        launched = launches.read_text().splitlines() if launches.is_file() else []
+        run.data.metrics = (
+            {"eval/loss": 0.75 if launched.index(run_id) == 0 else 0.25}
+            if run_id in launched
+            else {}
+        )
+        return run
+
+    def get_metric_history(run_id: str, key: str) -> list[SimpleNamespace]:
+        run = get_run(run_id)
+        if key not in run.data.metrics:
+            return []
+        return [SimpleNamespace(value=run.data.metrics[key], step=1, timestamp=1)]
+
+    client = SimpleNamespace(
+        get_run=get_run,
+        get_experiment_by_name=lambda _: SimpleNamespace(
+            experiment_id="1", lifecycle_stage="active"
+        ),
+        get_metric_history=get_metric_history,
+    )
+    monkeypatch.setattr(mlflow, "MlflowClient", lambda **_: client)
+
+    def tracker(request: JsonObject, **kwargs: object) -> JsonObject:
+        action = request["action"]
+        if action in ("resolve", "capture"):
+            try:
+                return worker._dispatch(request)
+            except ValueError as exc:
+                raise OperationRejectedError(str(exc)) from exc
+        answer = respond(request, **kwargs)
+        if action == "create":
+            run_id = answer["run_id"]
+            assert isinstance(run_id, str)
+            runs[run_id] = mlflow_run(answer)
+        return answer
+
+    patch_mlflow_requests(monkeypatch, tracker)
+    sender = threading.Thread(target=interrupt_self_after, args=(waiting.is_file,), daemon=True)
+    sender.start()
+    with pytest.raises(PhaseSweepShutdown):
+        run_experiment(experiment)
+    sender.join(timeout=5.0)
+    first, interrupted = addressed_phase_study(experiment, "depth").get_trials(deepcopy=False)
+    assert (first.state, first.value) == (TrialState.COMPLETE, 0.75)
+    assert _trial_interrupted(interrupted)
+    first_run, interrupted_run = launches.read_text().splitlines()
+    runs[interrupted_run].info.lifecycle_stage = "deleted"
+
+    winner = run_experiment(experiment)["depth"]
+
+    [launch1, launch2, retry_run] = launches.read_text().splitlines()
+    assert (launch1, launch2) == (first_run, interrupted_run)
+    assert retry_run != interrupted_run
+    retry = addressed_phase_study(experiment, "depth").get_trials(deepcopy=False)[-1]
+    assert retry.user_attrs[RERUN_OF_ATTR] == interrupted.number
+    assert retry.user_attrs[TRIAL_DIR_ATTR] == interrupted.user_attrs[TRIAL_DIR_ATTR]
+    assert (winner.params, winner.metric) == (interrupted.params, 0.25)
+    assert (retry.state, retry.value) == (TrialState.COMPLETE, 0.25)
 
 
 @pytest.mark.integration

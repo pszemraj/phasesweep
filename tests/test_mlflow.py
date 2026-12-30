@@ -19,6 +19,7 @@ from phasesweep.config.models import Experiment
 from phasesweep.errors import UnsafeProcessCleanupError
 from phasesweep.evidence.mlflow import observation_id, select_observation
 from phasesweep.evidence.models import MlflowExtractor
+from phasesweep.runtime.json import JsonObject
 from phasesweep.tracking import mlflow as mlflow_worker
 from phasesweep.tracking.mlflow import (
     ObjectiveMissingError,
@@ -31,6 +32,7 @@ from phasesweep.tracking.mlflow import (
 )
 from phasesweep.tracking.models import MlflowSettings
 from tests import tracking_helpers
+from tests.conftest import invoke_cli_boundary, write_experiment_config
 from tests.tracking_helpers import (
     attempt_identity,
     bind_mlflow_attempt,
@@ -638,6 +640,37 @@ def test_missing_sdk_is_refused_before_any_trial(tmp_path, monkeypatch):
     for operation in (run_experiment, sync_tracking):
         with pytest.raises(PhaseSweepError, match=r"phasesweep\[mlflow\]"):
             operation(experiment)
+
+
+@pytest.mark.parametrize("verbose", [False, True])
+def test_cli_announces_mlflow_check_before_requesting_an_unavailable_server(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    verbose: bool,
+) -> None:
+    """The first MLflow request can take its full timeout, so stderr shows what the run is waiting for."""
+    pytest.importorskip("mlflow")
+    experiment = native_experiment(tmp_path)
+    path = write_experiment_config(tmp_path / "experiment.yaml", experiment)
+    received: list[object] = []
+
+    def unavailable(request: JsonObject, **_: object) -> JsonObject:
+        received.append(request["action"])
+        before_wait = capsys.readouterr()
+        assert "checking MLflow target (up to 1 s per request)" in before_wait.err
+        assert before_wait.out == ""
+        raise TimeoutError
+
+    tracking_helpers.patch_mlflow_requests(monkeypatch, unavailable)
+    args = ["run", str(path), "--set", "mlflow.timeout_seconds=1"]
+    if verbose:
+        args.append("--verbose")
+    assert invoke_cli_boundary(args, monkeypatch) == 75
+    assert received == ["resolve"]
+    after_wait = capsys.readouterr()
+    assert "did not answer within timeout_seconds (1 s)" in after_wait.err
+    assert after_wait.out == ""
 
 
 @pytest.mark.parametrize(

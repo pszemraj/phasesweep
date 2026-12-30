@@ -65,7 +65,7 @@ Set the tracking URI and experiment selector in the `mlflow` block. If you also 
 
 To opt out of telemetry in the trainer with `inherit_env: none`, set `MLFLOW_DISABLE_TELEMETRY` or `DO_NOT_TRACK` in `env` or `execution.passthrough_env` before the first run. See [worker inheritance](runtime.md#trial-execution-and-evidence) and [tracked environment values](config.md#trainer-contract).
 
-Controller workers run outside GPU leases. `mlflow.timeout_seconds` covers one SDK operation, including retries. An unconfirmed creation and its immediate lookup share that budget. See [phase and run deadlines](runtime.md#timeouts-cleanup-and-continuation) for the outer limits. Closeout uploads can follow the deadline. For a timeout, check the server, `tracking_uri` and `mlflow.timeout_seconds`. See [worker preparation](runtime.md#trial-execution-and-evidence) for a failure before the request or [pending uploads](#pending-uploads) to reconcile an unanswered creation.
+Controller workers run outside GPU leases. Before the phase checks the tracking target, the terminal reports the check and its per-request timeout. `mlflow.timeout_seconds` covers one SDK operation, including retries. An unconfirmed creation and its immediate lookup share that budget. See [phase and run deadlines](runtime.md#timeouts-cleanup-and-continuation) for the outer limits. Closeout uploads can follow the deadline. For a timeout, check the server, `tracking_uri` and `mlflow.timeout_seconds`. See [worker preparation](runtime.md#trial-execution-and-evidence) for a failure before the request or [pending uploads](#pending-uploads) to reconcile an unanswered creation.
 
 ### Replace a lost tracking store
 
@@ -136,7 +136,7 @@ gates:
 
 Set at least one nonempty namespace. PhaseSweep polls an unfinished run every `poll_seconds` and names its last state on timeout. The budget includes worker startup and reserves the final `min(5, timeout_seconds / 2)` seconds to report the result. A finished first attempt missing required evidence fails immediately and names the missing and available keys. Accepted evidence preserves the selected value, step, timestamp, run identity, and required metadata locally.
 
-A checkpoint retry's first step for each metric replaces earlier history at and above that step. With sparse evaluations, the kept prefix can extend beyond the checkpoint. A gate reads the merged metric history, and an omitted param or tag can come from the newest earlier run that logged it. A constraint can also use an earlier metric the retry omits.
+A checkpoint retry's first step for each metric replaces earlier history at and above that step. With sparse evaluations, the kept prefix can extend beyond the checkpoint. MLflow can still serve a soft-deleted attempt's history, which PhaseSweep reads after verifying its identity. Uploads to that run wait until you restore it. A gate reads the merged metric history, and an omitted param or tag can come from the newest earlier run that logged it. A constraint can also use an earlier metric the retry omits.
 
 - A bound retry with no trainer metrics can use the objective's selected point from earlier runs. Evidence names the run holding that point, and the retry's own run receives the outcome projection.
 - A bound retry that logged other metrics, MLflow's `system/` ones aside, but omitted the objective has nothing to score. An empty retry also has nothing to score if the earlier history lacks the selected point.

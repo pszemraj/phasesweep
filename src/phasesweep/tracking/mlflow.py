@@ -403,16 +403,17 @@ def identity_tags(binding: Mapping[str, object]) -> dict[str, str]:
     }
 
 
-def verify_remote(run: _SdkRun, binding: RunBinding) -> None:
+def verify_remote(run: _SdkRun, binding: RunBinding, *, require_active: bool = True) -> None:
     """Require a remote run to retain its exact experiment and attempt tags.
 
     :param _SdkRun run: Public MLflow Run entity.
     :param RunBinding binding: Locally recorded identity.
-    :raises ValueError: Remote identity contradicts the binding, or the run is deleted.
+    :param bool require_active: Refuse deletion when capturing the current attempt or writing.
+    :raises ValueError: Remote identity contradicts the binding, or a required active run is deleted.
     """
     run_id = binding["run_id"]
     recorded = run.info.run_id == run_id and run.info.experiment_id == binding["experiment_id"]
-    if recorded and run.info.lifecycle_stage != "active":
+    if recorded and require_active and run.info.lifecycle_stage != "active":
         raise ValueError(f"MLflow run {run_id} is deleted.")
     if not recorded or not _carries_identity(run, binding):
         raise ValueError(f"MLflow run {run_id} is not the run PhaseSweep recorded.")
@@ -728,6 +729,7 @@ def _capture(client: _SdkClient, request: CaptureRequest) -> JsonObject:
     from phasesweep.evidence.models import MlflowExtractor, MlflowRequiredGate
 
     query, own, earlier = request["query"], request["binding"], request["earlier"]
+    borrowed = own is None
     if own is not None:
         binding = own
     else:
@@ -749,14 +751,14 @@ def _capture(client: _SdkClient, request: CaptureRequest) -> JsonObject:
     stop = request["timeout_at"] - reserve
     while True:
         run = client.get_run(binding["run_id"])
-        verify_remote(run, binding)
-        if run.info.status == "RUNNING" and binding["run_mode"] == "managed":
+        finish = run.info.status == "RUNNING" and binding["run_mode"] == "managed"
+        verify_remote(run, binding, require_active=not borrowed or finish)
+        if finish:
             client.set_terminated(binding["run_id"], status="FINISHED")
             run = client.get_run(binding["run_id"])
             verify_remote(run, binding)
         status = run.info.status
         # A borrowed run is read whatever its status, as the trial's other earlier runs are.
-        borrowed = own is None
         if readable_run_state(status, binding["run_mode"], run.data.tags, borrowed=borrowed):
             selections = {
                 identity: MlflowExtractor.model_validate(specification)
@@ -777,7 +779,7 @@ def _capture(client: _SdkClient, request: CaptureRequest) -> JsonObject:
                     prior_run = run
                 else:
                     prior_run = client.get_run(prior["run_id"])
-                    verify_remote(prior_run, prior)
+                    verify_remote(prior_run, prior, require_active=False)
                 earlier_metrics.update(prior_run.data.metrics)
                 params.update((k, v) for k, v in prior_run.data.params.items() if k in gate_params)
                 tags.update((k, v) for k, v in prior_run.data.tags.items() if k in gate_tags)
@@ -857,7 +859,7 @@ def _capture(client: _SdkClient, request: CaptureRequest) -> JsonObject:
                         == (point["step"], point["timestamp"], point["value"])
                     )
             final = client.get_run(binding["run_id"])
-            verify_remote(final, binding)
+            verify_remote(final, binding, require_active=not borrowed)
             if borrowed and final.info.status != status:
                 # The stand-in changed under the read, so its history may have grown: the
                 # observations and the status must come from one reading of the run. A run's
