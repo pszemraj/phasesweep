@@ -68,6 +68,8 @@ class AdoptionPlan:
 
     #: Rows taken from other phases anywhere in the run that fill a slot, by the phase that trained them.
     taken: Mapping[str, int]
+    #: Whether the source trials differ between the two re-read projections.
+    conditional_takes: bool
     #: Rows adopted before the first launch, by kind.
     adoption: Adoption
     #: Rows adopted anywhere in the run, before or after a launch, by kind, from the projection
@@ -175,6 +177,7 @@ def plan_adoption(
     taken = complete.whole_run.taken
     return AdoptionPlan(
         taken=Counter(taken[number].phase for number in taken.keys() - waiting),
+        conditional_takes=taken != failed.whole_run.taken,
         adoption=complete.adoption,
         # A re-read in either projection is pending.
         whole_run=max(complete.whole_run, failed.whole_run, key=lambda run: run.rereads),

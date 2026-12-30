@@ -20,7 +20,7 @@ from tests.conftest import (
     write_launching_trainer,
     write_xy_trainer,
 )
-from tests.plan_helpers import most_launches, plan_total
+from tests.plan_helpers import most_launches, plan_lines, plan_total
 from tests.recovery_helpers import PhasesweepRuns
 
 pytestmark = pytest.mark.integration
@@ -209,6 +209,14 @@ def test_a_failed_reread_leaves_the_retry_for_training(
     assert winners["c"].params["x"] == (1 if donor_scores else 3)
     assert len(log.read_text().splitlines()) == 4
 
+    with caplog.at_level(logging.INFO):
+        caplog.clear()
+        run_experiment(
+            parent_child_experiment(tmp_path, trainer, parent=first, child=second), dry_run=True
+        )
+    assert plan_total(caplog) == "would launch 0 trials"
+    assert "p  would take 1 trial from c if every re-read scores" in plan_lines(caplog)
+
     (tmp_path / "saves").touch()
     first["n_trials"] = 3
     raised = parent_child_experiment(tmp_path, trainer, parent=first, child=second)
@@ -216,6 +224,7 @@ def test_a_failed_reread_leaves_the_retry_for_training(
         caplog.clear()
         run_experiment(raised, dry_run=True)
     assert most_launches(caplog, "p") == 1
+    assert "p  would launch 0 to 1 trial, depending on the re-read results" in plan_lines(caplog)
     for _ in range(2):
         assert run_experiment(raised)["p"].params == {"x": 1}
         assert len(log.read_text().splitlines()) == 5

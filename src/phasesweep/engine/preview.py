@@ -684,15 +684,22 @@ def _preview_adoption(
     elif source is not None and source.get_trials(deepcopy=False):
         _validate_selection_evidence(experiment, {phase.name: source})
     stops = bool(refusals)
+    taken = {} if plan.open_draws or plan.partial else plan.taken
+    if taken and plan.conditional_takes:
+        # Only unconditional takes belong in the total.
+        trials_taken = plural(sum(taken.values()), "trial")
+        out.notes.append(
+            f"would take {trials_taken} from {and_list(sorted(taken))} if every re-read scores"
+        )
+        taken = {}
     if most == 0:
         winner = standing[0][2]
         if winner is None or plan.unread:
             winner = _placeholder_winner(phase, inherited_winners)
         condition = _IF_A_WINNER_IS_LEFT if stops else ""
-        taken = {} if plan.partial else plan.taken
         out.verdict = (
             _launch_verdict(0, 0, own, taken) + condition
-            if taken
+            if taken or (plan.conditional_takes and not plan.partial)
             else _nothing_to_run(phase, study, finished, partial=plan.partial, condition=condition)
         )
         return PhasePreview(winner=winner, launches=0, reruns=0, taken=taken, stops=stops)
@@ -711,7 +718,7 @@ def _preview_adoption(
         reached=reached and not stops,
         open_takes=addressed.open_takes,
         conditional_reruns=retries,
-        taken={} if plan.open_draws else plan.taken,
+        taken=taken,
         open_draws=plan.open_draws,
         surviving=addressed.surviving,
     )
