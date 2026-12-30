@@ -99,7 +99,7 @@ Both lanes run on Linux and macOS and together cover the same cases as plain `py
 Rerun only failing node IDs serially before diagnosing them. If contention could have caused a failure, wait for an idle machine for the rerun. The duration-report options work in both lanes. Default `addopts` already include `-q`, so use another `-q` only when you want to hide the final count.
 
 > [!NOTE]
-> A command-line `-m` replaces the default live and reference-trainer exclusions. For example, use `-m "integration and not live and not reference_trainers"` to run ordinary integration tests.
+> A command-line `-m` replaces the default exclusions. The [reference trainer tests](#reference-trainers) also carry `integration`. Use `-m "integration and not live and not reference_trainers"` for ordinary integration tests.
 
 `@pytest.mark.live` tests use real host hardware or a live external service. The [GPU discovery test](../tests/test_gpu_pool.py) checks index 0 against `nvidia-smi` and skips if the utility or CUDA devices are absent.
 
@@ -111,8 +111,6 @@ Install the W&B SDK and use credentials with write access to the named project. 
 PHASESWEEP_WANDB_ENTITY=YOUR_ENTITY PHASESWEEP_WANDB_PROJECT=YOUR_PROJECT \
   pytest -m live tests/test_wandb_live.py
 ```
-
-The separately run [reference trainer tests](#reference-trainers) also carry `integration`, so `pytest -m integration` selects them.
 
 A test is `@pytest.mark.integration` when it manages real processes, waits on wall-clock time, drives a multi-step durable recovery workflow, or is otherwise slow: its call phase takes at least one second. Everything else stays in the fast tier, including engine runs with quick trainers, such as `run_experiment` over an `echo` trainer, which spawn their subprocess inside the package.
 
@@ -223,14 +221,14 @@ Within `phasesweep.engine`, responsibilities map to modules as follows:
 
 `mcp.recovery.recover_run` implements [operator recovery](mcp.md#run-state-and-recovery); the CLI owns its arguments and rendering.
 
-On an existing tree, the run [claims the ledger](invariants.md#lock-and-ledger-order) before checking for [surviving trainers](invariants.md#54-a-run-waits-for-a-killed-runs-trainers-before-recovery). On a fresh tree, the [trainer readiness check](invariants.md#11-only-work-claims-a-generation-after-every-check-that-could-refuse-it) moves ahead of the experiment lock so a missing program leaves no artifacts.
+The run [claims the ledger](invariants.md#lock-and-ledger-order) before checking for [surviving trainers](invariants.md#54-a-run-waits-for-a-killed-runs-trainers-before-recovery). The artifact root's binding determines [when the run checks trainer readiness](invariants.md#11-only-work-claims-a-generation-after-every-check-that-could-refuse-it).
 
 ```mermaid
 flowchart TD
     cli["CLI or detached MCP runner"] --> run["run.run_experiment"]
     run --> locks["take experiment lock and check the host sweep guard"]
     locks --> ledger["validate and claim the ledger"]
-    ledger --> readiness["existing tree only: check trainer readiness for reachable phases without studies"]
+    ledger --> readiness["check trainer readiness for reachable phases without studies if the root is bound"]
     readiness --> left{"registered attempts?"}
     left -->|yes| wait["check refusals, stop unused trainers and await the ones the run needs"]
     wait --> preflight["recover attempts and check continuation"]

@@ -28,7 +28,7 @@ phasesweep status mlflow.yaml
 
 To adapt the template, replace the command, `trainer_config`, and objective key. Replace or remove the demo `cost` constraint and `mlflow_required` gates. Remove both `gpu_policy: none` entries for [GPU leasing](runtime.md#gpu-isolation).
 
-The packaged [trainer](../src/phasesweep/examples/mlflow_train.py) logs through the native MLflow API. Its three CPU trials select `model.depth=2` with loss 9, then `optimizer.rate=3` with loss 0 at that depth. The two phases [share one of those runs](#shared-runs-and-winner-tags).
+The packaged [trainer](../src/phasesweep/examples/mlflow_train.py) logs through the native MLflow API. Its three CPU trainer launches select `model.depth=2` with loss 9, then `optimizer.rate=3` with loss 0 at that depth. The two phases [share one of those runs](#shared-runs-and-winner-tags).
 
 For real training on a GPU, see the [Tiny Decoder MLflow smoke](../examples/tiny_decoder_enwik8/README.md#native-mlflow-gpu-smoke).
 

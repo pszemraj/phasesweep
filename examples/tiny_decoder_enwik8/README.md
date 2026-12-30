@@ -42,7 +42,7 @@ phasesweep run examples/tiny_decoder_enwik8/experiment.yaml
 phasesweep show-winners examples/tiny_decoder_enwik8/experiment.yaml
 ```
 
-The journal is `examples/tiny_decoder_enwik8/runs/phases.journal`. Trial directories and [attempt logs](../../docs/runtime.md#output-layout) are under `runs/trials/tiny_decoder_enwik8_hparams/` beside the journal.
+The journal is `examples/tiny_decoder_enwik8/runs/phases.journal`. Trial directories and [attempt logs](../../docs/runtime.md#output-layout) are under `examples/tiny_decoder_enwik8/runs/trials/tiny_decoder_enwik8_hparams/` beside the journal.
 
 The example sweeps only supported trainer controls. The upstream template does not expose warmup ratio or grouped-query attention, and its SwiGLU feedforward rounds hidden width to a multiple of 256. At `dim: 128`, `ffn_dim_multiplier` values up to 2.0 therefore build the same 256-wide feedforward layer.
 
