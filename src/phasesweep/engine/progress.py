@@ -232,10 +232,10 @@ def _log_reruns(
     from phasesweep.engine.study_policy import _rerun_slots
 
     rows = study.get_trials(deepcopy=False)
-    launching = {row.number for row in _rerun_slots(rows, phase)}
+    root = _experiment_dir(experiment)
+    launching = {row.number for row in _rerun_slots(rows, phase, root=root)}
     reruns = [rerun for rerun in reruns if rerun in launching]
     trials = {trial.number: trial for trial in rows}
-    root = _experiment_dir(experiment)
     for rerun in reruns:
         source = _rerun_source(trials, trials[rerun], root)
         if source is None:

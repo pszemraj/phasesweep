@@ -706,6 +706,50 @@ def test_a_raised_per_trial_timeout_continues_a_study_its_timeouts_stopped(
     ]
 
 
+@pytest.mark.integration
+@pytest.mark.parametrize("sampler", ["random", "tpe"])
+def test_a_raised_continuous_target_resumes_crashed_draws_that_saved_work(
+    tmp_path: Path, sampler: str
+) -> None:
+    """A raise uses the crashed trainers' checkpoints first and spends other slots on new draws."""
+    restored = tmp_path / "restored.txt"
+    trainer, launches = write_launching_trainer(
+        tmp_path,
+        f"""
+        checkpoint = out.with_name("step")
+        step = int(checkpoint.read_text()) if checkpoint.exists() else 0
+        if launch in (2, 4, 6):
+            if launch != 6:
+                checkpoint.write_text("90")
+            raise SystemExit(1)
+        with Path({str(restored)!r}).open("a") as log:
+            print(step, file=log)
+        checkpoint.write_text("100")
+        print(f"x={{100 - step}}")
+        """,
+    )
+    phase = Phase(
+        name="p",
+        n_trials=6,
+        sampler=Sampler.model_validate({"type": sampler, "seed": 0}),
+        search_space={"x": FloatParam(type="float", low=0.001, high=0.1, log=True)},
+    )
+    original = make_experiment(persistent=tmp_path, trainer=trainer, phases=[phase])
+    assert run_experiment(original)["p"].metric == 100
+    assert count_launches(launches) == 6
+    raised = original.model_copy(update={"phases": [phase.model_copy(update={"n_trials": 9})]})
+
+    winner = run_experiment(raised)["p"]
+
+    trials = phase_trials(raised, "p")
+    assert count_launches(launches) == 9
+    assert restored.read_text().splitlines() == ["0", "0", "0", "90", "90", "0"]
+    assert [trial.user_attrs.get(RERUN_OF_ATTR) for trial in trials[6:]] == [1, 3, None]
+    assert trials[6].params == trials[1].params
+    assert trials[7].params == trials[3].params
+    assert winner.metric == 10
+
+
 def _failure_limited_grid(
     tmp_path: Path, trainer: Path, *, allow_incomplete_on_timeout: bool
 ) -> Experiment:
