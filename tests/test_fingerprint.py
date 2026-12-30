@@ -73,18 +73,14 @@ def _with_trial_target(experiment: Experiment, n_trials: int) -> Experiment:
 
 
 @pytest.mark.parametrize(
-    ("later", "step"),
-    [
-        ([{}], FRESH_STUDY),
-        ([{}, {"steps": 5}], FRESH_STUDY),
-        ([{"steps": 5}], "set the new one(s) in the phase's `fixed_overrides`"),
-    ],
+    "later",
+    [[{}], [{}, {"steps": 5}], [{"steps": 5}]],
     ids=["read-by-all", "read-by-two-of-three", "read-by-one"],
 )
 def test_a_changed_trainer_value_names_what_trains_again(
-    tmp_path: Path, later: list[TrainerValues], step: str
+    tmp_path: Path, later: list[TrainerValues]
 ) -> None:
-    """Each phase that reads the value would be refused in turn, so a new experiment trains them in one run. When only the refused phase reads it, fixing the value there keeps the others' trials."""
+    """A local override preserves every phase that still needs the original value."""
     trainer = write_constant_trainer(tmp_path)
     others = [
         Phase(name=f"q{index}", n_trials=1, gpu_policy="none", fixed_overrides=fixed)
@@ -99,7 +95,7 @@ def test_a_changed_trainer_value_names_what_trains_again(
     with pytest.raises(StudyFingerprintMismatchError) as refused:
         run_experiment(experiment.model_copy(update={"trainer_config": {"steps": 2}}))
 
-    assert str(refused.value.remediation).endswith(f"or {step}.")
+    assert "in `fixed_overrides` for the phases that need them" in str(refused.value.remediation)
 
     with pytest.raises(StudyFingerprintMismatchError, match="1 -> <absent>") as removed:
         run_experiment(experiment.model_copy(update={"trainer_config": {}}))

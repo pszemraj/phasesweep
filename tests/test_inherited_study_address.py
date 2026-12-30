@@ -241,6 +241,54 @@ def _sum_trainer(tmp_path: Path) -> tuple[Path, Path]:
 
 
 @pytest.mark.integration
+def test_a_changed_base_refuses_before_training_a_renamed_parent(tmp_path: Path) -> None:
+    """A changed z reaches the child regardless of which x its renamed parent selects."""
+    trainer, calls = _sum_trainer(tmp_path)
+    initial = _chain(tmp_path, trainer, middle=False, sampler="grid")
+    run_experiment(initial)
+    trained = _calls(calls)
+    first, last = initial.phases
+    renamed = initial.model_copy(
+        update={
+            "trainer_config": {**initial.trainer_config, "z": 1},
+            "phases": [
+                first.model_copy(update={"name": "renamed"}),
+                last.model_copy(update={"inherits": ["renamed"]}),
+            ],
+        }
+    )
+    for dry in (True, False):
+        with pytest.raises(StudyFingerprintMismatchError, match="trainer_config.z"):
+            run_experiment(renamed, dry_run=dry)
+        assert _calls(calls) == trained
+
+
+@pytest.mark.integration
+def test_pinning_an_inserted_parents_winner_keeps_the_matching_search(tmp_path: Path) -> None:
+    """An earlier standalone study cannot hide the trials trained under the inserted parent."""
+    trainer, calls = _sum_trainer(tmp_path)
+    chain = _chain(tmp_path, trainer, middle=True, sampler="grid", zs=(1, 2))
+    _, middle, last = chain.phases
+    alone = chain.model_copy(update={"phases": [last.model_copy(update={"inherits": []})]})
+    run_experiment(alone)
+    inserted = chain.model_copy(
+        update={"phases": [middle.model_copy(update={"inherits": []}), last]}
+    )
+    winner = run_experiment(inserted)["last"]
+    assert winner.effective_overrides["z"] == 1
+    trained = _calls(calls)
+    pinned = alone.model_copy(update={"trainer_config": {**alone.trainer_config, "z": 1}})
+    run_experiment(pinned, dry_run=True)
+    assert run_experiment(pinned)["last"].attempt_id == winner.attempt_id
+    assert _calls(calls) == trained
+    with pytest.raises(StudyFingerprintMismatchError, match="trainer_config.z"):
+        run_experiment(
+            pinned.model_copy(update={"trainer_config": {**alone.trainer_config, "z": 9}})
+        )
+    assert _calls(calls) == trained
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize("sampler", ["grid", "tpe"])
 def test_a_phase_inserted_or_removed_at_the_base_value_retrains_nothing_after_it(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, sampler: str

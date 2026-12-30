@@ -1324,10 +1324,11 @@ def _verify_reached_identities(
     """
     reached = []
     for _, phase in experiment.phases_from(from_phase):
+        found = lineage.own(phase, studies.get(phase.name, ()))
         if phase.name in unresolved or any(parent not in winners for parent in phase.inherits):
+            refuse_changed_training(experiment, phase, None, found)
             continue
         inherited = _inherited_override_payload(phase, winners)
-        found = lineage.own(phase, studies.get(phase.name, ()))
         study = study_named(found, lineage.phase_study_name(phase, inherited))
         if study is None or not study.get_trials(deepcopy=False):
             # A search edit can give the phase an empty address beside incompatible training.

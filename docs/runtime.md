@@ -493,7 +493,7 @@ The following changes keep the same study.
 - **`storage` and `workdir`,** which locate the ledger and artifact tree.
 - **The `mlflow` block:** the [MLflow target check](mlflow.md#configure-the-source-experiment) judges its address, experiment selector and `run_mode` by where the recorded runs are.
 
-Any other change is refused. The refusal lists up to ten changed dotted paths with their old and new values, shortens long values and counts the rest. An `env` value whose name looks like a credential reads `<hidden>`. The `fix:` line gives the edit that continues the study and where the change can go instead: the phase's `fixed_overrides` for a new or changed `trainer_config` value only that phase reads, else a new `experiment`, which [trains everything again](#storage-and-locks). To use another `trainer_config` value only from a new phase on, set it in that phase's `fixed_overrides`.
+Any other change is refused. The refusal lists up to ten changed dotted paths with their old and new values, shortens long values and counts the rest. An `env` value whose name looks like a credential reads `<hidden>`. For a new or changed `trainer_config` value, restore the recorded base and set `fixed_overrides` in the phases that need the new value. Removing a key or changing another training setting can require a new `experiment`, which [trains everything again](#storage-and-locks).
 
 The study records whether `execution.inherit_env` is `all`. The [trainer contract](config.md#trainer-contract) explains which explicit and inherited values the trial environment comparison checks.
 

@@ -178,7 +178,7 @@ def test_a_changed_shared_value_is_answered_by_fixing_it_in_the_one_phase_that_r
         r"^Study 't::b(::[0-9a-f]{16})?' was created .* Changed: trainer_config\.k: 0 -> 5\.$",
     )
     assert isinstance(refusal, StudyFingerprintMismatchError)
-    assert "set the new one(s) in the phase's `fixed_overrides`" in str(refusal.remediation)
+    assert "in `fixed_overrides` for the phases that need them" in str(refusal.remediation)
     fixed = reader.model_copy(update={"fixed_overrides": {"k": 5}})
     followed = _persistent(tmp_path, setter, fixed).model_copy(update=changed)
 

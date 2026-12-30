@@ -16,6 +16,7 @@ from phasesweep.config.common import TRACKER_READ_CONTROLS
 from phasesweep.config.composition import (
     effective_inherited,
     inherited_baselines,
+    local_keys,
     parent_layer,
     plan_replaced_keys,
     replaced_keys,
@@ -1196,25 +1197,41 @@ def _without_names(payload: JsonObject, names: frozenset[str]) -> JsonObject:
 def refuse_changed_training(
     experiment: Experiment,
     phase: Phase,
-    inherited: Mapping[str, JsonValue],
+    inherited: Mapping[str, JsonValue] | None,
     others: Sequence[optuna.Study],
 ) -> None:
-    """Refuse to start a phase again beside its trials when more than its draws, reading or inherited values changed.
+    """Refuse incompatible training before spending trials on the phase or its parents.
 
-    A new study would hide such a change, which its addressed study refuses.
+    While parents are unresolved, compare the settings independent of their choice under
+    each recorded parent layer. A different set of inherited keys needs the actual winner.
 
     :param Experiment experiment: Current config.
-    :param Phase phase: The phase, whose addressed study holds no trials.
-    :param Mapping[str, JsonValue] inherited: The parent layer it inherits now.
+    :param Phase phase: The phase to check.
+    :param Mapping[str, JsonValue] | None inherited: Its parent layer, or None before selection.
     :param Sequence[optuna.Study] others: The phase's other studies, oldest first.
-    :raises StudyFingerprintMismatchError: Every study with these inherited values has another training identity.
+    :raises StudyFingerprintMismatchError: The edit would leave the phase's training behind.
     """
-    values = _inherited_values(phase, inherited)
+    if not others:
+        return
+    values = _inherited_values(phase, inherited) if inherited is not None else None
+    keys = (
+        replaced_keys_by_phase(experiment.phases)[experiment.phases.index(phase)]
+        - local_keys(phase)
+        if inherited is None
+        else None
+    )
+    alternatives = []
     refusal: StudyFingerprintMismatchError | None = None
     for study in reversed(others):
         record, trials = _recorded_identity(study), study.get_trials(deepcopy=False)
-        if record is None or not trials or not _same_value(_recorded_inheritance(record), values):
+        if record is None or not trials:
             continue
+        previous = _recorded_inheritance(record)
+        if values is not None and not _same_value(previous, values):
+            alternatives.append(study)
+            continue
+        if keys is not None and keys != previous.keys():
+            return
         try:
             _judge_record(
                 record,
@@ -1222,15 +1239,24 @@ def refuse_changed_training(
                 study.study_name,
                 experiment,
                 phase,
-                inherited,
+                previous if inherited is None else inherited,
                 recorded_root=study_recorded_root(study),
             )
         except StudyFingerprintMismatchError as exc:
             refusal = refusal or exc
         else:
             return
-    if refusal is not None:
-        raise refusal
+    if refusal is None:
+        return
+    if alternatives and inherited is not None:
+        # A removed parent can leave its winner in the base. Its child's other study
+        # already trained that input, even if the earlier standalone study did not.
+        from phasesweep.engine.trainings import redrawn_params
+
+        payload = _identity_payload(experiment, phase, inherited)
+        if any(redrawn_params(experiment, other, payload, phase) for other in alternatives):
+            return
+    raise refusal
 
 
 def _verify_recorded_identity(study: optuna.Study, experiment: Experiment, phase: Phase) -> None:
@@ -1271,19 +1297,6 @@ def _keys_a_phase_sets(dump: object) -> set[str]:
     return keys | {str(repeats["key"])} if isinstance(repeats, Mapping) else keys
 
 
-def _phases_reading(path: str, experiment: Experiment) -> int:
-    """Count the phases whose study holds a changed key, since each would be refused in turn.
-
-    :param str path: The changed experiment-level path in the refused phase's payload.
-    :param Experiment experiment: The config, whose phases can replace a ``trainer_config`` value.
-    :return int: The phases that neither set the key themselves nor inherit it.
-    """
-    return sum(
-        not any(f"{path}.".startswith(f"trainer_config.{key}.") for key in replaced)
-        for replaced in replaced_keys_by_phase(experiment.phases)
-    )
-
-
 def _mismatch_refusal(
     study_name: str,
     experiment: Experiment,
@@ -1314,15 +1327,15 @@ def _mismatch_refusal(
             restore = (
                 "Restore it and list the variables the trainer needs in `execution.inherit_env`"
             )
-        # A value the phase fixes is one of its draws, so the phases before it keep their trials.
-        own = all(
-            new is not _ABSENT
-            and path.startswith("trainer_config.")
-            and _phases_reading(path, experiment) == 1
-            for path, _old, new in changes
+        can_fix = all(
+            new is not _ABSENT and path.startswith("trainer_config.") for path, _old, new in changes
         )
-        other = "set the new one(s) in the phase's `fixed_overrides`" if own else FRESH_STUDY
-        step = PathFreeStep(f"{restore}, or {other}.")
+        if can_fix:
+            step = PathFreeStep(
+                f"{restore} and set the new value(s) in `fixed_overrides` for the phases that need them."
+            )
+        else:
+            step = PathFreeStep(f"{restore}, or {FRESH_STUDY}.")
     return StudyFingerprintMismatchError(
         f"Study {study_name!r} was created with a different config. Changed: "
         f"{capped_listing(entries)}.",
