@@ -1058,6 +1058,31 @@ def test_split_mixed_search_keeps_the_best_matching_measurement(sweep: _Sweep) -
     assert sweep.launches() == before
 
 
+@pytest.mark.parametrize("base", [{"x": 0, "width": 0}, {"x": 0}, {"x": 3}])
+def test_switching_search_keys_keeps_the_matching_base_configuration(
+    sweep: _Sweep, base: dict[str, int]
+) -> None:
+    """A partial search over a different key keeps only the trial matching the new trainer input."""
+    original = run_experiment(sweep.experiment(_grid("p", 0, 1)))["p"]
+    before = sweep.launches()
+    changed = _grid(
+        "p",
+        n_trials=2,
+        search_space={"width": {"type": "categorical", "choices": [0, -1, -2]}},
+        allow_partial_grid=True,
+    )
+
+    edited = sweep.experiment(changed).model_copy(update={"trainer_config": base})
+    winner = run_experiment(edited)["p"]
+    if base["x"] == 0:
+        assert winner.params == {"width": 0}
+        assert winner.attempt_id == original.attempt_id
+        assert sweep.launches() == [*before, (0, False)]
+    else:
+        assert winner.attempt_id != original.attempt_id
+        assert sweep.launches() == [*before, (3, False), (3, False)]
+
+
 def test_reintroduced_seeded_search_continues_its_matching_draw(sweep: _Sweep) -> None:
     """A seeded draw under a reused name can continue a checkpoint owned by the renamed search."""
     original = _range("lr", 1, 9)

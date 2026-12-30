@@ -497,7 +497,7 @@ class _Edit:
 
         - Each phase is the one that the cheapest reading makes it, and where that leaves a doubt another one as well (:meth:`_goes_on_too`).
         - It takes over an earlier search that was split or merged into it (:meth:`_takes_over`).
-        - One that has no former phase yet is the last one with its name if no other phase is that and one of the two fixes a value that the other searches.
+        - A phase left without a match can continue the unclaimed search of its name even across a change of keys. The trainer base can supply the keys that only one searches. The resolved trainer inputs decide which trials actually fit.
 
         :return dict[str, list[_Place]]: The earlier phases by phase name.
         """
@@ -524,7 +524,7 @@ class _Edit:
                 held = [*chain(*formers.values())]
                 named = [past for past in self.last if past.place[1] == name]
                 found += [
-                    past for past in named[:1] if past not in held and self._settles(past, name)
+                    past for past in named[:1] if past not in held and self._meets(past, name)
                 ]
         return {name: [past.place for past in found] for name, found in formers.items()}
 
@@ -622,20 +622,6 @@ class _Edit:
         """
         old, new = self.old_boxes[past.place], self.boxes[name]
         return all(_share(old[key], new[key]) for key in old.keys() & new.keys())
-
-    def _settles(self, past: _Past, name: str) -> bool:
-        """Say whether a phase and an earlier one can share a trial although they search other keys, as one of them fixes a value that the other searches.
-
-        :param _Past past: The earlier phase.
-        :param str name: The name of the phase.
-        :return bool: Whether they can.
-        """
-        old, new = self.old_boxes[past.place], self.boxes[name]
-        return self._agrees(past, name) and any(
-            isinstance(old[key], _Fixed) != isinstance(new[key], _Fixed)
-            and _share(old[key], new[key])
-            for key in old.keys() & new.keys()
-        )
 
 
 def _assign(names: Sequence[str], costs: Mapping[tuple[_Place, str], float]) -> dict[_Place, str]:
