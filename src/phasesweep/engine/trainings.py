@@ -347,23 +347,32 @@ class ParentLayer(NamedTuple):
             key: ran[key] for key in self.values.keys() - settled.keys() if key in ran
         }
 
-    def rules_out(self, trained: TrainedInput) -> bool:
-        """Say whether an input needs a selection that can no longer be made.
+    def selection(self, trained: TrainedInput) -> JsonObject | None:
+        """Find the selection the open parents would have to make for this trainer's input.
 
-        :param TrainedInput trained: What a trial's trainer received.
-        :return bool: Whether it needs one of :attr:`ruled_out`.
+        :param TrainedInput trained: The input of the surviving attempt.
+        :return JsonObject | None: The inherited keys for that selection, or None if it cannot win.
         """
         values = flatten_trainer_config(trained.values)
-        needed = {
-            mark: values[key]
-            for key, mark in self.values.items()
-            if isinstance(mark, str) and mark in self.marks and key in values
-        }
-        return any(
+        needed: JsonObject = {}
+        inherited = self.values.copy()
+        for key, mark in self.values.items():
+            if not isinstance(mark, str) or mark not in self.marks:
+                continue
+            if key not in values:
+                return None
+            axis = self.marks[mark]
+            value = draw_spelling(axis, values[key])
+            if not space_draws(axis, value):
+                return None
+            needed[mark] = inherited[key] = value
+        if any(
             each.keys() <= needed.keys()
             and all(_same_value(needed[mark], value) for mark, value in each.items())
             for each in self.ruled_out
-        )
+        ):
+            return None
+        return inherited
 
 
 #: What a phase without a parent inherits.
@@ -375,7 +384,6 @@ def redrawn_params(
     study: optuna.Study,
     payload: JsonObject,
     phase: Phase,
-    layer: ParentLayer = NO_PARENT,
     *,
     trials: Collection[optuna.trial.FrozenTrial] | None = None,
 ) -> dict[int, JsonObject]:
@@ -385,7 +393,6 @@ def redrawn_params(
     :param optuna.Study study: One of the phase's studies.
     :param JsonObject payload: The phase's current identity payload.
     :param Phase phase: The phase.
-    :param ParentLayer layer: What the phase inherits, if ``payload`` holds marks, so that a trial counts while some selection makes the phase draw it, defaults to no open value.
     :param Collection[optuna.trial.FrozenTrial] | None trials: A snapshot of the study's trials, or None to read them.
     :return dict[int, JsonObject]: The params by trial number, without the trials it no longer draws.
     """
@@ -402,12 +409,8 @@ def redrawn_params(
             trained = trained_input(source, json_object(trial.params))
             if trained is None:
                 continue
-            params = (
-                may_draw(payload, phase, trained, layer.marks)
-                if layer.marks
-                else drawn_params(payload, phase, trained)
-            )
-            if params is not None and not layer.rules_out(trained):
+            params = drawn_params(payload, phase, trained)
+            if params is not None:
                 found[trial.number] = params
     return found
 

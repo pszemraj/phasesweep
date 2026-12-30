@@ -187,32 +187,58 @@ def test_a_borrower_does_not_wait_for_a_retry_it_already_scored(sweep: _Sweep) -
     assert [x for x, _ in sweep.launches()[2:]] == [1, 2]
 
 
-@pytest.mark.parametrize("inherits", [True, False])
-def test_extending_repeats_waits_only_for_the_missing_member(sweep: _Sweep, inherits: bool) -> None:
+@pytest.mark.parametrize(
+    ("top_up", "source"),
+    [(False, "parent"), (False, "other"), (True, "parent"), (True, "fixed"), (True, "other")],
+)
+def test_extending_repeats_waits_only_for_the_missing_member(
+    sweep: _Sweep, source: str, top_up: bool
+) -> None:
     """An extra seed running at the winner completes its group. An unrelated value in range cannot."""
-    pair = _range("search", 0, 1, 0, 1).model_copy(update={"n_trials": 2})
-    x = run_experiment(sweep.experiment(pair))["search"].params["x"]
+
+    def phases(*seeds: int, widen: bool = False) -> list[Phase]:
+        """Let the parent try a worse width when the repeat set grows."""
+        widths = [8, 6] if widen else [8]
+        parent = _grid(
+            "parent",
+            n_trials=len(widths),
+            search_space={"width": {"type": "categorical", "choices": widths}},
+        )
+        search = _range("search", 0, 1, *seeds).model_copy(
+            update={"n_trials": len(seeds), "inherits": ["parent"] if top_up else []}
+        )
+        return [parent, search] if top_up else [search]
+
+    pair = phases(0, 1)
+    x = run_experiment(sweep.experiment(*pair))["search"].params["x"]
     assert isinstance(x, float)
+    inherits = source == "parent"
+    wanted = source != "other"
+    running = x if wanted else 0.1
     extra = Phase.model_validate(
         {
             "name": "extra",
             "n_trials": 1,
             "gpu_policy": "none",
             "inherits": ["search"] if inherits else [],
-            "fixed_overrides": {"seed": 2} if inherits else {"seed": 2, "x": 0.1},
+            "fixed_overrides": {"seed": 2}
+            if inherits
+            else {"seed": 2, "x": running, "width": 8 if top_up else 0},
         }
     )
-    sweep.stop_at(sweep.experiment(pair, extra), signal.SIGKILL, x if inherits else 0.1)
-    triple = _range("search", 0, 1, 0, 1, 2).model_copy(update={"n_trials": 3})
-    edited = sweep.experiment(triple)
-    assert read_trial_tables(edited).unsettled_trials.wanted == int(inherits)
-    if inherits:
+    sweep.stop_at(sweep.experiment(*pair, extra), signal.SIGKILL, running)
+    edited = sweep.experiment(*phases(0, 1, 2, widen=top_up))
+    assert read_trial_tables(edited).unsettled_trials.wanted == int(wanted)
+    if wanted:
         sweep.finish_waiting(edited)
     else:
         sweep.release()
         run_experiment(edited)
     assert sweep.launches().count((x, False)) == 3
-    assert len(sweep.launches()) == (3 if inherits else 4)
+    assert len(sweep.launches()) == (3 if wanted else 4) + 2 * top_up
+    before = sweep.launches()
+    run_experiment(edited)
+    assert sweep.launches() == before
 
 
 @pytest.mark.parametrize("name", ["lr", "rate"], ids=["same-name", "renamed"])

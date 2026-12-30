@@ -43,10 +43,7 @@ from phasesweep.engine.attempts import (
     _trial_attempt,
 )
 from phasesweep.engine.errors import StudyStorageUnavailableError
-from phasesweep.engine.fingerprints import (
-    _identity_payload,
-    _recorded_inheritance,
-)
+from phasesweep.engine.fingerprints import _identity_payload
 from phasesweep.engine.launch_environment import same_cohort
 from phasesweep.engine.ledger import copy_studies_for_recovery
 from phasesweep.engine.lineage import StudyLineage
@@ -63,7 +60,7 @@ from phasesweep.engine.state import (
     _unique_trial_outcomes,
 )
 from phasesweep.engine.taking import lend
-from phasesweep.engine.trainings import ParentLayer, redrawn_params, training_pool
+from phasesweep.engine.trainings import ParentLayer, redrawn_params, trained_input, training_pool
 from phasesweep.errors import (
     OperatorAction,
     PhaseSweepError,
@@ -72,6 +69,7 @@ from phasesweep.errors import (
 )
 from phasesweep.run_report import progress_line
 from phasesweep.run_report import report as run_report
+from phasesweep.runtime.json import JsonObject, json_object
 from phasesweep.runtime.reaper import (
     PROCESS_IDENTITY_FILE,
     StaleProcessIdentity,
@@ -646,26 +644,51 @@ def _awaited(
     for phase, borrowed in consumers:
         if not trials:
             break
-        drawn, remaining = _drawn_running(
-            experiment, phase, study, lineage, layers[phase.name], trials, borrowed=borrowed
-        )
-        training: list[optuna.trial.FrozenTrial] = []
-        ended: list[optuna.trial.FrozenTrial] = []
-        for trial in drawn:
-            # Recovery words the refusal of a record that cannot be used.
-            with contextlib.suppress(ValueError, ProcessCleanupUncertainError):
-                state = _stale_trial_settlement(trial, None, root).state
-                (training if state == "INTERRUPTED" else ended).append(trial)
-        slots = max(0, remaining - len(ended))
-        if len(training) > slots:
-            named = _study_phase(study.study_name)
-            assert named is not None
-            overflow = {row.number for row, *_ in _live(experiment, named[1], training)[slots:]}
-            training = [trial for trial in training if trial.number not in overflow]
-        claimed = {trial.number for trial in (*training, *ended)}
-        trials = [trial for trial in trials if trial.number not in claimed]
-        producer = next(iter(continuing), None) if borrowed else phase
-        yield _Awaited(phase, training, ended, slots, producer)
+        for inherited, group in _selections(study, layers[phase.name], trials):
+            drawn, remaining = _drawn_running(
+                experiment, phase, study, lineage, inherited, group, borrowed=borrowed
+            )
+            training: list[optuna.trial.FrozenTrial] = []
+            ended: list[optuna.trial.FrozenTrial] = []
+            for trial in drawn:
+                # Recovery words the refusal of a record that cannot be used.
+                with contextlib.suppress(ValueError, ProcessCleanupUncertainError):
+                    state = _stale_trial_settlement(trial, None, root).state
+                    (training if state == "INTERRUPTED" else ended).append(trial)
+            slots = max(0, remaining - len(ended))
+            if len(training) > slots:
+                named = _study_phase(study.study_name)
+                assert named is not None
+                overflow = {row.number for row, *_ in _live(experiment, named[1], training)[slots:]}
+                training = [trial for trial in training if trial.number not in overflow]
+            claimed = {trial.number for trial in (*training, *ended)}
+            trials = [trial for trial in trials if trial.number not in claimed]
+            producer = next(iter(continuing), None) if borrowed else phase
+            yield _Awaited(phase, training, ended, slots, producer)
+
+
+def _selections(
+    study: optuna.Study, layer: ParentLayer, trials: list[optuna.trial.FrozenTrial]
+) -> Iterator[tuple[JsonObject, list[optuna.trial.FrozenTrial]]]:
+    """Group survivors by the parent selection that could use them.
+
+    The producer may have searched or fixed a key the consumer inherits. Its
+    trainer input records the value even when it inherited nothing.
+
+    :param optuna.Study study: Study that holds the running trials.
+    :param ParentLayer layer: Parent values the receiving phase uses, with open selections marked.
+    :param list[optuna.trial.FrozenTrial] trials: The surviving trials.
+    :return Iterator: Each possible selection and the trials it leaves eligible.
+    """
+    if not layer.marks or (record := _recorded_identity(study)) is None:
+        yield layer.values, trials
+        return
+    groups: dict[str, tuple[JsonObject, list[optuna.trial.FrozenTrial]]] = {}
+    for trial in trials:
+        trained = trained_input(record["payload"], json_object(trial.params))
+        if trained is not None and (selection := layer.selection(trained)) is not None:
+            groups.setdefault(configuration_id(selection), (selection, []))[1].append(trial)
+    yield from groups.values()
 
 
 def _drawn_running(
@@ -673,7 +696,7 @@ def _drawn_running(
     phase: Phase,
     study: optuna.Study,
     lineage: StudyLineage,
-    layer: ParentLayer,
+    inherited: JsonObject,
     trials: list[optuna.trial.FrozenTrial],
     *,
     borrowed: bool,
@@ -684,38 +707,28 @@ def _drawn_running(
     :param Phase phase: Phase that goes on from ``study``.
     :param optuna.Study study: Study that holds the trials.
     :param StudyLineage lineage: Ownership in the same reading as the running trials.
-    :param ParentLayer layer: What the phase inherits before the run launches anything. While a parent has yet to select a value, a trial counts if some selection makes the phase draw its input.
+    :param JsonObject inherited: The parent selection under which these trials could be used.
     :param list[optuna.trial.FrozenTrial] trials: The trials.
     :param bool borrowed: Whether the phase uses this study like any other phase's.
     :return tuple[list[optuna.trial.FrozenTrial], int]: The trials, and how many the phase has left.
     """
-    record = _recorded_identity(study)
-    if record is None:
+    if _recorded_identity(study) is None:
         return trials, len(trials)
     continuous = distinct_trials(phase) is None
-    if borrowed and continuous and layer.marks:
-        # Until the parent selects its values there is no exact draw to match.
-        return [], 0
-    inherited = layer.supposing(_recorded_inheritance(record))
     everything = lineage.studies
     siblings = lineage.own(phase)
     name = lineage.phase_study_name(phase, inherited)
     addressed = study_named(siblings, name)
     draws = DrawHistory(() if addressed is None else addressed.get_trials(deepcopy=False))
-    # A continuing group's trainer can only help if its recorded parent values
-    # win again. Test the room for its group under that selection.
-    known_input = not layer.marks or (not borrowed and inherited.keys() == layer.values.keys())
-    project_draws = (
-        (borrowed or draws_whole_groups(phase))
-        and known_input
-        and (addressed is None or needs_results(addressed, experiment, phase, draws))
+    project_draws = (borrowed or draws_whole_groups(phase)) and (
+        addressed is None or needs_results(addressed, experiment, phase, draws)
     )
-    if layer.marks or study.study_name != name:
+    if study.study_name != name:
         # Another study takes a trial by the input it trained, running or finished.
-        payload = _identity_payload(experiment, phase, layer.values)
-        drawn = redrawn_params(experiment, study, payload, phase, layer)
+        payload = _identity_payload(experiment, phase, inherited)
+        drawn = redrawn_params(experiment, study, payload, phase, trials=trials)
         trials = [trial for trial in trials if trial.number in drawn]
-        if borrowed and not layer.marks and addressed is not None:
+        if borrowed and addressed is not None:
             # A free slot at another input cannot take a second score at this one.
             measured = {
                 configuration_id(row.params)
