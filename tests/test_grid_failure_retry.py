@@ -1081,7 +1081,7 @@ def test_an_all_crash_streak_names_the_cheapest_way_to_finish_its_target(
         )
         requested = cells * (repeats or 1)
         assert (
-            f"To cover all {requested} results instead, set phases[p].n_trials={requested + 5}."
+            f"For full coverage instead, phases[p].n_trials={requested + 5} runs the {requested} missing results."
             in str(stopped.value)
         )
     assert count_launches(calls) == 5
@@ -1166,7 +1166,7 @@ def test_grid_retry_queue_recovers_after_target_was_accepted(
         run_experiment(_grid(tmp_path, trainer, 2))
     raised = _grid(tmp_path, trainer, 3)
 
-    def fail_before_enqueue(*args: object) -> None:
+    def fail_before_enqueue(*args: object, root: Path) -> None:
         raise RuntimeError("stopped before enqueue")
 
     with monkeypatch.context() as patch:

@@ -1248,10 +1248,9 @@ def with_next_launch(
             if streak is not None and not draws.measured and raised.missing > remaining:
                 # The existing budget can still measure untried values after the trainer is fixed.
                 after_fix = "Then" if timed_out else "After fixing the trainer,"
-                return (
+                text = (
                     f"{text} {after_fix} phases[{phase.name}].max_consecutive_failures"
-                    f"={streak + 1} runs the {plural(remaining, 'remaining trial')}. "
-                    f"To cover all {raised.missing} results instead, set {key}={raised.n_trials}."
+                    f"={streak + 1} runs the {plural(remaining, 'remaining trial')}. For full coverage instead,"
                 )
         if raised.missing:
             return f"{text} {key}={raised.n_trials} runs the {plural(raised.missing, 'missing result')}."

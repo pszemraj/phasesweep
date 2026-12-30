@@ -24,9 +24,6 @@ from phasesweep.engine.selection import (
     _cost_advisory,
     select_winner,
 )
-from phasesweep.engine.state import (
-    TRIAL_OUTCOME_ATTR,
-)
 from phasesweep.mcp.redaction import winners_payload
 from phasesweep.mcp.snapshots import (
     INHERITED_ADVISORY_NOTE,
@@ -39,7 +36,6 @@ from tests.conftest import (
     invoke_cli,
     make_experiment,
     phase_study,
-    trial_outcome,
     write_experiment_config,
     write_trainer,
 )
@@ -72,6 +68,7 @@ def _edge_warnings(
             add_synthetic_trial(
                 study,
                 value=outcome,
+                outcome="success",
                 params=params,
                 distributions=distributions,
                 allocated=True,
@@ -79,13 +76,12 @@ def _edge_warnings(
                 trial_dir=f"/runs/p/trial_{number:05d}__attempt-{number}",
             )
             continue
-        failure = {TRIAL_OUTCOME_ATTR: trial_outcome(number + 1, "interrupted")}
         add_synthetic_trial(
             study,
             state=optuna.trial.TrialState.FAIL,
             params=params,
             distributions=distributions,
-            user_attrs=failure if outcome == "interrupted" else {},
+            outcome="interrupted" if outcome == "interrupted" else "failure",
         )
     with caplog.at_level(logging.WARNING, logger="phasesweep.engine.selection"):
         select_winner(study, experiment, phase_name="p")
