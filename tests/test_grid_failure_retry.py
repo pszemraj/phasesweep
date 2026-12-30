@@ -62,6 +62,7 @@ from tests.conftest import (
     phase_trials,
     study_name,
     trial_outcome,
+    write_call_indexed_trainer,
     write_experiment_config,
     write_flaky_trainer,
     write_launching_trainer,
@@ -111,7 +112,7 @@ def test_partly_failed_grid_retries_the_failed_cell_only(tmp_path: Path, repeats
         )
     else:
         assert run_experiment(original)["p"].metric == 1.0
-    assert len(calls.read_text().splitlines()) == 2
+    assert count_launches(calls) == 2
 
     raised = _grid(tmp_path, trainer, 3, repeats=repeats)
     assert run_experiment(raised)["p"].metric == 1.0
@@ -121,7 +122,7 @@ def test_partly_failed_grid_retries_the_failed_cell_only(tmp_path: Path, repeats
     assert trials[2].params != trials[1].params
     for target in (3, 4):
         assert run_experiment(_grid(tmp_path, trainer, target, repeats=repeats))["p"].metric == 1.0
-    assert len(calls.read_text().splitlines()) == 3
+    assert count_launches(calls) == 3
 
 
 @pytest.mark.integration
@@ -275,7 +276,7 @@ def test_a_value_that_always_crashes_beside_misread_ones_is_retried_once(
 
         trials = phase_trials(raised)
         assert trials[3].params == trials[0].params
-    assert len(calls.read_text().splitlines()) == 4
+    assert count_launches(calls) == 4
 
 
 _DEFAULT_X = bounded_metric(max=1.0)
@@ -637,7 +638,7 @@ def test_a_raise_past_a_streak_that_an_unread_result_ended_goes_on(
     assert plan_total(caplog).startswith("would launch 2 trials")
     run_experiment(raised)
 
-    assert len(calls.read_text().splitlines()) == 4 + 2
+    assert count_launches(calls) == 4 + 2
 
 
 @pytest.mark.integration
@@ -895,7 +896,7 @@ def test_a_dry_run_names_the_abort_that_a_changed_gate_leaves_standing(tmp_path:
     for dry_run in (True, False):
         with pytest.raises(PhaseSweepError, match=r"n_trials=4 runs the 2 missing results"):
             run_experiment(edited, dry_run=dry_run)
-    assert len(calls.read_text().splitlines()) == 2
+    assert count_launches(calls) == 2
 
 
 @pytest.mark.integration
@@ -1049,7 +1050,7 @@ def test_a_streak_that_left_trials_names_the_limit_that_runs_them(
     above = _shaped(tmp_path, trainer, 6, limit=limit + 1, **shape)
     run_experiment(above)
 
-    assert len(calls.read_text().splitlines()) == 6
+    assert count_launches(calls) == 6
     assert not any(RERUN_OF_ATTR in trial.user_attrs for trial in phase_trials(above))
 
 
@@ -1071,7 +1072,7 @@ def test_results_outside_the_bounds_of_a_random_search_are_offered_a_corrected_b
         )
     )
 
-    assert len(calls.read_text().splitlines()) == 2
+    assert count_launches(calls) == 2
 
 
 @pytest.mark.integration
@@ -1089,7 +1090,7 @@ def test_repeat_groups_the_bounds_leave_incomplete_name_the_bound(tmp_path: Path
             "the bounds. A corrected bound judges them again without retraining."
         )
     run_experiment(shaped(metric=bounded_metric(max=1000.0)))
-    assert len(calls.read_text().splitlines()) == 4
+    assert count_launches(calls) == 4
 
 
 @pytest.mark.integration
@@ -1110,12 +1111,12 @@ def test_a_fully_measured_grid_names_no_target_and_a_corrected_bound_settles_it(
         for error in (live.value, refused.value):
             assert str(error).endswith("corrected bound judges them again without retraining.")
             assert "n_trials" not in str(error)
-    assert len(calls.read_text().splitlines()) == 2
+    assert count_launches(calls) == 2
 
     assert run_experiment(attempt(2, metric=bounded_metric(max=1000.0)))["p"].metric == 100.0
-    assert len(calls.read_text().splitlines()) == 2
+    assert count_launches(calls) == 2
     assert run_experiment(attempt(3, high=3))["p"].metric == 0.5
-    assert len(calls.read_text().splitlines()) == 3
+    assert count_launches(calls) == 3
 
 
 @pytest.mark.integration
@@ -1137,7 +1138,7 @@ def test_grid_retry_queue_recovers_after_target_was_accepted(
             run_experiment(raised)
     assert len(phase_trials(raised)) == 2
     assert run_experiment(raised)["p"].metric == 1.0
-    assert len(calls.read_text().splitlines()) == 3
+    assert count_launches(calls) == 3
 
 
 @pytest.mark.integration
@@ -1161,7 +1162,7 @@ def test_grid_seed_audit_retries_only_its_failed_repeat(tmp_path: Path) -> None:
     assert run_experiment(recovered)["p"].metric == 1.0
     trials = phase_trials(recovered)
     assert trials[2].params == trials[0].params
-    assert len(calls.read_text().splitlines()) == 3
+    assert count_launches(calls) == 3
 
 
 def _seeded_random(
@@ -1201,7 +1202,7 @@ def test_seeded_random_retries_a_failed_repeat_member_in_its_group(tmp_path: Pat
     assert trials[3].params == trials[0].params
     assert winner.repeats is not None
     assert sorted(member["trial_number"] for member in winner.repeats["members"]) == [1, 2, 3]
-    assert len(calls.read_text().splitlines()) == 4
+    assert count_launches(calls) == 4
 
 
 @pytest.mark.parametrize(
@@ -1281,7 +1282,7 @@ def test_status_under_a_lowered_target_counts_the_trials_it_holds(
         with pytest.raises(NoFeasibleTrialError):
             run_experiment(experiment(target))
     assert run_experiment(experiment(5))["p"].metric == 1.0
-    assert len(calls.read_text().splitlines()) == 5
+    assert count_launches(calls) == 5
     config = write_experiment_config(tmp_path / "experiment.yaml", experiment(5))
 
     status = _lowered_target_status(config, 2, monkeypatch, capsys)
@@ -1290,7 +1291,7 @@ def test_status_under_a_lowered_target_counts_the_trials_it_holds(
     assert below.split()[0] == "trial"
 
     assert run_experiment(experiment(2))["p"].metric == 1.0
-    assert len(calls.read_text().splitlines()) == 5
+    assert count_launches(calls) == 5
 
 
 @pytest.mark.integration
@@ -1331,7 +1332,7 @@ def test_an_interrupted_member_retry_keeps_its_slot_when_the_target_rises(
         patch.setattr(phase_ops, "servicing_shutdown_signal", lambda: next(shutdowns, None))
         with pytest.raises(PhaseSweepError, match="interrupted trial left to rerun"):
             run_experiment(_seeded_random(tmp_path, trainer, 3, repeat_count=2))
-    assert len(calls.read_text().splitlines()) == 2
+    assert count_launches(calls) == 2
 
     raised = _seeded_random(tmp_path, trainer, 4, repeat_count=2)
     winner = run_experiment(raised)["p"]
@@ -1346,7 +1347,7 @@ def test_an_interrupted_member_retry_keeps_its_slot_when_the_target_rises(
     assert trials[3].user_attrs[RERUN_OF_ATTR] == 2
     assert winner.repeats is not None
     assert sorted(member["trial_number"] for member in winner.repeats["members"]) == [1, 3]
-    assert len(calls.read_text().splitlines()) == 3
+    assert count_launches(calls) == 3
 
 
 @pytest.mark.integration
@@ -1429,26 +1430,18 @@ def _scripted_trainer(
     tmp_path: Path, script: str, *, keeps_file_from: int = 0
 ) -> tuple[Path, Path]:
     """Write a trainer whose nth call fails for ``F``, prints ``nan``, which no pattern here reads, for ``N``, measures infeasible for ``I`` and feasible past the script or for any other letter. Calls from ``keeps_file_from`` on leave a ``model.bin``."""
-    calls = tmp_path / "calls.log"
-    trainer = write_trainer(
-        tmp_path / "trainer.py",
+    return write_call_indexed_trainer(
+        tmp_path,
         f"""
-        import os, sys
-        from pathlib import Path
-
-        calls = Path({str(calls)!r})
-        seen = len(calls.read_text().splitlines()) if calls.exists() else 0
-        with calls.open("a") as log:
-            log.write("run\\n")
+        import os
         step = {script!r}[seen] if seen < {len(script)} else "."
         if step == "F":
-            sys.exit(1)
+            raise SystemExit(1)
         if seen >= {keeps_file_from}:
             Path(os.environ["PHASESWEEP_TRIAL_DIR"], "model.bin").touch()
         print("x=" + {{"I": "100.0", "N": "nan"}}.get(step, "0.5"))
         """,
     )
-    return trainer, calls
 
 
 def _shaped(
@@ -1521,7 +1514,7 @@ def test_a_lowered_target_still_names_the_trials_a_raise_launches(tmp_path: Path
         run_experiment(shaped(4))
 
     run_experiment(shaped(6))
-    assert len(calls.read_text().splitlines()) == 6
+    assert count_launches(calls) == 6
 
 
 @pytest.mark.integration
@@ -1537,10 +1530,10 @@ def test_raised_failure_limit_runs_the_members_a_streak_left_unrun(tmp_path: Pat
         "Phase 'p' stopped after 3 of 6 trials: 3 consecutive trials failed or were outside the "
         f"bounds (max_consecutive_failures=3). {_ALL_OUTSIDE}"
     )
-    assert len(calls.read_text().splitlines()) == 3
+    assert count_launches(calls) == 3
 
     assert run_experiment(attempt(limit=4))["p"].metric == 0.5
-    assert len(calls.read_text().splitlines()) == 6
+    assert count_launches(calls) == 6
 
 
 @pytest.mark.integration
@@ -1560,10 +1553,10 @@ def test_a_measured_repeat_group_of_one_configuration_names_no_target(
         with pytest.raises(PhaseAbortRefusedError) as refused:
             run_experiment(attempt(target))
         assert str(refused.value).endswith(_ALL_OUTSIDE)
-    assert len(calls.read_text().splitlines()) == 3
+    assert count_launches(calls) == 3
 
     assert run_experiment(attempt(3, metric=bounded_metric(max=1000.0)))["p"].metric == 100.0
-    assert len(calls.read_text().splitlines()) == 3
+    assert count_launches(calls) == 3
 
 
 #: What closes the text of a phase stopped by a streak whose trials were all measured.

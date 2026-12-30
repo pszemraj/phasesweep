@@ -480,10 +480,14 @@ def disable_mlflow_telemetry() -> Iterator[None]:
 
 @pytest.fixture(autouse=True)
 def isolate_phasesweep_homes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep scaffold state and default caches inside test-owned directories."""
+    """Keep state, caches and host-wide locks inside each test's own directories."""
     monkeypatch.delenv("PHASESWEEP_HOME", raising=False)
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state-home"))
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache-home"))
+    lock_dir = tmp_path / "phasesweep-locks"
+    lock_dir.mkdir(mode=0o700)
+    lock_dir.chmod(0o700)
+    monkeypatch.setenv("PHASESWEEP_LOCK_DIR", str(lock_dir))
 
 
 @pytest.fixture(autouse=True)
@@ -492,15 +496,6 @@ def isolate_working_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     cwd = tmp_path / "cwd"
     cwd.mkdir()
     monkeypatch.chdir(cwd)
-
-
-@pytest.fixture(autouse=True)
-def isolate_phasesweep_lock_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep host-wide test locks inside each test's temp directory."""
-    lock_dir = tmp_path / "phasesweep-locks"
-    lock_dir.mkdir(mode=0o700)
-    lock_dir.chmod(0o700)
-    monkeypatch.setenv("PHASESWEEP_LOCK_DIR", str(lock_dir))
 
 
 @pytest.fixture(autouse=True)
@@ -1449,6 +1444,26 @@ def use_guardian_timing(
     return wrapper
 
 
+def write_call_indexed_trainer(tmp_path: Path, body: str) -> tuple[Path, Path]:
+    """Record the launch and expose its zero-based index to the trainer as ``seen``.
+
+    :param Path tmp_path: Directory holding the trainer and its call log.
+    :param str body: Trainer source that runs after recording the launch.
+    :return tuple[Path, Path]: Trainer script and call log.
+    """
+    calls = tmp_path / "calls.log"
+    prelude = textwrap.dedent(
+        f"""
+        from pathlib import Path
+        calls = Path({str(calls)!r})
+        seen = len(calls.read_text().splitlines()) if calls.exists() else 0
+        with calls.open("a") as log:
+            log.write("run\\n")
+        """
+    )
+    return write_trainer(tmp_path, prelude + textwrap.dedent(body)), calls
+
+
 def write_flaky_trainer(tmp_path: Path, *, failures: int, value: float = 1.0) -> tuple[Path, Path]:
     """Write a trainer that fails its first ``failures`` calls, then logs ``x=<value>``.
 
@@ -1457,23 +1472,14 @@ def write_flaky_trainer(tmp_path: Path, *, failures: int, value: float = 1.0) ->
     :param float value: The objective value every later invocation logs.
     :return tuple[Path, Path]: The trainer script and the log that gains one line per call.
     """
-    calls = tmp_path / "calls.log"
-    trainer = write_trainer(
-        tmp_path / "trainer.py",
+    return write_call_indexed_trainer(
+        tmp_path,
         f"""
-        import sys
-        from pathlib import Path
-
-        calls = Path({str(calls)!r})
-        seen = len(calls.read_text().splitlines()) if calls.exists() else 0
-        with calls.open("a") as log:
-            log.write("run\\n")
         if seen < {failures}:
-            sys.exit(1)
+            raise SystemExit(1)
         print("x={value}")
         """,
     )
-    return trainer, calls
 
 
 def write_constant_trainer(tmp_path: Path, *, key: str = "x", value: float = 0.5) -> Path:
