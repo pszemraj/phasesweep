@@ -1418,22 +1418,44 @@ def test_swapped_phases_share_winner(sweep: _Sweep, sampler: str) -> None:
 
 
 @pytest.mark.parametrize("sampler", ["tpe", "cmaes"])
+@pytest.mark.parametrize("parent", ["direct", "taken", "changed"])
 @pytest.mark.filterwarnings("error")
 def test_chained_search_launches_at_once(
-    sweep: _Sweep, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, sampler: str
+    sweep: _Sweep,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    sampler: str,
+    parent: str,
 ) -> None:
-    """A continuous search over a parent's baseline keeps both workers busy across the whole target."""
+    """Both workers stay busy whether the parent trained its winner, took it or changed the baseline."""
     caplog.set_level(logging.INFO)
+    phases = [_range("x", 0, 1)]
+    if parent != "direct":
+        phases.append(
+            Phase(
+                name="mid",
+                n_trials=1,
+                gpu_policy="none",
+                inherits=["x"],
+                fixed_overrides={"width": 0.25} if parent == "changed" else {},
+            )
+        )
     width = {"width": {"type": "float", "low": 0, "high": 1}}
-    fields = {"n_trials": 12, "n_jobs": 2, "allow_no_gpu_isolation": True, "inherits": ["x"]}
+    fields = {
+        "n_trials": 12,
+        "n_jobs": 2,
+        "allow_no_gpu_isolation": True,
+        "inherits": [phases[-1].name],
+    }
     second = Phase.model_validate(
         _range("width", 0, 1).model_dump()
         | {"search_space": width, "sampler": {"type": sampler, "seed": 0}, **fields}
     )
-    first = _range("x", 0, 1)
-    base = sweep.experiment(first).model_copy(update={"trainer_config": {"x": 0, "width": 0.0}})
-    both = base.model_copy(update={"phases": [first, second]})
-    run_experiment(base)
+    winners = run_experiment(sweep.experiment(*phases))
+    if parent == "taken":
+        assert winners["mid"].attempt_id == winners["x"].attempt_id
+    both = sweep.experiment(*phases, second)
+    before = len(sweep.launches())
     batches: list[int] = []
 
     def batch(
@@ -1450,8 +1472,9 @@ def test_chained_search_launches_at_once(
     run_experiment(both, dry_run=True)
     run_experiment(both)
 
-    assert "would launch 12 trials" in plan_total(caplog)
     assert batches == [12]
+    assert "would launch 12 trials" in plan_total(caplog)
+    assert len(sweep.launches()) - before == 12
 
 
 def test_child_of_split_search_goes_on(sweep: _Sweep) -> None:

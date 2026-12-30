@@ -129,7 +129,7 @@ def draws_by_result(
 ) -> bool:
     """Say whether results to come decide which known points the sampler draws.
 
-    A seeded search can revisit a winner retested by its parent or another phase after startup. A continuous search with only a parent's ordinary baseline can keep all workers busy.
+    A seeded search can revisit a point it once sampled and another phase retested. An ordinary baseline leaves all workers free, whoever trained it.
 
     :param Phase phase: The phase.
     :param Iterable[LentAttempt | _Candidate] | None lenders: Candidates offering results, or None for the sampler alone.
@@ -141,11 +141,7 @@ def draws_by_result(
         return True
     return phase.sampler.seed is not None and (
         lenders is None
-        or any(
-            each.retested or source.phase not in phase.inherits
-            for each in lenders
-            if (source := taken_from(each.owner.trial)) is not None
-        )
+        or any(each.retested and taken_from(each.owner.trial) is not None for each in lenders)
     )
 
 
@@ -284,8 +280,11 @@ def lend(
             """Project a draw onto the current continuous axes."""
             return tuple(row.params.get(key) for key in continuous)
 
+        # The seed follows the name even when a different search used it.
         sampled = {
-            point(row) for study in (*mine, *former) for row in study.get_trials(deepcopy=False)
+            point(row)
+            for study in (*lineage.by_phase.get(phase.name, ()), *former)
+            for row in study.get_trials(deepcopy=False)
         }
         attempts = [each._replace(retested=point(each.owner.trial) in sampled) for each in attempts]
     # Also those that only an earlier search of the phase went on from.
