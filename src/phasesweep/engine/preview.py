@@ -362,8 +362,10 @@ def _preview_ledger(
     _check_published_phase_studies(experiment, studies, from_phase=from_phase)
     for bound_study in (study for every in studies.values() for study in every):
         _check_study_artifact_root(bound_study, experiment, bound=recorded_root is not None)
+    # Recovery projections can live in separate per-phase stores. Resolve ownership from
+    # the intact ledger, as the live preflight does before it touches a surviving trainer.
     resume_ops._preflight_missing_reached_phase_environments(
-        experiment, studies, from_phase=from_phase
+        experiment, captured, from_phase=from_phase
     )
     replayed = replay_before_recovery(
         experiment, captured, from_phase=from_phase, run_deadline=None

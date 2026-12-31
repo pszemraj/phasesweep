@@ -571,6 +571,33 @@ def test_a_parallel_trainer_can_undo_an_abort_only_with_the_last_value(
     assert _launches(harness) == (2 if values == 2 else 2 + 2)
 
 
+def test_an_invalid_correction_after_a_crash_leaves_a_trainer_running(
+    harness: RerunHarness,
+) -> None:
+    """The corrected phase needs a fresh study, so check its command before stopping a removed phase's trainer."""
+    experiment = harness.experiment("killed", _rates(1e-4))
+    crash = harness.gate / "crash-0"
+    crash.touch()
+    with pytest.raises(PhaseTrialsFailedError):
+        run_experiment(experiment)
+    crash.unlink()
+
+    active = _rates(2e-4, name="active")
+    both = experiment.model_copy(update={"phases": [active, *experiment.phases]})
+    harness.interrupt(harness.config(both), 0, signal.SIGKILL)
+    (original,) = phase_trials(both, "active")
+    edited = experiment.model_copy(update={"trial_command": "missing-trainer {overrides}"})
+    for dry_run in (True, False):
+        with pytest.raises(LaunchEnvironmentError, match="is not on the trainer's PATH"):
+            run_experiment(edited, dry_run=dry_run)
+        assert _trial_run_state(phase_trials(both, "active")[0]) == "RUNNING"
+
+    resumed = harness.experiment("killed", active)
+    _finish_during_the_wait(harness, harness.config(resumed), waiting=1)
+    assert run_experiment(resumed)["active"].attempt_id == original.user_attrs[ATTEMPT_ID_ATTR]
+    assert _launches(harness) == 2
+
+
 @pytest.mark.parametrize("refusal", ["changed-seed", "missing-winner", "missing-program"])
 def test_a_refused_search_edit_leaves_its_excluded_trainer_running(
     harness: RerunHarness, monkeypatch: pytest.MonkeyPatch, refusal: str

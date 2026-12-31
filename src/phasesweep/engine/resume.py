@@ -328,7 +328,7 @@ def _preflight_missing_reached_phase_environments(
     *,
     from_phase: str | None,
 ) -> None:
-    """Check, before recovery, that each reached phase with no durable study could start its trials.
+    """Check, before recovery, that each reached phase with no study of its own could start its trials.
 
     When ``execution.inherit_env`` lists PATH, so the other phases recorded the one the shell
     supplied, and theirs has the missing program, the first refusal says so.
@@ -341,9 +341,10 @@ def _preflight_missing_reached_phase_environments(
         missing trainer directory or a trial program its trainer cannot find; see
         :func:`phasesweep.engine.launch_environment._launch_preflight`.
     """
-    recorded = [study for studies in existing_studies.values() for study in studies]
+    recorded = every_study(existing_studies)
+    lineage = StudyLineage(experiment, recorded)
     for _index, phase in experiment.phases_from(from_phase):
-        if phase.name not in existing_studies:
+        if not lineage.own(phase):
             # Checked even if other phases' trials could fill every draw, which is known only once
             # the phases ahead have their winners.
             _launch_preflight(experiment, phase.name, None, later=(), recorded=recorded)
