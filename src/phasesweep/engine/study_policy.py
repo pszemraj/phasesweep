@@ -1320,8 +1320,11 @@ def _verify_reached_identities(
     reached = []
     for _, phase in experiment.phases_from(from_phase):
         found = lineage.own(phase, studies.get(phase.name, ()))
-        if phase.name in unresolved or any(parent not in winners for parent in phase.inherits):
+        if phase.name in unresolved:
             refuse_changed_training(experiment, phase, None, found)
+            continue
+        if any(parent not in winners for parent in phase.inherits):
+            # Only the replay distinguishes an open choice from a known new winner.
             continue
         inherited = _inherited_override_payload(phase, winners)
         study = study_named(found, lineage.phase_study_name(phase, inherited))

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+from types import SimpleNamespace
 
 import optuna
 import pytest
@@ -36,7 +37,7 @@ from tests.conftest import (
     write_launching_trainer,
     write_trainer,
 )
-from tests.plan_helpers import most_launches
+from tests.plan_helpers import most_launches, plan_total
 from tests.recovery_helpers import fabricate_stale_trial
 
 _LOGGED_SUM = {
@@ -158,6 +159,46 @@ def test_reverted_parent_winner_trains_nothing(
     assert run_experiment(reverted)["child"].effective_overrides["x"] == 3
     assert _calls(calls)[before:] == []
     assert sorted(len(trials) for trials in _child_studies(reverted).values()) == [2, 2, 2]
+
+
+@pytest.mark.integration
+def test_a_new_parent_winner_lets_the_child_change_gpu_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Removing the winning parent value reuses its other measurements and trains only the child on both GPUs."""
+    monkeypatch.setattr("phasesweep.runtime.gpu.sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr("phasesweep.runtime.gpu._detect_gpu_indices", lambda: ["0", "1"])
+    trainer, calls = write_launching_trainer(tmp_path, **_LOGGED_SUM)
+    initial = _last(
+        _plan(tmp_path, trainer, [1, 3, 5]),
+        n_trials=3,
+        search_space={"y": IntParam(type="int", low=0, high=2)},
+        gpu_policy="single_per_trial",
+        gpu_ids=[0],
+    )
+    assert run_experiment(initial)["parent"].params == {"x": 1}
+    before = _calls(calls)
+
+    trimmed = _plan(tmp_path, trainer, [3, 5]).phase("parent")
+    child = initial.phase("child").model_copy(
+        update={"gpu_policy": "whole_node", "gpu_ids": [0, 1]}
+    )
+    edited = initial.model_copy(update={"phases": [trimmed, child]})
+    with caplog.at_level(logging.INFO, logger="phasesweep"):
+        run_experiment(edited, dry_run=True)
+    assert most_launches(caplog, "parent") == 0
+    assert plan_total(caplog) == "would launch 3 trials across 1 phase"
+    assert _calls(calls) == before
+
+    winners = run_experiment(edited)
+
+    assert winners["parent"].params == {"x": 3}
+    assert winners["child"].effective_overrides == {"x": 3, "y": 0}
+    assert winners["child"].metric == 3
+    trained = _calls(calls)
+    assert sorted(trained[len(before) :]) == ["3,0", "3,1", "3,2"]
+    assert run_experiment(edited)["child"].attempt_id == winners["child"].attempt_id
+    assert _calls(calls) == trained
 
 
 def _chain(

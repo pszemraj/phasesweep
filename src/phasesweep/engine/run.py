@@ -351,21 +351,27 @@ def run_experiment(
             )
             # Registry recovery can stop a live trainer even when the edited search drops its
             # value or phase and the wait sees nothing. Check stable refusals before either.
-            # Every trainer is registered before it starts, so without an entry none is left.
-            if attempt_ops._attempt_registry_entries(experiment):
+            # A recorded child also needs the same parent selection as the dry run.
+            # A different inherited value can address a new study.
+            registered = attempt_ops._attempt_registry_entries(experiment)
+            if registered or any(
+                phase.inherits and phase.name in claimed.studies
+                for _, phase in experiment.phases_from(from_phase)
+            ):
                 captured = ledger_ops.read_every_phase_study(
                     claimed, [phase.name for phase in experiment.phases], include_unlisted=True
                 )
                 replayed = replay_before_recovery(
                     experiment, captured, from_phase=from_phase, run_deadline=run_deadline
                 )
-                await_left_trainers(
-                    replayed.captured,
-                    replayed.layers,
-                    cleanup,
-                    run_deadline=run_deadline,
-                    reached={phase.name for _, phase in experiment.phases_from(from_phase)},
-                )
+                if registered:
+                    await_left_trainers(
+                        replayed.captured,
+                        replayed.layers,
+                        cleanup,
+                        run_deadline=run_deadline,
+                        reached={phase.name for _, phase in experiment.phases_from(from_phase)},
+                    )
             existing_studies = guard_ops._preflight_existing_studies(
                 claimed,
                 cleanup_report=cleanup,
