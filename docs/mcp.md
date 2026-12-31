@@ -136,7 +136,9 @@ After a refusal, cancellation or runner death before a generation is claimed, `g
 
 When an MCP run writes a generation, both use the same ID. A replay of a matching publication writes no generation, reports that publication's winners and sets the status fields `is_published` and `summary_present` to true. A [replay that publishes](runtime.md#timeouts-cleanup-and-continuation) can write a generation without training. A preflight refusal writes and represents no generation. In `get_run_results`, `missing_phases` lists phases in the result's phase plan with no winner in the response, including winners withheld by publication validation. `all_phases_have_winners` is true when that list is empty. Use `inspect_experiment` for the current catalog plan.
 
-`failure.stage` is `preflight` before the generation is claimed and `execution` afterwards. See [tracker outages and worker-cache failures](runtime.md#trial-execution-and-evidence) for `tracking_unavailable` and `launch_environment_invalid`. Unconfirmed process cleanup reports `cleanup` and preserves the original failure and stage under `failure.cause`.
+`failure.stage` is `preflight` before the generation is claimed and `execution` afterwards. Unconfirmed process cleanup reports `cleanup` and preserves the original failure and stage under `failure.cause`.
+
+`tracking_unavailable` means PhaseSweep could not use the experiment tracker. For `launch_environment_invalid`, check `failure.remediation` for a problem with the [trainer command or environment](config.md#trainer-contract), [GPU configuration](runtime.md#gpu-isolation) or worker cache. See [tracker outages and worker cache failures](runtime.md#tracker-outages-and-worker-cache-failures) for recovery steps.
 
 A runner stopped by a shutdown signal reads `state: cancelled` with code `cancelled`. Its remediation names the signal. A SIGTERM can come from `cancel_run`, a logout, a host shutdown or a kill, and none of them leaves a record of its own.
 
