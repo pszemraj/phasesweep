@@ -88,6 +88,7 @@ def _grid(
         name="p",
         n_trials=target,
         n_jobs=n_jobs,
+        gpu_policy="none",
         allow_no_gpu_isolation=n_jobs > 1,
         max_consecutive_failures=2,
         sampler=Sampler(type="grid", seed=0),

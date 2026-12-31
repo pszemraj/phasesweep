@@ -998,12 +998,16 @@ def held_run(tmp_path: Path, config: Path) -> Iterator[list[str]]:
             assert time.monotonic() < deadline, "the held launch never started"
             time.sleep(0.05)
         yield command
-        runner.send_signal(signal.SIGINT)
-        assert runner.wait(timeout=60) != 0
     finally:
-        if runner.poll() is None:
+        # Killing the runner leaves its trainers alive, even when the start flag never arrives.
+        runner.send_signal(signal.SIGINT)
+        try:
+            runner.wait(timeout=60)
+        except subprocess.TimeoutExpired:
             runner.kill()
             runner.wait()
+            raise
+    assert runner.returncode != 0
 
 
 def parent_child_phases(parent: JsonObject | None, child: JsonObject | None) -> list[Phase]:
