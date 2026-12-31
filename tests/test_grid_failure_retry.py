@@ -147,6 +147,12 @@ def test_partly_failed_grid_retries_the_failed_cell_only(tmp_path: Path, repeats
         pytest.param({"space": False}, "F", 9, 1, 2, True, 1, id="fixed-configuration"),
         pytest.param({"sampler": "tpe", "high": 9}, "II", 9, 2, 3, False, 1, id="tpe"),
         pytest.param({"sampler": "tpe", "high": 9}, "FF", 2, 5, 7, True, 5, id="tpe-streak"),
+        pytest.param(
+            {"sampler": "tpe", "high": None}, "FFFF", 4, 4, 8, True, 4, id="all-crashed-tpe"
+        ),
+        pytest.param(
+            {"sampler": "random", "high": None}, "FFFF", 9, 4, 8, True, 4, id="all-crashed-random"
+        ),
         # Nothing is left to retry, so 7 and 8 fill no new group of three and launch nothing.
         pytest.param(
             {"sampler": "random", "repeats": 3, "high": 9},
@@ -170,7 +176,7 @@ def test_the_target_a_phase_without_a_winner_names_runs_every_result_it_lacks(
     covers: bool,
     launches: int,
 ) -> None:
-    """The live text, the refusal of the next run and MCP name one ``n_trials``. With a trainer that works, a run at it launches one trial for each result the phase was asked for and lacks, so no value is left out of the winner's choice; with none lacking, or with draws that others can replace, it is the lowest that launches."""
+    """The live stop and the next run name a target that covers the requested results, or the next draw or whole group when no result is owed."""
     trainer, calls = _scripted_trainer(tmp_path, script)
 
     shaped = partial(_shaped, tmp_path, trainer, limit=limit, **shape)
@@ -1006,13 +1012,14 @@ def test_correcting_a_read_needs_no_retraining_even_when_a_trainer_fix_would(
     )
     if raised is not None:
         closing += f" phases[p].n_trials={raised} runs the rest."
-    elif left:
-        closing += (
-            " If the settings are right, phases[p].max_consecutive_failures above 2 runs the rest."
-        )
     else:
+        if left:
+            closing += (
+                " If you can skip the failed values, phases[p].max_consecutive_failures above 2 "
+                "runs the rest."
+            )
         closing += (
-            f" If you fixed the trainer's output, phases[p].n_trials={configured * 2} "
+            f" If you fixed the trainer's output, phases[p].n_trials={len(script) + configured} "
             f"runs the {plural(configured, 'missing result')}."
         )
     for error in (live.value, refused.value):
@@ -1038,11 +1045,18 @@ def test_correcting_a_read_needs_no_retraining_even_when_a_trainer_fix_would(
 def test_a_streak_that_left_trials_names_the_limit_that_runs_them(
     tmp_path: Path, shape: dict[str, object], script: str, limit: int
 ) -> None:
-    """A raised ``n_trials`` would add a trial, which trains a diverged value again. The live text and the next run's refusal name ``max_consecutive_failures`` instead, for a diverged value as the step when the settings are right, and a run above it trains only what the target has left."""
+    """A higher failure limit spends only the remaining budget. A separate target covers missing results after a trainer fix."""
     trainer, calls = _scripted_trainer(tmp_path, script)
     step = f"phases[p].max_consecutive_failures above {limit} runs the rest."
     if "N" in script:
-        step = f"without retraining. If the settings are right, {step}"
+        step = f"without retraining. If you can skip the failed values, {step}"
+        if shape["high"] is not None:
+            step += " If you fixed the trainer's output, phases[p].n_trials=11 runs the 6 missing results."
+    elif shape["high"] is None:
+        step = (
+            "phases[p].max_consecutive_failures=3 runs the 4 remaining trials. "
+            "For full coverage instead, phases[p].n_trials=8 runs the 6 missing results."
+        )
     for error in (NoFeasibleTrialError, PhaseAbortRefusedError):
         with pytest.raises(error, match=re.escape(step) + "$"):
             run_experiment(_shaped(tmp_path, trainer, 6, limit=limit, **shape))
@@ -1717,6 +1731,61 @@ def _survivorship_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
         for record in caplog.records
         if record.name == "phasesweep.engine.selection" and "survivorship:" in record.message
     ]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(("failed", "cells", "target"), [(5, 8, 13), (2, 6, 11)])
+def test_a_trainer_fix_recovers_the_winning_cell_after_unusable_outputs(
+    tmp_path: Path, failed: int, cells: int, target: int
+) -> None:
+    """The target for a repaired trainer covers both the untried cells and the unreadable ones."""
+    best = tmp_path / "best"
+    trainer, calls = write_launching_trainer(
+        tmp_path,
+        f"""
+        best = Path({str(best)!r})
+        if launch == 1:
+            best.write_text(str(args.x))
+        if launch <= {failed}:
+            print("no loss")
+        else:
+            print("x=0.1" if args.x == int(best.read_text()) else "x=0.9")
+        """,
+        arguments=('"--out", required=True', '"--x", type=int, required=True'),
+    )
+    shaped = partial(_shaped, tmp_path, trainer, high=cells, limit=failed)
+    with pytest.raises(NoFeasibleTrialError) as stopped:
+        run_experiment(shaped(cells))
+    assert count_launches(calls) == failed
+    assert (
+        f"If you fixed the trainer's output, phases[p].n_trials={target} runs the {cells} missing results."
+        in str(stopped.value)
+    )
+    fixed = shaped(target)
+    winner = run_experiment(fixed)["p"]
+    assert count_launches(calls) == failed + cells
+    assert winner.params == {"x": int(best.read_text())}
+    assert winner.metric == 0.1
+    assert run_experiment(fixed)["p"].attempt_id == winner.attempt_id
+    assert count_launches(calls) == failed + cells
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("high", [None, 10], ids=["continuous", "partial"])
+def test_survivorship_does_not_offer_a_raise_that_draws_another_value(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, high: int | None
+) -> None:
+    """A failed draw is reported even when the next raise will sample a different value."""
+    trainer, calls = _scripted_trainer(tmp_path, "F")
+    shaped = partial(_shaped, tmp_path, trainer, sampler="random", high=high, limit=5)
+    run_experiment(shaped(6))
+    (warning,) = _survivorship_warnings(caplog)
+    assert "1 of 6 configurations has no result" in warning
+    assert "n_trials" not in warning
+    run_experiment(shaped(7))
+    trials = phase_trials(shaped(7))
+    assert count_launches(calls) == 7
+    assert len({trial.params["x"] for trial in trials}) == 7
 
 
 @pytest.mark.integration

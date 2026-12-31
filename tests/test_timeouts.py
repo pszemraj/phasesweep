@@ -658,28 +658,16 @@ def test_a_deadline_during_a_finished_trainers_evidence_read_keeps_its_training(
 
 @pytest.mark.integration
 @pytest.mark.parametrize(
-    ("sampler", "x", "advice"),
+    ("sampler", "x"),
     [
-        (
-            Sampler(type="random", seed=0),
-            FloatParam(type="float", low=0.0, high=10.0),
-            "It runs again once phases[p].n_trials is at least 3.",
-        ),
-        (
-            Sampler(type="tpe", seed=0),
-            FloatParam(type="float", low=0.0, high=10.0),
-            "It runs again once phases[p].n_trials is at least 3.",
-        ),
-        (
-            Sampler(type="random", seed=0),
-            IntParam(type="int", low=0, high=1),
-            "phases[p].n_trials=4 runs the 2 missing results.",
-        ),
+        (Sampler(type="random", seed=0), FloatParam(type="float", low=0.0, high=10.0)),
+        (Sampler(type="tpe", seed=0), FloatParam(type="float", low=0.0, high=10.0)),
+        (Sampler(type="random", seed=0), IntParam(type="int", low=0, high=1)),
     ],
     ids=["endless-random", "endless-tpe", "finite"],
 )
 def test_a_raised_per_trial_timeout_continues_a_study_its_timeouts_stopped(
-    tmp_path: Path, sampler: Sampler, x: SearchParam, advice: str
+    tmp_path: Path, sampler: Sampler, x: SearchParam
 ) -> None:
     """Raising the timeout and target continues timed-out draws in their checkpoint directories before new draws."""
     release = tmp_path / "release"
@@ -714,7 +702,7 @@ def test_a_raised_per_trial_timeout_continues_a_study_its_timeouts_stopped(
 
     short = make_experiment(persistent=tmp_path, trainer=trainer, phases=[phase(2, 0.5)])
     timeout = "timeout_seconds_per_trial stopped every failed trial; raise it too."
-    named = re.escape(f"{timeout} {advice}") + "$"
+    named = re.escape(f"{timeout} phases[p].n_trials=4 runs the 2 missing results.") + "$"
     with pytest.raises(NoFeasibleTrialError, match=named):
         run_experiment(short)
     reasons = {trial.user_attrs[FAILURE_REASON_ATTR] for trial in phase_trials(short)}

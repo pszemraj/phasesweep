@@ -1053,11 +1053,10 @@ def _raised_target(
 
     A finite search space or fixed configuration that lacks results needs a slot for each
     (:func:`_covering_target`). A smaller raise launches too, and can then publish a winner chosen
-    without the values it left out, which later phases train on. A draw from an endless search
-    space is replaceable, as is a repeat group of seeded random whose target leaves some undrawn,
-    so there, and with no result missing, it is the lowest raise that launches a trial. A raise
-    too small for a whole group lapses once no draw is left to retry. Every raise passes the
-    target an abort stopped at (:func:`_target_raised`).
+    without the values it left out, which later phases train on. A continuous search that lost
+    every trainer needs its full budget of results before the next phase chooses an input.
+    Otherwise suggest the next draw or whole repeat group. Every raise passes the target an
+    abort stopped at (:func:`_target_raised`).
 
     :param Phase phase: The phase.
     :param DrawHistory draws: Draws of the stopped study.
@@ -1071,6 +1070,14 @@ def _raised_target(
     measured = draws.measured
     if distinct is not None and draws.covered(measured) >= distinct:
         return None
+    if (
+        distinct is None
+        and phase.repeats is None
+        and finished
+        and not measured
+        and not any(map(_trainer_finished, draws.finished))
+    ):
+        return _RaisedTarget(max(lowest, finished + phase.n_trials), phase.n_trials)
     if distinct is None or draws_whole_groups(phase):
         raises = (phase.model_copy(update={"n_trials": n}) for n in itertools.count(lowest))
         launching = next(raised for raised in raises if draws.target(raised) > finished)
@@ -1202,7 +1209,11 @@ def with_next_launch(
             # Prefer a target that only trains configurations a corrected read cannot recover.
             positions = draws.positions
             read = {positions[trial.number] for trial in finished if _trainer_finished(trial)}
-            covering = _covering_target(phase, draws, read) if raised.missing else None
+            covering = (
+                _covering_target(phase, draws, read)
+                if raised.missing and distinct_trials(phase) is not None
+                else None
+            )
             if covering is not None and covering > phase.n_trials:
                 named = _retrying_target(phase, draws, abort, read, covering)
                 rest = phase.model_copy(update={"n_trials": named})
@@ -1211,18 +1222,17 @@ def with_next_launch(
                 launches = _standing_abort(rest, study, state)[1]
                 if launches and again == sorted(again) and draws.target(rest) == covering:
                     return f"{text} {key}={named} runs the rest."
+            unread_only = raised.missing > 0 and all(map(_trainer_finished, failed))
             if streak is not None:
-                return f"{text} If the settings are right, {limit}"
-            if any(trial.user_attrs.get(LEFT_NOTHING_TO_SCORE_ATTR) is not True for trial in ended):
-                if (
-                    not raised.missing
-                    or len(failed) != len(ended)
-                    or not all(map(_trainer_finished, failed))
-                ):
+                text = f"{text} If you can skip the failed values, {limit}"
+                if not unread_only or raised.missing <= remaining:
                     return text
+            if all(trial.user_attrs.get(LEFT_NOTHING_TO_SCORE_ATTR) is True for trial in ended):
+                text = f"{text} If the settings are right, there is no result to read."
+            elif unread_only and (abort is None or len(failed) == len(ended)):
                 text = f"{text} If you fixed the trainer's output,"
             else:
-                text = f"{text} If the settings are right, there is no result to read."
+                return text
         else:
             outside = sum(_trial_count_state(trial, experiment) == "INFEASIBLE" for trial in ended)
             if outside:

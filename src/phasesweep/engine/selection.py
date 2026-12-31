@@ -17,6 +17,7 @@ from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import (
     CategoricalParam,
     SearchParam,
+    draws_whole_space,
     space_size,
 )
 from phasesweep.engine.artifacts import _warn_environment_drift
@@ -487,6 +488,8 @@ def select_winner(
                 phase is not None
                 and experiment.persistent
                 and confound["checks"]["survivorship"]["verdict"] == "heterogeneous"
+                # A raise in a partial or continuous search can draw other values instead.
+                and draws_whole_space(phase)
                 and accepted_partial(study, experiment, phase) is None
             ):
                 text = with_next_launch(f"{text}.", experiment, phase, study, None)

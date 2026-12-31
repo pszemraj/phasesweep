@@ -283,7 +283,13 @@ def test_a_mistyped_metric_beside_added_values_names_what_continues_the_phase(
         with pytest.raises(PhaseAbortRefusedError) as stopped:
             run_experiment(_search(tmp_path, trainer, n_trials, mistyped, values=values, limit=5))
         assert f"max_consecutive_failures above {streak} runs the rest" in str(stopped.value)
-        assert "n_trials=" not in str(stopped.value)
+        if script.startswith("F"):
+            assert (
+                "If you fixed the trainer's output, phases[p].n_trials=13 runs the 7 missing results."
+                in str(stopped.value)
+            )
+        else:
+            assert "n_trials=" not in str(stopped.value)
     assert count_launches(launches) == 6
 
     with pytest.raises(PhaseSweepError):
