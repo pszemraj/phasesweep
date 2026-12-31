@@ -1358,6 +1358,11 @@ def _mismatch_refusal(
             step = PathFreeStep(
                 f"{restore} and set the new value(s) in `fixed_overrides` for the phases that need them."
             )
+        elif all(path.startswith("phase.") for path, _old, _new in changes):
+            step = PathFreeStep(
+                f"{restore}, or give the phase a new `name` and update its `inherits` "
+                "references in later phases. A different winner can change their inputs."
+            )
         else:
             step = PathFreeStep(f"{restore}, or {FRESH_STUDY}.")
     return StudyFingerprintMismatchError(

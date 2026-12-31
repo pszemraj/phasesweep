@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -29,6 +30,7 @@ from tests.conftest import (
     phase_trials,
     write_constant_trainer,
     write_param_echo_trainer,
+    write_trainer,
     write_yaml,
 )
 from tests.ledger_fixtures import materialize, tree_snapshot
@@ -100,6 +102,65 @@ def test_a_changed_trainer_value_names_what_trains_again(
     with pytest.raises(StudyFingerprintMismatchError, match="1 -> <absent>") as removed:
         run_experiment(experiment.model_copy(update={"trainer_config": {}}))
     assert str(removed.value.remediation).endswith(f"or {FRESH_STUDY}.")
+
+
+@pytest.mark.integration
+def test_a_changed_gpu_count_recommends_renaming_the_phase(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Renaming after a GPU-count change keeps independent results and can change a child's input."""
+    monkeypatch.setattr("phasesweep.runtime.gpu.sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr("phasesweep.runtime.gpu._detect_gpu_indices", lambda: ["0", "1"])
+    trainer = write_trainer(
+        tmp_path,
+        """
+        import os
+
+        devices = os.environ.get("CUDA_VISIBLE_DEVICES", "")
+        score = -args.x if devices == "0,1" else args.x
+        print(f"x={score}")
+        """,
+        arguments=('"--x", type=int, default=0',),
+        parse_known=True,
+    )
+    parent = Phase(
+        name="parent",
+        n_trials=2,
+        gpu_policy="whole_node",
+        gpu_ids=[0],
+        sampler=Sampler(type="grid"),
+        search_space={"x": IntParam(type="int", low=0, high=1)},
+    )
+    child = Phase(
+        name="child", n_trials=1, gpu_policy="none", inherits=["parent"], fixed_overrides={"y": 1}
+    )
+    sibling = Phase(name="sibling", n_trials=1, gpu_policy="none", fixed_overrides={"y": 2})
+    original = make_experiment(
+        persistent=tmp_path, trainer=trainer, phases=[sibling, parent, child]
+    )
+    first = run_experiment(original)
+
+    more_gpus = parent.model_copy(update={"gpu_ids": [0, 1]})
+    changed = original.model_copy(update={"phases": [sibling, more_gpus, child]})
+    with pytest.raises(
+        StudyFingerprintMismatchError, match=r"phase\.whole_node_device_count: 1 -> 2"
+    ) as refused:
+        run_experiment(changed)
+
+    renamed = more_gpus.model_copy(update={"name": "larger"})
+    inheriting = child.model_copy(update={"inherits": [renamed.name]})
+    resumed = run_experiment(original.model_copy(update={"phases": [sibling, renamed, inheriting]}))
+
+    assert resumed["sibling"].attempt_id == first["sibling"].attempt_id
+    assert len(phase_trials(original, "sibling")) == 1
+    assert first["parent"].effective_overrides["x"] == 0
+    assert resumed["larger"].effective_overrides["x"] == 1
+    assert resumed["child"].effective_overrides["x"] == 1
+    assert resumed["child"].attempt_id != first["child"].attempt_id
+    step = str(refused.value.remediation)
+    assert "give the phase a new `name`" in step
+    assert "`inherits`" in step
+    assert FRESH_STUDY not in step
 
 
 @pytest.mark.integration
