@@ -94,7 +94,7 @@ Run only the complementary self-signalling lane serially, after this checkout's 
 pytest -m "not live and signals_own_pid"
 ```
 
-Both lanes run on Linux and macOS and together cover the same cases as plain `pytest`. Tests that require Linux procfs or PID namespaces skip on macOS. Simulated macOS discovery exercises MPS host leases in `tests/test_gpu_macos.py`. The native identity test in `tests/test_darwin_process.py` requires a Mac.
+Both lanes run on Linux and macOS and together cover the same cases as plain `pytest`. On macOS, expect skips for Linux procfs, PID namespaces, child subreapers, the zombie tests that use `os.waitid` and the output test that needs `/dev/full`. Simulated macOS discovery exercises MPS host leases in `tests/test_gpu_macos.py`. The native identity test in `tests/test_darwin_process.py` requires a Mac.
 
 Rerun only failing node IDs serially before diagnosing them. If contention could have caused a failure, wait for an idle machine for the rerun. The duration-report options work in both lanes. Default `addopts` already include `-q`, so use another `-q` only when you want to hide the final count.
 
@@ -127,6 +127,12 @@ The supported Optuna range is `>=4.6,<4.10`. PhaseSweep relies on its local stor
 The W&B reader supports `>=0.28,<0.29`. Tests exercise that SDK's summary decoding and error behavior with controlled responses and use supervised worker fixtures for deadlines, cleanup faults and recovery. The live tests above reach W&B. Input tests use the Hydra 1.3 parser and entry point. Rendering works without Hydra installed.
 
 ### Shared test setup
+
+When CPU-only fake trainers must run concurrently, set `n_jobs` above 1 and set both `gpu_policy: none` and `allow_no_gpu_isolation: true` on the phase. Under the [default GPU policy](runtime.md#gpu-isolation), a trainer waiting for its peers to start can hold the only MPS lease on an Apple silicon Mac, blocking those peers.
+
+For Ctrl-C tests, have the trainer create `tmp_path / "started"` when it reaches the interruption point. The [`held_run(tmp_path, config)`](../tests/conftest.py) context manager waits for that file before entering the block. It sends SIGINT to the runner on exit, even if setup times out or an assertion fails. Killing the runner directly can [leave its trainers running](invariants.md#54-a-run-waits-for-a-killed-runs-trainers-before-recovery).
+
+When testing [process-group recovery](invariants.md#22-a-pid-alone-is-never-authority), check which nonzero signals recovery sends to the group and whether the leader exits. On macOS, recovery can reap the child and consume its exit status before the test calls `Popen.wait()`.
 
 Use `tests/conftest.py` for isolation fixtures, model builders and trial records; `tests/experiments.py` for dictionary-based YAML configuration; `tests/ledger_fixtures.py` for golden publications and journal mutations; `tests/mcp_helpers.py` and `tests/recovery_helpers.py` for MCP and recovery setup; `tests/plan_helpers.py` for reading the plan report a dry run logs; and `tests/tracking_helpers.py` for shared tracking fakes, experiment setup and local MLflow servers. Import shared setup from these support modules rather than another test module. Keep assertions and scenario-specific malformed input or trainer programs with their tests. Helpers that other modules import have public names.
 
