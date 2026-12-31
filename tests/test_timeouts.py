@@ -110,9 +110,16 @@ def test_a_budget_in_which_no_trial_finished_is_raised_rather_than_retried(
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize(
+    ("partial", "x"),
+    [
+        pytest.param(False, IntParam(type="int", low=0, high=10), id="finite"),
+        pytest.param(True, IntParam(type="int", low=0, high=10), id="finite-partial"),
+        pytest.param(False, FloatParam(type="float", low=0.0, high=1.0), id="continuous"),
+    ],
+)
 def test_first_trial_timeout_can_resume_saved_training(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, partial: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, partial: bool, x: SearchParam
 ) -> None:
     """With a checkpoint even the first trial can finish under the same budget on a rerun."""
     started = tmp_path / "started"
@@ -121,12 +128,13 @@ def test_first_trial_timeout_can_resume_saved_training(
         f"""
         checkpoint = out.with_name("checkpoint")
         if not checkpoint.exists():
-            checkpoint.write_text("step 1")
+            checkpoint.write_text(f"step 1 at x={{args.x}}")
             {announce_start(started)}
             time.sleep(30)
-        assert checkpoint.read_text() == "step 1"
+        assert checkpoint.read_text() == f"step 1 at x={{args.x}}"
         out.write_text(json.dumps({{"loss": 0.1}}))
         """,
+        arguments=('"--out", required=True', '"--x", type=float, required=True'),
     )
     experiment = make_experiment(
         persistent=tmp_path,
@@ -135,6 +143,7 @@ def test_first_trial_timeout_can_resume_saved_training(
         n_trials=1,
         timeout_seconds_per_phase=600.0,
         allow_incomplete_on_timeout=partial,
+        search_space={"x": x},
     )
     cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=0, started=started)
     with pytest.raises(PhaseTimeoutError) as stopped:
@@ -147,6 +156,9 @@ def test_first_trial_timeout_can_resume_saved_training(
     assert "if the trainer can resume" in str(stopped.value)
     assert run_experiment(experiment)["p"].metric == 0.1
     assert count_launches(launches) == 2
+    interrupted, resumed = phase_trials(experiment)
+    assert resumed.user_attrs[RERUN_OF_ATTR] == interrupted.number
+    assert resumed.params == interrupted.params
 
 
 @pytest.mark.parametrize(
@@ -733,25 +745,26 @@ def test_a_raised_per_trial_timeout_continues_a_study_its_timeouts_stopped(
 
 @pytest.mark.integration
 @pytest.mark.parametrize("sampler", ["random", "tpe"])
-def test_a_raised_continuous_target_resumes_crashed_draws_that_saved_work(
+def test_a_raised_continuous_target_draws_fresh_values_after_crashes(
     tmp_path: Path, sampler: str
 ) -> None:
-    """A raise uses the crashed trainers' checkpoints first and spends other slots on new draws."""
-    restored = tmp_path / "restored.txt"
+    """Each raise draws new inputs even when the crashed trainers left checkpoints."""
+    input_log = tmp_path / "inputs.txt"
     trainer, launches = write_launching_trainer(
         tmp_path,
         f"""
         checkpoint = out.with_name("step")
         step = int(checkpoint.read_text()) if checkpoint.exists() else 0
+        with Path({str(input_log)!r}).open("a") as log:
+            print(args.x, step, file=log)
         if launch in (2, 4, 6):
             if launch != 6:
                 checkpoint.write_text("90")
             raise SystemExit(1)
-        with Path({str(restored)!r}).open("a") as log:
-            print(step, file=log)
         checkpoint.write_text("100")
         print(f"x={{100 - step}}")
         """,
+        arguments=('"--out", required=True', '"--x", type=float, required=True'),
     )
     phase = Phase(
         name="p",
@@ -762,17 +775,86 @@ def test_a_raised_continuous_target_resumes_crashed_draws_that_saved_work(
     original = make_experiment(persistent=tmp_path, trainer=trainer, phases=[phase])
     assert run_experiment(original)["p"].metric == 100
     assert count_launches(launches) == 6
-    raised = original.model_copy(update={"phases": [phase.model_copy(update={"n_trials": 9})]})
 
-    winner = run_experiment(raised)["p"]
+    for target in (7, 8, 9):
+        raised = original.model_copy(
+            update={"phases": [phase.model_copy(update={"n_trials": target})]}
+        )
+        winner = run_experiment(raised)["p"]
+        assert count_launches(launches) == target
 
     trials = phase_trials(raised, "p")
-    assert count_launches(launches) == 9
-    assert restored.read_text().splitlines() == ["0", "0", "0", "90", "90", "0"]
-    assert [trial.user_attrs.get(RERUN_OF_ATTR) for trial in trials[6:]] == [1, 3, None]
-    assert trials[6].params == trials[1].params
-    assert trials[7].params == trials[3].params
-    assert winner.metric == 10
+    attempts = [line.split() for line in input_log.read_text().splitlines()]
+    assert [step for _, step in attempts] == ["0"] * 9
+    inputs = [float(x) for x, _ in attempts]
+    assert len(set(inputs)) == 9
+    assert inputs == [trial.params["x"] for trial in trials]
+    assert [trial.state.name for trial in trials[:6]] == [
+        "COMPLETE",
+        "FAIL",
+        "COMPLETE",
+        "FAIL",
+        "COMPLETE",
+        "FAIL",
+    ]
+    assert all(RERUN_OF_ATTR not in trial.user_attrs for trial in trials[6:])
+    assert winner.metric == 100
+
+
+@pytest.mark.integration
+def test_a_continuous_draw_that_times_out_twice_leaves_later_raises_to_new_draws(
+    tmp_path: Path,
+) -> None:
+    """The first raise can retry a timed-out input, and the later ones train fresh inputs."""
+    input_log = tmp_path / "inputs.txt"
+    trainer, launches = write_launching_trainer(
+        tmp_path,
+        f"""
+        checkpoint = out.with_name("step")
+        with Path({str(input_log)!r}).open("a") as log:
+            print(args.x, file=log)
+        if launch == 2:
+            checkpoint.write_text(str(args.x))
+        if checkpoint.exists():
+            assert float(checkpoint.read_text()) == args.x
+            time.sleep(30)
+        print("x=1.0")
+        """,
+        arguments=('"--out", required=True', '"--x", type=float, required=True'),
+    )
+    experiment = make_experiment(
+        persistent=tmp_path,
+        trainer=trainer,
+        n_trials=2,
+        timeout_seconds_per_trial=0.5,
+        search_space={"x": FloatParam(type="float", low=0.0, high=1.0)},
+    )
+    assert run_experiment(experiment)["p"].metric == 1.0
+    assert count_launches(launches) == 2
+
+    for target in (3, 4, 5):
+        phase = experiment.phases[0].model_copy(update={"n_trials": target})
+        raised = experiment.model_copy(update={"phases": [phase]})
+        assert run_experiment(raised)["p"].metric == 1.0
+        assert count_launches(launches) == target
+
+    inputs = [float(x) for x in input_log.read_text().splitlines()]
+    assert inputs[1] == inputs[2]
+    assert len(set(inputs)) == 4
+    trials = phase_trials(raised)
+    assert inputs == [trial.params["x"] for trial in trials]
+    assert [trial.state.name for trial in trials] == [
+        "COMPLETE",
+        "FAIL",
+        "FAIL",
+        "COMPLETE",
+        "COMPLETE",
+    ]
+    assert [trial.user_attrs[FAILURE_REASON_ATTR] for trial in trials[1:3]] == [
+        "timeout after 0.5s",
+        "timeout after 0.5s",
+    ]
+    assert [trial.user_attrs.get(RERUN_OF_ATTR) for trial in trials] == [None, None, 1, None, None]
 
 
 def _failure_limited_grid(

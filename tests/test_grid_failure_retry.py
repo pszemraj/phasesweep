@@ -1166,7 +1166,7 @@ def test_grid_retry_queue_recovers_after_target_was_accepted(
         run_experiment(_grid(tmp_path, trainer, 2))
     raised = _grid(tmp_path, trainer, 3)
 
-    def fail_before_enqueue(*args: object, root: Path) -> None:
+    def fail_before_enqueue(*args: object) -> None:
         raise RuntimeError("stopped before enqueue")
 
     with monkeypatch.context() as patch:

@@ -32,7 +32,6 @@ from phasesweep.engine.adoption_plan import AdoptionPlan
 from phasesweep.engine.fingerprints import _draw_identity, _identity_payload
 from phasesweep.engine.launch_environment import same_cohort
 from phasesweep.engine.optuna import _phase_namespace
-from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.reread import (
     Launch,
     _assumed_verdict,
@@ -286,9 +285,7 @@ class PlannedTrainings:
             else:
                 # Even when the next new draw is unknown, a rerun has recorded inputs.
                 future = self.chosen if launches is None else self.certain
-                reruns = _rerun_slots(
-                    study.get_trials(deepcopy=False), phase, root=_experiment_dir(experiment)
-                )
+                reruns = _rerun_slots(study.get_trials(deepcopy=False), phase)
                 for row in reruns[:launches]:
                     future.extend(attempts(json_object(row.params)))
         else:

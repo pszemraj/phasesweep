@@ -760,7 +760,6 @@ def test_dropped_neighbour_lends_no_trials(sweep: _Sweep, joined: bool) -> None:
     """The run stopped in the last trial of ``coarse``, two of which had crashed, before it reached ``fine``. No edit touched ``fine``, so without ``coarse`` it draws its four trials, whether both came in one config or ``fine`` joined later."""
     fine = _over(0.9, "fine")
     *_, held = values = _order(sweep, _over(1, "coarse", 5))
-    # A raise after a checkpointed crash would retry it instead of drawing the fifth value.
     for value in values[2:4]:
         (sweep.root / f"crash-{value}").touch()
     if joined:

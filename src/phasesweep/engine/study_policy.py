@@ -31,7 +31,6 @@ from phasesweep.engine.fingerprints import (
 )
 from phasesweep.engine.launch_environment import (
     _launch_preflight,
-    _may_resume_training,
     _trainer_finished,
     _validate_environment_cohort,
 )
@@ -55,7 +54,6 @@ from phasesweep.engine.state import (
     RERUN_OF_ATTR,
     STUDY_SCHEMA_ATTR,
     TRIAL_OUTCOME_ATTR,
-    TrainerLaunch,
     Winner,
     _failure_reason_starts,
     _finished_trials,
@@ -790,7 +788,6 @@ def _scheduled_reruns(
     phase: Phase | None,
     *,
     after_undrawn: bool = False,
-    root: Path | None = None,
 ) -> list[optuna.trial.FrozenTrial]:
     """Return the trials a run reruns before any new draw and has not yet queued.
 
@@ -802,7 +799,6 @@ def _scheduled_reruns(
     :param Phase | None phase: Phase whose target may retry a failed trial, or ``None`` for
         interrupted trials only.
     :param bool after_undrawn: Also count the retries of failures, interrupted ones among them, which wait until a finite search has drawn every cell it will.
-    :param Path | None root: Artifact root for checking saved training, required with a phase.
     :return list[optuna.trial.FrozenTrial]: The trials to rerun, in scheduling order.
     """
     trials = draws.trials
@@ -831,26 +827,21 @@ def _scheduled_reruns(
         return sources
     failed = _failed_draws(phase, draws)
     if cells is None:
-        # A continuous search has more values to draw. A raise first continues saved work.
-        assert root is not None
+        # Give a timeout one retry under a higher limit. Repeated failures would
+        # otherwise consume every raise in a search with new values left to draw.
         reopened = draws.reopened(phase)
         failed = [
             trial
             for trial in failed
             if draws.positions[trial.number] in reopened
-            and (
-                _failure_reason_starts(trial, TIMEOUT_REASON_PREFIX)
-                or (
-                    not _trainer_finished(trial)
-                    and _may_resume_training(TrainerLaunch(trial, root))
-                )
-            )
+            and draws.tries[draws.positions[trial.number]] == 1
+            and _failure_reason_starts(trial, TIMEOUT_REASON_PREFIX)
         ]
     return [*sources, *failed[:slots]]
 
 
 def _rerun_slots(
-    trials: Sequence[optuna.trial.FrozenTrial], phase: Phase | None, *, root: Path | None = None
+    trials: Sequence[optuna.trial.FrozenTrial], phase: Phase | None
 ) -> list[optuna.trial.FrozenTrial]:
     """Return the rows whose reruns a phase's next run launches, in launch order.
 
@@ -859,7 +850,6 @@ def _rerun_slots(
     :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of one study.
     :param Phase | None phase: Phase whose remaining target bounds the slots and may retry a
         failed trial, or ``None`` for every interrupted trial owed a rerun.
-    :param Path | None root: Artifact root for checking saved training, required with a phase.
     :return list[optuna.trial.FrozenTrial]: Each queued WAITING rerun, then each source owed one.
     """
     queued = [
@@ -868,7 +858,7 @@ def _rerun_slots(
         if trial.state == optuna.trial.TrialState.WAITING and RERUN_OF_ATTR in trial.user_attrs
     ]
     draws = DrawHistory(trials)
-    owed = _scheduled_reruns(draws, phase, after_undrawn=True, root=root)
+    owed = _scheduled_reruns(draws, phase, after_undrawn=True)
     first = sum(draws.positions[row.number] not in draws.tries for row in owed)
     slots = [*owed[:first], *queued, *owed[first:]]
     if phase is None:
@@ -899,7 +889,7 @@ def _pending_reruns(
         _rerun_source(by_number, row, root)
         if row.state == optuna.trial.TrialState.WAITING or _stopped_before_launch(row, root)
         else row.number
-        for row in _rerun_slots(trials, phase, root=root)
+        for row in _rerun_slots(trials, phase)
         if row.number not in filled
     ]
     return [by_number[number] for number in sources if number is not None]
@@ -1281,27 +1271,24 @@ def queue_rerun(study: optuna.Study, source: optuna.trial.FrozenTrial) -> None:
     )
 
 
-def _record_reruns(
-    study: optuna.Study, phase: Phase | None, *, root: Path | None = None
-) -> list[int]:
+def _record_reruns(study: optuna.Study, phase: Phase | None) -> list[int]:
     """Queue WAITING reruns for interrupted trials and the retries a raised target permits.
 
     Optuna launches them in trial-number order, so retries that an earlier run queued are queued again behind a draw that no trial finished.
 
     :param optuna.Study study: Study about to allocate work.
     :param Phase | None phase: Phase whose target above its draws may retry failed ones.
-    :param Path | None root: Artifact root for checking saved training, required with a phase.
     :return list[int]: Newly queued trial numbers, interrupted sources first.
     """
     trials = study.get_trials(deepcopy=False)
     draws = DrawHistory(trials)
-    sources = _scheduled_reruns(draws, phase, root=root)
+    sources = _scheduled_reruns(draws, phase)
     if sources and draws.positions[sources[0].number] not in draws.tries:
         for row in trials:
             if row.state == optuna.trial.TrialState.WAITING:
                 _settle_waiting(study, row.number, "queued again behind a value no trial finished")
         trials = study.get_trials(deepcopy=False)
-        sources = _scheduled_reruns(DrawHistory(trials), phase, root=root)
+        sources = _scheduled_reruns(DrawHistory(trials), phase)
     first = len(trials)
     for source in sources:
         queue_rerun(study, source)

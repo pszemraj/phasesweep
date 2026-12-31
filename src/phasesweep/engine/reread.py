@@ -658,9 +658,7 @@ def next_slot(
     ):
         return None
     scheduled = [
-        trial
-        for trial in _scheduled_reruns(draws, phase, root=_experiment_dir(experiment))
-        if trial.number not in launching
+        trial for trial in _scheduled_reruns(draws, phase) if trial.number not in launching
     ]
     if scheduled and draws.positions[scheduled[0].number] not in draws.tries:
         return Slot(scheduled[0])

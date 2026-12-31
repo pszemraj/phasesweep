@@ -233,7 +233,7 @@ def _log_reruns(
 
     rows = study.get_trials(deepcopy=False)
     root = _experiment_dir(experiment)
-    launching = {row.number for row in _rerun_slots(rows, phase, root=root)}
+    launching = {row.number for row in _rerun_slots(rows, phase)}
     reruns = [rerun for rerun in reruns if rerun in launching]
     trials = {trial.number: trial for trial in rows}
     for rerun in reruns:

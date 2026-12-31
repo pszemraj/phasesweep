@@ -1305,7 +1305,7 @@ def _run_phase(
     try:
         try:
             _record_allocation_context(study, generation_id=generation_id)
-            recorded_reruns = _record_reruns(study, phase, root=root)
+            recorded_reruns = _record_reruns(study, phase)
             explain_reruns = True
             timeout = (
                 None
@@ -1383,7 +1383,7 @@ def _run_phase(
                                 break
                         if optimize_deadline is not None:
                             timeout = max(0.0, optimize_deadline - time.monotonic())
-                    recorded_reruns = _record_reruns(study, phase, root=root)
+                    recorded_reruns = _record_reruns(study, phase)
                     explain_reruns = False
                     if not recorded_reruns and not bounded and not released_abort:
                         break
