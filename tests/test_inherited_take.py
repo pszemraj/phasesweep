@@ -20,6 +20,7 @@ from phasesweep.config.models import ExecutionContext, Experiment, Phase
 from phasesweep.engine import reread as reread_ops
 from phasesweep.engine.errors import (
     PhaseTimeoutError,
+    PhaseTrialsFailedError,
     ReplayWithoutFeasibleTrialError,
     StudyFingerprintMismatchError,
 )
@@ -44,6 +45,7 @@ from tests.conftest import (
     phase_trials,
     write_counting_trainer,
     write_experiment_config,
+    write_launching_trainer,
 )
 from tests.conftest import parent_child_experiment as _experiment
 from tests.conftest import write_xy_trainer as _trainer
@@ -600,6 +602,45 @@ def test_a_child_whose_every_trainer_crashed_stops_the_sweep(tmp_path: Path) -> 
 
     assert winners["c"].attempt_id == winners["p"].attempt_id
     assert count_launches(launches) == 4 + 1
+
+
+def test_a_continuous_child_counts_its_inherited_result_toward_recovery(tmp_path: Path) -> None:
+    """One inherited result, a timeout and four crashes leave five results to collect before choosing a winner."""
+    trainer, launches = write_launching_trainer(
+        tmp_path,
+        """
+        if args.y and not saves:
+            if launch == 4:
+                time.sleep(30)
+            raise SystemExit(1)
+        out.write_text(json.dumps({"loss": -args.y}))
+        """,
+    )
+    child: JsonObject = {
+        "search_space": _ENDLESS,
+        "sampler": {"type": "random", "seed": 0},
+        "n_trials": 6,
+        "timeout_seconds_per_trial": 0.5,
+    }
+    experiment = _experiment(tmp_path, trainer, child=child)
+    with pytest.raises(PhaseTrialsFailedError) as stopped:
+        run_experiment(experiment)
+    assert str(stopped.value).endswith(
+        "1 of 5 failed trials timed out. Raise timeout_seconds_per_trial too. "
+        "phases[c].n_trials=11 runs the 5 missing results."
+    )
+    assert len(_taken(_studies(experiment)[0])) == 1
+    assert count_launches(launches) == 3 + 5
+
+    (tmp_path / "saves").touch()
+    child.update(n_trials=11, timeout_seconds_per_trial=5.0)
+    raised = _experiment(tmp_path, trainer, child=child)
+    winner = run_experiment(raised)["c"]
+    trials = phase_trials(raised, "c")
+    assert count_launches(launches) == 3 + 5 + 5
+    assert sum(row.state.name == "COMPLETE" for row in trials) == 6
+    assert trials[6].params == trials[1].params
+    assert winner.metric == min(row.value for row in trials if row.value is not None)
 
 
 def test_a_refused_environment_adds_no_take_to_the_childs_study(

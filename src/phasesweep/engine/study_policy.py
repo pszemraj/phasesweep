@@ -39,8 +39,10 @@ from phasesweep.engine.lineage import StudyLineage
 from phasesweep.engine.optuna import (
     DrawHistory,
     _counted_outcome,
+    _launch_target,
     _trial_count_state,
     _trial_run_state,
+    borrowed_rows,
     left_target,
     study_named,
 )
@@ -1047,18 +1049,22 @@ def _lowest_raise(phase: Phase, abort: Mapping[str, object] | None) -> int:
 
 
 def _raised_target(
-    phase: Phase, draws: DrawHistory, abort: Mapping[str, object] | None
+    phase: Phase,
+    study: optuna.Study,
+    draws: DrawHistory,
+    abort: Mapping[str, object] | None,
 ) -> _RaisedTarget | None:
     """Return the raised ``n_trials`` that a stopped or finished phase without a winner needs.
 
     A finite search space or fixed configuration that lacks results needs a slot for each
     (:func:`_covering_target`). A smaller raise launches too, and can then publish a winner chosen
     without the values it left out, which later phases train on. A continuous search that lost
-    every trainer needs its full budget of results before the next phase chooses an input.
+    every trainer still needs its original number of results, including any it took.
     Otherwise suggest the next draw or whole repeat group. Every raise passes the target an
     abort stopped at (:func:`_target_raised`).
 
     :param Phase phase: The phase.
+    :param optuna.Study study: Its study, identifying which results another phase supplied.
     :param DrawHistory draws: Draws of the stopped study.
     :param Mapping[str, object] | None abort: The standing abort, if one stopped the phase.
     :return _RaisedTarget | None: The target, or ``None`` when every configuration was measured, so
@@ -1070,14 +1076,16 @@ def _raised_target(
     measured = draws.measured
     if distinct is not None and draws.covered(measured) >= distinct:
         return None
-    if (
-        distinct is None
-        and phase.repeats is None
-        and finished
-        and not measured
-        and not any(map(_trainer_finished, draws.finished))
-    ):
-        return _RaisedTarget(max(lowest, finished + phase.n_trials), phase.n_trials)
+    if distinct is None and phase.repeats is None:
+        borrowed = borrowed_rows(study)
+        own = [trial for trial in draws.finished if trial.number not in borrowed]
+        if own and not any(map(_trainer_finished, own)):
+            # A raise pays for failed attempts without increasing the requested result count.
+            requested = min(phase.n_trials, _launch_target(phase, own[0]))
+            missing = requested - len(measured)
+            if missing > draws.budget(phase).remaining:
+                target = max(lowest, finished + missing)
+                return _RaisedTarget(target, target - finished)
     if distinct is None or draws_whole_groups(phase):
         raises = (phase.model_copy(update={"n_trials": n}) for n in itertools.count(lowest))
         launching = next(raised for raised in raises if draws.target(raised) > finished)
@@ -1190,7 +1198,7 @@ def with_next_launch(
         state = _load_phase_policy_state(study, experiment)
         stop, launches = _standing_abort(more, study, state)
         stop = None if launches else stop
-    raised = _raised_target(phase, draws, stop)
+    raised = _raised_target(phase, study, draws, stop)
     if raised is not None:
         ended = _ending_trials(experiment, study, draws, abort)
         failed = [trial for trial in ended if trial.state == optuna.trial.TrialState.FAIL]
@@ -1199,6 +1207,14 @@ def with_next_launch(
         remaining = draws.budget(phase).remaining
         streak = _tripped_streak(abort or {}) if remaining else None
         limit = f"phases[{phase.name}].max_consecutive_failures above {streak} runs the rest."
+        timed_out = sum(_failure_reason_starts(trial, TIMEOUT_REASON_PREFIX) for trial in failed)
+        if timed_out and timed_out == len(failed):
+            text = f"{text} timeout_seconds_per_trial stopped every failed trial; raise it too."
+        elif timed_out:
+            text = (
+                f"{text} {timed_out} of {len(failed)} failed trials timed out."
+                " Raise timeout_seconds_per_trial too."
+            )
         if any(_failure_reason_starts(trial, LOST_RUN_REASON_PREFIX) for trial in failed):
             text = (
                 f"{text} Some results went with their MLflow runs; a score read earlier still "
@@ -1240,14 +1256,9 @@ def with_next_launch(
                 if failed:
                     judged = f"the {outside} outside it"
                 text = f"{text} A {_corrected_bound(judged)}"
-            timed_out = bool(failed) and all(
-                _failure_reason_starts(trial, TIMEOUT_REASON_PREFIX) for trial in failed
-            )
-            if timed_out:
-                text = f"{text} timeout_seconds_per_trial stopped every failed trial; raise it too."
             if streak is not None and not draws.measured and raised.missing > remaining:
                 # The existing budget can still measure untried values after the trainer is fixed.
-                after_fix = "Then" if timed_out else "After fixing the trainer,"
+                after_fix = "Then" if timed_out == len(ended) else "After fixing the trainer,"
                 text = (
                     f"{text} {after_fix} phases[{phase.name}].max_consecutive_failures"
                     f"={streak + 1} runs the {plural(remaining, 'remaining trial')}. For full coverage instead,"

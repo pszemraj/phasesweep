@@ -1070,6 +1070,22 @@ def test_a_streak_that_left_trials_names_the_limit_that_runs_them(
 
 
 @pytest.mark.integration
+def test_repeated_crashes_keep_the_original_continuous_result_target(tmp_path: Path) -> None:
+    """After two failed attempts to collect six results, each raise pays only for the crashes so far."""
+    trainer, calls = write_flaky_trainer(tmp_path, failures=6)
+    shaped = partial(_shaped, tmp_path, trainer, sampler="random", high=None, limit=3)
+    for target in (6, 9):
+        with pytest.raises(
+            NoFeasibleTrialError, match=f"n_trials={target + 3} runs the 6 missing results"
+        ):
+            run_experiment(shaped(target))
+
+    run_experiment(shaped(12))
+    assert count_launches(calls) == 12
+    assert sum(row.state.name == "COMPLETE" for row in phase_trials(shaped(12))) == 6
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("sampler", "configured", "cells", "repeats"),
     [("tpe", 15, 14, 0), ("random", 15, 14, 0), ("random", 10, 2, 5)],
