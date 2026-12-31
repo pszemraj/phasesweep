@@ -11,6 +11,7 @@ import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
+from unittest.mock import patch
 
 import optuna
 import pytest
@@ -408,13 +409,19 @@ def test_recovery_never_signals_a_process_group_another_program_reused(
             tmp_path, attempt_id="stale", pid=leader.pid, starttime=started - reused
         )
         record = _AttemptRecord("stale", tmp_path, tmp_path, "generation", "p", 0)
-        if reused:
-            with pytest.raises(ProcessCleanupUncertainError, match="could not be confirmed gone"):
+        # On macOS recovery reaps the leader itself, consuming the exit status.
+        with patch.object(os, "killpg", wraps=os.killpg) as killpg:
+            if reused:
+                with pytest.raises(
+                    ProcessCleanupUncertainError, match="could not be confirmed gone"
+                ):
+                    attempts_module._resolve_attempt(record, confirm=True)
+                assert leader.poll() is None
+            else:
                 attempts_module._resolve_attempt(record, confirm=True)
-            assert leader.poll() is None
-        else:
-            attempts_module._resolve_attempt(record, confirm=True)
-            assert leader.wait(timeout=5) == -signal.SIGTERM
+                leader.wait(timeout=5)
+        sent = [call.args for call in killpg.call_args_list if call.args[1] != 0]
+        assert sent == ([] if reused else [(leader.pid, signal.SIGTERM)])
     finally:
         leader.kill()
         leader.wait(timeout=5)
