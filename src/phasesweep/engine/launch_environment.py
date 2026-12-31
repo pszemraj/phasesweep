@@ -231,6 +231,15 @@ def _trainer_failed(trial: optuna.trial.FrozenTrial) -> bool:
     )
 
 
+def all_trainers_failed(trials: Sequence[optuna.trial.FrozenTrial]) -> bool:
+    """Say whether a study has only ordinary trainer failures.
+
+    :param Sequence[optuna.trial.FrozenTrial] trials: All trials of the study.
+    :return bool: Whether each launch exited with an error of its own.
+    """
+    return bool(trials) and all(map(_trainer_failed, trials))
+
+
 def _left_training(launch: TrainerLaunch) -> bool:
     """Say whether a stopped trial's directory may hold training that its retry would continue.
 

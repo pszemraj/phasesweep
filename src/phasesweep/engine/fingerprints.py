@@ -1235,6 +1235,8 @@ def refuse_changed_training(
     :param Sequence[optuna.Study] others: The phase's other studies, oldest first.
     :raises StudyFingerprintMismatchError: The edit would leave the phase's training behind.
     """
+    from phasesweep.engine.launch_environment import all_trainers_failed
+
     if not others:
         return
     values = _inherited_values(phase, inherited) if inherited is not None else None
@@ -1248,7 +1250,8 @@ def refuse_changed_training(
     refusal: StudyFingerprintMismatchError | None = None
     for study in reversed(others):
         record, trials = _recorded_identity(study), study.get_trials(deepcopy=False)
-        if record is None or not trials:
+        # A matching failed launch cannot justify leaving a later result behind.
+        if record is None or not trials or all_trainers_failed(trials):
             continue
         previous = _recorded_inheritance(record)
         if values is not None and not _same_value(previous, values):

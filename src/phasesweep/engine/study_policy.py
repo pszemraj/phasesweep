@@ -33,6 +33,7 @@ from phasesweep.engine.launch_environment import (
     _launch_preflight,
     _trainer_finished,
     _validate_environment_cohort,
+    all_trainers_failed,
 )
 from phasesweep.engine.ledger import refuse_unsupported_schemas
 from phasesweep.engine.lineage import StudyLineage
@@ -1250,6 +1251,11 @@ def with_next_launch(
             else:
                 return text
         else:
+            if all_trainers_failed(draws.trials):
+                text = (
+                    f"{text} If you correct trial_command, env or trainer_config, use "
+                    "run --dry-run before raising n_trials. A fresh study needs no increase."
+                )
             outside = sum(_trial_count_state(trial, experiment) == "INFEASIBLE" for trial in ended)
             if outside:
                 judged = "it" if len(ended) == 1 else "them"

@@ -25,7 +25,14 @@ from phasesweep.config.search import (
     space_contains,
     space_draws,
 )
-from phasesweep.engine.fingerprints import addressed_by, current_draws, study_address
+from phasesweep.engine.errors import StudyFingerprintMismatchError
+from phasesweep.engine.fingerprints import (
+    _verify_recorded_identity,
+    addressed_by,
+    current_draws,
+    study_address,
+)
+from phasesweep.engine.launch_environment import all_trainers_failed
 from phasesweep.engine.ledger import experiment_studies_for
 from phasesweep.engine.optuna import _study_phase
 from phasesweep.engine.repeats import _SEARCH_SPACE
@@ -142,6 +149,8 @@ class StudyLineage:
         bases: dict[_Place, str] = {}
         by_phase: dict[str, list[optuna.Study]] = {}
         empty: set[str] = set()
+        phases = {phase.name: phase for phase in experiment.phases}
+        failed_elsewhere: set[str] = set()
         for study in studies:
             attrs = study.user_attrs
             for key, value in attrs.items():
@@ -151,9 +160,18 @@ class StudyLineage:
             if named is None or named[0] != experiment.experiment:
                 continue
             by_phase.setdefault(named[1], []).append(study)
-            if not study.get_trials(deepcopy=False):
+            trials = study.get_trials(deepcopy=False)
+            if not trials:
                 empty.add(study.study_name)
-            elif isinstance(opened := attrs.get(OPENED_ATTR), int):
+                continue
+            # Preserve the failed launches under their original identity. Corrected training
+            # gets its own budget and directories, even if a crash left a checkpoint.
+            if (phase := phases.get(named[1])) is not None and all_trainers_failed(trials):
+                try:
+                    _verify_recorded_identity(study, experiment, phase)
+                except StudyFingerprintMismatchError:
+                    failed_elsewhere.add(study.study_name)
+            if isinstance(opened := attrs.get(OPENED_ATTR), int):
                 place = (opened, named[1])
                 ran[study.study_name] = place
                 if place not in bases:
@@ -189,6 +207,7 @@ class StudyLineage:
         self.configs = configs
         self.ran = ran
         self.others = others
+        self._excluded = others | failed_elsewhere
         self.by_phase = by_phase
         self.empty = empty
 
@@ -216,7 +235,7 @@ class StudyLineage:
         """
         if found is None:
             found = self.by_phase.get(phase.name, ())
-        return [study for study in found if study.study_name not in self.others]
+        return [study for study in found if study.study_name not in self._excluded]
 
     def phase_study_name(self, phase: Phase, inherited: JsonObject) -> str:
         """Address the newest study if its draws and reading still match, otherwise a new one.

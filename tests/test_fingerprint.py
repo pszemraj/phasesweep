@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -11,9 +12,10 @@ import yaml
 from phasesweep import load_experiment, run_experiment
 from phasesweep.config.common import TrainerValues
 from phasesweep.config.models import ExecutionContext, Experiment, Phase
-from phasesweep.config.search import FloatParam, IntParam, Sampler
+from phasesweep.config.search import CategoricalParam, FloatParam, IntParam, Sampler
 from phasesweep.engine.errors import (
     ArtifactRootConflictError,
+    NoFeasibleTrialError,
     ResumeSelectionChangedError,
     StudyFingerprintMismatchError,
 )
@@ -25,15 +27,20 @@ from phasesweep.runtime.commands import compose_trainer_input
 from phasesweep.runtime.json import JsonValue
 from tests.conftest import (
     addressed_phase_study,
+    count_launches,
+    json_key_metric,
     make_experiment,
     phase_study,
     phase_trials,
+    three_cell_grid,
     write_constant_trainer,
+    write_launching_trainer,
     write_param_echo_trainer,
     write_trainer,
     write_yaml,
 )
 from tests.ledger_fixtures import materialize, tree_snapshot
+from tests.plan_helpers import most_launches
 
 
 def _two_phase_experiment(
@@ -316,6 +323,97 @@ def test_from_phase_keeps_a_skipped_winner_whose_passthrough_values_changed(
     resumed = run_experiment(experiment.model_copy(update={"env": env}), from_phase="lr")
 
     assert resumed["arch"] == published["arch"]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("setting", ["trial_command", "env", "trainer_config"])
+def test_corrected_training_after_every_trainer_failed(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, setting: str
+) -> None:
+    """Correcting a failed launch trains the grid in fresh directories and leaves replay no work."""
+    trainer, calls = write_launching_trainer(
+        tmp_path,
+        """
+        checkpoint = out.parent / "checkpoint"
+        assert not checkpoint.exists()
+        if args.y or os.environ["MODE"] == "wrong":
+            checkpoint.write_text("wrong input")
+            raise SystemExit(1)
+        out.write_text(json.dumps({"loss": 1}))
+        """,
+    )
+    corrected = make_experiment(
+        persistent=tmp_path,
+        trainer=trainer,
+        metric=json_key_metric("loss"),
+        phases=three_cell_grid(),
+        env={"MODE": "train"},
+        trainer_config={"y": 0},
+    )
+    wrong = {
+        "trial_command": corrected.trial_command.replace(str(trainer), str(tmp_path / "trian.py")),
+        "env": {"MODE": "wrong"},
+        "trainer_config": {"y": 1},
+    }
+    broken = corrected.model_copy(update={setting: wrong[setting]})
+    with pytest.raises(NoFeasibleTrialError, match="all 3 trials failed") as failure:
+        run_experiment(broken)
+    assert "run --dry-run before raising n_trials" in str(failure.value)
+    failed = phase_study(broken)
+    original = failed.trials
+    before = count_launches(calls)
+    with caplog.at_level(logging.INFO, logger="phasesweep"):
+        run_experiment(corrected, dry_run=True)
+    assert most_launches(caplog, "p") == 3
+    assert count_launches(calls) == before
+
+    winner = run_experiment(corrected)["p"]
+    assert winner.metric == 1
+    assert winner.study_name != failed.study_name
+    assert failed.trials == original
+    assert run_experiment(corrected)["p"].attempt_id == winner.attempt_id
+    # A matching failed study cannot authorize leaving the corrected results behind.
+    expanded = broken.phases[0].model_copy(
+        update={
+            "n_trials": 4,
+            "search_space": {"x": CategoricalParam(type="categorical", choices=[1, 2, 4, 8])},
+        }
+    )
+    with pytest.raises(StudyFingerprintMismatchError, match=f"Changed: {setting}"):
+        run_experiment(broken.model_copy(update={"phases": [expanded]}), dry_run=True)
+    assert count_launches(calls) == before + 3
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("scored", [True, False])
+def test_a_finished_trainer_protects_the_study_after_other_launches_fail(
+    tmp_path: Path, scored: bool
+) -> None:
+    """A successful exit binds the command even when the result needs a corrected reading."""
+    trainer, calls = write_launching_trainer(
+        tmp_path,
+        """
+        if launch > 1:
+            raise SystemExit(1)
+        out.write_text('{"loss": 1}')
+        """,
+    )
+    experiment = make_experiment(
+        persistent=tmp_path,
+        trainer=trainer,
+        metric=json_key_metric("loss" if scored else "missing"),
+        phases=three_cell_grid(),
+    )
+    if scored:
+        run_experiment(experiment)
+    else:
+        with pytest.raises(NoFeasibleTrialError, match="all 3 trials failed"):
+            run_experiment(experiment)
+    corrected = experiment.model_copy(update={"trial_command": "echo x=2 {overrides}"})
+    for dry_run in (True, False):
+        with pytest.raises(StudyFingerprintMismatchError, match="Changed: trial_command"):
+            run_experiment(corrected, dry_run=dry_run)
+    assert count_launches(calls) == len(phase_trials(experiment)) == 3
 
 
 @pytest.mark.integration
