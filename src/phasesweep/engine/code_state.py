@@ -288,15 +288,16 @@ def checked_code_state(value: object) -> CodeState:
     :raises ValueError: It is not a mapping of exactly commit, tree and diff in their forms.
     :return CodeState: The state.
     """
-    if not isinstance(value, dict) or set(value) != {"commit", "tree", "diff"}:
-        raise ValueError("it must hold exactly commit, tree and diff")
-    commit, tree, diff = value["commit"], value["tree"], value["diff"]
-    if not isinstance(commit, str) or _GIT_COMMIT_PATTERN.fullmatch(commit) is None:
-        raise ValueError("commit must be a full lowercase hex git commit id")
-    if not is_sha256_hex(tree):
-        raise ValueError("tree must be a lowercase hex SHA-256 digest")
-    if diff is not None and not is_sha256_hex(diff):
-        raise ValueError("diff must be null or a lowercase hex SHA-256 digest")
+    fields = value if isinstance(value, dict) else {}
+    commit, tree, diff = (fields.get(key) for key in ("commit", "tree", "diff"))
+    if (
+        set(fields) != {"commit", "tree", "diff"}
+        or not isinstance(commit, str)
+        or _GIT_COMMIT_PATTERN.fullmatch(commit) is None
+        or not is_sha256_hex(tree)
+        or not (diff is None or is_sha256_hex(diff))
+    ):
+        raise ValueError("code state is damaged")
     return {"commit": commit, "tree": tree, "diff": diff}
 
 
@@ -463,13 +464,17 @@ def code_state_facts(experiment: Experiment) -> list[Fact]:
 
     :param Experiment experiment: The experiment.
     :return list[Fact]: The work tree read and the patch directory written, or why nothing is
-        recorded: no git program, or a trainer directory outside any git work tree.
+        recorded: no git program, a trainer directory outside any git work tree, or a work tree
+        without a commit.
     """
     if _git_missing():
         return [Fact("code state", f"not recorded: {_NO_GIT}")]
-    top = _work_tree_top(fingerprint_ops.trainer_directory(experiment))
+    cwd = fingerprint_ops.trainer_directory(experiment)
+    top = _work_tree_top(cwd)
     if top is None:
         return [Fact("code state", "not recorded: the trainer cwd is not in a git work tree")]
+    if _git_stdout(cwd, "rev-parse", "HEAD") is None:
+        return [Fact("code state", "not recorded: the trainer's git work tree has no commit yet")]
     patches = display_path(patch_dir(experiment))
     return [
         Fact("code state", str(top), is_path=True),

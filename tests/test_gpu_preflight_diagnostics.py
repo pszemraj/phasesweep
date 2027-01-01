@@ -2,23 +2,37 @@
 
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from click.testing import CliRunner
 
 from phasesweep import load_experiment, run_experiment
 from phasesweep.cli import cli
-from phasesweep.errors import GpuConfigurationError, operator_step
+from phasesweep.errors import GpuConfigurationError
 from tests.experiments import phase_payload, write_experiment
 
 
 @pytest.mark.parametrize("command", ["validate", "dry-run"])
-def test_gpu_preflight_inventory_refusal_explains_host_access(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
+@pytest.mark.parametrize("probe", ["timeout", "empty"])
+def test_gpu_preflight_refuses_ids_nvidia_smi_does_not_list(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str, probe: str
 ) -> None:
-    """A read-only check of gpu_ids that nvidia-smi cannot list sends the operator to a host shell and leases nothing."""
-    monkeypatch.setattr("phasesweep.runtime.gpu._detect_gpu_indices", lambda: [])
+    """An empty or timed-out inventory makes a read-only check refuse gpu_ids without a lease."""
+
+    def run_smi(argv: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+        assert argv == ["nvidia-smi", "--query-gpu=index", "--format=csv,noheader"]
+        assert options["timeout"] == 5
+        if probe == "timeout":
+            raise subprocess.TimeoutExpired(argv, 5)
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(
+        "phasesweep.runtime.gpu.subprocess",
+        SimpleNamespace(run=run_smi, SubprocessError=subprocess.SubprocessError),
+    )
 
     def refuse_lease(*args: object, **kwargs: object) -> None:
         pytest.fail("read-only GPU preflight attempted to acquire a host lease")
@@ -38,7 +52,6 @@ def test_gpu_preflight_inventory_refusal_explains_host_access(
             run_experiment(load_experiment(config), dry_run=True)
         error = failure.value
 
-    assert "nvidia-smi" in str(error)
-    assert "sandbox" in operator_step(error)
-    assert "host shell with GPU access" in operator_step(error)
+    assert str(error) == "nvidia-smi provided no usable GPU inventory, so ['0'] cannot be checked."
+    assert error.remediation is None
     assert not workdir.exists()

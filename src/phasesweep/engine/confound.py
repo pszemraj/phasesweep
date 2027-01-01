@@ -28,7 +28,6 @@ from phasesweep.engine.repeats import (
     tie_group_comparisons,
 )
 from phasesweep.engine.state import _unreplaced_attempts
-from phasesweep.errors import STORAGE_NULL_KEEPS_NOTHING
 from phasesweep.evidence.models import (
     POSITIONED_EXTRACTOR_KINDS,
     best_value_position_reason,
@@ -56,6 +55,9 @@ ConfoundCheck = Literal["evaluation_point", "survivorship", "tie", "code_revisio
 """One comparability dimension, in the order every surface reports them."""
 
 CONFOUND_CHECKS: tuple[ConfoundCheck, ...] = get_args(ConfoundCheck)
+
+#: Every diagnosis of a recorded block that only a disk error or a hand edit can have changed.
+_DAMAGED = "the confound block is damaged"
 
 
 class PositionGroup(TypedDict):
@@ -166,7 +168,6 @@ SlotState: TypeAlias = Literal["measured", "infeasible", "pending"] | int
 """How one slot of a configuration ended: measured inside the bounds, measured outside them,
 still waiting for an attempt, or failed, as the number of its latest failed attempt."""
 
-_PENDING_STATES = frozenset({"WAITING", "RUNNING"})
 # Evaluation positions within this fraction of the furthest one count as one
 # point: a fixed-token batch-size sweep stops each trial within a batch of its
 # budget, while a truncated trial falls short by far more.
@@ -249,11 +250,9 @@ def _evaluation_point(
         return _not_checked(_ONE_RANKED)
     if best_value_select is not None:
         return _not_checked(best_value_position_reason(best_value_select))
-    unreadable = [str(trial.number) for trial in ranked if trial.number not in provenance]
+    unreadable = [trial.number for trial in ranked if trial.number not in provenance]
     if unreadable:
-        return _not_checked(
-            f"trial(s) {', '.join(unreadable)} have unreadable objective provenance"
-        )
+        return _not_checked(f"the evidence of {numbered('trial', unreadable)} is damaged")
     kinds = sorted({str(json_path(provenance[t.number], "extractor", "kind")) for t in ranked})
     if len(kinds) != 1 or kinds[0] not in POSITIONED_EXTRACTOR_KINDS:
         return _not_checked(no_position_reason(kinds))
@@ -352,7 +351,8 @@ def _slot_state(
     measured = [number for number, state in states.items() if state == "COMPLETE"]
     if measured:
         return "measured" if any(number in feasible for number in measured) else "infeasible"
-    if any(state in _PENDING_STATES or number in waiting for number, state in states.items()):
+    # A retry only queued when the winner is selected never ran, so the failure before it stands.
+    if any(state == "RUNNING" or number in waiting for number, state in states.items()):
         return "pending"
     failures = [number for number, state in states.items() if state == "FAIL"]
     return max(failures) if failures else "pending"
@@ -463,21 +463,21 @@ def _validate_confound_block(data: object, *, winner_trial: int) -> ConfoundBloc
     """
     data = versioned_object(data, record="confound block", version=CONFOUND_SCHEMA_VERSION)
     if set(data) != {"schema_version", "ranked_trials", "ranked_groups", "checks"}:
-        raise ValueError("confound block has unexpected keys")
-    ranked = _trial_numbers(data["ranked_trials"], label="ranked_trials")
-    if winner_trial not in ranked:
-        raise ValueError(
-            f"confound ranked_trials does not include the winner, trial {winner_trial}"
-        )
+        raise ValueError(_DAMAGED)
+    ranked = _trial_numbers(data["ranked_trials"])
     checks = data["checks"]
-    if not isinstance(checks, Mapping) or set(checks) != set(CONFOUND_CHECKS):
-        raise ValueError(f"confound checks must be exactly {', '.join(CONFOUND_CHECKS)}")
-    survivorship = _checked_record("survivorship", checks["survivorship"])
+    if (
+        winner_trial not in ranked
+        or not isinstance(checks, Mapping)
+        or set(checks) != set(CONFOUND_CHECKS)
+    ):
+        raise ValueError(_DAMAGED)
+    survivorship = _checked_record(checks["survivorship"])
     if isinstance(survivorship, str):
-        raise ValueError("confound check 'survivorship' always runs and cannot be n/a")
-    evaluation = _checked_record("evaluation_point", checks["evaluation_point"])
-    tie = _checked_record("tie", checks["tie"])
-    revision = _checked_record("code_revision", checks["code_revision"])
+        raise ValueError(_DAMAGED)
+    evaluation = _checked_record(checks["evaluation_point"])
+    tie = _checked_record(checks["tie"])
+    revision = _checked_record(checks["code_revision"])
     return {
         "schema_version": CONFOUND_SCHEMA_VERSION,
         "ranked_trials": ranked,
@@ -523,17 +523,16 @@ def _validate_ranked_groups(value: object) -> list[list[int]] | None:
     if value is None:
         return None
     if not isinstance(value, list) or not value:
-        raise ValueError("confound ranked_groups is neither null nor a list of groups")
-    groups = [_trial_numbers(group, label="ranked_groups member list") for group in value]
+        raise ValueError(_DAMAGED)
+    groups = [_trial_numbers(group) for group in value]
     if any(len(group) < 2 for group in groups):
-        raise ValueError("confound ranked_groups has a group of fewer than two trials")
+        raise ValueError(_DAMAGED)
     return groups
 
 
-def _checked_record(name: ConfoundCheck, check: object) -> tuple[CheckedVerdict, object] | str:
+def _checked_record(check: object) -> tuple[CheckedVerdict, object] | str:
     """Validate one check record's verdict and split a checked one into verdict and evidence.
 
-    :param ConfoundCheck name: Check the record belongs to.
     :param object check: Parsed record.
     :raises ValueError: The verdict is unknown, an ``n/a`` record lacks a nonempty reason or has
         extra keys, or a checked record carries no evidence.
@@ -542,14 +541,14 @@ def _checked_record(name: ConfoundCheck, check: object) -> tuple[CheckedVerdict,
     """
     verdict = check.get("verdict") if isinstance(check, Mapping) else None
     if not isinstance(check, Mapping) or verdict not in CONFOUND_VERDICTS:
-        raise ValueError(f"confound check {name!r} has no valid verdict")
+        raise ValueError(_DAMAGED)
     if verdict == "n/a":
         reason = check.get("reason")
         if set(check) != {"verdict", "reason"} or not isinstance(reason, str) or not reason:
-            raise ValueError(f"confound check {name!r} is n/a without a reason")
+            raise ValueError(_DAMAGED)
         return reason
     if set(check) != {"verdict", "detail"}:
-        raise ValueError(f"confound check {name!r} has no evidence")
+        raise ValueError(_DAMAGED)
     return ("ok" if verdict == "ok" else "heterogeneous"), check["detail"]
 
 
@@ -561,22 +560,19 @@ def _validate_evaluation_detail(detail: object) -> EvaluationDetail:
     :return EvaluationDetail: The validated evidence.
     """
     if not isinstance(detail, Mapping) or set(detail) != {"axis", "values"}:
-        raise ValueError("confound evaluation_point evidence must name its axis and values")
+        raise ValueError(_DAMAGED)
     axis, groups = detail["axis"], detail["values"]
-    if not isinstance(axis, str) or not axis:
-        raise ValueError("confound evaluation_point axis is not a nonempty string")
-    if not isinstance(groups, list) or not groups:
-        raise ValueError("confound evaluation_point has no value groups")
+    if not isinstance(axis, str) or not axis or not isinstance(groups, list) or not groups:
+        raise ValueError(_DAMAGED)
     parsed: list[PositionGroup] = []
     for group in groups:
         if not isinstance(group, Mapping) or set(group) != {"value", "trials"}:
-            raise ValueError("confound evaluation_point value group is malformed")
+            raise ValueError(_DAMAGED)
         value = number_or_none(group["value"], nonnegative=True)
-        trials = _trial_numbers(group["trials"], label="evaluation_point trials")
-        if value is None or not trials:
-            raise ValueError("confound evaluation_point value group is malformed")
-        if parsed and not parsed[-1]["value"] < value:
-            raise ValueError("confound evaluation_point values are not ascending and distinct")
+        trials = _trial_numbers(group["trials"])
+        ascending = value is not None and (not parsed or parsed[-1]["value"] < value)
+        if value is None or not ascending or not trials:
+            raise ValueError(_DAMAGED)
         parsed.append({"value": value, "trials": trials})
     return {"axis": axis, "values": parsed}
 
@@ -589,54 +585,47 @@ def _validate_survivorship_detail(detail: object) -> SurvivorshipDetail:
         ``failed_trials`` is not a list of trial numbers.
     :return SurvivorshipDetail: The validated evidence.
     """
-    fields = set(SurvivorshipDetail.__annotations__)
-    if not isinstance(detail, Mapping) or set(detail) != fields:
-        raise ValueError(f"confound survivorship evidence must hold {', '.join(sorted(fields))}")
+    if not isinstance(detail, Mapping) or set(detail) != set(SurvivorshipDetail.__annotations__):
+        raise ValueError(_DAMAGED)
     return {
-        "ranked": _count(detail["ranked"], label="ranked"),
-        "infeasible": _count(detail["infeasible"], label="infeasible"),
-        "failed": _count(detail["failed"], label="failed"),
-        "failed_trials": _trial_numbers(
-            detail["failed_trials"], label="survivorship failed_trials"
-        ),
+        "ranked": _count(detail["ranked"]),
+        "infeasible": _count(detail["infeasible"]),
+        "failed": _count(detail["failed"]),
+        "failed_trials": _trial_numbers(detail["failed_trials"]),
     }
 
 
-def _count(value: object, *, label: str) -> int:
+def _count(value: object) -> int:
     """Validate one survivorship count.
 
     :param object value: Parsed count.
-    :param str label: Count name for the diagnostic.
     :raises ValueError: The value is not a non-negative int.
     :return int: The count.
     """
     if type(value) is not int or value < 0:
-        raise ValueError(f"confound survivorship {label} is not a non-negative count")
+        raise ValueError(_DAMAGED)
     return value
 
 
 def _validate_tie_detail(detail: object) -> TieDetail:
-    """Validate tie evidence: exact ties with other params, groups within noise, and the band.
+    """Validate tie evidence: exact ties, groups within noise, and the band.
 
     :param object detail: Parsed evidence.
     :raises ValueError: A field is missing or extra, a list is malformed, ``pooled_sd`` is
         not null or a finite non-negative number, or ``df`` is not null or a positive int.
     :return TieDetail: The validated evidence.
     """
-    fields = set(TieDetail.__annotations__)
-    if not isinstance(detail, Mapping) or set(detail) != fields:
-        raise ValueError(f"confound tie evidence must hold {', '.join(sorted(fields))}")
+    if not isinstance(detail, Mapping) or set(detail) != set(TieDetail.__annotations__):
+        raise ValueError(_DAMAGED)
     noisy, pooled_sd, df = detail["within_noise"], detail["pooled_sd"], detail["df"]
     sd = number_or_none(pooled_sd, nonnegative=True)
     if pooled_sd is not None and sd is None:
-        raise ValueError("confound tie pooled_sd is not a finite non-negative number")
+        raise ValueError(_DAMAGED)
     if df is not None and (type(df) is not int or df < 1):
-        raise ValueError("confound tie df is not a positive count")
+        raise ValueError(_DAMAGED)
     return {
-        "tied_trials": _trial_numbers(detail["tied_trials"], label="tie tied_trials"),
-        "within_noise": (
-            None if noisy is None else _trial_numbers(noisy, label="tie within_noise")
-        ),
+        "tied_trials": _trial_numbers(detail["tied_trials"]),
+        "within_noise": None if noisy is None else _trial_numbers(noisy),
         "pooled_sd": None if sd is None else float(sd),
         "df": df,
     }
@@ -650,21 +639,21 @@ def _validate_code_revision_detail(detail: object) -> CodeRevisionDetail:
     :return CodeRevisionDetail: The validated evidence.
     """
     if not isinstance(detail, Mapping) or set(detail) != {"states"}:
-        raise ValueError("confound code_revision evidence must hold states")
+        raise ValueError(_DAMAGED)
     entries = detail["states"]
     if not isinstance(entries, list) or not entries:
-        raise ValueError("confound code_revision has no states")
+        raise ValueError(_DAMAGED)
     states: list[CodeStateGroup] = []
     for entry in entries:
         if not isinstance(entry, dict) or "trials" not in entry:
-            raise ValueError("confound code_revision state is malformed")
+            raise ValueError(_DAMAGED)
         try:
             state = checked_code_state({k: v for k, v in entry.items() if k != "trials"})
         except ValueError as exc:
-            raise ValueError(f"confound code_revision state is malformed: {exc}") from exc
-        trials = _trial_numbers(entry["trials"], label="code_revision trials")
+            raise ValueError(_DAMAGED) from exc
+        trials = _trial_numbers(entry["trials"])
         if not trials:
-            raise ValueError("confound code_revision state has no trials")
+            raise ValueError(_DAMAGED)
         states.append(
             {
                 "commit": state["commit"],
@@ -674,27 +663,26 @@ def _validate_code_revision_detail(detail: object) -> CodeRevisionDetail:
             }
         )
     if len({(state["tree"], state["diff"]) for state in states}) != len(states):
-        raise ValueError("confound code_revision states are not distinct")
+        raise ValueError(_DAMAGED)
     return {"states": states}
 
 
-def _trial_numbers(value: object, *, label: str) -> list[int]:
+def _trial_numbers(value: object) -> list[int]:
     """Validate a list of distinct trial numbers in ascending order.
 
     :param object value: Parsed list.
-    :param str label: Field name for the diagnostic.
     :raises ValueError: The value is not such a list.
     :return list[int]: The trial numbers.
     """
     if not isinstance(value, list):
-        raise ValueError(f"confound {label} is not a list of trial numbers")
+        raise ValueError(_DAMAGED)
     numbers: list[int] = []
     for number in value:
         if type(number) is not int or number < 0:
-            raise ValueError(f"confound {label} is not a list of trial numbers")
+            raise ValueError(_DAMAGED)
         numbers.append(number)
     if numbers != sorted(set(numbers)):
-        raise ValueError(f"confound {label} is not ascending and distinct")
+        raise ValueError(_DAMAGED)
     return numbers
 
 
@@ -744,7 +732,7 @@ def _describe_flagged(
         if block["ranked_groups"] is None:
             lines.append(
                 f"tie: {numbered('trial', detail['tied_trials'])} matched the winner's value "
-                "exactly with different params"
+                "exactly with different params; draw order chose the winner"
             )
         else:
             lines.append(_describe_group_tie(detail, winner_trial=winner_trial, groups=groups))
@@ -813,66 +801,6 @@ def _describe_survivorship(
     )
 
 
-def _evaluation_point_remedy(kind: str, *, axis: str = "step") -> str:
-    """Say how a phase that searches training length compares relative completion instead.
-
-    Every branch is for that phase only: when the positions differ for another reason, the
-    trainer is what to fix.
-
-    :param str kind: Objective extractor kind.
-    :param str axis: Recorded evaluation axis, defaults to ``step``.
-    :return str: Trainer reporting and evaluation-axis instructions.
-    """
-    if axis == "schedule_fraction":
-        return (
-            "A schedule_fraction below 1 is a trial that stopped before its planned steps; its "
-            "trial log says why."
-        )
-    if kind == "wandb":
-        return (
-            "For a phase that searches training length, log schedule_fraction=actual_steps / "
-            "planned_steps with the objective in one wandb.log() call and set "
-            "metric.extractor.evaluation_axis to schedule_fraction."
-        )
-    if kind == "mlflow":
-        return (
-            "For a phase that searches training length, log the objective under a separate "
-            "metric key at step=int(10000 * actual_steps / planned_steps) and set "
-            "metric.extractor.metric_key to it with select: last."
-        )
-    return (
-        "For a phase that searches training length, report "
-        'progress={"schedule_fraction": actual_steps / planned_steps} through report_objective '
-        "and set metric.extractor.evaluation_axis to schedule_fraction."
-    )
-
-
-def _survivorship_remedy(*, persistent: bool, dependents: Sequence[str]) -> str:
-    """Say how to give the failed configurations a result, for every sampler.
-
-    The summary holds no phase config or trials, so it names a raised ``n_trials``, the one
-    step that is true for every sampler.
-
-    :param bool persistent: Whether the display config keeps its trials between runs.
-    :param Sequence[str] dependents: Phases that inherit the phase being topped up.
-    :return str: The step.
-    """
-    if not persistent:
-        return f"Fix the failure and rerun; {STORAGE_NULL_KEEPS_NOTHING}."
-    step = (
-        "Fix the failure, then raise the phase's n_trials and rerun: a grid, a fixed "
-        "configuration and seeded random repeats retry their failed attempts, and another "
-        "sampler draws new configurations."
-    )
-    if dependents:
-        step += (
-            " Dependent studies keep their trials if their inherited values still match. "
-            "If those values change, the run keeps the top-up and names the phase that "
-            "needs a new study."
-        )
-    return step
-
-
 def _describe_group_tie(
     detail: TieDetail, *, winner_trial: int, groups: Sequence[RankedGroup] | None
 ) -> str:
@@ -887,7 +815,8 @@ def _describe_group_tie(
     noisy, pooled_sd, df = detail["within_noise"], detail["pooled_sd"], detail["df"]
     if noisy is None or pooled_sd is None or df is None:
         return (
-            f"tie: {numbered('group', detail['tied_trials'])} matched the winner's median exactly"
+            f"tie: {numbered('group', detail['tied_trials'])} matched the winner's median "
+            "exactly; draw order chose the winner"
         )
     if groups is None:
         raise ValueError("a tie within noise is described from its ranked repeat groups")
@@ -908,22 +837,11 @@ def _describe_group_tie(
     )
 
 
-def _confound_summary(
-    block: ConfoundBlock,
-    *,
-    winner_trial: int,
-    extractor_kind: str,
-    persistent: bool,
-    dependents: Sequence[str] = (),
-) -> dict[str, object]:
+def _confound_summary(block: ConfoundBlock, *, winner_trial: int) -> dict[str, object]:
     """Project a validated block onto the enums and numbers agents may see.
 
     :param ConfoundBlock block: A validated confound block.
     :param int winner_trial: Trial number of the winner the block belongs to.
-    :param str extractor_kind: Objective reader that recorded the winner's provenance.
-    :param bool persistent: Whether the display config keeps its trials between runs, which
-        decides the survivorship remedy.
-    :param Sequence[str] dependents: Phases that inherit this one in the display config.
     :return dict[str, object]: The summary, one entry per check plus the ``flagged`` check names.
     """
     checks = block["checks"]
@@ -943,11 +861,6 @@ def _confound_summary(
         "evaluation_point": {
             "verdict": evaluation["verdict"],
             "axis": axis,
-            "remedy": (
-                _evaluation_point_remedy(extractor_kind, axis=axis or "step")
-                if evaluation["verdict"] == "heterogeneous"
-                else None
-            ),
             "distinct_values": None if groups is None else len(groups),
             "winner_value": (
                 None
@@ -958,23 +871,9 @@ def _confound_summary(
                 )
             ),
         },
-        "survivorship": {
-            "verdict": survivorship["verdict"],
-            "remedy": (
-                _survivorship_remedy(persistent=persistent, dependents=dependents)
-                if survivorship["verdict"] == "heterogeneous"
-                else None
-            ),
-            **survivorship["detail"],
-        },
+        "survivorship": {"verdict": survivorship["verdict"], **survivorship["detail"]},
         "tie": {
             "verdict": tie["verdict"],
-            "remedy": (
-                "The tied configurations scored identically, so draw order chose the winner; "
-                "compare more distinct values around them."
-                if block["ranked_groups"] is None and tie["verdict"] == "heterogeneous"
-                else None
-            ),
             "tied_trials": None if tie_detail is None else len(tie_detail["tied_trials"]),
             "within_noise": (
                 None
@@ -986,13 +885,6 @@ def _confound_summary(
         },
         "code_revision": {
             "verdict": revision["verdict"],
-            "remedy": (
-                f"Ranked trials ran under {plural(len(states), 'code state')}: "
-                f"{code_states_text(states)}. Judge whether the difference can move the "
-                "objective."
-                if states is not None and revision["verdict"] == "heterogeneous"
-                else None
-            ),
             "states": None if states is None else len(states),
             "uncommitted": (
                 None if states is None else sum(state["diff"] is not None for state in states)

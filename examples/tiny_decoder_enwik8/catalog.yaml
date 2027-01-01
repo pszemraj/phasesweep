@@ -7,7 +7,7 @@ experiments:
     config: ./mcp_experiment.yaml
     cwd: ../..
     visible_params: all
-    description: "Nine-attempt target (1000 batches/attempt) over LR, weight decay, and gradient clipping"
+    description: "Nine-trial target, seven trained for 1000 batches each and two taken from an earlier phase's winner, over LR, weight decay, and gradient clipping"
     allow:
       launch: true
       cancel: true

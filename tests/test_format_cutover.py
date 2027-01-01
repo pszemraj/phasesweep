@@ -8,9 +8,7 @@ import select
 import subprocess
 import sys
 import threading
-from collections.abc import Callable
 from pathlib import Path
-from types import SimpleNamespace
 
 import optuna
 import pytest
@@ -41,7 +39,6 @@ from phasesweep.engine.paths import (
     _experiment_dir,
 )
 from phasesweep.engine.prune import prune_trial_directories
-from phasesweep.engine.read import read_status
 from phasesweep.engine.state import (
     ARTIFACT_ROOT_ATTR,
     STUDY_SCHEMA_ATTR,
@@ -53,15 +50,15 @@ from phasesweep.errors import (
     ProcessCleanupUncertainError,
 )
 from phasesweep.formats import STUDY_SCHEMA_VERSION
-from phasesweep.mcp.recovery import (
-    _load_recovery_studies,
-)
+from phasesweep.mcp.recovery import _load_recovery_studies, _RecoveryNeeds
 from tests.conftest import (
     JOURNAL_CREATE_STUDY,
+    ClockFactory,
     add_synthetic_trial,
     make_experiment,
-    mark_current_format,
+    new_phase_study,
     phase_study,
+    read_status,
     requires_nonroot,
     study_name,
     write_constant_trainer,
@@ -70,7 +67,7 @@ from tests.ledger_fixtures import (
     append_journal_tail,
     materialize,
 )
-from tests.recovery_helpers import load_only_recovery_needs
+from tests.recovery_helpers import stamp_artifact_root
 
 
 def _experiment(tmp_path: Path, *, storage: str | None) -> Experiment:
@@ -123,7 +120,7 @@ def test_artifact_root_format_refusal_names_a_step_that_is_accepted(
 
     assert refused.value.remediation == OTHER_FORMAT_STEP
     if explicit:
-        with pytest.raises(StudySchemaMismatchError, match="unsupported PhaseSweep study state"):
+        with pytest.raises(StudySchemaMismatchError, match="holds studies this PhaseSweep cannot"):
             run_experiment(old.model_copy(update={"experiment": "fresh"}))
     followed = {"experiment": "fresh"}
     if explicit:
@@ -355,40 +352,28 @@ def test_claim_ledger_writes_tree_binding_before_claiming_studies(
         assert study.user_attrs[ARTIFACT_ROOT_ATTR] == reclaimed.artifact_root
 
 
-def _bound_tree_with_foreign_study(tmp_path: Path, *, foreign: bool = True) -> Experiment:
-    """Build a bound current-format tree whose ledger may also hold unsupported state.
+def _interrupt_foreign_study_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, times: int
+) -> tuple[Experiment, list[str | None]]:
+    """Interrupt the initial format scans of a current ledger containing an unmarked study.
 
-    The phase study is current-format and root-claimed, so every refusal these
-    tests observe comes from the ledger-wide format scan and its handling, not
-    from the phase study itself.
-
-    :param Path tmp_path: Test-owned directory for the tree and the ledger.
-    :param bool foreign: Add a populated, unmarked ``legacy::p`` study, which
-        only a completed format scan can see.
-    :return Experiment: Experiment whose tree is bound to that ledger.
-    """
-    storage = f"journal:///{tmp_path / 'current.journal'}"
-    experiment = _experiment(tmp_path, storage=storage)
-    study = optuna.create_study(
-        study_name=study_name(experiment), storage=_resolve_storage(storage)
-    )
-    add_synthetic_trial(study, value=0.5, state=optuna.trial.TrialState.COMPLETE)
-    study.set_user_attr(ARTIFACT_ROOT_ATTR, str(_experiment_dir(experiment).resolve()))
-    mark_current_format(experiment, study)
-    if foreign:
-        other = optuna.create_study(study_name="legacy::p", storage=_resolve_storage(storage))
-        add_synthetic_trial(other, value=0.5, state=optuna.trial.TrialState.COMPLETE)
-    return experiment
-
-
-def _scan_fails(monkeypatch: pytest.MonkeyPatch, *, times: int) -> list[str | None]:
-    """Make the ledger-wide format scan fail as if the ledger were briefly locked.
-
+    :param Path tmp_path: Directory for the bound tree and journal.
     :param pytest.MonkeyPatch monkeypatch: Fixture that owns the patch.
-    :param int times: Number of leading scans that fail before scans run for real.
-    :return list[str | None]: Storage URL of every scan attempted, in order.
+    :param int times: How many scans encounter a locked journal.
+    :return tuple[Experiment, list[str | None]]: The experiment and the attempted scan URLs.
     """
     import phasesweep.engine.ledger as ledger_module
+
+    storage = f"journal:///{tmp_path / 'current.journal'}"
+    experiment = _experiment(tmp_path, storage=storage)
+    study = new_phase_study(experiment, "p")
+    add_synthetic_trial(study, value=0.5, state=optuna.trial.TrialState.COMPLETE)
+    stamp_artifact_root(study, experiment)
+    other = optuna.create_study(study_name="legacy::p", storage=_resolve_storage(storage))
+    add_synthetic_trial(other, value=0.5, state=optuna.trial.TrialState.COMPLETE)
+
+    with pytest.raises(StudySchemaMismatchError, match="'legacy::p'"):
+        read_status(experiment)
 
     real_scan = ledger_module._scan_ledger_format
     attempts: list[str | None] = []
@@ -400,7 +385,7 @@ def _scan_fails(monkeypatch: pytest.MonkeyPatch, *, times: int) -> list[str | No
         real_scan(storage)
 
     monkeypatch.setattr(ledger_module, "_scan_ledger_format", flaky_scan)
-    return attempts
+    return experiment, attempts
 
 
 def test_inconclusive_scan_on_a_bound_tree_never_reports_unchecked_counts(
@@ -413,10 +398,7 @@ def test_inconclusive_scan_on_a_bound_tree_never_reports_unchecked_counts(
     completed scan can tell. Counts read around that gap would present the
     ledger as current-format when nothing verified it.
     """
-    experiment = _bound_tree_with_foreign_study(tmp_path)
-    with pytest.raises(StudySchemaMismatchError, match="'legacy::p'"):
-        read_status(experiment)
-    _scan_fails(monkeypatch, times=1)
+    experiment, _ = _interrupt_foreign_study_scan(tmp_path, monkeypatch, times=1)
 
     status = read_status(experiment)
 
@@ -437,10 +419,11 @@ def test_claim_rescans_an_unverified_ledger_before_discovery(
     and a second unreadable scan stops it as unavailable storage. Nothing is
     written either way.
     """
-    experiment = _bound_tree_with_foreign_study(tmp_path)
+    experiment, scans = _interrupt_foreign_study_scan(
+        tmp_path, monkeypatch, times=1 if second_scan == "completes" else 2
+    )
     ledger_file = tmp_path / "current.journal"
     before = ledger_file.read_bytes()
-    scans = _scan_fails(monkeypatch, times=1 if second_scan == "completes" else 2)
 
     if second_scan == "completes":
         with pytest.raises(StudySchemaMismatchError, match="'legacy::p'"):
@@ -517,13 +500,26 @@ def test_writers_repair_a_partial_final_journal_record(tmp_path: Path, damage: s
     assert open_registry_study(experiment.resolved_storage, study_name(experiment)) is not None
     assert_repaired(journal, complete)
 
+    needs = _RecoveryNeeds(
+        terminal_status=None,
+        complete_snapshot=False,
+        stored_snapshot=None,
+        prepared_publication_generation=None,
+        cleanup_needed=False,
+        terminal_cleanup_uncertain=False,
+        ownership_storage_unavailable=False,
+        snapshot_recovery_required=False,
+        snapshot_unavailable=False,
+        snapshot_finalize_needed=False,
+    )
+
     experiment, journal, complete, _ = freshly_damaged("confirmed")
     with _experiment_lock(experiment):
-        _load_recovery_studies(experiment, load_only_recovery_needs(), confirm=True)
+        _load_recovery_studies(experiment, needs, confirm=True)
     assert_repaired(journal, complete)
 
     experiment, journal, complete, damaged = freshly_damaged("inspect")
-    _load_recovery_studies(experiment, load_only_recovery_needs(), confirm=False)
+    _load_recovery_studies(experiment, needs, confirm=False)
     assert journal.read_bytes() == damaged
 
 
@@ -585,24 +581,6 @@ def test_repair_leaves_an_append_that_finished_while_it_awaited_the_lock(
     assert journal.read_bytes() == complete
 
 
-def _manual_lock_clock(
-    monkeypatch: pytest.MonkeyPatch, on_pause: Callable[[], None] | None = None
-) -> dict[str, float]:
-    """Replace the repair's lock-wait clock with a manual one each pause advances."""
-    clock = {"now": 0.0, "pauses": 0.0}
-
-    def pause(seconds: float) -> None:
-        clock["now"] += seconds
-        clock["pauses"] += 1
-        if on_pause is not None:
-            on_pause()
-
-    monkeypatch.setattr(
-        engine_ledger, "time", SimpleNamespace(monotonic=lambda: clock["now"], sleep=pause)
-    )
-    return clock
-
-
 def _assert_journal_unlocked(journal: Path) -> None:
     """Confirm another descriptor can acquire the journal inode immediately."""
     lock = engine_ledger._JournalLock(journal, timeout=0)
@@ -615,7 +593,7 @@ def _assert_journal_unlocked(journal: Path) -> None:
 
 
 def test_repair_refuses_a_journal_lock_that_is_never_released(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, manual_clock: ClockFactory
 ) -> None:
     """Repair refuses bounded contention without releasing the writer's inode lock."""
     materialized = materialize("current-journal", tmp_path, mode="tree")
@@ -624,7 +602,7 @@ def test_repair_refuses_a_journal_lock_that_is_never_released(
     holder = engine_ledger._JournalLock(journal)
     holder.acquire()
     ledger = validate_ledger(materialized.experiment)
-    clock = _manual_lock_clock(monkeypatch)
+    clock = manual_clock(engine_ledger)
 
     raised: list[BaseException] = []
 
@@ -639,11 +617,15 @@ def test_repair_refuses_a_journal_lock_that_is_never_released(
         worker.start()
         worker.join(timeout=10.0)
         assert not worker.is_alive()
-        assert clock["now"] == pytest.approx(engine_ledger._JOURNAL_LOCK_WAIT_SECONDS)
+        assert clock.now == pytest.approx(engine_ledger._JOURNAL_LOCK_WAIT_SECONDS)
         assert len(raised) == 1
         assert isinstance(raised[0], IncompleteJournalRecordError)
         assert raised[0].action == OperatorAction.RETRY
-        assert "Retry when the writer finishes" in str(raised[0])
+        assert str(raised[0]) == (
+            f"Journal {journal} ends with an incomplete record, and another process held its lock "
+            f"for {engine_ledger._JOURNAL_LOCK_WAIT_SECONDS:g} seconds, so the record was not "
+            "repaired."
+        )
         assert journal.read_bytes() == damaged
         assert holder.held()
     finally:
@@ -670,7 +652,7 @@ def test_journal_kernel_lock_is_released_when_its_owner_dies(tmp_path: Path) -> 
             assert owner.stdout is not None
             assert select.select([owner.stdout], [], [], 10.0)[0]
             assert owner.stdout.readline().strip() == "locked"
-            with pytest.raises(IncompleteJournalRecordError, match="still held"):
+            with pytest.raises(IncompleteJournalRecordError, match="another process held its lock"):
                 engine_ledger._JournalLock(journal, timeout=0).acquire()
             owner.kill()
             owner.wait(timeout=10.0)
@@ -684,7 +666,7 @@ def test_journal_kernel_lock_is_released_when_its_owner_dies(tmp_path: Path) -> 
 
 
 def test_journal_hard_link_names_share_lock_and_repair(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, manual_clock: ClockFactory
 ) -> None:
     """Hard-linked journal names contend for the same inode lock."""
     materialized = materialize("current-journal", tmp_path, mode="tree")
@@ -694,9 +676,9 @@ def test_journal_hard_link_names_share_lock_and_repair(
     os.link(journal, alias)
     holder = engine_ledger._JournalLock(alias)
     holder.acquire()
-    _manual_lock_clock(monkeypatch)
+    manual_clock(engine_ledger)
     try:
-        with pytest.raises(IncompleteJournalRecordError, match="still held"):
+        with pytest.raises(IncompleteJournalRecordError, match="another process held its lock"):
             repair_incomplete_journal_record(validate_ledger(materialized.experiment))
         assert journal.read_bytes() == damaged
     finally:
@@ -724,6 +706,6 @@ def test_repair_that_cannot_open_the_journal_for_locking_leaves_it_unchanged(
         journal.chmod(mode)
 
     assert excinfo.value.action == OperatorAction.RESTORE_LEDGER
-    assert "could not be repaired" in str(excinfo.value)
+    assert f"Journal {journal} cannot be locked: " in str(excinfo.value)
     assert journal.read_bytes() == damaged
     _assert_journal_unlocked(journal)

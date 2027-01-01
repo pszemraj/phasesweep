@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 from pathlib import Path
 
@@ -12,7 +11,7 @@ from phasesweep import load_experiment
 from phasesweep.mcp.runs import RunStore
 from phasesweep.runtime.files import file_url_path
 from tests.experiments import project_directory, write_anchored_config
-from tests.mcp_helpers import claim_runner_handle, runner_argv, runner_main
+from tests.mcp_helpers import runner_argv, runner_main, stage_run
 
 
 def test_file_loaded_relative_paths_resolve_against_config_directory(
@@ -74,17 +73,10 @@ def test_runner_snapshot_resolves_against_recorded_config_dir(tmp_path: Path) ->
     elsewhere.mkdir()
     store = RunStore(tmp_path / "state")
     run_id = "anchored-run"
-    config_sha256 = hashlib.sha256(config.read_bytes()).hexdigest()
-    started_at = "2026-06-24T00:00:00Z"
-    claim_runner_handle(
-        store,
-        run_id=run_id,
-        config_sha256=config_sha256,
-        config_path=config,
-        started_at=started_at,
+    stage_run(
+        store, run_id, config, "srv", launch_state="launching", started_at="2026-06-24T00:00:00Z"
     )
     snapshot = store.config_snapshot_path(run_id)
-    snapshot.write_bytes(config.read_bytes())
 
     exit_code = runner_main(runner_argv(store, run_id), cwd=elsewhere)
 

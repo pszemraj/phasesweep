@@ -5,10 +5,13 @@ from __future__ import annotations
 import contextlib
 import itertools
 from collections.abc import Callable
+from pathlib import Path
+from typing import Literal
 
 import optuna
 import pytest
 
+from phasesweep import run_experiment
 from phasesweep.config.search import (
     CategoricalParam,
     FloatParam,
@@ -18,14 +21,25 @@ from phasesweep.config.search import (
     SearchParam,
 )
 from phasesweep.engine.attempts import _record_stale_trial_outcome
+from phasesweep.engine.errors import NoFeasibleTrialError
 from phasesweep.engine.optuna import (
     _build_sampler,
+    _DistinctSampler,
     _draw_positions,
+    _PositionRandomSampler,
+    _proposing_sampler,
     _suggest,
 )
 from phasesweep.engine.state import RERUN_OF_ATTR, TRIAL_OUTCOME_ATTR
 from phasesweep.engine.study_policy import _record_reruns
-from tests.conftest import trial_outcome
+from tests.conftest import (
+    addressed_phase_study,
+    json_key_metric,
+    make_experiment,
+    phase_trials,
+    trial_outcome,
+    write_launching_trainer,
+)
 
 _GRID_SPACE: dict[str, SearchParam] = {
     "x": CategoricalParam(type="categorical", choices=[1, 2, 3]),
@@ -34,6 +48,10 @@ _GRID_SPACE: dict[str, SearchParam] = {
 _RANDOM_SPACE: dict[str, SearchParam] = {
     "lr": FloatParam(type="float", low=1e-4, high=1e-1, log=True),
     "width": IntParam(type="int", low=8, high=64),
+}
+_FINITE_SPACE: dict[str, SearchParam] = {
+    "k": IntParam(type="int", low=0, high=3),
+    "d": FloatParam(type="float", low=0.0, high=0.2, step=0.1),
 }
 
 
@@ -177,8 +195,7 @@ def test_grid_covers_every_point_once_across_interruptions(
     _resume(study, space, count, n_jobs=n_jobs)
 
     assert _finished_draws(study) == _finished_draws(control)
-    grid_ids = [t.system_attrs["grid_id"] for t in study.get_trials() if t.state.name == "COMPLETE"]
-    assert sorted(grid_ids) == list(range(count))
+    assert len({params for _, params in _finished_draws(study)}) == count
 
 
 @pytest.mark.parametrize("n_jobs", [1, 2])
@@ -187,18 +204,19 @@ def test_grid_covers_every_point_once_across_interruptions(
     [None, Repeats(key="seed", values=[0, 1])],
     ids=["no-repeats", "repeats"],
 )
+@pytest.mark.parametrize("searched", [_RANDOM_SPACE, _FINITE_SPACE], ids=["endless", "finite"])
 def test_seeded_random_draws_the_same_set_however_it_is_interrupted(
-    n_jobs: int, repeats: Repeats | None
+    searched: dict[str, SearchParam], n_jobs: int, repeats: Repeats | None
 ) -> None:
     """Seeded random keys every draw by position, so interruptions never change what is drawn."""
-    space = dict(_RANDOM_SPACE)
+    space = dict(searched)
     if repeats is not None:
         space["seed"] = CategoricalParam(type="categorical", choices=[0, 1])
     cfg = Sampler(type="random", seed=11)
-    control = _study(_build_sampler(cfg, _RANDOM_SPACE, repeats=repeats))
+    control = _study(_build_sampler(cfg, searched, repeats=repeats))
     _run(control, space, 8)
 
-    study = _study(_build_sampler(cfg, _RANDOM_SPACE, repeats=repeats))
+    study = _study(_build_sampler(cfg, searched, repeats=repeats))
     _run(study, space, 8, interrupt_at=frozenset({2}))
     _resume(study, space, 8, interrupt_at=frozenset({6}), n_jobs=1)
     _resume(study, space, 8, n_jobs=n_jobs)
@@ -248,6 +266,9 @@ def _reopen(
         # Two floats give popsize 6: position 0 draws independently, positions 1-6 are generation 0,
         # trial 3 is mid-generation, and trial 8 is position 7, the trial that tells generation 0.
         pytest.param(_CMAES, _CMA_SPACE, 14, (3, 8), id="cmaes"),
+        # Most of the later draws replace a proposal an earlier draw holds.
+        pytest.param(_TPE, _FINITE_SPACE, 11, (2, 7), id="finite-tpe"),
+        pytest.param(_CMAES, _FINITE_SPACE, 11, (3, 8), id="finite-cmaes"),
     ],
 )
 def test_model_samplers_resume_exactly_as_an_uninterrupted_run(
@@ -266,6 +287,166 @@ def test_model_samplers_resume_exactly_as_an_uninterrupted_run(
     assert _finished_draws(study) == _finished_draws(control)
 
 
+@pytest.mark.parametrize("n_jobs", [1, 2])
+@pytest.mark.parametrize("target", [7, 12], ids=["some", "all"])
+@pytest.mark.parametrize("kind", ["random", "tpe", "cmaes"])
+def test_a_finite_search_never_draws_a_configuration_twice(
+    kind: Literal["random", "tpe", "cmaes"], target: int, n_jobs: int
+) -> None:
+    """Twelve configurations drawn by any sampler stay distinct across an interruption, a new process and two workers, and twelve trials try them all."""
+    cfg = Sampler(type=kind, seed=5)
+    study = _study(_build_sampler(cfg, _FINITE_SPACE, n_jobs))
+    _run(study, _FINITE_SPACE, target, interrupt_at=frozenset({2}), n_jobs=n_jobs)
+    _resume(_reopen(study, cfg, _FINITE_SPACE, n_jobs), _FINITE_SPACE, target, n_jobs=n_jobs)
+
+    drawn = [params for _, params in _finished_draws(study)]
+    assert len(drawn) == len(set(drawn)) == target
+
+
+def test_a_finite_search_replaces_only_a_repeated_draw() -> None:
+    """Every draw is the one its position gives unless an earlier trial has it, and repeat members share one configuration."""
+    repeats = Repeats(key="seed", values=[0, 1])
+    space = {**_FINITE_SPACE, "seed": CategoricalParam(type="categorical", choices=[0, 1])}
+
+    def configurations(sampler: optuna.samplers.BaseSampler) -> list[tuple[object, object]]:
+        study = _study(sampler)
+        _run(study, space, 24)
+        return [(trial.params["k"], trial.params["d"]) for trial in study.trials]
+
+    proposed = configurations(_PositionRandomSampler(seed=5))[::2]
+    members = configurations(
+        _build_sampler(Sampler(type="random", seed=5), _FINITE_SPACE, repeats=repeats)
+    )
+
+    drawn = members[::2]
+    assert drawn == members[1::2]
+    assert len(set(drawn)) == 12
+    kept = [place for place in range(12) if proposed[place] not in drawn[:place]]
+    assert 0 < len(kept) < 12
+    assert all(drawn[place] == proposed[place] for place in kept)
+
+
+@pytest.mark.parametrize(
+    ("cfg", "space", "count"),
+    [
+        pytest.param(Sampler(type="random", seed=5), _MODEL_SPACE, 12, id="random"),
+        pytest.param(_TPE, _MODEL_SPACE, 12, id="tpe"),
+        # Trial 146 reaches the lower bound of ``a``, where exp(log(5)) is just below 5.
+        pytest.param(
+            Sampler(type="cmaes", seed=13),
+            {name: FloatParam(type="float", low=5.0, high=50.0, log=True) for name in ("a", "b")},
+            150,
+            id="cmaes",
+        ),
+    ],
+)
+def test_an_endless_search_draws_what_its_sampler_proposes(
+    cfg: Sampler, space: dict[str, SearchParam], count: int
+) -> None:
+    """While no draw repeats, every one is what the phase's sampler gives an Optuna study by itself."""
+    alone = _study(_proposing_sampler(cfg, 1, experiment=None))
+    study = _study(_build_sampler(cfg, space))
+    for each in (alone, study):
+        _run(each, space, count)
+
+    assert [trial.params for trial in study.trials] == [trial.params for trial in alone.trials]
+
+
+@pytest.mark.parametrize("kind", ["random", "tpe", "cmaes"])
+def test_an_endless_search_draws_no_kept_trial_again(
+    kind: Literal["random", "tpe", "cmaes"],
+) -> None:
+    """Trials kept from before an edit fill the first positions, and no later position draws the value it drew before the edit again."""
+    cfg = Sampler(type=kind, seed=5)
+    before, after = (_study(_build_sampler(cfg, _CMA_SPACE)) for _ in range(2))
+    _run(before, _CMA_SPACE, 6)
+    after.add_trials(before.trials[2:])
+    _run(after, _CMA_SPACE, 4)
+    assert len({tuple(trial.params.values()) for trial in after.trials}) == 8
+
+
+class _Converged(optuna.samplers.RandomSampler):
+    """Proposes one value, as CMA-ES does once its steps are smaller than a float can hold."""
+
+    def sample_independent(
+        self,
+        study: optuna.Study,
+        trial: optuna.trial.FrozenTrial,
+        param_name: str,
+        param_distribution: optuna.distributions.BaseDistribution,
+    ) -> float:
+        return 0.5
+
+
+def test_an_endless_search_goes_on_after_its_sampler_converged() -> None:
+    """A sampler with nothing new to propose repeats its value instead of stopping the phase."""
+    space: dict[str, SearchParam] = {"a": _MODEL_SPACE["a"]}
+    study = _study(_DistinctSampler(_Converged(), space, None))
+    _run(study, space, 3)
+    assert [trial.params["a"] for trial in study.trials] == [0.5] * 3
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("crashes", [False, True])
+def test_rereading_converged_draws_keeps_each_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, crashes: bool
+) -> None:
+    """Equal proposals at independent positions keep their scores and checkpoints."""
+    monkeypatch.setattr(
+        "phasesweep.engine.optuna._proposing_sampler", lambda *a, **kw: _Converged()
+    )
+    trainer, launches = write_launching_trainer(
+        tmp_path,
+        ("if launch in (1, 4): raise SystemExit(1)\n" if crashes else "")
+        + 'out.write_text(json.dumps({"loss": launch % 5, "val": launch}))',
+    )
+    original = make_experiment(
+        persistent=tmp_path,
+        trainer=trainer,
+        n_trials=3,
+        metric=json_key_metric("loss"),
+        search_space={"x": FloatParam(type="float", low=0.0, high=1.0)},
+    )
+    winner = run_experiment(original)["p"]
+    assert [row.params for row in phase_trials(original)] == [{"x": 0.5}] * 3
+    edited = original.model_copy(update={"metric": json_key_metric("val")})
+    for config in (edited, original):
+        assert run_experiment(config)["p"].attempt_id == winner.attempt_id
+        rows = addressed_phase_study(config).trials
+        assert [row.value for row in rows] == [None if crashes else 1, 2, 3]
+        assert list(_draw_positions(rows).values()) == [0, 1, 2]
+    assert len(launches.read_text().splitlines()) == 3
+
+    # All three draws cover one cell of the new grid. The other still needs a launch.
+    axis = FloatParam(type="float", low=0.0, high=0.5, step=0.5)
+    grid = original.phases[0].model_copy(
+        update={"sampler": Sampler(type="grid"), "search_space": {"x": axis}, "n_trials": 2}
+    )
+    narrowed = original.model_copy(update={"phases": [grid]})
+    if crashes:
+        # The first crash has two measurements at its input. Only x=0 needs retrying.
+        narrowed = narrowed.model_copy(
+            update={"metric": original.metric.model_copy(update={"max": 0.1})}
+        )
+        with pytest.raises(NoFeasibleTrialError, match="n_trials=5"):
+            run_experiment(narrowed)
+        raised = narrowed.model_copy(update={"phases": [grid.model_copy(update={"n_trials": 5})]})
+        assert run_experiment(raised)["p"].params == {"x": 0.0}
+        assert len(launches.read_text().splitlines()) == 5
+        return
+    assert run_experiment(narrowed)["p"].attempt_id == winner.attempt_id
+    assert [row.value for row in addressed_phase_study(narrowed).trials] == [1, 2, 3, 4]
+    assert len(launches.read_text().splitlines()) == 4
+
+
+def test_a_huge_int_range_is_searched_without_listing_it() -> None:
+    """A range of 2^54 values is finite, and counting or drawing from it lists none of them."""
+    space: dict[str, SearchParam] = {"k": IntParam(type="int", low=-(2**53), high=2**53)}
+    study = _study(_build_sampler(_TPE, space))
+    _run(study, space, 6)
+    assert len({trial.params["k"] for trial in study.trials}) == 6
+
+
 # A categorical CMA-ES cannot model, so every trial draws it from the independent sampler.
 _CMA_WITH_CHOICE: dict[str, SearchParam] = {
     **_CMA_SPACE,
@@ -276,8 +457,13 @@ _CMA_WITH_CHOICE: dict[str, SearchParam] = {
 @pytest.mark.parametrize(
     ("cfg", "space", "independent"),
     [
-        # Positions 0-3 are TPE's startup draws whichever trials have finished.
-        pytest.param(_TPE, _MODEL_SPACE, lambda position, _name: position < 4, id="tpe"),
+        # A worker can finish four instant trials before the other draws once, so TPE models none.
+        pytest.param(
+            _TPE.model_copy(update={"n_startup_trials": 12}),
+            _MODEL_SPACE,
+            lambda _position, _name: True,
+            id="tpe",
+        ),
         # Position 0 draws every parameter independently, and every position draws ``c``.
         pytest.param(
             _CMAES,

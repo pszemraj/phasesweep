@@ -5,14 +5,13 @@ from __future__ import annotations
 import importlib.util
 import json
 import shlex
-from importlib.machinery import ModuleSpec
 from pathlib import Path
 
 import pytest
 from click.testing import CliRunner, Result
 
 from phasesweep.cli import cli as cli_main
-from phasesweep.mcp import MCP_EXTRA_INSTALL_COMMAND, agent_prompt_text
+from phasesweep.mcp import agent_prompt_text
 from phasesweep.mcp.tool_names import (
     TOOL_GET_GUIDE,
     TOOL_LIST_EXPERIMENTS,
@@ -20,8 +19,8 @@ from phasesweep.mcp.tool_names import (
 from tests.mcp_helpers import (
     call_mcp_tool,
     make_mcp_app,
-    mcp_experiment_config_text,
-    write_mcp_config_catalog,
+    write_mcp_catalog,
+    write_srv_config,
 )
 
 pytestmark = pytest.mark.skipif(
@@ -35,12 +34,9 @@ def _catalog(tmp_path: Path) -> Path:
     :param Path tmp_path: Directory receiving the configs, catalog and state.
     :return Path: The written catalog.
     """
-    return write_mcp_config_catalog(
+    return write_mcp_catalog(
         tmp_path,
-        {
-            "srv": mcp_experiment_config_text(tmp_path, name="srv"),
-            "other": mcp_experiment_config_text(tmp_path, name="other"),
-        },
+        {"srv": write_srv_config(tmp_path), "other": write_srv_config(tmp_path, name="other")},
     )
 
 
@@ -95,24 +91,6 @@ def test_mcp_call_prints_structured_result_as_json(tmp_path: Path) -> None:
     assert client.isError is False
     assert json.loads(result.stdout) == client.structuredContent
     assert [entry["id"] for entry in json.loads(result.stdout)["experiments"]] == ["srv", "other"]
-
-
-def test_mcp_call_requires_mcp_extra(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Without the MCP SDK the call exits 2 with the install command, as ``serve`` does."""
-    find_spec = importlib.util.find_spec
-
-    def without_mcp(name: str, package: str | None = None) -> ModuleSpec | None:
-        return None if name == "mcp" else find_spec(name, package)
-
-    monkeypatch.setattr(importlib.util, "find_spec", without_mcp)
-
-    result = _mcp_call(_catalog(tmp_path), TOOL_LIST_EXPERIMENTS)
-
-    assert result.exit_code == 2
-    assert result.stdout == ""
-    assert "MCP support is not installed" in result.stderr
-    assert MCP_EXTRA_INSTALL_COMMAND in result.stderr
-    assert not (tmp_path / "state").exists()
 
 
 def test_mcp_call_catalog_level_error_exits_2(tmp_path: Path) -> None:

@@ -13,12 +13,15 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from typing import Literal
 
 from phasesweep.config.common import VisibleParamsPolicy
 from phasesweep.config.models import Experiment
 from phasesweep.engine.artifact_roots import _read_artifact_root_binding
 from phasesweep.engine.errors import (
     ArtifactRootConflictError,
+    BudgetBelowOneTrialError,
+    PhaseTimeoutError,
     StudySchemaMismatchError,
     StudyStorageUnavailableError,
     WinnerIntegrityError,
@@ -42,7 +45,6 @@ from phasesweep.engine.read import (
     generation_config_matches,
     read_result,
 )
-from phasesweep.errors import FRESH_FORMAT_STUDY
 from phasesweep.mcp.errors import (
     CatalogEntryInvalidError,
     JournalLeftBehindByMoveError,
@@ -64,7 +66,7 @@ from phasesweep.mcp.snapshots import (
     parse_result_snapshot,
     run_result_snapshot,
 )
-from phasesweep.runtime.json import JsonObject, RecordFormatError
+from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.shutdown import PhaseSweepShutdown
 
 log = logging.getLogger("phasesweep.mcp.server")
@@ -78,6 +80,8 @@ _OUTCOME_STATES: dict[OutsideSweepOutcome, RunState] = {
     "running": "running",
     "published": "succeeded",
     "signal": "cancelled",
+    "timeout": "failed",
+    "budget_below_one_trial": "failed",
     "error": "failed",
     "no_outcome": "failed",
 }
@@ -126,6 +130,10 @@ class OutsideSweep:
         if state in ("failed", "publication_failed"):
             if self.selection.current_error_class in _SIGNAL_ERROR_CLASSES:
                 return "signal"
+            if self.selection.current_error_class == PhaseTimeoutError.__name__:
+                return "timeout"
+            if self.selection.current_error_class == BudgetBelowOneTrialError.__name__:
+                return "budget_below_one_trial"
             return "error"
         # A pointer still ``running`` under a free lock: its process ended without a word.
         return "no_outcome"
@@ -164,20 +172,24 @@ def _outside_sweep_is_busy(entry: RegisteredExperiment) -> bool:
         raise LockProbeUnavailableError(entry.id) from None
 
 
-def require_reachable_journal(run_id: str, experiment: Experiment) -> None:
+def require_reachable_journal(
+    kind: Literal["run", "experiment"], name: str, experiment: Experiment
+) -> None:
     """Refuse a live read of a journal that cannot be reached, which CLI ``status`` refuses too.
 
     Read anyway, a journal behind a dangling link or missing from a started tree holds no
     trials (:func:`phasesweep.engine.locking.unreachable_launch_path`).
 
-    :param str run_id: The run id, or the experiment id naming a sweep on disk.
+    :param Literal["run", "experiment"] kind: Whether the read named an MCP run or an
+        experiment's sweep on disk.
+    :param str name: The run id or the experiment id.
     :param Experiment experiment: The config whose journal the read uses.
     :raises RunPersistentStateUnavailableError: The journal cannot be reached.
     """
     unreachable = unreachable_launch_path(experiment)
     if unreachable is not None:
-        log.info("persistent state read failed for run=%s: %s", run_id, unreachable)
-        raise RunPersistentStateUnavailableError(run_id)
+        log.info("persistent state read failed for %s=%s: %s", kind, name, unreachable)
+        raise RunPersistentStateUnavailableError(kind, name)
 
 
 def probe_outside_sweep(entry: RegisteredExperiment) -> OutsideSweep:
@@ -192,8 +204,8 @@ def probe_outside_sweep(entry: RegisteredExperiment) -> OutsideSweep:
     :param RegisteredExperiment entry: The experiment.
     :raises LockProbeUnavailableError: The experiment's lock file cannot be probed, so a running
         sweep would read as stopped.
-    :raises McpToolError: The artifact root uses another format.
-    :raises RunPersistentStateUnavailableError: The binding is unreadable or malformed.
+    :raises RunPersistentStateUnavailableError: The binding is unreadable, malformed or in
+        another format.
     :return OutsideSweep: The probe and the pointer.
     """
     busy = _outside_sweep_is_busy(entry)
@@ -205,11 +217,9 @@ def probe_outside_sweep(entry: RegisteredExperiment) -> OutsideSweep:
         )
     except FileNotFoundError:
         pass
-    except RecordFormatError as exc:
-        raise McpToolError(f"{exc}. Ask the operator to {FRESH_FORMAT_STUDY}.") from None
     except (OSError, ValueError) as exc:
         log.info("artifact-root binding read failed for experiment=%s: %s", entry.id, exc)
-        raise RunPersistentStateUnavailableError(entry.id) from None
+        raise RunPersistentStateUnavailableError("experiment", entry.id) from None
     selection = _read_generation_selection(entry.experiment)
     return OutsideSweep(entry, _outside_sweep_is_busy(entry) or busy, selection)
 
@@ -264,7 +274,9 @@ class _OutsideRead:
     visible_params_at_launch: VisibleParamsPolicy | None
 
 
-def _read_outside_sweep(entry: RegisteredExperiment) -> _OutsideRead:
+def _read_outside_sweep(
+    entry: RegisteredExperiment, *, published_generation_id: str | None = None
+) -> _OutsideRead:
     """Read the sweep's status and winners on the generation its pointer names.
 
     The generation's recorded config addresses its study, so a sweep started from another
@@ -272,6 +284,7 @@ def _read_outside_sweep(entry: RegisteredExperiment) -> _OutsideRead:
     the catalog's config.
 
     :param RegisteredExperiment entry: The experiment.
+    :param str | None published_generation_id: Publication to read instead of current activity.
     :raises LockProbeUnavailableError: The experiment's lock file cannot be probed.
     :raises NeverRunError: Nothing holds the lock and no generation was ever claimed.
     :raises JournalLeftBehindByMoveError: The generation's config records its journal where the
@@ -281,18 +294,28 @@ def _read_outside_sweep(entry: RegisteredExperiment) -> _OutsideRead:
     :return _OutsideRead: The read.
     """
     sweep = probe_outside_sweep(entry)
+    if (
+        published_generation_id is not None
+        and sweep.selection.published_id != published_generation_id
+    ):
+        raise McpToolError(
+            "That generation is no longer the experiment's available publication. "
+            "Read get_run_status by experiment id for the current publication."
+        )
     if not sweep.found:
         raise NeverRunError(entry.id)
-    current = sweep.selection.current_id
+    generation_id = published_generation_id or sweep.selection.current_id
     catalog_experiment = entry.experiment
     visible_params_at_launch: VisibleParamsPolicy | None = None
-    if current is None:
+    if generation_id is None:
         # Something holds the lock before any generation exists, so no study can be read yet.
         snapshot = capture_pre_generation_result_snapshot(catalog_experiment)
     else:
         left_behind = False
         try:
-            generation = _load_generation_provenance(_experiment_dir(catalog_experiment), current)
+            generation = _load_generation_provenance(
+                _experiment_dir(catalog_experiment), generation_id
+            )
             experiment, visible_params_at_launch = generation.experiment, generation.visible_params
             if _artifact_root_identity(experiment) != entry.artifact_root:
                 raise WinnerIntegrityError("The recorded workdir points to another artifact root")
@@ -303,10 +326,10 @@ def _read_outside_sweep(entry: RegisteredExperiment) -> _OutsideRead:
             ) != resolved_ledger_path(catalog_experiment)
             # The generation's own config names the journal holding its trials, which can
             # differ from the catalog's, as with --set.
-            require_reachable_journal(entry.id, experiment)
+            require_reachable_journal("experiment", entry.id, experiment)
             live_status, views = read_result(
                 experiment,
-                generation_id=current,
+                generation_id=generation_id,
                 comparison_experiment=catalog_experiment,
                 selection=sweep.selection,
             )
@@ -320,14 +343,14 @@ def _read_outside_sweep(entry: RegisteredExperiment) -> _OutsideRead:
             log.info("persistent state read failed for experiment=%s: %s", entry.id, exc)
             if left_behind:
                 raise JournalLeftBehindByMoveError(entry.id) from None
-            raise RunPersistentStateUnavailableError(entry.id) from None
+            raise RunPersistentStateUnavailableError("experiment", entry.id) from None
         snapshot = run_result_snapshot(live_status, views, represented_config_fingerprint=None)
         if snapshot.status.published_config_matches_current is None:
             # Before its summary exists, the generation's own config is the producing one.
             plan_length = len(snapshot.status.result_phase_plan)
             matches = generation_config_matches(
                 catalog_experiment,
-                current,
+                generation_id,
                 _experiment_semantic_fingerprint(experiment, phase_count=plan_length),
                 phase_count=plan_length,
                 load=lambda _: generation,
@@ -366,7 +389,10 @@ def outside_status(entry: RegisteredExperiment) -> JsonObject:
 
 
 def outside_winners(
-    entry: RegisteredExperiment, current_policy: Callable[[], VisibleParamsPolicy]
+    entry: RegisteredExperiment,
+    current_policy: Callable[[], VisibleParamsPolicy],
+    *,
+    published_generation_id: str | None = None,
 ) -> JsonObject:
     """Build the ``get_run_results`` payload of an experiment's sweep on disk.
 
@@ -375,6 +401,7 @@ def outside_winners(
 
     :param RegisteredExperiment entry: The experiment to read.
     :param Callable[[], VisibleParamsPolicy] current_policy: Policy getter evaluated after the result read.
+    :param str | None published_generation_id: Publication to read instead of current activity.
     :raises LockProbeUnavailableError: The experiment's lock file cannot be probed.
     :raises NeverRunError: The experiment never ran.
     :raises JournalLeftBehindByMoveError: Its generation recorded its journal before the
@@ -382,8 +409,7 @@ def outside_winners(
     :raises RunPersistentStateUnavailableError: Its persistent state is unreadable.
     :return JsonObject: The payload, without ``catalog_status``.
     """
-    read = _read_outside_sweep(entry)
-    current = read.sweep.selection.current_id
+    read = _read_outside_sweep(entry, published_generation_id=published_generation_id)
     visible_params = current_policy()
     result = winners_payload(
         entry.id,
@@ -396,7 +422,11 @@ def outside_winners(
             if read.visible_params_at_launch is None
             else intersect_visible_params(read.visible_params_at_launch, visible_params)
         ),
-        run_generation=current,
+        run_generation=read.sweep.selection.current_id,
     )
-    result["failure"] = read.sweep.run_payload(read.status.publication_integrity)["failure"]
+    result["failure"] = (
+        read.sweep.run_payload(read.status.publication_integrity)["failure"]
+        if published_generation_id is None
+        else outside_sweep_failure("published", read.status.publication_integrity)
+    )
     return result

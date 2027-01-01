@@ -7,6 +7,7 @@ from copy import deepcopy
 from pathlib import Path
 from typing import TYPE_CHECKING, TypeVar
 
+from phasesweep.config.search import draw_spelling
 from phasesweep.runtime.commands import flatten_trainer_config, trial_substitutions
 from phasesweep.runtime.json import JsonObject, JsonValue, json_path
 
@@ -57,22 +58,31 @@ def replaced_keys(phase: Phase, layer: Mapping[str, object]) -> set[str]:
     return local_keys(phase) | layer.keys()
 
 
+def replaced_keys_by_phase(phases: Sequence[Phase]) -> list[set[str]]:
+    """Return the trainer keys each phase of a plan overrides in every trial, from the config alone.
+
+    :param Sequence[Phase] phases: A plan or a prefix of one, parents before children.
+    :return list[set[str]]: The keys each phase sets or inherits, in plan order.
+    """
+    exports: dict[str, dict[str, None]] = {}
+    replaced: list[set[str]] = []
+    for phase in phases:
+        layer = parent_layer(phase, exports)
+        exports[phase.name] = winner_overrides(
+            phase, layer, dict.fromkeys(phase.fixed_overrides), dict.fromkeys(phase.search_space)
+        )
+        replaced.append(replaced_keys(phase, layer))
+    return replaced
+
+
 def plan_replaced_keys(phases: Sequence[Phase]) -> set[str]:
     """Return the trainer keys every phase of a plan overrides in every trial, from the config alone.
 
     :param Sequence[Phase] phases: A plan or a prefix of one, parents before children.
     :return set[str]: The keys each phase sets or inherits; empty for an empty plan.
     """
-    exports: dict[str, dict[str, None]] = {}
-    common: set[str] | None = None
-    for phase in phases:
-        layer = parent_layer(phase, exports)
-        exports[phase.name] = winner_overrides(
-            phase, layer, dict.fromkeys(phase.fixed_overrides), dict.fromkeys(phase.search_space)
-        )
-        keys = replaced_keys(phase, layer)
-        common = keys if common is None else common & keys
-    return common or set()
+    replaced = replaced_keys_by_phase(phases)
+    return set.intersection(*replaced) if replaced else set()
 
 
 def without_replaced(trainer_config: Mapping[str, JsonValue], keys: Iterable[str]) -> JsonObject:
@@ -125,7 +135,7 @@ def inherited_baselines(
 
     CLI formats flatten literal dotted trainer keys. File formats keep them separate from
     nested overrides. A trainer-config value expanded from a runtime placeholder has no
-    shared fallback across phases. Only scalars can be searched.
+    shared fallback across phases. Only scalars can be searched. A zero takes the spelling of the child axis.
 
     :param Experiment experiment: Trainer base and wire format.
     :param Phase phase: The phase.
@@ -144,7 +154,7 @@ def inherited_baselines(
         if key not in layer and isinstance(value, str) and any(p in value for p in placeholders):
             continue
         if value is None or isinstance(value, str | bool | int | float):
-            values[key] = value
+            values[key] = draw_spelling(phase.search_space[key], value)
     return values
 
 

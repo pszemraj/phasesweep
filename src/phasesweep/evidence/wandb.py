@@ -55,7 +55,7 @@ class WandbPollTimeout(TimeoutError):
 
 @dataclass(eq=False)
 class WandbRunMissingError(RuntimeError):
-    """The final run lookup at the visibility deadline found no matching run."""
+    """The deciding poll found no matching run."""
 
     run_id: str
 
@@ -70,7 +70,7 @@ class WandbRunTerminalError(RuntimeError):
 
 @dataclass(eq=False)
 class WandbNothingToScoreError(RuntimeError):
-    """At the deadline a rerun's run and its trial's earlier runs leave no result; ``cause`` says why."""
+    """At the deciding poll a rerun's run and its trial's earlier runs leave no result; ``cause`` says why."""
 
     run_id: str
     cause: str
@@ -86,7 +86,7 @@ class WandbSetupError(RuntimeError):
 
 @dataclass(eq=False)
 class WandbMissingKeysError(RuntimeError):
-    """The finished run's summary still lacked required keys at the deadline."""
+    """The finished run's summary still lacked required keys at the deciding poll."""
 
     run_id: str
     missing: list[str]
@@ -94,19 +94,23 @@ class WandbMissingKeysError(RuntimeError):
     waited_seconds: float
 
 
-class _RetainedHistoryError(ValueError):
-    """A run's series rows cannot be placed on the trainer's evaluation axis."""
+class _InvalidEvidenceError(ValueError):
+    """W&B served evidence that cannot score the trial; the message names the metric."""
 
 
 class _NoAnswer(RuntimeError):
     """A lookup failed transiently, so the poll got no answer about the run."""
 
 
+# Why a poll of a run whose summary and history W&B has not settled yet gave no answer.
+_STILL_PROCESSING = "W&B is still processing the run"
+
+
 class _PastDeadline(Exception):
     """The polling deadline passed before a lookup could start."""
 
 
-WANDB_SDK_MISSING = 'W&B evidence requires the optional SDK: pip install "phasesweep[wandb]".'
+WANDB_SDK_MISSING = 'W&B is not installed: pip install "phasesweep[wandb]"'
 
 
 def require_wandb_sdk() -> None:
@@ -177,6 +181,7 @@ def poll_wandb_summary(
     earlier: Sequence[WandbRunAddress] = (),
     evaluation_axis: str = "_step",
     environment: Mapping[str, str] | None = None,
+    settled_at: float | None = None,
     deadline: float | None = None,
 ) -> JsonObject:
     """Capture an attempt's W&B evidence in a supervised worker process.
@@ -201,12 +206,13 @@ def poll_wandb_summary(
         in the attempt's directory, oldest first; empty for a first attempt.
     :param str evaluation_axis: Trainer progress key shared by the configured cross-attempt reductions.
     :param Mapping[str, str] | None environment: Actual composed trainer environment.
+    :param float | None settled_at: Absolute time from which an answer that the run is missing or finished decides as at the deadline.
     :param float | None deadline: Absolute deadline including worker startup.
     :return JsonObject: Numeric values, present keys, and retrieval time.
     :raises WandbPollTimeout: Startup, SDK work, or visibility exceeded the budget; it was
         reached only when the worker reports that its last poll got a usable answer.
-    :raises WandbRunMissingError: The final lookup at the deadline found no matching run.
-    :raises WandbNothingToScoreError: At the deadline a rerun's run and its trial's earlier
+    :raises WandbRunMissingError: The deciding poll found no matching run.
+    :raises WandbNothingToScoreError: At the deciding poll a rerun's run and its trial's earlier
         runs leave no result to score.
     :raises WandbSetupError: Authentication or setup was denied.
     :raises WandbRunTerminalError: The expected run terminated unsuccessfully.
@@ -236,6 +242,7 @@ def poll_wandb_summary(
             "objective_key": objective_key,
             "earlier": [dict(address) for address in earlier],
             "evaluation_axis": evaluation_axis,
+            "settled_at": settled_at,
             "deadline": deadline,
         },
         Path(__file__).resolve(),
@@ -258,6 +265,8 @@ def poll_wandb_summary(
         environment=environment,
         deadline=deadline,
     )
+    kept = f"; its output is in {diagnostic_path}" if diagnostic_path else ""
+    worker_failure = f"The W&B worker process failed (exit {result.return_code}){kept}."
     # Definite operational causes remain definite even if cleanup crossed a deadline.
     if response.get("status") == "setup_error":
         raise WandbSetupError(run_id, json_required(response["cause"], str, label="cause"))
@@ -272,9 +281,7 @@ def poll_wandb_summary(
         missing = json_list(response.get("missing"), str)
         available = json_list(response.get("available"), str)
         if missing is None or available is None or waited is None:
-            raise RuntimeError(
-                f"W&B evidence worker returned a malformed missing-keys report for attempt {attempt_id!r}."
-            )
+            raise RuntimeError(worker_failure)
         raise WandbMissingKeysError(run_id, missing, available, float(waited))
     if response.get("status") == "invalid_evidence":
         raise ValueError(response["cause"])
@@ -291,16 +298,10 @@ def poll_wandb_summary(
                 reached=response.get("status") == "timeout" and response.get("reached") is True,
                 last_error=RuntimeError(detail) if detail else None,
             )
-        diagnostic = f" Diagnostic preserved at {diagnostic_path}." if diagnostic_path else ""
-        raise RuntimeError(
-            f"W&B evidence worker failed for attempt {attempt_id!r} (exit {result.return_code})."
-            f"{diagnostic}"
-        )
+        raise RuntimeError(worker_failure)
     capture = response["capture"]
     if not isinstance(capture, dict):
-        raise RuntimeError(
-            f"W&B evidence worker returned a malformed capture for attempt {attempt_id!r}."
-        )
+        raise RuntimeError(worker_failure)
     return capture
 
 
@@ -569,7 +570,7 @@ def _attempt_series(
     :param str series: History key underlying the configured min or max.
     :param str axis: Trainer's progress key.
     :return list[tuple[int | float, float]]: Trainer progress and measured value per row.
-    :raises _RetainedHistoryError: The run measured the series but never logged the axis.
+    :raises _InvalidEvidenceError: The run measured the series but never logged the axis.
     """
     # Before a trainer first logs its axis, its measurements belong to that first position.
     progress = next(
@@ -587,7 +588,7 @@ def _attempt_series(
         if series not in row or (metric := _metric_number(row[series])) is None:
             continue
         if progress is None:
-            raise _RetainedHistoryError(
+            raise _InvalidEvidenceError(
                 f"W&B metric {series!r} has rows in a run that never logged {axis!r}, so the "
                 "attempts' histories cannot be merged. Set metric.extractor.evaluation_axis to "
                 "a key every attempt logs."
@@ -610,7 +611,7 @@ def _merged_extrema(
     :param str axis: Trainer progress key, or ``_step`` to reduce the per-run summaries.
     :param Sequence[list[dict[str, object]]] histories: Rows for each run in order on a trainer axis.
     :return dict[str, float]: Reduced extrema keyed by their exact summary names.
-    :raises _RetainedHistoryError: A series cannot be placed on the axis or has no finite observation.
+    :raises _InvalidEvidenceError: A series cannot be placed on the axis or has no finite observation.
     """
     reduced: dict[str, float] = {}
     if axis == "_step":
@@ -627,7 +628,7 @@ def _merged_extrema(
             points = [_attempt_series(rows, series, axis) for rows in histories]
             retained[series] = [n for n in merge_attempt_histories(points) if math.isfinite(n)]
         if not retained[series]:
-            raise _RetainedHistoryError(
+            raise _InvalidEvidenceError(
                 f"W&B metric {key!r} has no finite observation in the retained history."
             )
         reduce = min if key.endswith(".min") else max
@@ -666,17 +667,11 @@ def _read_history(run: _Run, *, fields: set[str], deadline: float) -> list[dict[
     if run.state in _CLOSED_STATES:
         indexed = _last_history_step(run)
         expected: int | float | None = _row_count(run)
-        if expected is None:
-            if indexed is None:
-                raise _NoAnswer("W&B has not reported the run's history row count or last step.")
+        if expected is None and indexed is not None:
             # Without a count, only a row at every possible step proves coverage.
             expected = indexed + 1
         if served != expected or last_step != indexed:
-            detail = f" while reading {', '.join(sorted(fields))}" if fields else ""
-            raise _NoAnswer(
-                f"W&B serves {served} history rows through step {last_step!r}; "
-                f"the run lookup requires {expected} rows through step {indexed!r}{detail}."
-            )
+            raise _NoAnswer(_STILL_PROCESSING)
     return rows
 
 
@@ -713,7 +708,7 @@ def _score_summaries(
             borrowed.append(key)
         value = _metric_number(runs[source_index].summary_metrics[key])
         if value is None or (key not in history_keys and not math.isfinite(value)):
-            raise ValueError(f"W&B metric {key!r} is not a finite number.")
+            raise _InvalidEvidenceError(f"W&B metric {key!r} is not a finite number.")
         if key not in history_keys:
             values[key] = value
     present = sorted(key for key in presence if any(key in run.summary_metrics for run in runs))
@@ -786,6 +781,7 @@ def _poll_wandb_summary(
     objective_key: str | None = None,
     earlier: Sequence[WandbRunAddress] = (),
     evaluation_axis: str = "_step",
+    settled_at: float | None = None,
     deadline: float | None = None,
 ) -> dict[str, object]:
     """Poll an attempt's run, and its trial's earlier runs, until a capture or the deadline.
@@ -795,7 +791,7 @@ def _poll_wandb_summary(
     trial, taking a key its summary lacks from the newest earlier summary that holds it; a
     rerun that logged nothing is scored from the newest closed earlier run. Verdicts that
     depend on an earlier run are taken at the deadline from the last complete poll and carry
-    ``deadline_verdict``.
+    ``deadline_verdict``. From ``settled_at`` on, the first complete poll decides instead.
 
     :param str base_url: Normalized W&B API endpoint.
     :param str entity: W&B entity that owns the project.
@@ -810,16 +806,17 @@ def _poll_wandb_summary(
         objective, defaults to None.
     :param Sequence[WandbRunAddress] earlier: The trial's earlier runs, oldest first.
     :param str evaluation_axis: Trainer progress key shared by the configured cross-attempt reductions.
+    :param float | None settled_at: Absolute ``time.monotonic()`` time from which an answer that the run is missing or finished decides as at the deadline.
     :param float | None deadline: Absolute ``time.monotonic()`` deadline from the parent.
     :return dict[str, object]: Numeric values, present keys, and retrieval time.
     :raises WandbPollTimeout: The run did not finish with the required keys in time,
         reached when the last poll got a usable answer about the run.
-    :raises WandbRunMissingError: The final lookup at the deadline found no matching run.
-    :raises WandbNothingToScoreError: At the deadline a rerun's run and its trial's earlier
+    :raises WandbRunMissingError: The deciding poll found no matching run.
+    :raises WandbNothingToScoreError: At the deciding poll a rerun's run and its trial's earlier
         runs leave no result to score.
     :raises WandbSetupError: Authentication or setup was denied.
     :raises WandbRunTerminalError: The attempt's run terminated unsuccessfully.
-    :raises WandbMissingKeysError: At the deadline no run's summary held a required key.
+    :raises WandbMissingKeysError: At the deciding poll no run's summary held a required key.
     :raises ValueError: A requested scalar is invalid or a series cannot be placed on the axis.
     """
     from phasesweep.runtime.time import utc_now_iso
@@ -926,9 +923,7 @@ def _poll_wandb_summary(
                 and not _logged_nothing(run)
                 and not summary_matches_history(address["run_id"], run)
             ):
-                raise _NoAnswer(
-                    "A closed earlier run's summary does not yet match its history index."
-                )
+                raise _NoAnswer(_STILL_PROCESSING)
         addressed_runs = [*older, (scoring_address, scoring)]
         runs = [run for _, run in addressed_runs]
         scored = _score_summaries(
@@ -1005,25 +1000,21 @@ def _poll_wandb_summary(
             if not (run.state in _CLOSED_STATES and _logged_nothing(run))
         ]
         if not runs:
-            return f"{subject}, and no earlier attempt of its trial logged to a W&B run", [], []
+            return f"{subject}, and the trial has no earlier W&B run", [], []
         address, newest = runs[-1]
         name = f"{address['entity']}/{address['project']}/{address['run_id']}"
         summary = newest.summary_metrics
         if newest.state not in _CLOSED_STATES:
             return (
-                f"{subject}, and its trial's newest earlier run {name} is {newest.state!r}, so "
-                "it may lack its session's last row",
+                f"{subject}, and the trial's earlier run {name} is still {newest.state!r}",
                 [],
                 [],
             )
         if not summary_matches_history(address["run_id"], newest):
-            raise _NoAnswer(
-                f"The closed earlier run {name}'s summary does not yet match its history index."
-            )
+            raise _NoAnswer(_STILL_PROCESSING)
         if objective_key is not None and objective_key not in summary:
             return (
-                f"{subject}, and its trial's newest earlier run {name} does not hold "
-                f"{objective_key!r}",
+                f"{subject}, and the trial's earlier run {name} has no {objective_key!r}",
                 [],
                 [],
             )
@@ -1053,22 +1044,17 @@ def _poll_wandb_summary(
                 unreported = objective_key is not None and objective_key not in summary
                 if earlier and finished and unreported and _logged_nothing(run):
                     poll_verdict, poll_missing, poll_available = judge_earlier(
-                        "finished without logging any rows or user summary keys"
+                        "finished without logging anything"
                     )
                 elif finished and not summary_matches_history(run_id, run):
-                    raise _NoAnswer(
-                        "The finished run's summary is still empty."
-                        if not summary
-                        else "W&B has not served a consistent summary and history index "
-                        f"(summary _step={summary.get('_step')!r}, indexed step={_last_history_step(run)!r}, "
-                        f"history rows={_row_count(run)!r})."
-                    )
+                    raise _NoAnswer(_STILL_PROCESSING)
                 elif run.state in {"failed", "crashed", "killed", "preempted"}:
                     raise WandbRunTerminalError(run_id, run.state)
                 elif finished and earlier and unreported:
+                    # What the run logged itself decides; the trial's earlier runs do not score it.
                     poll_verdict = (
-                        f"finished with logged data but without {objective_key!r}, so its "
-                        "trial's earlier runs do not score it"
+                        f"finished without {objective_key!r}; available summary keys: "
+                        f"{sorted(summary)!r}"
                     )
                 elif finished:
                     needs_earlier = bool(merged) or any(
@@ -1086,9 +1072,7 @@ def _poll_wandb_summary(
             # The last complete poll can decide only while every new answer agrees with it.
             if reached and answers != previous_answers[: len(answers)]:
                 reached, verdict, missing = False, None, []
-                last_error = RuntimeError(
-                    "W&B evidence changed before the remaining runs could be read."
-                )
+                last_error = RuntimeError(_STILL_PROCESSING)
             break
         except (WandbSetupError, WandbRunTerminalError):
             raise
@@ -1105,6 +1089,14 @@ def _poll_wandb_summary(
             reached, last_error, verdict = True, poll_error, poll_verdict
             missing, available = poll_missing, poll_available
             previous_answers = answers
+            # W&B's ingest lag is over, so only a run some session still writes can change. The
+            # trial's earlier runs lost their trainers before this one ended.
+            if (
+                settled_at is not None
+                and time.monotonic() >= settled_at
+                and (run is None or run.state == "finished")
+            ):
+                break
         rows_by_run.clear()
         time.sleep(min(poll_seconds, max(0.0, deadline - time.monotonic())))
     waited = time.monotonic() - started
@@ -1254,12 +1246,12 @@ def respond(request_path: Path) -> dict[str, object]:
             "cause": str(exc.last_error) if exc.last_error else None,
             "reached": exc.reached,
         }
-    except _RetainedHistoryError as exc:
+    except _InvalidEvidenceError as exc:
         return {"status": "invalid_evidence", "cause": str(exc)}
     except ValueError:
         return {
             "status": "invalid_evidence",
-            "cause": "Requested W&B summary evidence is not a finite JSON number.",
+            "cause": "W&B returned evidence that cannot be read.",
         }
 
 

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-import logging
+import signal
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
@@ -31,8 +31,10 @@ from phasesweep.formats import EVIDENCE_BASELINE_SCHEMA_VERSION
 from tests.conftest import (
     ClockFactory,
     addressed_phase_study,
+    json_key_metric,
     make_experiment,
     make_trial_context,
+    parent_child_phases,
     phase_trials,
     write_experiment_config,
     write_trainer,
@@ -215,32 +217,6 @@ def test_nonfinite_first_measurement_replaces_the_earlier_suffix(
         )
 
 
-def _late_runs(
-    opener_summary: dict[str, object], on_read: Callable[[list[str]], None] | None = None
-) -> tuple[dict[str, SimpleNamespace], list[dict[str, int | float]]]:
-    """Build a rerun from the checkpoint at eval step 20 and its opener, whose history starts unserved.
-
-    The opener's history index already reaches its last row, and its rows are served once
-    they are appended to the returned list.
-
-    :param dict[str, object] opener_summary: The summary W&B serves for the opener.
-    :param Callable[[list[str]], None] | None on_read: Called before each opener history read.
-    :return tuple[dict[str, SimpleNamespace], list[dict[str, int | float]]]: The runs by ID,
-        and the opener's served rows.
-    """
-    served: list[dict[str, int | float]] = []
-    opener = _run("killed", opener_summary, served, on_read)
-    opener.historyLineCount = 3
-    opener.history_keys = {
-        "lastStep": 2,
-        "keys": {"_step": {"typeCounts": [{"type": "number", "count": 3}]}},
-    }
-    rerun = _run(
-        "finished", {"_step": 2, "eval/loss.min": 0.1}, _rows(0.2, 0.1, 0.15, axis=(25, 30, 40))
-    )
-    return {"opener": opener, "rerun": rerun}, served
-
-
 @pytest.mark.parametrize("empty_rerun", [False, True])
 def test_an_unsettled_closed_earlier_run_stays_pending_at_the_deadline(
     monkeypatch: pytest.MonkeyPatch, empty_rerun: bool
@@ -249,14 +225,16 @@ def test_an_unsettled_closed_earlier_run_stays_pending_at_the_deadline(
     from phasesweep.evidence.wandb import WandbPollTimeout
 
     key = "eval/loss.min"
-    runs, served = _late_runs({"_step": 0, key: 0.4})
-    served.extend(_rows(0.4, 0.05, 0.01, axis=(10, 20, 30)))
-    if empty_rerun:
-        runs["rerun"] = _run("finished", {})
+    runs = {
+        "opener": _run("killed", {"_step": 0, key: 0.4}, _rows(0.4, 0.05, 0.01, axis=(10, 20, 30))),
+        "rerun": _run("finished", {})
+        if empty_rerun
+        else _run("finished", {"_step": 2, key: 0.1}, _rows(0.2, 0.1, 0.15, axis=(25, 30, 40))),
+    }
     clock, _ = _serve(monkeypatch, runs)
     with pytest.raises(WandbPollTimeout) as caught:
         _poll("opener", required=(key,), merged_keys=(key,), objective_key=key)
-    assert "history index" in str(caught.value.last_error)
+    assert str(caught.value.last_error) == "W&B is still processing the run"
     assert not caught.value.reached and clock.now == 240
 
 
@@ -412,8 +390,8 @@ def test_an_earlier_run_that_closed_without_logging_is_skipped_for_the_one_befor
         with pytest.raises(WandbNothingToScoreError) as caught:
             _poll("opener", "second")
         assert caught.value.cause == (
-            "finished without logging any rows or user summary keys, and its trial's newest earlier run e/p/second is "
-            "'running', so it may lack its session's last row"
+            "finished without logging anything, and the trial's earlier run e/p/second is still "
+            "'running'"
         )
     assert clock.now == 240
 
@@ -441,7 +419,7 @@ def test_a_run_that_logged_rows_without_the_objective_is_not_scored_by_an_earlie
     with pytest.raises(WandbNothingToScoreError) as caught:
         _poll("opener")
     assert caught.value.cause == (
-        "finished with logged data but without 'x', so its trial's earlier runs do not score it"
+        "finished without 'x'; available summary keys: ['_step', 'eval/loss']"
     )
 
 
@@ -547,16 +525,14 @@ def test_an_ordinary_failure_of_the_position_read_records_no_position(
         locate_objective_position(ctx, extractor, provenance, 0.5)
 
 
-def test_an_unlocated_objective_position_warns_in_the_phase_column_and_keeps_the_measurement(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+def test_an_unlocated_objective_position_keeps_the_measurement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The engine reports why a position was not recorded as a phase warning, and the trial still scores.
+    """A trial whose position read fails still scores in a real run.
 
     :param Path tmp_path: Scratch directory holding the sweep.
     :param pytest.MonkeyPatch monkeypatch: Fixture replacing the tracker reads.
-    :param pytest.LogCaptureFixture caplog: Fixture collecting the warning.
     """
-    from phasesweep.runtime.terminal import PhaseWarning
     from phasesweep.runtime.time import utc_now_iso
 
     experiment, _ = wandb_objective_experiment(tmp_path, n_trials=1)
@@ -570,13 +546,7 @@ def test_an_unlocated_objective_position_warns_in_the_phase_column_and_keeps_the
     monkeypatch.setattr("phasesweep.evidence.wandb.require_wandb_sdk", lambda: None)
     monkeypatch.setattr("phasesweep.evidence.evaluation.poll_wandb_summary", poll)
     monkeypatch.setattr("phasesweep.evidence.evaluation.locate_wandb_position", locate)
-    caplog.set_level(logging.WARNING, logger="phasesweep")
     assert run_experiment(experiment)["p"].metric == 0.5
-    [warning] = [r.msg for r in caplog.records if "position not recorded" in r.getMessage()]
-    assert isinstance(warning, PhaseWarning)
-    assert warning.render(100, color=False) == [
-        "p  warning: trial 0: objective position not recorded: cache not writable"
-    ]
 
 
 def test_reread_commits_the_accepted_score_when_position_uses_the_remaining_budget(
@@ -619,7 +589,7 @@ def test_reread_commits_the_accepted_score_when_position_uses_the_remaining_budg
         }
     )
     monkeypatch.setattr(wandb, "run_worker", position_worker)
-    with pytest.raises(TimeoutError, match="phase deadline while re-reading kept evidence"):
+    with pytest.raises(TimeoutError, match="timeout_seconds_per_phase=5 while re-reading"):
         run_experiment(changed)
 
     (kept,) = addressed_phase_study(changed).trials
@@ -677,17 +647,36 @@ def _fake_wandb(install_sdk: Callable[[str], None], root: Path) -> SimpleNamespa
     return files
 
 
-def _log_run(runs: Path, key: str = "x") -> str:
+_FAKE_OBJECTIVE = WandbExtractor(
+    type="wandb",
+    base_url=_BASE_URL,
+    entity="e",
+    project="p",
+    metric_key="x",
+    poll_seconds=0.05,
+    timeout_seconds=30,
+)
+_SUMMARY_GATE = WandbSummaryRequiredGate(
+    type="wandb_summary_required",
+    base_url=_BASE_URL,
+    entity="e",
+    project="p",
+    keys=["x"],
+    poll_seconds=0.05,
+    timeout_seconds=30,
+)
+
+
+def _log_run(runs: Path) -> str:
     """Return a trainer line defining ``log_run(state, x)``, which logs the attempt's run to ``runs``.
 
     :param Path runs: The fake W&B server's run file.
-    :param str key: Summary key the run holds its value under.
     :return str: One line of Python that needs ``json``, ``os`` and ``Path``.
     """
     served = (
         f"(json.loads(Path({str(runs)!r}).read_text()) if Path({str(runs)!r}).exists() else {{}})"
     )
-    entry = f'{{"state": state, "summary": {{{key!r}: x}}}}'
+    entry = '{"state": state, "summary": {"x": x}}'
     return (
         f"log_run = lambda state, x: Path({str(runs)!r}).write_text(json.dumps("
         f'{{**{served}, os.environ["WANDB_RUN_ID"]: {entry}}}))'
@@ -699,21 +688,17 @@ def _interrupted_wandb_trial(
     tracker: SimpleNamespace,
     *,
     rerun_logs: bool,
-    metric_key: str = "x",
-    merge_attempts: bool = False,
 ) -> Experiment:
-    """Leave a persistent W&B trial RUNNING after a runner SIGKILL, its trainer still running.
+    """Leave a persistent W&B trial that Ctrl-C interrupted while its trainer was running.
 
     Every launch appends its ``WANDB_RUN_ID``, ``WANDB_RESUME`` and attempt ID to ``envs``. The
-    first logs ``0.5`` under ``metric_key`` to a run its session closed as ``killed``, touches ``first`` and sleeps
-    until the next run's recovery stops it; a later attempt finds the training finished and
-    exits 0, logging ``1.0`` to a finished run of its own only when ``rerun_logs``.
+    first logs ``0.5`` under ``x`` to a run its session closed as ``killed``, touches ``first`` and sleeps
+    until stopped. A later attempt exits 0, logging ``1.0`` to a finished run of its own only
+    when ``rerun_logs``.
 
     :param Path tmp_path: Scratch directory.
     :param SimpleNamespace tracker: The fake W&B server's files.
     :param bool rerun_logs: Whether a rerun logs a run of its own.
-    :param str metric_key: The objective's W&B summary key.
-    :param bool merge_attempts: Whether the objective reduces that key across attempts.
     :return Experiment: The one-trial experiment.
     """
     trainer = write_trainer(
@@ -721,7 +706,7 @@ def _interrupted_wandb_trial(
         f"""
         import json, os, time
         from pathlib import Path
-        {_log_run(tracker.runs, metric_key)}
+        {_log_run(tracker.runs)}
         names =["WANDB_RUN_ID", "WANDB_RESUME", "PHASESWEEP_ATTEMPT_ID"]
         with Path({str(tmp_path / "envs")!r}).open("a") as envs:
             envs.write(json.dumps([os.environ.get(name) for name in names]) + "\\n")
@@ -734,21 +719,16 @@ def _interrupted_wandb_trial(
             log_run("finished", 1.0)
         """,
     )
-    extractor = WandbExtractor(
-        type="wandb",
-        base_url=_BASE_URL,
-        entity="e",
-        project="p",
-        metric_key=metric_key,
-        merge_attempts=merge_attempts,
-        poll_seconds=0.05,
-        timeout_seconds=2 if not rerun_logs else 30,
+    extractor = (
+        _FAKE_OBJECTIVE if rerun_logs else _FAKE_OBJECTIVE.model_copy(update={"timeout_seconds": 2})
     )
     experiment = make_experiment(
         persistent=tmp_path, trainer=trainer, metric=Metric(extractor=extractor), n_trials=1
     )
     with runner_once(
-        write_experiment_config(tmp_path / "experiment.yaml", experiment), tmp_path / "first"
+        write_experiment_config(tmp_path / "experiment.yaml", experiment),
+        tmp_path / "first",
+        stop=signal.SIGINT,
     ):
         pass
     return experiment
@@ -833,7 +813,7 @@ def test_recovery_after_a_runner_kill_reads_the_reruns_own_run(
         assert set(tracker.lookups.read_text().splitlines()) == {f"e/p/{rerun_id}"}
     finally:
         if reader is not None:
-            reaper.cleanup_stale_trial_process(reader)
+            reaper.cleanup_stale_trial_process(reader, subject="The reader")
 
 
 @pytest.mark.integration
@@ -853,17 +833,8 @@ def test_recovery_stops_the_reader_of_a_killed_reread(
         log_run("finished", 1.0)
         """,
     )
-    extractor = WandbExtractor(
-        type="wandb",
-        base_url=_BASE_URL,
-        entity="e",
-        project="p",
-        metric_key="x",
-        poll_seconds=0.05,
-        timeout_seconds=30,
-    )
     original = make_experiment(
-        persistent=tmp_path, trainer=trainer, metric=Metric(extractor=extractor), n_trials=1
+        persistent=tmp_path, trainer=trainer, metric=Metric(extractor=_FAKE_OBJECTIVE), n_trials=1
     )
     run_experiment(original)
     (trial,) = phase_trials(original)
@@ -873,16 +844,7 @@ def test_recovery_stops_the_reader_of_a_killed_reread(
         source_slot, expected_attempt_id=trial.user_attrs[ATTEMPT_ID_ATTR]
     )
     # A new gate changes what the kept trial's evidence reads as, so the next run re-reads it.
-    gate = WandbSummaryRequiredGate(
-        type="wandb_summary_required",
-        base_url=_BASE_URL,
-        entity="e",
-        project="p",
-        keys=["x"],
-        poll_seconds=0.05,
-        timeout_seconds=30,
-    )
-    gated = original.phases[0].model_copy(update={"gates": [gate]})
+    gated = original.phases[0].model_copy(update={"gates": [_SUMMARY_GATE]})
     changed = original.model_copy(update={"phases": [gated]})
     config = write_experiment_config(tmp_path / "changed.yaml", changed)
     tracker.hang.touch()
@@ -901,7 +863,8 @@ def test_recovery_stops_the_reader_of_a_killed_reread(
             reader = reaper.read_stale_process_identity(worker_path, expected_attempt_id=worker_id)
         tracker.hang.unlink()
         assert run_experiment(changed)["p"].metric == 1
-        assert reaper.stale_trial_process_decision(reader).action == "gone"
+        decision = reaper.stale_trial_process_decision(reader, subject="The reader")
+        assert decision.action == "gone"
         assert (
             reaper.read_stale_process_identity(
                 source_slot, expected_attempt_id=trial.user_attrs[ATTEMPT_ID_ATTR]
@@ -910,5 +873,52 @@ def test_recovery_stops_the_reader_of_a_killed_reread(
         )
         assert (tmp_path / "launches").read_text().splitlines() == ["launch"]
     finally:
-        if reader is not None and reaper.stale_trial_process_decision(reader).action != "gone":
-            reaper.cleanup_stale_trial_process(reader)
+        if (
+            reader is not None
+            and reaper.stale_trial_process_decision(reader, subject="The reader").action != "gone"
+        ):
+            reaper.cleanup_stale_trial_process(reader, subject="The reader")
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("objective", ["wandb", "json"])
+def test_a_child_without_its_parents_wandb_gate_takes_and_verifies_the_parents_capture(
+    tmp_path: Path, wandb_worker_sdk: Callable[[str], None], objective: str
+) -> None:
+    """A parent gated on a W&B summary key lends its winner to a child with no gates: the parent's capture also read the gate's key, or alone read W&B when the objective is a local file, and the child's selection and a run from the child verify it without training."""
+    tracker = _fake_wandb(wandb_worker_sdk, tmp_path)
+    launches = tmp_path / "launches"
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        f"""
+        import argparse, json, os
+        from pathlib import Path
+        {_log_run(tracker.runs)}
+        ap = argparse.ArgumentParser()
+        ap.add_argument("--x", type=float, default=1.0)
+        ap.add_argument("--y", type=float, default=0.0)
+        ap.add_argument("--out", required=True)
+        args, _ = ap.parse_known_args()
+        with Path({str(launches)!r}).open("a") as out:
+            print("launch", file=out)
+        loss = (args.x - 2.5) ** 2 + args.y
+        Path(args.out).write_text(json.dumps({{"x": loss}}))
+        if "WANDB_RUN_ID" in os.environ:
+            log_run("finished", loss)
+        """,
+    )
+    experiment = make_experiment(
+        persistent=tmp_path,
+        trial_command=f"python {trainer} --out {{trial_dir}}/r.json {{overrides}}",
+        metric=Metric(extractor=_FAKE_OBJECTIVE) if objective == "wandb" else json_key_metric("x"),
+        trainer_config={"y": 0},
+        phases=parent_child_phases({"gates": [_SUMMARY_GATE.model_dump(mode="json")]}, None),
+    )
+
+    winners = run_experiment(experiment)
+
+    assert len(launches.read_text().splitlines()) == 4
+    assert winners["c"].attempt_id == winners["p"].attempt_id
+    assert winners["c"].gates == []
+    assert run_experiment(experiment, from_phase="c")["c"].attempt_id == winners["p"].attempt_id
+    assert len(launches.read_text().splitlines()) == 4

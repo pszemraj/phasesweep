@@ -11,13 +11,14 @@ import shutil
 import signal
 import stat
 import struct
+import subprocess
 import sys
 import termios
 import textwrap
 import threading
 import time
 import tty
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -46,13 +47,12 @@ from phasesweep.engine.artifact_roots import (
     _check_artifact_root_binding,
     _write_artifact_root_binding,
 )
-from phasesweep.engine.errors import StudyFingerprintMismatchError
-from phasesweep.engine.fingerprints import _judge_record, _verify_fingerprint, phase_study_name
+from phasesweep.engine.fingerprints import _judge_record, addressed_by, study_address
 from phasesweep.engine.ledger import _resolve_storage
 from phasesweep.engine.optuna import _measured_trial_count
 from phasesweep.engine.paths import _last_successful_generation_path, _run_log_path
+from phasesweep.engine.read import EngineStatus, _read_status
 from phasesweep.engine.state import (
-    ARTIFACT_ROOT_ATTR,
     ATTEMPT_ID_ATTR,
     GENERATION_ID_ATTR,
     OBJECTIVE_PROVENANCE_ATTR,
@@ -76,6 +76,7 @@ from phasesweep.evidence.models import (
     JsonEnvelopeExtractor,
     JsonExtractor,
     LogRegexExtractor,
+    ObjectiveExtractor,
     WandbExtractor,
     WandbQuery,
     WandbSummaryRequiredGate,
@@ -88,7 +89,6 @@ from phasesweep.formats import (
     TRIAL_OUTCOME_SCHEMA_VERSION,
 )
 from phasesweep.next_steps import refusal_lines
-from phasesweep.runtime.files import file_url_path
 from phasesweep.runtime.json import JsonObject, JsonValue
 from phasesweep.runtime.process import ProcessResult
 from phasesweep.runtime.reaper import process_info
@@ -106,6 +106,21 @@ REPO = Path(__file__).resolve().parent.parent
 requires_nonroot = pytest.mark.skipif(
     os.geteuid() == 0, reason="root bypasses file permissions, so no denial can be provoked"
 )
+
+
+def read_status(experiment: Experiment, *, generation_id: str | None = None) -> EngineStatus:
+    """Return the full status payload, which no command prints whole.
+
+    :param Experiment experiment: Experiment whose artifacts and trials are inspected.
+    :param str | None generation_id: Generation to represent, or the latest.
+    :return EngineStatus: The status payload.
+    """
+    return _read_status(
+        experiment,
+        generation_id=generation_id,
+        trial_generation_id=None,
+        comparison_experiment=None,
+    ).payload()
 
 
 def patch_directory_fsync_failure(
@@ -140,48 +155,36 @@ def patch_path_method_failure(
     monkeypatch.setattr(Path, method_name, fail_target)
 
 
-def lose_record_writes(
-    monkeypatch: pytest.MonkeyPatch,
-    error: BaseException | None = None,
-    *,
-    only: Path | None = None,
-) -> None:
+def lose_record_writes(monkeypatch: pytest.MonkeyPatch, error: BaseException | None = None) -> None:
     """Fail generation-record creation while forwarding other writes.
 
     :param pytest.MonkeyPatch monkeypatch: Patch scope for the write failure.
     :param BaseException | None error: Injected error, or an OSError by default.
-    :param Path | None only: Restrict the failure to this record path.
     """
     original = generation_ops.atomic_create_text
     failure = OSError("simulated record write failure") if error is None else error
 
     def flaky(path: Path, text: str) -> bool:
-        if path.name == "generation.yaml" and (only is None or path == only):
+        if path.name == "generation.yaml":
             raise failure
         return original(path, text)
 
     monkeypatch.setattr(generation_ops, "atomic_create_text", flaky)
 
 
-def fail_pointer_commit(
-    monkeypatch: pytest.MonkeyPatch,
-    experiment: Experiment,
-    error: BaseException | None = None,
-) -> None:
+def fail_pointer_commit(monkeypatch: pytest.MonkeyPatch, experiment: Experiment) -> None:
     """Fail writing the experiment's last-success pointer.
 
     :param pytest.MonkeyPatch monkeypatch: Patch scope for the write failure.
     :param Experiment experiment: Experiment whose pointer must fail.
-    :param BaseException | None error: Injected error, or an OSError by default.
     """
     pointer_path = _last_successful_generation_path(experiment)
     original_write = artifact_io._write_yaml_atomic
-    failure = OSError("simulated pointer commit failure") if error is None else error
 
-    def flaky_write(path: Path, payload: object) -> None:
+    def flaky_write(path: Path, payload: object, *, comments: Iterable[str] = ()) -> None:
         if path == pointer_path:
-            raise failure
-        original_write(path, payload)
+            raise OSError("simulated pointer commit failure")
+        original_write(path, payload, comments=comments)
 
     monkeypatch.setattr(artifact_io, "_write_yaml_atomic", flaky_write)
 
@@ -238,53 +241,8 @@ def reaped_pid() -> int:
     return pid
 
 
-def file_mode(path: Path) -> int:
-    """Return the permission bits for a test path."""
-    return stat.S_IMODE(path.stat().st_mode)
-
-
-#: Optuna journal op codes this helper needs. Mirrors
-#: ``optuna.storages.journal._storage.JournalOperation`` and
-#: ``tests/fixtures/make_ledger_fixtures.py``'s own local copies.
+#: Optuna's journal op code for a new study, as in ``optuna.storages.journal._storage.JournalOperation``.
 JOURNAL_CREATE_STUDY = 0
-_JOURNAL_SET_STUDY_USER_ATTR = 2
-
-
-def drop_artifact_root_binding(storage: str, study_name: str) -> None:
-    """Reconstruct a pre-binding study by deleting its artifact-root user attr.
-
-    A journal ledger has no row to delete in place, so this replays the study
-    id assignment the same way Optuna's journal replay does -- sequentially,
-    in ``CREATE_STUDY`` record order -- then rewrites the ledger without the
-    ``SET_STUDY_USER_ATTR`` record(s) that set ``ARTIFACT_ROOT_ATTR`` for that
-    study id.
-
-    :param str storage: ``journal:///`` storage URL for the study's ledger.
-    :param str study_name: Study whose artifact-root user attribute is dropped.
-    :raises RuntimeError: No matching attribute record was found to drop.
-    """
-    ledger = Path(file_url_path(storage))
-    records = [json.loads(line) for line in ledger.read_text(encoding="utf-8").splitlines() if line]
-    study_id = None
-    next_id = 0
-    for record in records:
-        if record.get("op_code") == JOURNAL_CREATE_STUDY:
-            if record.get("study_name") == study_name:
-                study_id = next_id
-            next_id += 1
-    kept = [
-        record
-        for record in records
-        if not (
-            record.get("op_code") == _JOURNAL_SET_STUDY_USER_ATTR
-            and record.get("study_id") == study_id
-            and ARTIFACT_ROOT_ATTR in record.get("user_attr", {})
-        )
-    ]
-    if len(kept) == len(records):
-        raise RuntimeError(f"no {ARTIFACT_ROOT_ATTR!r} record found for study {study_name!r}")
-    body = "".join(json.dumps(record, separators=(",", ":")) + "\n" for record in kept)
-    ledger.write_text(body, encoding="utf-8")
 
 
 def mark_current_format(experiment: Experiment, *studies: optuna.Study) -> None:
@@ -308,20 +266,16 @@ def mark_current_format(experiment: Experiment, *studies: optuna.Study) -> None:
         _write_artifact_root_binding(experiment)
 
 
-def stamped_environment_attrs(
-    identity: EnvironmentIdentity, *, mapping: bool = True
-) -> dict[str, object]:
+def stamped_environment_attrs(identity: EnvironmentIdentity) -> dict[str, object]:
     """Return the trainer-environment attributes a run stamps on an allocated trial.
 
     :param EnvironmentIdentity identity: Environment identity the trial was launched under.
-    :param bool mapping: Whether to include the tracked mapping, which a trial recorded before
-        it existed lacks.
-    :return dict[str, object]: The digest attribute, plus the tracked mapping when requested.
+    :return dict[str, object]: The digest and the tracked mapping.
     """
-    attrs: dict[str, object] = {TRAINER_ENV_DIGEST_ATTR: identity.digest}
-    if mapping:
-        attrs[TRAINER_ENV_ATTR] = dict(identity.tracked)
-    return attrs
+    return {
+        TRAINER_ENV_DIGEST_ATTR: identity.digest,
+        TRAINER_ENV_ATTR: dict(identity.tracked),
+    }
 
 
 def add_synthetic_trial(
@@ -336,7 +290,6 @@ def add_synthetic_trial(
     generation_id: str | None = None,
     attempt_id: str | None = None,
     trial_dir: str | None = None,
-    provenance: JsonObject | None = None,
     outcome: str | None = None,
     user_attrs: Mapping[str, object] | None = None,
 ) -> None:
@@ -352,7 +305,6 @@ def add_synthetic_trial(
     :param str | None generation_id: Recorded generation overriding the allocation default.
     :param str | None attempt_id: Recorded attempt overriding the allocation default.
     :param str | None trial_dir: Recorded training directory overriding the allocation default.
-    :param JsonObject | None provenance: Objective provenance serialized as the engine records it.
     :param str | None outcome: Outcome label recorded at the next completion sequence.
     :param Mapping[str, object] | None user_attrs: Extra attributes overriding the generated attributes.
     """
@@ -376,8 +328,6 @@ def add_synthetic_trial(
     ):
         if attr is not None:
             attrs[key] = attr
-    if provenance is not None:
-        attrs[OBJECTIVE_PROVENANCE_ATTR] = json.dumps(provenance)
     if outcome is not None:
         attrs[TRIAL_OUTCOME_ATTR] = trial_outcome(number + 1, outcome)
     attrs.update(user_attrs or {})
@@ -405,19 +355,14 @@ def add_synthetic_trial(
     )
 
 
-def study_with_stamped_environment(
-    identity: EnvironmentIdentity, *, mapping: bool = True
-) -> optuna.Study:
+def study_with_stamped_environment(identity: EnvironmentIdentity) -> optuna.Study:
     """Return an in-memory study ``t::p`` holding one trial stamped as a run stamps it.
 
     :param EnvironmentIdentity identity: Environment identity the trial was launched under.
-    :param bool mapping: Whether the trial records the tracked mapping beside its digest.
     :return optuna.Study: The study with its one completed trial.
     """
     study = optuna.create_study(study_name="t::p")
-    add_synthetic_trial(
-        study, value=1.0, user_attrs=stamped_environment_attrs(identity, mapping=mapping)
-    )
+    add_synthetic_trial(study, value=1.0, user_attrs=stamped_environment_attrs(identity))
     return study
 
 
@@ -438,13 +383,9 @@ def eval_loss_metric(goal: str = "minimize") -> Metric:
     )
 
 
-def study_name(
-    experiment: Experiment,
-    phase_name: str = "p",
-    inherited: Mapping[str, object] | None = None,
-) -> str:
-    """Return the name of the study that holds a phase's trials, given the values it inherits."""
-    return phase_study_name(experiment, experiment.phase(phase_name), inherited or {})
+def study_name(experiment: Experiment, phase_name: str = "p") -> str:
+    """Return the first study name for a phase without inherited values."""
+    return study_address(experiment, experiment.phase(phase_name), {})
 
 
 def new_phase_study(experiment: Experiment, phase_name: str) -> optuna.Study:
@@ -459,11 +400,15 @@ def new_phase_study(experiment: Experiment, phase_name: str) -> optuna.Study:
 
 
 def addressed_phase_study(experiment: Experiment, phase_name: str = "p") -> optuna.Study:
-    """Open the configured reading of a phase with no inherited values, even among sibling studies."""
-    return optuna.load_study(
-        study_name=study_name(experiment, phase_name),
-        storage=_resolve_storage(experiment.resolved_storage),
+    """Open the newest study of the configured reading of a phase with no inherited values, even among sibling studies."""
+    storage, address = (
+        _resolve_storage(experiment.resolved_storage),
+        study_name(experiment, phase_name),
     )
+    names = [
+        name for name in optuna.get_all_study_names(storage=storage) if addressed_by(name, address)
+    ]
+    return optuna.load_study(study_name=names[-1] if names else address, storage=storage)
 
 
 def phase_study(experiment: Experiment, phase_name: str = "p") -> optuna.Study:
@@ -495,20 +440,6 @@ def phase_trials(experiment: Experiment, phase_name: str = "p") -> list[optuna.t
     :return list[optuna.trial.FrozenTrial]: Its trials in number order.
     """
     return phase_study(experiment, phase_name).get_trials(deepcopy=False)
-
-
-def fingerprint_refusal(
-    study: optuna.Study, experiment: Experiment
-) -> StudyFingerprintMismatchError:
-    """Return the fingerprint refusal for the experiment's first phase.
-
-    :param optuna.Study study: Study already bound to a phase.
-    :param Experiment experiment: Offered configuration for that phase.
-    :return StudyFingerprintMismatchError: The refusal for the offered fingerprint.
-    """
-    with pytest.raises(StudyFingerprintMismatchError) as caught:
-        _verify_fingerprint(study, experiment, experiment.phases[0], {})
-    return caught.value
 
 
 def record_accepted_partial_timeout(study: optuna.Study, target: int) -> None:
@@ -549,10 +480,14 @@ def disable_mlflow_telemetry() -> Iterator[None]:
 
 @pytest.fixture(autouse=True)
 def isolate_phasesweep_homes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep scaffold state and default caches inside test-owned directories."""
+    """Keep state, caches and host-wide locks inside each test's own directories."""
     monkeypatch.delenv("PHASESWEEP_HOME", raising=False)
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state-home"))
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache-home"))
+    lock_dir = tmp_path / "phasesweep-locks"
+    lock_dir.mkdir(mode=0o700)
+    lock_dir.chmod(0o700)
+    monkeypatch.setenv("PHASESWEEP_LOCK_DIR", str(lock_dir))
 
 
 @pytest.fixture(autouse=True)
@@ -561,15 +496,6 @@ def isolate_working_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     cwd = tmp_path / "cwd"
     cwd.mkdir()
     monkeypatch.chdir(cwd)
-
-
-@pytest.fixture(autouse=True)
-def isolate_phasesweep_lock_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep host-wide test locks inside each test's temp directory."""
-    lock_dir = tmp_path / "phasesweep-locks"
-    lock_dir.mkdir(mode=0o700)
-    lock_dir.chmod(0o700)
-    monkeypatch.setenv("PHASESWEEP_LOCK_DIR", str(lock_dir))
 
 
 @pytest.fixture(autouse=True)
@@ -775,15 +701,6 @@ def console_script(name: str) -> Path:
     return script
 
 
-#: The names of a short trial directory and of an arbitrary one wider than an 80-column line, which
-#: the layout tests of the report and the trial table put under their own parent. The wide name
-#: is not a name PhaseSweep builds; it only has to overrun the terminal.
-SHORT_TRIAL_NAME = "trial_00001"
-ATTEMPT_TRIAL_NAME = (
-    "trial_00001__generation_6413d5c1edd5475998cfadd4d3b59980"
-    "__attempt_0f1e2d3c4b5a69788796a5b4c3d2e1f0"
-)
-
 #: The objective the packaged ``fake_train`` example writes to ``result.json``.
 FAKE_TRAIN_METRIC = Metric(
     name="eval_loss",
@@ -861,8 +778,7 @@ def make_experiment(
         )
         base.update(phase_overrides)
         if storage is not None and "sampler" not in base:
-            # Persistent storage rejects an unseeded stochastic sampler, so the
-            # default unseeded tpe sampler cannot be the fixture default here.
+            # Keep the fixture's random draw sequence independent of TPE startup.
             base["sampler"] = Sampler(type="random", seed=0)
         phases = [Phase.model_validate(base)]
 
@@ -872,13 +788,13 @@ def make_experiment(
         override_format=override_format,
         metric=metric or bounded_metric(),
         phases=phases,
+        storage=storage,
     )
     if trainer_config is not None:
         kwargs["trainer_config"] = trainer_config
     if workdir is not None:
         kwargs["workdir"] = str(workdir)
     if storage is not None:
-        kwargs["storage"] = storage
         kwargs["provenance"] = provenance or {"revision": "test-fixture-v1"}
     elif provenance is not None:
         kwargs["provenance"] = provenance
@@ -894,11 +810,11 @@ def make_experiment(
     return Experiment.model_validate(kwargs)
 
 
-def grid_experiment(name: str = "phasesweep_starter") -> Experiment:
+def grid_experiment() -> Experiment:
     """Build the starter's shape: two grid phases of two trials each on the CPU."""
     grid = {"x": CategoricalParam(type="categorical", choices=[1, 2])}
     return make_experiment(
-        experiment=name,
+        experiment="phasesweep_starter",
         metric=FAKE_TRAIN_METRIC,
         storage="auto",
         phases=[
@@ -964,6 +880,180 @@ def three_cell_grid(*, child: bool = False) -> list[Phase]:
             )
         )
     return phases
+
+
+def write_xy_trainer(
+    tmp_path: Path,
+    *,
+    fail_x: float | None = None,
+    fail_y: float | None = None,
+    hold_x: float | None = None,
+    hold_y: float | None = None,
+) -> tuple[Path, Path]:
+    """Drop a trainer that logs each launch's ``x y seed`` and writes ``loss`` and ``loss2`` for them.
+
+    The loss is lowest at x=2.5 and y=0, so a parent over x selects the x nearest 2.5 and a child over y selects its starting cell y=0.
+
+    :param Path tmp_path: Directory for the trainer, its launch log and its start flag.
+    :param float | None fail_x: An x whose launches exit 1, defaults to none.
+    :param float | None fail_y: A y whose launches exit 1, defaults to none.
+    :param float | None hold_x: An x whose first launch announces itself in ``started`` and waits a minute, defaults to none.
+    :param float | None hold_y: The same for a y, defaults to none.
+    :return tuple[Path, Path]: The trainer script and its launch log.
+    """
+    started = tmp_path / "started"
+    return write_launching_trainer(
+        tmp_path,
+        f"""
+        import json, sys, time
+
+        if args.x == {fail_x!r} or args.y == {fail_y!r}:
+            sys.exit(1)
+        held = args.x == {hold_x!r} or args.y == {hold_y!r}
+        if held and not Path({str(started)!r}).exists():
+            {announce_start(started)}
+            time.sleep(60)
+        loss = (args.x - 2.5) ** 2 + args.y + 0.01 * args.seed
+        Path(args.out).write_text(json.dumps({{"loss": loss, "loss2": 2 * loss}}))
+        """,
+        log=("launches.txt", "{args.x} {args.y} {args.seed}"),
+        arguments=(
+            '"--out", required=True',
+            '"--x", type=float, default=1.0',
+            '"--y", type=float, default=0.0',
+            '"--seed", type=float, default=0.0',
+        ),
+    )
+
+
+def write_launching_trainer(
+    tmp_path: Path,
+    body: str,
+    *,
+    arguments: tuple[str, ...] = ('"--out", required=True', '"--y", type=float, default=0.0'),
+    parse_known: bool = True,
+    log: tuple[str, str] | None = None,
+) -> tuple[Path, Path]:
+    """Write a trainer that records each launch before running its scoring code.
+
+    :param Path tmp_path: Directory holding the trainer and its log.
+    :param str body: Python source with the parsed args. Counted launches also get out, launch (one-based) and saves.
+    :param tuple[str, ...] arguments: Argument declarations for write_trainer.
+    :param bool parse_known: Whether to ignore extra arguments, defaults to True.
+    :param tuple[str, str] | None log: Filename and format for logging values from args. By default count launches in launches.txt.
+    :return tuple[Path, Path]: Trainer script and log.
+    """
+    filename, line = log or ("launches.txt", "launch")
+    launches = tmp_path / filename
+    head = f"""
+with open({str(launches)!r}, "a", encoding="utf-8") as handle:
+    print(f{line!r}, file=handle)
+"""
+    if log is None:
+        head += f"""
+import json, os, time
+launch = len(Path({str(launches)!r}).read_text().splitlines())
+out = Path(args.out)
+saves = Path({str(tmp_path / "saves")!r}).exists()
+"""
+    trainer = write_trainer(
+        tmp_path, head + textwrap.dedent(body), arguments=arguments, parse_known=parse_known
+    )
+    return trainer, launches
+
+
+def write_counting_trainer(tmp_path: Path) -> tuple[Path, Path]:
+    """Drop a trainer whose every launch scores better than the one before it and records its number in ``other.json``; it writes ``model.bin`` once ``saves`` exists."""
+    return write_launching_trainer(
+        tmp_path,
+        """
+        loss = args.y + 1 / launch
+        out.write_text(json.dumps({"loss": loss, "loss2": 2 * loss}))
+        (out.parent / "other.json").write_text(json.dumps({"size": launch}))
+        if saves:
+            (out.parent / "model.bin").write_text(str(launch))
+        """,
+    )
+
+
+@contextlib.contextmanager
+def held_run(tmp_path: Path, config: Path) -> Iterator[list[str]]:
+    """Run a config in its own process until the launch its trainer holds has started, then stop it with SIGINT.
+
+    The body runs while that launch trains. The trainer announces itself as :func:`write_xy_trainer` does.
+
+    :param Path tmp_path: The directory holding the trainer's ``started`` flag.
+    :param Path config: The config to run.
+    :return Iterator[list[str]]: The command, to run again.
+    """
+    command = [str(console_script("phasesweep")), "run", str(config)]
+    started = tmp_path / "started"
+    runner = subprocess.Popen(
+        command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=dict(os.environ)
+    )
+    try:
+        deadline = time.monotonic() + 60
+        while not started.exists():
+            assert runner.poll() is None, "the run ended before the held launch started"
+            assert time.monotonic() < deadline, "the held launch never started"
+            time.sleep(0.05)
+        yield command
+    finally:
+        # Killing the runner leaves its trainers alive, even when the start flag never arrives.
+        runner.send_signal(signal.SIGINT)
+        try:
+            runner.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            runner.kill()
+            runner.wait()
+            raise
+    assert runner.returncode != 0
+
+
+def parent_child_phases(parent: JsonObject | None, child: JsonObject | None) -> list[Phase]:
+    """Build ``three_cell_grid(child=True)`` with field updates on the parent ``p`` and the child ``c``."""
+    measuring, inheriting = three_cell_grid(child=True)
+    return [
+        Phase.model_validate({**measuring.model_dump(exclude_unset=True), **(parent or {})}),
+        Phase.model_validate({**inheriting.model_dump(exclude_unset=True), **(child or {})}),
+    ]
+
+
+def parent_child_experiment(
+    root: Path,
+    trainer: Path,
+    *,
+    parent: JsonObject | None = None,
+    child: JsonObject | None = None,
+    parent_only: bool = False,
+    key: str = "loss",
+    trainer_config: JsonObject | None = None,
+    execution: ExecutionContext | None = None,
+    tag_phase: bool = False,
+) -> Experiment:
+    """Build the parent-and-child grid under ``root``, whose base config sets the child's ``y`` to 0.
+
+    :param Path root: Directory holding the ledger and the runs.
+    :param Path trainer: The trainer script, from :func:`write_xy_trainer`.
+    :param JsonObject | None parent: Field updates on the parent ``p``, defaults to none.
+    :param JsonObject | None child: Field updates on the child ``c``, defaults to none.
+    :param bool parent_only: Configure the parent alone, defaults to False.
+    :param str key: The JSON key the objective is read from, defaults to ``loss``.
+    :param JsonObject | None trainer_config: The base config, defaults to ``{"y": 0}``.
+    :param ExecutionContext | None execution: The environment contract, defaults to the default.
+    :param bool tag_phase: Pass the phase name on the trial command, defaults to False.
+    :return Experiment: The experiment.
+    """
+    phases = parent_child_phases(parent, child)
+    command = f"python {trainer} --out {{trial_dir}}/r.json {{overrides}}"
+    return make_experiment(
+        persistent=root,
+        trial_command=command + (" --tag={phase}" if tag_phase else ""),
+        metric=json_key_metric(key),
+        trainer_config={"y": 0} if trainer_config is None else trainer_config,
+        phases=phases[:1] if parent_only else phases,
+        execution=execution,
+    )
 
 
 def reading_experiment(
@@ -1032,18 +1122,16 @@ def invoke_cli(
     argv: list[str],
     *,
     runner: CliRunner | None = None,
-    terminal_width: int | None = None,
     env: Mapping[str, str | None] | None = None,
 ) -> Result:
     """Invoke the Click CLI and include its output when the exit status differs.
 
     :param list[str] argv: CLI arguments without the program name.
     :param CliRunner | None runner: Existing runner, including its isolated filesystem.
-    :param int | None terminal_width: Width used to render command output.
     :param Mapping[str, str | None] | None env: Environment overrides for the invocation.
     :return Result: Captured output, exception and exit status.
     """
-    result = (runner or CliRunner()).invoke(cli, argv, terminal_width=terminal_width, env=env)
+    result = (runner or CliRunner()).invoke(cli, argv, env=env)
     assert result.exit_code == 0, result.output
     return result
 
@@ -1212,18 +1300,86 @@ def single_trial_confound(trial_number: int) -> ConfoundBlock:
     }
 
 
-def write_trainer(path: Path, body: str) -> Path:
-    """Write an executable Python trainer script to ``path``.
+def write_linked_checkpoint_trainer(tmp_path: Path) -> Path:
+    """Write a trainer whose second trial links through a shared directory to the first trial's weights.
 
-    ``path`` may be a directory (the trainer is placed at ``path/trainer.py``)
-    or a file path. Returns the resolved file path. Body is dedented and
-    given a ``#!/usr/bin/env python3`` shebang.
+    :param Path tmp_path: Trainer and shared directory root.
+    :return Path: The trainer script. Phase q fails to allow a stop before publication.
+    """
+    return write_trainer(
+        tmp_path / "trainer.py",
+        """
+        import os
+        from pathlib import Path
+        trial = Path(os.environ["PHASESWEEP_TRIAL_DIR"])
+        if trial.parent.name == "q":
+            raise SystemExit(1)
+        number = int(os.environ["PHASESWEEP_TRIAL_ID"])
+        checkpoint = trial / "checkpoint"
+        if number == 0:
+            checkpoint.mkdir()
+            (checkpoint / "weights").write_bytes(b"model")
+        else:
+            shared = Path(__file__).parent / "shared"
+            shared.mkdir()
+            weights = next(trial.parent.glob("trial_00000__*/checkpoint/weights"))
+            (shared / "weights").symlink_to(weights)
+            checkpoint.symlink_to(shared, target_is_directory=True)
+        print(f"x={1 - number}")
+        """,
+    )
+
+
+def write_trainer(
+    path: Path,
+    body: str,
+    *,
+    arguments: tuple[str, ...] = (),
+    parse_known: bool = False,
+) -> Path:
+    """Write an executable Python trainer script.
+
+    :param Path path: A file path or an existing directory to hold ``trainer.py``.
+    :param str body: Dedented Python source to run after any argument parsing.
+    :param tuple[str, ...] arguments: Argument declarations as ``add_argument`` expressions. When supplied, the script makes ``args`` and ``Path`` available to the body.
+    :param bool parse_known: Whether to ignore undeclared arguments, defaults to False.
+    :return Path: The script path.
     """
     if path.is_dir():
         path = path / "trainer.py"
-    path.write_text("#!/usr/bin/env python3\n" + textwrap.dedent(body))
+    source = "#!/usr/bin/env python3\n"
+    if arguments:
+        source += "import argparse\nfrom pathlib import Path\nap = argparse.ArgumentParser()\n"
+        source += "".join(f"ap.add_argument({declaration})\n" for declaration in arguments)
+        source += "args, _ = ap.parse_known_args()\n" if parse_known else "args = ap.parse_args()\n"
+    path.write_text(source + textwrap.dedent(body))
     path.chmod(0o755)
     return path
+
+
+def wait_for_condition(condition: Callable[[], bool], *, timeout: float, interval: float) -> bool:
+    """Poll a condition against a monotonic deadline.
+
+    :param Callable[[], bool] condition: Check repeated until it holds or time runs out.
+    :param float timeout: Polling deadline in seconds from the first check.
+    :param float interval: Seconds between checks.
+    :return bool: Whether the condition held.
+    """
+    deadline = time.monotonic() + timeout
+    while not condition():
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(interval)
+    return True
+
+
+def interrupt_self_after(condition: Callable[[], bool]) -> None:
+    """Send SIGINT to this test process once the condition holds or 30 seconds expire.
+
+    :param Callable[[], bool] condition: Check for the trainer or trainers to have started.
+    """
+    wait_for_condition(condition, timeout=30.0, interval=0.05)
+    os.kill(os.getpid(), signal.SIGINT)
 
 
 def assert_descendant_dies(pid: int, *, on_timeout_msg: str) -> None:
@@ -1291,6 +1447,26 @@ def use_guardian_timing(
     return wrapper
 
 
+def write_call_indexed_trainer(tmp_path: Path, body: str) -> tuple[Path, Path]:
+    """Record the launch and expose its zero-based index to the trainer as ``seen``.
+
+    :param Path tmp_path: Directory holding the trainer and its call log.
+    :param str body: Trainer source that runs after recording the launch.
+    :return tuple[Path, Path]: Trainer script and call log.
+    """
+    calls = tmp_path / "calls.log"
+    prelude = textwrap.dedent(
+        f"""
+        from pathlib import Path
+        calls = Path({str(calls)!r})
+        seen = len(calls.read_text().splitlines()) if calls.exists() else 0
+        with calls.open("a") as log:
+            log.write("run\\n")
+        """
+    )
+    return write_trainer(tmp_path, prelude + textwrap.dedent(body)), calls
+
+
 def write_flaky_trainer(tmp_path: Path, *, failures: int, value: float = 1.0) -> tuple[Path, Path]:
     """Write a trainer that fails its first ``failures`` calls, then logs ``x=<value>``.
 
@@ -1299,23 +1475,14 @@ def write_flaky_trainer(tmp_path: Path, *, failures: int, value: float = 1.0) ->
     :param float value: The objective value every later invocation logs.
     :return tuple[Path, Path]: The trainer script and the log that gains one line per call.
     """
-    calls = tmp_path / "calls.log"
-    trainer = write_trainer(
-        tmp_path / "trainer.py",
+    return write_call_indexed_trainer(
+        tmp_path,
         f"""
-        import sys
-        from pathlib import Path
-
-        calls = Path({str(calls)!r})
-        seen = len(calls.read_text().splitlines()) if calls.exists() else 0
-        with calls.open("a") as log:
-            log.write("run\\n")
         if seen < {failures}:
-            sys.exit(1)
+            raise SystemExit(1)
         print("x={value}")
         """,
     )
-    return trainer, calls
 
 
 def write_constant_trainer(tmp_path: Path, *, key: str = "x", value: float = 0.5) -> Path:
@@ -1467,6 +1634,44 @@ def manual_clock(monkeypatch: pytest.MonkeyPatch) -> ClockFactory:
     return partial(install_manual_clock, monkeypatch)
 
 
+def cut_first_evidence_read(
+    monkeypatch: pytest.MonkeyPatch, manual_clock: ClockFactory
+) -> list[float | None]:
+    """Make the first evidence read outlast the phase deadline, without waiting it out.
+
+    Before the read starts, the clock of the phase loop, the trial's extraction and the
+    evidence reader jumps past every deadline, as a read that slow would leave it; the real
+    reader's own deadline check then refuses it. The trainer before it ran on the real clock,
+    and a later run in the test gets a whole budget on the shifted one.
+
+    :param pytest.MonkeyPatch monkeypatch: Fixture that restores the patched evidence reader.
+    :param ClockFactory manual_clock: Factory for clock shared by phase, trial and evidence reader.
+    :return list[float | None]: Filled with the deadline the slowed read was given.
+    """
+    import phasesweep.engine.phase as phase_mod
+    import phasesweep.engine.trial as trial_mod
+    import phasesweep.evidence.evaluation as evaluation_mod
+
+    clock = manual_clock(phase_mod, trial_mod, evaluation_mod, base="real", sleep="noop")
+    real_extractor = trial_mod.run_extractor
+    read_under: list[float | None] = []
+
+    def slow_once(
+        ctx: TrialContext,
+        cfg: ObjectiveExtractor,
+        *,
+        deadline: float | None = None,
+        provenance: JsonObject | None = None,
+    ) -> float:
+        if not read_under:
+            read_under.append(deadline)
+            clock.now = 10_000.0
+        return real_extractor(ctx, cfg, deadline=deadline, provenance=provenance)
+
+    monkeypatch.setattr(trial_mod, "run_extractor", slow_once)
+    return read_under
+
+
 def announce_start(started: Path) -> str:
     """Return the trainer statement that tells :func:`cut_trial_at_phase_deadline` it runs.
 
@@ -1481,9 +1686,9 @@ _CUT_POLL_MILLISECONDS = 20
 
 
 def cut_trial_at_phase_deadline(
-    monkeypatch: pytest.MonkeyPatch, *, trial_id: int, started: Path
+    monkeypatch: pytest.MonkeyPatch, *, started: Path, trial_id: int | None = None
 ) -> list[ProcessResult]:
-    """Let the phase deadline fall while trial ``trial_id`` trains, without waiting out the budget.
+    """Let the phase deadline fall while one trial trains, without waiting out the budget.
 
     While that one trial runs, the supervisor module's clock reads the real time until the
     trainer creates ``started`` (see :func:`announce_start`), then reads its phase deadline. The
@@ -1498,8 +1703,9 @@ def cut_trial_at_phase_deadline(
     find its run deadline, set on the real clock, already past.
 
     :param pytest.MonkeyPatch monkeypatch: Fixture that restores the phase module.
-    :param int trial_id: Optuna number of the trial the deadline cuts, once.
     :param Path started: File the cut trial's trainer creates once it runs; must not exist yet.
+    :param int | None trial_id: Optuna number of the trial the deadline cuts, once; defaults to the
+        first trial of a phase with a budget that creates ``started``.
     :return list[ProcessResult]: Filled with the cut trial's supervised result, for
         :func:`killed_while_training`.
     """
@@ -1511,9 +1717,9 @@ def cut_trial_at_phase_deadline(
     cut: list[ProcessResult] = []
 
     def launch(**kwargs: object) -> ExecutedTrial:
-        if kwargs["trial_id"] != trial_id or cut:
-            return real_launch_trial(**kwargs)
         deadline = kwargs["wallclock_deadline"]
+        if cut or (deadline is None if trial_id is None else kwargs["trial_id"] != trial_id):
+            return real_launch_trial(**kwargs)
         assert isinstance(deadline, float) and not started.exists()
         real_monotonic = time.monotonic
         jump: list[float] = []
@@ -1529,6 +1735,8 @@ def cut_trial_at_phase_deadline(
             )
             during_launch.setattr(process_mod, "_POLL_MAX_MILLISECONDS", _CUT_POLL_MILLISECONDS)
             executed = real_launch_trial(**kwargs)
+        if trial_id is None and not jump:
+            return executed
         cut.append(executed.process)
         clock.now = 10_000.0
         return executed
@@ -1547,21 +1755,8 @@ def killed_while_training(cut: list[ProcessResult]) -> bool:
     :return bool: True for exactly one capped kill of a running trainer.
     """
     return [(p.timed_out, p.timeout_capped_by_wallclock, p.failure_reason) for p in cut] == [
-        (True, True, "phase/run wallclock deadline exceeded")
+        (True, True, "stopped at the phase or run deadline")
     ]
-
-
-def write_flag_gated_trainer(tmp_path: Path, flag: Path) -> Path:
-    """Drop a trainer that exits 1 until ``flag`` exists, then logs ``x=0.5``."""
-    return write_trainer(
-        tmp_path / "trainer.py",
-        f"""
-        import pathlib, sys
-        if not pathlib.Path({str(flag)!r}).exists():
-            sys.exit(1)
-        print("x=0.5")
-        """,
-    )
 
 
 def await_later_tick(directory: Path) -> None:
@@ -1589,11 +1784,9 @@ def await_later_tick(directory: Path) -> None:
 def make_trial_context(
     tmp_path: Path,
     *,
-    phase: str = "p",
-    trial_id: int = 0,
     wandb: WandbExtractor | WandbSummaryRequiredGate | None = None,
 ) -> TrialContext:
-    """Build a minimal extractor trial context for unit tests.
+    """Build an extractor context for trial 0 of phase ``p``.
 
     A ``wandb`` consumer gets the query a phase with that one W&B consumer compiles.
     """
@@ -1607,8 +1800,8 @@ def make_trial_context(
         query = WandbQuery(wandb, (), tuple(sorted(set(wandb.keys))))
     return TrialContext(
         wandb_query=query,
-        phase=phase,
-        trial_id=trial_id,
+        phase="p",
+        trial_id=0,
         generation_id="generation-test",
         attempt_id="attempt-test",
         overrides_sha256="a" * 64,
@@ -1654,9 +1847,6 @@ def harness(tmp_path: Path) -> Iterator[RerunHarness]:
     # recovery_helpers imports this module, so the class is imported at call time.
     from tests.recovery_helpers import RerunHarness
 
-    built = RerunHarness(tmp_path)
-    try:
+    with RerunHarness(tmp_path).managed() as built:
         yield built
-    finally:
-        built.kill_survivors()
-        built.release()
+    built.release()

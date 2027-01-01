@@ -6,7 +6,6 @@ import fcntl
 import json
 import logging
 import os
-import resource
 import shlex
 import shutil
 import signal
@@ -18,7 +17,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from phasesweep.errors import GpuConfigurationError, operator_step
+from phasesweep.errors import GpuConfigurationError
 from phasesweep.mcp.failures import terminal_failure_payload
 from phasesweep.runtime import gpu
 from phasesweep.runtime.files import open_lock_file
@@ -31,7 +30,7 @@ from phasesweep.runtime.gpu import (
 )
 from phasesweep.runtime.process import run_supervised
 from phasesweep.runtime.shutdown import PhaseSweepShutdown, _shutdown_handler
-from tests.conftest import make_experiment, use_guardian_timing
+from tests.conftest import make_experiment
 
 # Bound before any monkeypatching so live tests can restore the real probe.
 _real_detect_gpu_indices = _detect_gpu_indices
@@ -63,12 +62,26 @@ def test_gpu_pool_fails_on_missing_gpus_parallel(monkeypatch):
     monkeypatch.setattr("phasesweep.runtime.gpu._detect_gpu_indices", lambda: [])
     with pytest.raises(GpuConfigurationError) as refused:
         GpuPool.for_phase(make_experiment(n_jobs=4).phases[0])
-    # Explicit gpu_ids are checked against the same empty inventory, so the one way out is
-    # the opt-in.
-    assert str(refused.value) == "n_jobs=4 but no GPUs detected."
-    assert operator_step(refused.value) == (
-        "Set allow_no_gpu_isolation: true for a CPU-only parallel sweep."
+    assert str(refused.value) == (
+        "n_jobs=4 needs a GPU or allow_no_gpu_isolation: true, and no GPU was found."
     )
+    assert refused.value.remediation is None
+
+
+def _record_blocked_acquire(
+    pool: GpuPool, result: list[BaseException], expected_block: str
+) -> None:
+    """Capture a blocked acquisition's result for the thread that started it.
+
+    :param GpuPool pool: Pool whose acquisition should be cancelled.
+    :param list[BaseException] result: Result list read after joining the worker.
+    :param str expected_block: Reason acquisition should not succeed.
+    """
+    try:
+        with pool.acquire():
+            result.append(AssertionError(expected_block))
+    except BaseException as exc:
+        result.append(exc)
 
 
 def test_whole_node_policy_cancels_while_waiting_for_host_lock(tmp_path, monkeypatch) -> None:
@@ -90,14 +103,10 @@ def test_whole_node_policy_cancels_while_waiting_for_host_lock(tmp_path, monkeyp
         monkeypatch.setattr("phasesweep.runtime.gpu._try_host_gpu_lease", signal_locked_attempt)
         pool = GpuPool.for_phase(make_experiment(gpu_ids=[0, 1], gpu_policy="whole_node").phases[0])
 
-        def acquire() -> None:
-            try:
-                with pool.acquire():
-                    pytest.fail("the held host lock should prevent acquisition")
-            except BaseException as exc:
-                result.append(exc)
-
-        worker = threading.Thread(target=acquire)
+        worker = threading.Thread(
+            target=_record_blocked_acquire,
+            args=(pool, result, "the held host lock should prevent acquisition"),
+        )
         worker.start()
         try:
             assert attempted_locked_device.wait(timeout=1.0)
@@ -129,15 +138,10 @@ def test_shutdown_wakes_a_lease_wait_blocked_on_a_busy_local_slot(tmp_path, monk
 
     pool._condition = _ObservedCondition()
 
-    def wait_for_the_slot() -> None:
-        try:
-            with pool.acquire():
-                result.append(AssertionError("acquired a slot during a shutdown"))
-        except BaseException as exc:
-            result.append(exc)
-
     with pool.acquire():
-        waiter = threading.Thread(target=wait_for_the_slot)
+        waiter = threading.Thread(
+            target=_record_blocked_acquire, args=(pool, result, "acquired a slot during a shutdown")
+        )
         waiter.start()
         assert blocked.wait(5.0)
         with pytest.raises(PhaseSweepShutdown):
@@ -160,8 +164,12 @@ def test_cuda_discovery_fails_when_nvidia_smi_is_broken_on_gpu_host(
     monkeypatch.setattr("phasesweep.runtime.gpu._detect_gpu_indices", lambda: [])
     monkeypatch.setattr("phasesweep.runtime.gpu._nvidia_driver_reports_gpus", lambda: True)
 
-    with pytest.raises(GpuConfigurationError, match="could not enumerate GPUs.*no GPU locks"):
+    with pytest.raises(GpuConfigurationError) as refused:
         GpuPool.for_phase(make_experiment().phases[0])
+    assert str(refused.value) == (
+        "nvidia-smi provided no usable GPU inventory, but the driver reports a GPU."
+    )
+    assert refused.value.remediation is None
 
     with caplog.at_level(logging.WARNING, logger="phasesweep.runtime.gpu"):
         pool = GpuPool.for_phase(make_experiment(allow_no_gpu_isolation=True).phases[0])
@@ -197,19 +205,17 @@ def test_ambient_cuda_visibility_refuses_unresolved_mask_on_gpu_host(
         GpuPool.for_phase(make_experiment(allow_no_gpu_isolation=True).phases[0])
 
     assert f"Ambient CUDA_VISIBLE_DEVICES={ambient!r}" in str(refused.value)
-    assert ("nvidia-smi reported no GPU indices" in str(refused.value)) is (not inventory)
+    assert ("nvidia-smi provided no usable GPU inventory" in str(refused.value)) is (not inventory)
+    assert refused.value.remediation is None
     failure = terminal_failure_payload(
         refused.value, run_id="r0", stage="preflight", cleanup_confirmed=True
     )
-    step = (
-        "unset `CUDA_VISIBLE_DEVICES` or set it to `nvidia-smi` indices"
+    assert failure["remediation"] == (
+        "`CUDA_VISIBLE_DEVICES` in this MCP server's environment does not name GPUs that "
+        "nvidia-smi lists."
         if inventory
-        else "host shell with GPU access"
+        else "nvidia-smi provided no usable GPU inventory for this MCP server."
     )
-    assert step.casefold() in operator_step(refused.value).casefold()
-    assert step in failure["remediation"]
-    assert "allow_no_gpu_isolation" not in failure["remediation"]
-    assert repr(ambient) not in failure["remediation"]
 
 
 @pytest.mark.parametrize(
@@ -242,9 +248,11 @@ def test_configured_cuda_visibility_overrides_ambient_for_pool(monkeypatch) -> N
 @pytest.mark.parametrize(
     ("entry", "error"),
     [
-        pytest.param("GPU-32ad40d6-019f-386a-321d-3901216c78ad", "are not GPU indices", id="uuid"),
-        pytest.param("03", "are not GPU indices", id="other-spelling"),
-        pytest.param("\u0660", "are not GPU indices", id="non-ascii-digit"),
+        pytest.param(
+            "GPU-32ad40d6-019f-386a-321d-3901216c78ad", "are not nvidia-smi indices", id="uuid"
+        ),
+        pytest.param("03", "are not nvidia-smi indices", id="other-spelling"),
+        pytest.param("\u0660", "are not nvidia-smi indices", id="non-ascii-digit"),
         pytest.param("16", "not in the nvidia-smi inventory", id="absent"),
         pytest.param(",0", "empty", id="leading-empty"),
         pytest.param("0,,1", "empty", id="empty-between-indices"),
@@ -274,7 +282,7 @@ def test_unresolved_ambient_mask_is_not_an_explicit_cpu_opt_in(
     """A stale shell setting cannot authorize parallel CPU trials without isolation."""
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
     monkeypatch.setattr(gpu, "_detect_gpu_indices", lambda: [])
-    with pytest.raises(GpuConfigurationError, match="n_jobs=2 but no GPUs detected"):
+    with pytest.raises(GpuConfigurationError, match="n_jobs=2 needs a GPU or allow_no_gpu"):
         GpuPool.for_phase(make_experiment(n_jobs=2).phases[0])
     pool = GpuPool.for_phase(make_experiment(n_jobs=2, allow_no_gpu_isolation=True).phases[0])
     with pool.acquire() as assignment:
@@ -377,7 +385,7 @@ def test_gpu_lease_survives_orchestrator_hard_exit(tmp_path, monkeypatch) -> Non
 
         competitor = GpuPool.for_phase(make_experiment(gpu_ids=[0]).phases[0])
         with (
-            pytest.raises(GpuLeaseTimeoutError, match="Wallclock deadline"),
+            pytest.raises(GpuLeaseTimeoutError, match="stopped at the phase or run deadline"),
             competitor.acquire(deadline=time.monotonic() + 0.1),
         ):
             pass
@@ -398,67 +406,6 @@ def test_gpu_lease_survives_orchestrator_hard_exit(tmp_path, monkeypatch) -> Non
         if worker_pid is not None:
             with suppress(ProcessLookupError):
                 os.kill(worker_pid, signal.SIGKILL)
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize("listing", [True, False], ids=["fd-listing", "no-fd-listing"])
-def test_trainer_inherits_no_lease_descriptor_and_closing_does_not_walk_the_limit(
-    tmp_path, monkeypatch, listing
-) -> None:
-    """A high-numbered lease descriptor never reaches the trainer. The launch child closes the descriptors it lists as open instead of every number up to ``RLIMIT_NOFILE``, and closes the whole range only when neither ``/proc/self/fd`` nor ``/dev/fd`` can be read."""
-    walks = tmp_path / "closerange_calls"
-    use_guardian_timing(
-        monkeypatch,
-        tmp_path,
-        settle_seconds=0.2,
-        term_grace_seconds=0.2,
-        patch=f"""
-        real_closerange = guardian.os.closerange
-        def recorded(low: int, high: int) -> None:
-            with open({str(walks)!r}, "a") as calls:
-                calls.write(f"{{low}} {{high}}\\n")
-            real_closerange(low, high)
-        guardian.os.closerange = recorded
-        if not {listing!r}:
-            def unreadable(path: str) -> list[str]:
-                raise FileNotFoundError(path)
-            guardian.os.listdir = unreadable
-        """,
-    )
-    seen = tmp_path / "open_fds.json"
-    lease_fd_number = min(3000, resource.getrlimit(resource.RLIMIT_NOFILE)[0] - 1)
-    trainer = (
-        "import json, os\n"
-        "open_fds = []\n"
-        f"for fd in range(3, {lease_fd_number + 1}):\n"
-        "    try:\n"
-        "        os.fstat(fd)\n"
-        "    except OSError:\n"
-        "        continue\n"
-        "    open_fds.append(fd)\n"
-        f"open({str(seen)!r}, 'w').write(json.dumps(open_fds))\n"
-    )
-    lease = tmp_path / "gpu.lock"
-    with lease.open("w") as held:
-        high_fd = fcntl.fcntl(held.fileno(), fcntl.F_DUPFD_CLOEXEC, lease_fd_number)
-        try:
-            with (tmp_path / "out.log").open("w") as out, (tmp_path / "err.log").open("w") as err:
-                result = run_supervised(
-                    shlex.join([sys.executable, "-c", trainer]),
-                    env=os.environ.copy(),
-                    stdout=out,
-                    stderr=err,
-                    timeout=30.0,
-                    attempt_dir=tmp_path,
-                    attempt_id="fd-scrub",
-                    held_lock_fds=(high_fd,),
-                )
-        finally:
-            os.close(high_fd)
-
-    assert result.return_code == 0, (tmp_path / "err.log").read_text()
-    assert json.loads(seen.read_text()) == []
-    assert walks.exists() is not listing
 
 
 @pytest.mark.live

@@ -486,7 +486,8 @@ def closest_for_unknown(loc: Sequence[int | str]) -> str | None:
     """Name the documented key an unknown config key most likely meant: the same name at another level, or a near spelling.
 
     A suggestion that only shares the unknown key's parent says nothing about the key itself, so
-    the suggested key's own name has to resemble it.
+    the suggested key's own name has to resemble it. A field of another variant cannot suggest
+    itself when the variant tag is dropped.
 
     :param Sequence[int | str] loc: Pydantic ``loc`` of an unknown-key error.
     :return str | None: One documented key as a user types it, or None when none ends in a similar name.
@@ -496,7 +497,7 @@ def closest_for_unknown(loc: Sequence[int | str]) -> str | None:
     name = str(loc[-1])
     for key in closest(".".join(str(part) for part in loc)):
         if difflib.get_close_matches(name, [_segments(key)[-1]], n=1, cutoff=0.75):
-            return key
+            return None if key == loc_to_path(loc) else key
     return None
 
 

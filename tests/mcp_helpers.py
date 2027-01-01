@@ -13,13 +13,12 @@ import threading
 import time
 import typing
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import IO, Required, TypedDict, Unpack
 
 import optuna
 import pytest
-import yaml
 
 import phasesweep.engine.ledger as engine_ledger
 from phasesweep.config.io import load_experiment
@@ -46,13 +45,12 @@ from phasesweep.runtime.files import open_lock_file, try_flock
 from phasesweep.runtime.reaper import read_boot_id, read_pid_namespace, read_proc_starttime
 from phasesweep.runtime.time import utc_now_iso
 from tests.conftest import (
-    REPO,
     make_experiment,
     mark_current_format,
     reaped_pid,
     restored_signal_ownership,
 )
-from tests.experiments import experiment_yaml, json_metric, phase_payload
+from tests.experiments import experiment_yaml, json_metric, phase_payload, write_experiment
 
 if typing.TYPE_CHECKING:
     from mcp.types import CallToolResult
@@ -75,8 +73,16 @@ def fail_prepared_snapshot_reads(monkeypatch: pytest.MonkeyPatch, generation_id:
         ledger: engine_ledger.ValidatedLedger,
         phase_names: Iterable[str],
         *,
+        include_unlisted: bool = False,
         failures: dict[str, Exception] | None = None,
     ) -> dict[str, list[optuna.Study]]:
+        read = partial(
+            original_capture,
+            ledger,
+            phase_names,
+            include_unlisted=include_unlisted,
+            failures=failures,
+        )
         if _generation_summary_path(ledger.experiment, generation_id).is_file():
             capture_reads.append(None)
 
@@ -85,9 +91,9 @@ def fail_prepared_snapshot_reads(monkeypatch: pytest.MonkeyPatch, generation_id:
 
             with monkeypatch.context() as capture_patch:
                 capture_patch.setattr(engine_ledger, "_journal_snapshot", locked_read)
-                return original_capture(ledger, phase_names, failures=failures)
+                return read()
 
-        return original_capture(ledger, phase_names, failures=failures)
+        return read()
 
     monkeypatch.setattr("phasesweep.engine.read.read_every_phase_study", transient_capture_failure)
     return capture_reads
@@ -142,30 +148,35 @@ def write_mcp_config_catalog(
     )
 
 
-def _mcp_phase() -> dict[str, object]:
-    """Build the learning-rate phase shared by MCP experiment fixtures."""
-    return phase_payload(
-        search_space={"lr": {"type": "float", "low": 1.0e-5, "high": 1.0e-2, "log": True}}
-    )
-
-
-def mcp_experiment_config_text(
+def mcp_experiment_fields(
     tmp_path: Path,
     *,
     name: str = "srv",
-    phases: str | None = None,
     with_storage: bool = True,
-) -> str:
+    **overrides: object,
+) -> dict[str, object]:
+    """Build the config fields shared by MCP experiments.
+
+    :param Path tmp_path: Directory for the ledger and the run tree.
+    :param str name: Experiment name.
+    :param bool with_storage: Give the config a journal ledger.
+    :param object overrides: Config fields that replace the defaults.
+    :return dict[str, object]: Experiment configuration payload.
+    """
     fields: dict[str, object] = {
         "experiment": name,
         "workdir": str(tmp_path / "runs" / name),
+        "storage": f"journal:///{tmp_path}/{name}.journal" if with_storage else None,
         "trial_command": "python train.py --out {trial_dir}/r.json {overrides}",
         "metric": {"name": "loss", "goal": "minimize", **json_metric("loss", path="r.json")},
-        "phases": [_mcp_phase()] if phases is None else yaml.safe_load(phases),
+        "phases": [
+            phase_payload(
+                search_space={"lr": {"type": "float", "low": 1.0e-5, "high": 1.0e-2, "log": True}}
+            )
+        ],
     }
-    if with_storage:
-        fields["storage"] = f"journal:///{tmp_path}/{name}.journal"
-    return experiment_yaml(**fields)
+    fields.update(overrides)
+    return fields
 
 
 def slow_mcp_config_text(
@@ -173,39 +184,18 @@ def slow_mcp_config_text(
     *,
     trainer: Path,
     name: str = "slow",
-    sleep: float = 30.0,
 ) -> str:
-    return experiment_yaml(
-        experiment=name,
-        storage=f"journal:///{tmp_path}/{name}.journal",
-        workdir=str(tmp_path / "runs" / name),
-        trial_command=f"{sys.executable} {trainer} --sleep {sleep} {{overrides}}",
+    fields = mcp_experiment_fields(
+        tmp_path,
+        name=name,
+        trial_command=f"{sys.executable} {trainer} --sleep 30.0 {{overrides}}",
         metric={
             "name": "eval_loss",
             "goal": "minimize",
             **json_metric("eval_loss", path="result.json", split="validation", policy="synthetic"),
         },
-        phases=[_mcp_phase()],
     )
-
-
-def write_slow_mcp_config(tmp_path: Path, *, sleep: float = 30.0) -> Path:
-    """Write the slow ``cancel_me`` experiment, driven by the bundled fake trainer.
-
-    :param Path tmp_path: Directory receiving the config, journal, and workdir.
-    :param float sleep: Seconds each trial sleeps.
-    :return Path: The written ``exp.yaml``.
-    """
-    config = tmp_path / "exp.yaml"
-    config.write_text(
-        slow_mcp_config_text(
-            tmp_path,
-            trainer=REPO / "src" / "phasesweep" / "examples" / "fake_train.py",
-            name="cancel_me",
-            sleep=sleep,
-        )
-    )
-    return config
+    return experiment_yaml(**fields)
 
 
 def make_mcp_app(catalog: Path) -> tuple[PhaseSweepMCP, Registry, RunStore]:
@@ -238,7 +228,7 @@ def call_mcp_tool(
     return result
 
 
-def _wait_for_mcp_run(
+def wait_for_mcp_run(
     app: PhaseSweepMCP, run_id: str, *, timeout: float, until_running_trial: bool
 ) -> str:
     """Poll ``status`` every 0.2 s until the run is terminal, or, if asked, until a trial runs.
@@ -258,28 +248,6 @@ def _wait_for_mcp_run(
             return "running"
         time.sleep(0.2)
     return "timeout"
-
-
-def wait_for_mcp_running_trial(app: PhaseSweepMCP, run_id: str, *, timeout: float) -> str:
-    """Wait until the run's first phase has a running trial, or the run ends.
-
-    :param PhaseSweepMCP app: Server the run belongs to.
-    :param str run_id: Run to watch.
-    :param float timeout: Seconds to poll before giving up.
-    :return str: ``"running"``, the terminal state, or ``"timeout"``.
-    """
-    return _wait_for_mcp_run(app, run_id, timeout=timeout, until_running_trial=True)
-
-
-def wait_for_mcp_terminal(app: PhaseSweepMCP, run_id: str, *, timeout: float) -> str:
-    """Wait on the run's observable state until it ends, so a following ``await_run`` reads a terminal run at once instead of sleeping out its recheck interval.
-
-    :param PhaseSweepMCP app: Server the run belongs to.
-    :param str run_id: Run to watch.
-    :param float timeout: Seconds to poll before giving up.
-    :return str: The terminal state, or ``"timeout"``.
-    """
-    return _wait_for_mcp_run(app, run_id, timeout=timeout, until_running_trial=False)
 
 
 def cancel_mcp_run_quietly(app: PhaseSweepMCP, run_id: str) -> None:
@@ -388,8 +356,6 @@ DEAD_RUNNER_STARTTIME = 111
 class StagedRunOptions(TypedDict, total=False):
     """Arguments of :func:`make_run_handle` that identify a run, other than its configuration digest and directory."""
 
-    run_id: Required[str]
-    experiment_id: str
     launch_state: RunLaunchState
     allow_cancel: bool
     visible_params_at_launch: VisibleParamsPolicy
@@ -401,6 +367,8 @@ class StagedRunOptions(TypedDict, total=False):
 class DeadRunOptions(StagedRunOptions, total=False):
     """Arguments of :func:`make_run_handle` other than ``pid`` and ``starttime``."""
 
+    run_id: Required[str]
+    experiment_id: str
     config_sha256: str
     config_path: str
 
@@ -437,34 +405,6 @@ def live_runs(store: RunStore) -> list[RunHandle]:
     return [
         handle for handle in store.launch_inventory()[0] if store.observe(handle).state == "running"
     ]
-
-
-def claim_runner_handle(
-    store: RunStore,
-    *,
-    run_id: str,
-    config_sha256: str,
-    config_path: Path,
-    started_at: str,
-    experiment_id: str = "srv",
-    visible_params_at_launch: VisibleParamsPolicy = "none",
-) -> None:
-    """Create the launch reservation a real MCP server owns before spawning.
-
-    ``config_path`` is the cataloged config file, whose directory the runner
-    resolves the snapshot's relative paths against.
-    """
-    store.create(
-        make_run_handle(
-            run_id=run_id,
-            experiment_id=experiment_id,
-            config_sha256=config_sha256,
-            config_path=str(config_path),
-            started_at=started_at,
-            launch_state="launching",
-            visible_params_at_launch=visible_params_at_launch,
-        )
-    )
 
 
 def runner_main(argv: list[str], *, cwd: Path | None = None) -> int:
@@ -525,8 +465,6 @@ def run_claimed_runner(
     config: Path,
     *,
     experiment_id: str = "srv",
-    config_sha256: str | None = None,
-    started_at: str | None = None,
     cwd: Path | None = None,
 ) -> int:
     """Claim a launch reservation for ``config`` and run the detached runner on it in-process.
@@ -537,24 +475,10 @@ def run_claimed_runner(
     :param Path config: Configuration copied to the run's snapshot; its directory is the
         recorded config directory.
     :param str experiment_id: Catalog experiment identifier.
-    :param str | None config_sha256: Digest the runner must see, or the digest of ``config`` when ``None``.
-    :param str | None started_at: Claimed launch timestamp, or the current time when ``None``.
     :param Path | None cwd: Runner working directory, or the current directory.
     :return int: Runner process exit code.
     """
-    if config_sha256 is None:
-        config_sha256 = hashlib.sha256(config.read_bytes()).hexdigest()
-    if started_at is None:
-        started_at = utc_now_iso()
-    claim_runner_handle(
-        store,
-        run_id=run_id,
-        config_sha256=config_sha256,
-        config_path=config.resolve(),
-        started_at=started_at,
-        experiment_id=experiment_id,
-    )
-    store.config_snapshot_path(run_id).write_bytes(config.read_bytes())
+    stage_run(store, run_id, config, experiment_id, launch_state="launching")
     return runner_main(runner_argv(store, run_id), cwd=cwd)
 
 
@@ -575,23 +499,30 @@ def hold_runner_lease(store: RunStore, run_id: str) -> IO[str]:
     return lease
 
 
-def _stage_run(
+def stage_run(
     store: RunStore,
+    run_id: str,
     config: Path,
-    new_handle: Callable[..., RunHandle],
+    experiment_id: str,
+    *,
+    new_handle: Callable[..., RunHandle] = make_run_handle,
     **handle_kwargs: Unpack[StagedRunOptions],
 ) -> RunHandle:
     """Persist a run handle pinned to ``config`` together with ``config`` as its launch snapshot.
 
     :param RunStore store: Store receiving the handle and the snapshot.
+    :param str run_id: Identifier for the staged run.
+    :param str experiment_id: Experiment in the launch catalog.
     :param Path config: Configuration whose bytes become the snapshot and the pinned
         digest, and whose directory the handle records as its config directory.
-    :param Callable new_handle: Builder such as :func:`make_run_handle` for the handle.
+    :param Callable new_handle: Handle builder, defaults to :func:`make_run_handle`.
     :param handle_kwargs: Remaining arguments for ``new_handle``.
     :return RunHandle: The persisted handle.
     """
     snapshot = config.read_bytes()
     handle = new_handle(
+        run_id=run_id,
+        experiment_id=experiment_id,
         config_sha256=hashlib.sha256(snapshot).hexdigest(),
         config_path=str(config.resolve()),
         **handle_kwargs,
@@ -610,25 +541,22 @@ def stage_dead_run(
     cleanup_uncertain: bool,
     allow_cancel: bool = False,
     pid_namespace: str | None = None,
-    boot_id: str | None = None,
     claimed: bool = False,
 ) -> RunHandle:
     """Persist a spawned run of ``config`` whose runner has exited, as recover-run finds it.
 
     ``claimed`` binds the tree and creates the run's generation directory, as a runner that
     died after its claim leaves them, for recovery that opens the tree where the run launched.
-    ``pid_namespace`` records another PID namespace, or this process's own when ``None``;
-    ``boot_id`` records another host boot, or the current one when ``None``.
+    ``pid_namespace`` records another PID namespace, or this process's own when ``None``.
     """
-    handle = _stage_run(
+    handle = stage_run(
         store,
+        run_id,
         config,
-        make_dead_run_handle,
-        run_id=run_id,
-        experiment_id=experiment_id,
+        experiment_id,
+        new_handle=make_dead_run_handle,
         allow_cancel=allow_cancel,
         pid_namespace=pid_namespace,
-        boot_id=boot_id,
     )
     if claimed:
         claim_run_generation(handle)
@@ -646,25 +574,6 @@ def claim_run_generation(handle: RunHandle) -> None:
     assert isinstance(experiment, Experiment)
     mark_current_format(experiment)
     _generation_dir(Path(handle.artifact_root), handle.run_id).mkdir(parents=True, exist_ok=True)
-
-
-def stage_live_run(
-    store: RunStore,
-    run_id: str,
-    config: Path,
-    experiment_id: str,
-    *,
-    visible_params_at_launch: VisibleParamsPolicy = "none",
-) -> RunHandle:
-    """Persist a spawned run of ``config`` whose runner is this live process, as a server finds it mid-run."""
-    return _stage_run(
-        store,
-        config,
-        make_run_handle,
-        run_id=run_id,
-        experiment_id=experiment_id,
-        visible_params_at_launch=visible_params_at_launch,
-    )
 
 
 def write_unsafe_cleanup_status(store: RunStore, run_id: str, **extra: object) -> None:
@@ -717,12 +626,10 @@ def patch_popen_capture(monkeypatch: pytest.MonkeyPatch) -> PopenCapture:
         pending = pending_store.get(run_id)
         assert pending is not None
         pending_store.update(
-            replace(
-                pending,
+            pending.spawned(
                 pid=DummyProc.pid,
                 pgid=DummyProc.pid,
                 pid_starttime=read_proc_starttime(DummyProc.pid),
-                launch_state="spawned",
                 boot_id=read_boot_id(),
                 pid_namespace=read_pid_namespace(),
             )
@@ -749,15 +656,11 @@ def patch_popen_capture(monkeypatch: pytest.MonkeyPatch) -> PopenCapture:
 
 
 def record_runner_cleanup(
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    confirmed: bool = True,
-    module: str = "phasesweep.mcp.tools",
+    monkeypatch: pytest.MonkeyPatch, *, module: str = "phasesweep.mcp.tools"
 ) -> list[tuple[int | None, int | None, int | None]]:
     """Replace ``kill_stale_group`` with a stub that records the identity it is asked to clean up.
 
     :param pytest.MonkeyPatch monkeypatch: Fixture that undoes the replacement at teardown.
-    :param bool confirmed: Cleanup outcome the stub reports.
     :param str module: Dotted path of the module whose ``kill_stale_group`` is replaced.
     :return list[tuple[int | None, int | None, int | None]]: ``(pid, starttime, pgid)`` per call, in call order.
     """
@@ -771,7 +674,7 @@ def record_runner_cleanup(
         grace_seconds: float | None = None,
     ) -> bool:
         calls.append((pid, saved_starttime, pgid))
-        return confirmed
+        return True
 
     monkeypatch.setattr(f"{module}.kill_stale_group", fake_kill_stale_group)
     return calls
@@ -780,10 +683,23 @@ def record_runner_cleanup(
 ALLOW_SIDE_EFFECTS = {"launch": True, "cancel": True, "from_phase": True}
 
 
-def write_srv_config(tmp_path: Path, *, name: str = "srv", phases: str | None = None) -> Path:
-    path = tmp_path / f"{name}.yaml"
-    path.write_text(mcp_experiment_config_text(tmp_path, name=name, phases=phases))
-    return path
+def write_srv_config(
+    tmp_path: Path,
+    *,
+    name: str = "srv",
+    filename: str | None = None,
+    **config_fields: object,
+) -> Path:
+    """Write an MCP experiment config.
+
+    :param Path tmp_path: Directory receiving the config.
+    :param str name: Experiment name and default filename stem.
+    :param str | None filename: Replace the default filename.
+    :param object config_fields: Overrides passed to the MCP config builder.
+    :return Path: The config file.
+    """
+    path = tmp_path / (filename if filename is not None else f"{name}.yaml")
+    return write_experiment(path, **mcp_experiment_fields(tmp_path, name=name, **config_fields))
 
 
 def write_srv_catalog(
@@ -803,15 +719,16 @@ def write_srv_catalog(
 
 
 def side_effect_app(
-    tmp_path: Path, *, phases: str | None = None
+    tmp_path: Path, *, config: Path | None = None
 ) -> tuple[Path, PhaseSweepMCP, Registry, RunStore]:
-    """Write the standard ``srv`` experiment and serve it with launch, cancel, and from-phase allowed.
+    """Serve an ``srv`` experiment with launch, cancel, and from-phase allowed.
 
     :param Path tmp_path: Directory receiving the config, catalog, and state.
-    :param str | None phases: Phases block for the config, or the default one-phase search.
+    :param Path | None config: Experiment config. If absent, write the standard ``srv`` config.
     :return tuple[Path, PhaseSweepMCP, Registry, RunStore]: Config path, server, registry, and run store.
     """
-    config = write_srv_config(tmp_path, phases=phases)
+    if config is None:
+        config = write_srv_config(tmp_path)
     app, registry, store = make_mcp_app(
         write_srv_catalog(tmp_path, config, allow=ALLOW_SIDE_EFFECTS)
     )
@@ -822,16 +739,14 @@ def drift_experiment(
     tmp_path: Path,
     trainer: Path,
     *,
-    name: str = "srv",
     metric_name: str = "x",
     goal: str = "minimize",
-    extractor: object | None = None,
     phase_name: str = "p",
     phases: list[Phase] | None = None,
 ) -> Experiment:
     """Build the runnable experiment the tests publish and then edit: one phase unless ``phases``."""
     return make_experiment(
-        experiment=name,
+        experiment="srv",
         storage=f"journal:///{tmp_path / 'drift.journal'}",
         workdir=str(tmp_path / "runs"),
         execution=ExecutionContext(cwd=str(tmp_path)),
@@ -839,8 +754,7 @@ def drift_experiment(
         metric=Metric(
             name=metric_name,
             goal=goal,
-            extractor=extractor
-            or LogRegexExtractor(type="log_regex", pattern=r"x=(?P<value>[0-9.eE+-]+)"),
+            extractor=LogRegexExtractor(type="log_regex", pattern=r"x=(?P<value>[0-9.eE+-]+)"),
         ),
         phases=phases
         or [

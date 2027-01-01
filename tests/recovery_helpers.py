@@ -11,7 +11,7 @@ import sys
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import NamedTuple
+from typing import NamedTuple, Self
 
 import optuna
 from click.testing import CliRunner
@@ -34,7 +34,6 @@ from phasesweep.engine.state import (
 )
 from phasesweep.engine.trial import _environment_identity
 from phasesweep.formats import PROCESS_IDENTITY_SCHEMA_VERSION
-from phasesweep.mcp.recovery import _RecoveryNeeds
 from phasesweep.runtime.process import _write_process_identity, write_attempt_lifecycle
 from phasesweep.runtime.reaper import (
     PROCESS_IDENTITY_FILE,
@@ -66,13 +65,12 @@ def write_trial_identity(
     attempt_id: str,
     pid: int,
     starttime: int | None,
-    pgid: int | None = None,
     boot_id: str | None = None,
-    pid_namespace: str | None = None,
 ) -> None:
     """Leave the process identity file for a trainer whose guardian is already gone.
 
-    ``pgid`` defaults to ``pid``, ``boot_id`` to this boot, and ``pid_namespace`` to this process's.
+    Record the process as its group's leader in this process's PID namespace.
+    ``boot_id`` defaults to this boot.
     """
     _write_process_identity(
         attempt_dir / PROCESS_IDENTITY_FILE,
@@ -80,10 +78,10 @@ def write_trial_identity(
             schema_version=PROCESS_IDENTITY_SCHEMA_VERSION,
             attempt_id=attempt_id,
             pid=pid,
-            pgid=pid if pgid is None else pgid,
+            pgid=pid,
             proc_starttime=starttime,
             boot_id=read_boot_id() if boot_id is None else boot_id,
-            pid_namespace=read_pid_namespace() if pid_namespace is None else pid_namespace,
+            pid_namespace=read_pid_namespace(),
             guardian_pid=reaped_pid(),
             guardian_starttime=1,
         ),
@@ -212,20 +210,12 @@ def write_launched_stale_trial(
     *,
     cleanup_confirmed: bool | None = None,
     generation_id: str = "stale-generation",
-    persist_trial_attrs: bool = True,
-    boot_id: str | None = None,
-    pid: int | None = None,
-    terminal: bool = False,
 ) -> int:
     """Leave a launched trainer's trial in the first phase with a stale process identity.
 
     :param Path config: Config owning the study.
     :param bool | None cleanup_confirmed: Cleanup attribute for a RUNNING trial, if present.
     :param str generation_id: Generation recorded on the trial.
-    :param bool persist_trial_attrs: Whether the runner recorded the trial attributes.
-    :param str | None boot_id: Boot from the process identity, defaulting to this boot.
-    :param int | None pid: Trainer PID, defaulting to a reaped process.
-    :param bool terminal: Record a failed trial whose cleanup was never confirmed.
     :return int: Number of the recorded trial.
     """
     exp = load_experiment(config)
@@ -236,38 +226,13 @@ def write_launched_stale_trial(
     trial = study.ask()
     attempt_id = f"stale-attempt-{trial.number}"
     trial_dir, attempt_dir = make_stale_trial_dirs(exp, phase.name, trial.number, attempt_id)
-    write_trial_identity(
-        attempt_dir,
-        attempt_id=attempt_id,
-        pid=pid or reaped_pid(),
-        starttime=111 if terminal else 222,
-        boot_id=boot_id,
-    )
-    if persist_trial_attrs:
-        trial.set_user_attr(TRIAL_DIR_ATTR, str(trial_dir))
-        trial.set_user_attr(GENERATION_ID_ATTR, generation_id)
-        trial.set_user_attr(ATTEMPT_ID_ATTR, attempt_id)
-        if terminal or cleanup_confirmed is not None:
-            trial.set_user_attr(CLEANUP_CONFIRMED_ATTR, False if terminal else cleanup_confirmed)
-    if terminal:
-        study.tell(trial.number, state=optuna.trial.TrialState.FAIL)
+    write_trial_identity(attempt_dir, attempt_id=attempt_id, pid=reaped_pid(), starttime=222)
+    trial.set_user_attr(TRIAL_DIR_ATTR, str(trial_dir))
+    trial.set_user_attr(GENERATION_ID_ATTR, generation_id)
+    trial.set_user_attr(ATTEMPT_ID_ATTR, attempt_id)
+    if cleanup_confirmed is not None:
+        trial.set_user_attr(CLEANUP_CONFIRMED_ATTR, cleanup_confirmed)
     return trial.number
-
-
-def load_only_recovery_needs(*, ownership_storage_unavailable: bool = False) -> _RecoveryNeeds:
-    """Return recovery decisions that load the phase studies and nothing else."""
-    return _RecoveryNeeds(
-        terminal_status=None,
-        complete_snapshot=False,
-        stored_snapshot=None,
-        prepared_publication_generation=None,
-        cleanup_needed=False,
-        terminal_cleanup_uncertain=False,
-        ownership_storage_unavailable=ownership_storage_unavailable,
-        snapshot_recovery_required=False,
-        snapshot_unavailable=False,
-        snapshot_finalize_needed=False,
-    )
 
 
 class CliOutcome(NamedTuple):
@@ -309,16 +274,18 @@ _RUNNER = (
 
 @contextlib.contextmanager
 def runner_once(
-    config: Path, marker: Path, *, timeout: float = 30
+    config: Path, marker: Path, *, timeout: float = 30, stop: signal.Signals = signal.SIGKILL
 ) -> Iterator[subprocess.Popen[bytes]]:
     """Run ``config`` in a runner process of its own, and hand it over once ``marker`` exists.
 
     The runner's output goes to ``runner.log`` beside ``config``. On exit a runner still
-    running is SIGKILLed, so the run it leaves is the one a killed runner leaves.
+    running is stopped with ``stop``: SIGKILL leaves its trainer for the next run to wait for,
+    and SIGINT leaves an interrupted trial to rerun.
 
     :param Path config: Experiment config to run.
     :param Path marker: File the trainer creates when the runner is to be stopped.
     :param float timeout: Seconds to wait for ``marker``, defaults to 30.
+    :param signal.Signals stop: Signal that ends the runner, defaults to SIGKILL.
     :return Iterator[subprocess.Popen[bytes]]: The runner, while ``marker`` exists.
     """
     with (config.parent / "runner.log").open("w") as output:
@@ -333,8 +300,8 @@ def runner_once(
             yield runner
         finally:
             if runner.poll() is None:
-                runner.kill()
-            runner.wait(timeout=5)
+                runner.send_signal(stop)
+            runner.wait(timeout=30)
 
 
 class PhasesweepRuns:
@@ -385,7 +352,8 @@ class PhasesweepRuns:
         """Run ``config`` until ``ready()`` holds, then stop the run with ``sig``.
 
         SIGINT, SIGHUP and SIGTERM go to the run's process group, as a terminal's Ctrl-C and
-        hangup do; SIGKILL goes to the orchestrator alone, so its trainer survives it. The call
+        hangup do; SIGKILL goes to the orchestrator alone, so its trainer survives it and the
+        next run waits until :meth:`RerunHarness.release` lets it finish. The call
         returns once the run has exited, which for the first three is after its cleanup.
 
         :param Path config: Config to run.
@@ -420,21 +388,28 @@ class PhasesweepRuns:
         proc = self.spawn(config, *options)
         assert proc.wait(timeout=_WAIT_SECONDS) == 0, self.log.read_text()
 
-    def kill_survivors(self) -> None:
-        """Kill every spawned run still alive and every trainer group its trials recorded."""
-        for proc in self.spawned:
-            if proc.poll() is None:
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(proc.pid, signal.SIGKILL)
-                proc.wait(timeout=10)
-        for path in self.root.rglob(PROCESS_IDENTITY_FILE):
-            identity = json.loads(path.read_text())
-            kill_stale_group(
-                identity["pid"],
-                identity["proc_starttime"],
-                pgid=identity["pgid"],
-                grace_seconds=1.0,
-            )
+    @contextlib.contextmanager
+    def managed(self) -> Iterator[Self]:
+        """Yield the run owner, then kill surviving runners and their recorded trainers.
+
+        :return Iterator[Self]: The run owner, preserving its concrete type.
+        """
+        try:
+            yield self
+        finally:
+            for proc in self.spawned:
+                if proc.poll() is None:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    proc.wait(timeout=10)
+            for path in self.root.rglob(PROCESS_IDENTITY_FILE):
+                identity = json.loads(path.read_text())
+                kill_stale_group(
+                    identity["pid"],
+                    identity["proc_starttime"],
+                    pgid=identity["pgid"],
+                    grace_seconds=1.0,
+                )
 
 
 class RerunHarness(PhasesweepRuns):
@@ -472,6 +447,8 @@ class RerunHarness(PhasesweepRuns):
                 (gate / f"reached-{{trial}}").touch()
                 while (gate / f"hold-{{trial}}").exists():
                     time.sleep(0.05)
+            if (gate / f"crash-{{trial}}").exists():
+                sys.exit(3)
             os.execv(sys.executable, [sys.executable, {str(fake_train)!r}, *sys.argv[1:]])
             """,
         )

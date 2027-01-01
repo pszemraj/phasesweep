@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 470" role="img" aria-labelledby="t d">
+  <title id="t">What prune deletes</title>
+  <desc id="d">The winner's folder and the folder of a stopped trial that still has to rerun are kept whole. The folders of finished trials that did not win are deleted, but their scores, logs and the files their metric was read from are kept.</desc>
+  <style>
+    svg { --bg: #fdfbf6; --card: #ffffff; --line: #d8d2c4; --ink: #22262b; --soft: #636a72; --run: #b9500a; --keep: #0d7168; --tint: #d5ece8; --warm: #f9e3d0; --stop: #b3261e; }
+    @media (prefers-color-scheme: dark) { svg { --bg: #121315; --card: #1c1e21; --line: #3b3f45; --ink: #efe9dd; --soft: #a8a297; --run: #f59a4a; --keep: #58c4b6; --tint: #1b3d39; --warm: #432a16; --stop: #ff8a7d; } }
+    text { font-family: system-ui, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; fill: var(--ink); font-size: 16px; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 15px; }
+    .title { font-size: 25px; font-weight: 650; }
+    .big { font-size: 18px; font-weight: 650; }
+    .head { font-size: 14px; font-weight: 650; fill: var(--soft); }
+    .tag { font-size: 14px; font-weight: 650; }
+    .small { font-size: 14px; }
+    .soft { fill: var(--soft); }
+    .run { fill: var(--run); }
+    .keep { fill: var(--keep); }
+    .stop { fill: var(--stop); }
+    .mid { text-anchor: middle; }
+    .end { text-anchor: end; }
+    .card { fill: var(--card); stroke: var(--line); stroke-width: 1.5; }
+    .rule { stroke: var(--line); stroke-width: 1.5; }
+    .arrow { fill: none; stroke: var(--soft); stroke-width: 2.5; }
+    .icon { fill: none; stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; }
+  </style>
+  <rect width="960" height="470" rx="14" fill="var(--bg)"/>
+  <text x="32" y="48" class="title">What prune deletes</text>
+  <text x="32" y="84" class="head">Trial folder</text><text x="250" y="84" class="head">Before</text><text x="450" y="84" class="head">After --confirm</text>
+  <path d="M32 98 H928" class="rule"/>
+  <text x="32" y="127" class="mono">trial_00000</text><text x="32" y="148" class="small soft">finished, eval_loss 0.4138</text><rect x="250" y="115" width="150" height="30" rx="5" fill="var(--line)"/><rect x="450" y="115" width="150" height="30" rx="5" fill="none" stroke="var(--stop)" stroke-width="2" stroke-dasharray="6 5"/><rect x="450" y="115" width="14" height="30" rx="4" fill="var(--keep)"/>
+  <text x="640" y="127" class="tag" style="fill:var(--stop)">Deleted</text><text x="640" y="148" class="small">It finished and did not win.</text>
+  <path d="M32 170 H928" class="rule"/>
+  <text x="32" y="199" class="mono">trial_00001</text><text x="32" y="220" class="small soft">finished, eval_loss 0.3000</text><rect x="250" y="187" width="150" height="30" rx="5" fill="var(--line)"/><rect x="450" y="187" width="150" height="30" rx="5" fill="var(--tint)" stroke="var(--keep)" stroke-width="2"/>
+  <text x="640" y="199" class="tag" style="fill:var(--keep)">Kept: the winner</text><text x="640" y="220" class="small">show-winners points here.</text>
+  <path d="M32 242 H928" class="rule"/>
+  <text x="32" y="271" class="mono">trial_00002</text><text x="32" y="292" class="small soft">finished, eval_loss 0.5210</text><rect x="250" y="259" width="150" height="30" rx="5" fill="var(--line)"/><rect x="450" y="259" width="150" height="30" rx="5" fill="none" stroke="var(--stop)" stroke-width="2" stroke-dasharray="6 5"/><rect x="450" y="259" width="14" height="30" rx="4" fill="var(--keep)"/>
+  <text x="640" y="271" class="tag" style="fill:var(--stop)">Deleted</text><text x="640" y="292" class="small">It finished and did not win.</text>
+  <path d="M32 314 H928" class="rule"/>
+  <text x="32" y="343" class="mono">trial_00003</text><text x="32" y="364" class="small soft">stopped by Ctrl-C</text><rect x="250" y="331" width="150" height="30" rx="5" fill="var(--line)"/><rect x="450" y="331" width="150" height="30" rx="5" fill="var(--tint)" stroke="var(--keep)" stroke-width="2"/>
+  <text x="640" y="343" class="tag" style="fill:var(--keep)">Kept: still has to finish</text><text x="640" y="364" class="small">Its rerun needs the checkpoint.</text>
+  <path d="M32 386 H928" class="rule"/>
+  <rect x="32" y="404" width="14" height="18" rx="4" fill="var(--keep)"/><text x="58" y="419" class="soft">What stays of a deleted trial: its score, its logs and the files its metric and JSON gates read.</text>
+  <text x="32" y="447" class="soft">Without --confirm, prune only prints this list. Nothing is deleted.</text>
+</svg>

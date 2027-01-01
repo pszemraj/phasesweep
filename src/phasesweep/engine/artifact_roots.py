@@ -13,12 +13,15 @@ import optuna
 
 from phasesweep.config.models import Experiment
 from phasesweep.engine.errors import (
+    CONTINUES_THERE,
+    COPY_SHARES_TEXT,
     ArtifactRootConflictError,
+    CopyShares,
     PublishedStudyMissingError,
     StudyStorageUnavailableError,
 )
 from phasesweep.engine.fingerprints import anchor_trainer_directory
-from phasesweep.engine.optuna import published_history_issue
+from phasesweep.engine.optuna import holds_published_history
 from phasesweep.engine.paths import (
     ARTIFACT_ROOT_BINDING_FILENAME,
     _artifact_root_binding_path,
@@ -29,9 +32,9 @@ from phasesweep.engine.paths import (
 from phasesweep.engine.publication import published_trial_ref, usable_publication
 from phasesweep.engine.state import ARTIFACT_ROOT_ATTR
 from phasesweep.errors import (
-    FRESH_STUDY,
     OTHER_FORMAT_STEP,
     OperatorAction,
+    PathFreeStep,
     restore_or_new_study,
 )
 from phasesweep.formats import ARTIFACT_ROOT_BINDING_SCHEMA_VERSION
@@ -39,7 +42,7 @@ from phasesweep.runtime.files import (
     atomic_write_text,
     entry_exists,
     journal_file_path,
-    local_storage_url,
+    resolved_storage_url,
     storage_locator,
 )
 from phasesweep.runtime.json import (
@@ -49,12 +52,31 @@ from phasesweep.runtime.json import (
     strict_json_loads,
     versioned_object,
 )
-from phasesweep.runtime.terminal import plural
 
 log = logging.getLogger(__name__)
 
-#: The step for a copy whose original still stands: the copy's records are that sweep's.
-_CONTINUE_ORIGINAL_STEP = f"Continue that sweep from its own project, or {FRESH_STUDY}."
+
+def _copy_conflict(
+    offered: str,
+    original: str,
+    shares: CopyShares,
+    *,
+    action: OperatorAction = OperatorAction.FIX_CONFIG,
+) -> ArtifactRootConflictError:
+    """Refuse a copy of a standing tree, whose records are the original sweep's.
+
+    :param str offered: The copy's root.
+    :param str original: The root it was copied from.
+    :param CopyShares shares: What a write from the copy would reach.
+    :param OperatorAction action: The refusal's action, defaults to a config change.
+    :return ArtifactRootConflictError: The refusal, which says where or when the sweep goes on.
+    """
+    return ArtifactRootConflictError(
+        f"Artifact root {offered!r} is a copy of {original!r}, which still stands, and shares "
+        f"its {COPY_SHARES_TEXT[shares]}",
+        action=action,
+        copy_shares=shares,
+    )
 
 
 def ledger_in_tree(experiment: Experiment) -> bool:
@@ -128,7 +150,7 @@ def _journal_beside(experiment: Experiment, recorded_root: str, stored_key: obje
         return None
     up, ancestor = shared
     beside = recorded.parents[up - 1] / journal.relative_to(ancestor)
-    return beside if stored_key == _storage_key(local_storage_url(beside)) else None
+    return beside if stored_key == _storage_key(resolved_storage_url(beside)) else None
 
 
 def _artifact_root_binding_payload(experiment: Experiment) -> JsonObject:
@@ -203,9 +225,8 @@ def _binding_mismatch(
     """Name which recorded field of an artifact root's binding differs.
 
     The config's ``storage`` line is unchanged when a tree left its journal beside the recorded
-    root (:func:`_journal_beside`), so restoring it is no step: a copy is sent back to its
-    standing original, and a tree moved away from that journal is given the ``storage`` value
-    that names it.
+    root (:func:`_journal_beside`), so restoring it is no step: a copy is refused as one, and a
+    tree moved away from that journal is given the ``storage`` value that names it.
 
     :param Path path: Binding file that was read.
     :param JsonObject raw: The parsed binding.
@@ -226,25 +247,23 @@ def _binding_mismatch(
         names.append("`storage`")
     if not causes:
         return ArtifactRootConflictError(
-            f"Artifact-root binding {path} is malformed: it records fields this PhaseSweep "
-            "does not write.",
+            f"Artifact-root binding {path} is damaged.",
             action=OperatorAction.RESTORE_TREE,
         )
     recorded = raw.get("artifact_root")
     if names == ["`storage`"] and beside is not None and isinstance(recorded, str):
         if _tree_still_at(recorded, str(root)):
-            return ArtifactRootConflictError(
-                f"Artifact root {root!r} is a copy of {recorded!r}, which still stands with its "
-                f"storage ledger {beside}.",
-                action=OperatorAction.FIX_CONFIG,
-                remediation=_CONTINUE_ORIGINAL_STEP,
-            )
+            return _copy_conflict(str(root), recorded, "journal")
         return ArtifactRootConflictError(
             f"Artifact root {root!r} was moved away from its storage ledger {beside}.",
             action=OperatorAction.FIX_CONFIG,
-            remediation=(
-                f"Set `storage: journal:///{beside}` to continue its sweep, or {FRESH_STUDY}."
-            ),
+            remediation=f"Set `storage: journal:///{beside}`.",
+        )
+    if names == ["`storage`"] and raw.get("storage_key") is None:
+        return ArtifactRootConflictError(
+            f"Artifact root {root!r} was created with `storage: null`, which kept no trials.",
+            action=OperatorAction.FIX_CONFIG,
+            remediation=PathFreeStep("Set a new `experiment` name."),
         )
     return ArtifactRootConflictError(
         f"Artifact root {root!r} was created {', and '.join(causes)}.",
@@ -407,8 +426,8 @@ def _check_artifact_root_binding(experiment: Experiment) -> BindingCheck:
         durable_entry = _root_durable_state_entry(experiment)
         if durable_entry is not None:
             raise ArtifactRootConflictError(
-                f"Artifact root {expected['artifact_root']!r} contains unmarked "
-                f"PhaseSweep state entry {durable_entry!r} but no supported format marker.",
+                f"Artifact root {expected['artifact_root']!r} holds {durable_entry!r} but no "
+                f"{ARTIFACT_ROOT_BINDING_FILENAME}.",
             ) from None
         return BindingCheck(None, None)
     except PermissionError as exc:
@@ -431,7 +450,11 @@ def _check_artifact_root_binding(experiment: Experiment) -> BindingCheck:
     )
     by_place = None
     if beside is not None:
-        standing = beside if _artifact_path_mode(beside) else None
+        # A link at the old place leads to the journal that moved, so that one was not left behind.
+        named = _artifact_path_mode(beside) and str(beside.resolve()) != str(
+            journal_file_path(experiment.resolved_storage or "")
+        )
+        standing = beside if named else None
         by_place = PlaceMatch(
             _binding_mismatch(path, raw, expected, experiment),
             standing,
@@ -585,69 +608,23 @@ def refuse_copy_sharing_original(experiment: Experiment, recorded_root: str | No
         return
     from phasesweep.engine.locking import EXPERIMENT_LOCK_FILENAME
 
-    holds_runs = _holds_mlflow_runs(experiment)
-    can_fork = not holds_runs and (
-        experiment.resolved_storage is None or ledger_in_tree(experiment)
-    )
-    if can_fork:
-        # Once we take a shared inode's lock, the second probe sees our own lock as a
-        # running original. Waiting cannot make that copy independent.
-        try:
-            shared_lock = (Path(offered) / EXPERIMENT_LOCK_FILENAME).samefile(
-                Path(recorded_root) / EXPERIMENT_LOCK_FILENAME
-            )
-        except OSError:
-            shared_lock = False
-        if shared_lock:
-            raise ArtifactRootConflictError(
-                f"Artifact roots {offered!r} and {recorded_root!r} use the same experiment lock.",
-                action=OperatorAction.FIX_CONFIG,
-                remediation=(
-                    "Continue from the original project, or copy the whole idle project "
-                    "without hard links and rerun in that copy."
-                ),
-                copy_shares="lock",
-            )
-    if _sweep_running_in(recorded_root):
-        message = (
-            f"A sweep, or a trainer it started, is running in artifact root {recorded_root!r}, "
-            "which this tree was copied from, so this copy's records may name that sweep's "
-            "running trainers."
-        )
-        if can_fork:
-            raise ArtifactRootConflictError(
-                message,
-                action=OperatorAction.RETRY,
-                remediation=(
-                    f"Rerun here once that sweep and its trainers have stopped, or {FRESH_STUDY}."
-                ),
-                copy_shares="trainers",
-            )
-        raise ArtifactRootConflictError(
-            message,
-            action=OperatorAction.FIX_CONFIG,
-            remediation=_CONTINUE_ORIGINAL_STEP,
-            copy_shares="mlflow_runs" if holds_runs else "journal",
-        )
-    if holds_runs:
-        raise ArtifactRootConflictError(
-            f"Artifact root {offered!r} is a copy of {recorded_root!r}, which still stands, and "
-            "its MLflow records name that tree's runs, which a write here would retag.",
-            action=OperatorAction.FIX_CONFIG,
-            remediation=(
-                f"Continue that sweep from its own project, or {FRESH_STUDY}; for this copy to "
-                "replace it, move that tree away first."
-            ),
-            copy_shares="mlflow_runs",
-        )
+    if _holds_mlflow_runs(experiment):
+        raise _copy_conflict(offered, recorded_root, "mlflow_runs")
     if experiment.resolved_storage is not None and not ledger_in_tree(experiment):
-        raise ArtifactRootConflictError(
-            f"Artifact root {offered!r} is a copy of {recorded_root!r}, which still stands, and "
-            "its journal lies outside the copy, so the studies in it are that tree's.",
-            action=OperatorAction.FIX_CONFIG,
-            remediation=_CONTINUE_ORIGINAL_STEP,
-            copy_shares="journal",
+        raise _copy_conflict(offered, recorded_root, "journal")
+    # Once we take a shared inode's lock, the second probe sees our own lock as a running
+    # original. Waiting cannot make that copy independent.
+    try:
+        shared_lock = (Path(offered) / EXPERIMENT_LOCK_FILENAME).samefile(
+            Path(recorded_root) / EXPERIMENT_LOCK_FILENAME
         )
+    except OSError:
+        shared_lock = False
+    if shared_lock:
+        raise _copy_conflict(offered, recorded_root, "lock")
+    if _sweep_running_in(recorded_root):
+        # Once those trainers have stopped, this copy is a sweep of its own.
+        raise _copy_conflict(offered, recorded_root, "trainers", action=OperatorAction.RETRY)
 
 
 def _check_study_artifact_root(
@@ -664,8 +641,8 @@ def _check_study_artifact_root(
     trees claim one ledger. A bound tree is then a copy whose original moved away and
     recorded its new root, or a project sharing an explicit journal with another that
     recorded this study first; restoring this config would still run the trainer from here,
-    so the step is to continue from that sweep's own project. An unbound one is a config
-    whose ``workdir`` or ``experiment`` changed, so the step restores them.
+    so its finished trials go on only from the recorded root. An unbound one is a config whose
+    ``workdir`` changed, since the study was found by its ``experiment``.
 
     :param optuna.Study study: Phase study whose recorded root is checked.
     :param Experiment experiment: Config supplying the artifact root.
@@ -675,11 +652,9 @@ def _check_study_artifact_root(
         but records no root.
     """
     if ARTIFACT_ROOT_ATTR not in study.user_attrs:
-        trial_count = len(study.get_trials(deepcopy=False))
-        if trial_count:
+        if study.get_trials(deepcopy=False):
             raise ArtifactRootConflictError(
-                f"Study {study.study_name!r} holds {plural(trial_count, 'trial')} but records no "
-                "artifact root, which is unsupported PhaseSweep state.",
+                f"Study {study.study_name!r} holds records this PhaseSweep cannot use.",
             )
         return "claim"
     offered = _artifact_root_identity(experiment)
@@ -691,26 +666,22 @@ def _check_study_artifact_root(
     ):
         return "moved"
     raise ArtifactRootConflictError(
-        f"Study {study.study_name!r} publishes into artifact root {recorded!r}, but this "
-        f"config offers {offered!r}.",
+        f"Study {study.study_name!r} ran in artifact root {recorded!r}, but this config uses "
+        f"{offered!r}.{f' {CONTINUES_THERE}' if bound else ''}",
         action=OperatorAction.FIX_CONFIG,
-        remediation=_CONTINUE_ORIGINAL_STEP
-        if bound
-        else restore_or_new_study(
-            "the `workdir` and `experiment` that give the recorded artifact root"
-        ),
+        remediation=None if bound else restore_or_new_study("the `workdir`"),
         copy_shares="journal" if bound else None,
     )
 
 
 def moved_tree_notice(recorded: str, offered: str) -> str:
-    """Say once that a moved tree's records now name where it is.
+    """Say once that a moved or copied tree's records now name where it is.
 
     :param str recorded: The root the tree's binding recorded.
     :param str offered: Where the tree is now.
     :return str: The one-line notice.
     """
-    return f"Artifact tree moved from {recorded} to {offered}; its records now name the new place."
+    return f"The artifact tree's records now name {offered}, not {recorded}."
 
 
 def _check_published_phase_studies(
@@ -737,17 +708,11 @@ def _check_published_phase_studies(
         if (winner := validated.winners.get(phase_name)) is None:
             continue
         try:
-            missing = published_history_issue(
-                loaded.get(phase_name, ()), published_trial_ref(winner)
-            )
+            held = holds_published_history(loaded.get(phase_name, ()), published_trial_ref(winner))
         except Exception as exc:
-            raise StudyStorageUnavailableError.rewrap(
-                exc,
-                f"Could not inspect persistent study storage for published phase {phase_name!r}.",
-            ) from exc
-        if missing is None:
-            continue
-        raise PublishedStudyMissingError(
-            f"Published generation {validated.generation_id!r} records a selected trial for "
-            f"phase {phase_name!r}, but its persistent study {missing}."
-        )
+            raise StudyStorageUnavailableError.rewrap(exc, str(exc)) from exc
+        if not held:
+            raise PublishedStudyMissingError(
+                f"Phase {phase_name!r} was published from trial {winner.trial_number}, but its "
+                "study no longer holds all the trials it was selected from."
+            )

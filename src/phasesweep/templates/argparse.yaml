@@ -1,9 +1,9 @@
 # phasesweep template: a trainer that takes --key=value flags, with a seeded random lr search
 # Details on any key: phasesweep explain <key>, e.g. phasesweep explain 'phases[].sampler'
 #
-# For a trainer built on argparse or HfArgumentParser. It runs as written on the packaged toy
-# trainer. For your own trainer, replace trial_command, the trainer_config keys and the metric
-# extractor; override_format and the phases can stay.
+# For a trainer that takes --key=value flags, such as one built on argparse or HfArgumentParser.
+# It runs as written on the packaged toy trainer.
+# For your own trainer, replace the command, the metric and every trainer key, the searched ones included.
 experiment: phasesweep_argparse
 storage: auto
 provenance:
@@ -11,12 +11,9 @@ provenance:
 # Relative paths here resolve against this file's directory, not the shell's.
 workdir: ./runs
 execution:
-  # Pins the trainer's cwd to this file's directory: a run from another directory resumes
-  # the same study. Unset, the cwd follows the invocation directory and is fingerprinted.
+  # Pins the trainer's cwd to this file's directory.
   cwd: .
   # none: the trainer sees only a minimal environment. See phasesweep explain execution.inherit_env.
-  # Set HF_HOME and TORCH_HOME in top-level env, or list them in inherit_env to use shell values.
-  # Export HF_TOKEN and WANDB_API_KEY in the shell and list them in passthrough_env to keep values out of the ledger.
   inherit_env: none
 
 # {overrides} expands to every trainer_config leaf plus the phase's own values, shell-quoted:
@@ -57,7 +54,6 @@ phases:
     gpu_policy: none
     comment: "Search the learning rate on a log scale, with a fixed seed so the draws repeat."
     n_trials: 4
-    # Each draw derives from this seed and the draw position, so a resumed phase draws the same set as an uninterrupted one.
     sampler: { type: random, seed: 0 }
     search_space:
       optimizer.lr: { type: float, low: 0.0001, high: 0.001, log: true }

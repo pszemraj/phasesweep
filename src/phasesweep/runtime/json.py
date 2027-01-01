@@ -1,4 +1,4 @@
-"""Strict JSON parsing shared by result evidence and runtime state."""
+"""JSON parsing shared by trainer evidence and runtime state."""
 
 from __future__ import annotations
 
@@ -89,6 +89,17 @@ def strict_json_loads(text: str) -> JsonValue:
     return json_value(decoded)
 
 
+def trainer_json_loads(text: str) -> JsonValue:
+    """Read trainer metrics, whose writers may emit NaN and infinities in unused fields.
+
+    :param str text: JSON evidence supplied by a trainer.
+    :raises ValueError: The document is malformed or a member name occurs more than once.
+    :return JsonValue: Decoded evidence whose selected values still need validation.
+    """
+    decoded: object = json.loads(text, object_pairs_hook=_unique_object)
+    return json_value(decoded)
+
+
 def number_or_none(
     value: object, *, nonnegative: bool = False, real_scalar: bool = False
 ) -> int | float | None:
@@ -128,9 +139,7 @@ def json_float(value: object, *, label: str, finite: bool = False) -> float:
     if finite and (number is None or not math.isfinite(number)):
         raise ValueError(f"{label} is not a finite number")
     if number is None:
-        raise ValueError(
-            f"Value at {label!r} ({type(value).__name__}) is not a number a float can hold."
-        )
+        raise ValueError(f"{label!r} is not a number ({type(value).__name__}).")
     return number
 
 
@@ -152,7 +161,7 @@ def json_value(value: object) -> JsonValue:
                 raise ValueError(f"JSON object keys must be strings, not {type(key).__name__}.")
             narrowed[key] = json_value(item)
         return narrowed
-    raise ValueError(f"{type(value).__name__} is not a JSON value.")
+    raise ValueError(f"unsupported type {type(value).__name__}.")
 
 
 def json_object(value: object) -> JsonObject:

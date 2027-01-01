@@ -2,13 +2,11 @@
 # Details on any key: phasesweep explain <key>, e.g. phasesweep explain 'phases[].sampler'
 #
 # Every phase fixes one architecture in fixed_overrides and searches the same small learning-rate
-# grid, so each winner is the best learning rate for its own architecture. No phase has inherits,
-# so none sees another's result. Compare the winners with phasesweep show-winners.
-# To hand the best architecture to later phases, search it as one categorical key in a single phase that they inherit.
+# grid, so each winner is the best learning rate for its own architecture. Compare the winners with
+# phasesweep show-winners.
 #
-# It runs as written on the packaged toy trainer, where an architecture is the layer count. For
-# your own trainer, replace trial_command, the trainer_config keys, the metric extractor and the
-# architecture keys in fixed_overrides, for example a model name or a model config path.
+# It runs as written on the packaged toy trainer, where an architecture is the layer count.
+# For your own trainer, replace the command, the metric and every trainer key, the searched ones included.
 experiment: phasesweep_architectures
 storage: auto
 provenance:
@@ -16,8 +14,7 @@ provenance:
 # Relative paths here resolve against this file's directory, not the shell's.
 workdir: ./runs
 execution:
-  # Pins the trainer's cwd to this file's directory: a run from another directory resumes
-  # the same study. Unset, the cwd follows the invocation directory and is fingerprinted.
+  # Pins the trainer's cwd to this file's directory.
   cwd: .
   # none: the trainer sees only a minimal environment. See phasesweep explain execution.inherit_env.
   inherit_env: none

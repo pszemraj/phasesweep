@@ -1,0 +1,512 @@
+"""Project what adoption would do to a study, for the reads that write nothing.
+
+A dry run, preflight and ``status`` need the study a run would leave without reading evidence or writing a row. :func:`plan_adoption` walks the kept attempts in memory with :func:`~phasesweep.engine.reread.walk`, once assuming every re-read measures and once assuming every one fails, and :func:`pending_reread` builds the status notices from it. The module is separate from :mod:`phasesweep.engine.reread` because that module is the writing path (:func:`~phasesweep.engine.reread.adopt_kept_attempts`), and these projections only read it: they depend on its walk and never the reverse.
+"""
+
+from __future__ import annotations
+
+from collections import Counter
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import NamedTuple
+
+import optuna
+
+from phasesweep.config.models import Experiment, Phase
+from phasesweep.config.search import (
+    conditional_retries,
+    configuration_id,
+    retries_failures,
+)
+from phasesweep.engine.candidates import _Candidate
+from phasesweep.engine.errors import TrialEvidenceMissingError
+from phasesweep.engine.evidence import _selection_evidence
+from phasesweep.engine.fingerprints import (
+    StudyAddress,
+    _draw_identity,
+    reading_settings,
+    refuse_changed_training,
+)
+from phasesweep.engine.launch_environment import _trainer_finished
+from phasesweep.engine.optuna import DrawHistory, study_named, taken_from
+from phasesweep.engine.reread import (
+    _COMPLETE,
+    Adopt,
+    Adoption,
+    ReadingChanges,
+    accepted_boundary,
+    assumed_reader,
+    carry_partial_decision,
+    failure_origin,
+    kept_attempts,
+    mirror_study,
+    reusable_studies,
+    walk,
+)
+from phasesweep.engine.state import (
+    ASSUMED_ATTR,
+    LEFT_NOTHING_TO_SCORE_ATTR,
+    RERUN_OF_ATTR,
+    _finished_trials,
+    _released_trials,
+)
+from phasesweep.engine.study_policy import (
+    _failed_draws,
+    _load_phase_policy_state,
+    _retire_partial_decision,
+    _standing_abort,
+    validate_adopted_environment,
+)
+from phasesweep.engine.taking import Lending, draws_by_result, lend
+from phasesweep.engine.trainings import TrainingPool
+from phasesweep.runtime.json import JsonValue
+from phasesweep.runtime.terminal import and_list, plural
+
+
+@dataclass(frozen=True)
+class AdoptionPlan:
+    """What adoption would do to a study, projected without reading evidence or writing."""
+
+    #: Rows taken from other phases anywhere in the run that fill a slot, by the phase that trained them.
+    taken: Mapping[str, int]
+    #: Whether the source trials differ between the two re-read projections.
+    conditional_takes: bool
+    #: Rows adopted before the first launch, by kind.
+    adoption: Adoption
+    #: Rows adopted anywhere in the run, before or after a launch, by kind, from the projection
+    #: that re-reads more: a run also adopts between launches, so these are what it reads.
+    whole_run: Adoption
+    #: Kept rows projected after the first launch, excluding the simulated launches themselves.
+    later: tuple[optuna.trial.FrozenTrial, ...]
+    #: The study at its first launch when every re-read measures, and when every one fails.
+    complete: optuna.Study
+    failed: optuna.Study
+    #: Launches to reach the target when every re-read measures, and when every one fails.
+    launches: tuple[int, int]
+    #: Upper limits on launches and additional retries. An open adaptive draw's limit covers both.
+    most_launches: tuple[int, int]
+    #: Whether a sampler draw depends on a result that the walk substituted.
+    open_draws: bool
+    #: Whether a compatible study's accepted partial boundary carries over if every re-read measures.
+    partial: bool
+    #: The phase's other studies, which own the attempts the projections adopt beside those it goes on from under a former name (:attr:`phasesweep.engine.taking.Lending.former`).
+    siblings: tuple[optuna.Study, ...]
+    #: Whether the run reads a result again, to place it or to choose which ones stay.
+    unread: bool
+
+    @property
+    def certain_launches(self) -> int | None:
+        """Return the launches, or ``None`` while a draw or a result to come decides how many."""
+        return None if self.open_draws or len(set(self.launches)) > 1 else self.launches[0]
+
+    @property
+    def least_launches(self) -> int:
+        """Return the launch floor for preflight, allowing an adaptive draw to find a match."""
+        return 0 if self.open_draws else min(self.launches)
+
+
+def plan_adoption(
+    experiment: Experiment,
+    phase: Phase,
+    inherited: Mapping[str, JsonValue],
+    study: optuna.Study | None,
+    others: Sequence[optuna.Study],
+    *,
+    study_name: str,
+    lending: Lending,
+) -> AdoptionPlan | None:
+    """Project adoption for a read that writes nothing: dry run, preflight, status.
+
+    The walk runs once assuming each re-read measures and once assuming each fails.
+    A draw that depends on an unknown score can leave both paths, so its upper bound
+    allows a launch for every remaining slot.
+    The failure policy applies to adopted rows only.
+
+    :param Experiment experiment: Current config.
+    :param Phase phase: The phase.
+    :param Mapping[str, JsonValue] inherited: The parent layer the phase inherits now.
+    :param optuna.Study | None study: The addressed study as captured, or ``None`` if absent.
+    :param Sequence[optuna.Study] others: The phase's eligible siblings from :func:`reusable_studies`, oldest first.
+    :param str study_name: The addressed study's name.
+    :param Lending lending: What other phases trained for the phase.
+    :raises StudyFingerprintMismatchError: See :func:`phasesweep.engine.fingerprints.refuse_changed_training`.
+    :return AdoptionPlan | None: The projection, or ``None`` when the study takes nothing.
+    """
+    if not others and not lending.attempts:
+        return None
+    rows = () if study is None else study.get_trials(deepcopy=False)
+    if not rows:
+        refuse_changed_training(experiment, phase, inherited, others)
+    record = _draw_identity(experiment, phase, inherited, projecting=study if rows else None)
+    mirror = mirror_study(experiment, phase, study, study_name=study_name, record=record)
+    pool = kept_attempts(experiment, phase, mirror, others, lending)
+    if not pool:
+        return None
+    complete = _project(experiment, phase, mirror, others, pool, _COMPLETE)
+    failed = _project(
+        experiment,
+        phase,
+        mirror_study(experiment, phase, study, study_name=study_name, record=record),
+        others,
+        pool,
+        optuna.trial.TrialState.FAIL,
+    )
+    # The phase runs a taken trial that waits for its rerun itself.
+    waiting = _released_trials([*complete.study.get_trials(deepcopy=False), *complete.later])
+    open_draws = complete.open_draws or failed.open_draws
+    if open_draws:
+        spent = sum(
+            row.user_attrs.get(LEFT_NOTHING_TO_SCORE_ATTR) is not True
+            for row in _finished_trials(rows)
+        )
+        # The phase's own results and the takes it is sure of fill their slots before the
+        # sampler is asked. A different draw can miss every other attempt after the unknown result.
+        # Leave room within the target for retries as well, and for recorded failures a
+        # measurement releases.
+        run = complete.whole_run
+        certain = {taken_from(each.owner.trial) for each in lending.attempts if each.unasked}
+        spent += run.finished
+        spent += sum(
+            source in certain for number, source in run.taken.items() if number not in waiting
+        )
+        most_launches = (max(0, phase.n_trials - spent), 0)
+    else:
+        most_launches = _most_launches(phase, complete, failed)
+    taken = complete.whole_run.taken
+    return AdoptionPlan(
+        taken=Counter(taken[number].phase for number in taken.keys() - waiting),
+        conditional_takes=taken != failed.whole_run.taken,
+        adoption=complete.adoption,
+        # A re-read in either projection is pending.
+        whole_run=max(complete.whole_run, failed.whole_run, key=lambda run: run.rereads),
+        later=complete.later,
+        complete=complete.study,
+        failed=failed.study,
+        launches=(complete.launches, failed.launches),
+        most_launches=most_launches,
+        open_draws=open_draws,
+        partial=complete.partial,
+        siblings=tuple(others),
+        unread=complete.unread,
+    )
+
+
+class _Projection(NamedTuple):
+    """What a run leaves and launches when every re-read has one outcome."""
+
+    #: The study at its first launch.
+    study: optuna.Study
+    #: Rows adopted before the first launch, and anywhere in the run.
+    adoption: Adoption
+    whole_run: Adoption
+    #: Kept rows adopted after the first launch.
+    later: tuple[optuna.trial.FrozenTrial, ...]
+    launches: int
+    #: Extra retry slots if those launches fail.
+    conditional: int
+    #: Whether an accepted partial result ends the phase.
+    partial: bool
+    #: Whether the walk assumed the outcome of a result the run reads again.
+    unread: bool
+    #: Whether a later sampled slot can change with a result the walk does not know.
+    open_draws: bool = False
+
+
+def _most_launches(phase: Phase, complete: _Projection, failed: _Projection) -> tuple[int, int]:
+    """Bound the launches over every mix of re-read outcomes.
+
+    A mix can pass both projections: a re-read that fails may owe its draw a retry under a raised
+    target, the failure limit stops the projection in which all fail, and an attempt that left
+    nothing to score is owed a rerun if its re-read finds nothing again while another measures.
+
+    :param Phase phase: The phase.
+    :param _Projection complete: The projection in which every re-read measures.
+    :param _Projection failed: The projection in which every one fails.
+    :return tuple[int, int]: The bound when every launch measures, and the retries that failing
+        launches can add.
+    """
+    most = max(complete.launches, failed.launches)
+    kept = failed.study.get_trials(deepcopy=False)
+    read = [*complete.study.get_trials(deepcopy=False), *complete.later]
+    scored = [trial for trial in read if trial.state == _COMPLETE]
+    # Only a projected measurement keeps the mark.
+    marked = sum(trial.user_attrs.get(LEFT_NOTHING_TO_SCORE_ATTR) is True for trial in scored)
+    # One launch or re-read has to measure, and the projection scores each draw once.
+    again = max(0, min(marked, most + len(scored) - 1))
+    if complete.partial and not failed.partial and phase.repeats is not None:
+        # The accepted result ends once no group ranks. One failed member in each does that without
+        # the streak that aborts when every re-read fails.
+        draws = DrawHistory(kept)
+        target = draws.target(phase)
+        most = max(0, target - len(draws.finished))
+        return most, conditional_retries(phase, target, most)
+    adds = max(complete.conditional, failed.conditional)
+    if complete.partial or not failed.unread or not retries_failures(phase):
+        return most + again, adds
+    # A borrowed score can replace a crash in the successful projection. If
+    # its gate fails, another score can still let the phase train that draw.
+    replacements = {
+        configuration_id(row.params)
+        for row in scored
+        if row.number in complete.whole_run.taken
+        and RERUN_OF_ATTR in row.user_attrs
+        and ASSUMED_ATTR in row.user_attrs
+    }
+    spent = len(_finished_trials(read))
+    owed = 0
+    for row in _failed_draws(phase, DrawHistory([*kept, *failed.later])):
+        if replacements and configuration_id(row.params) in replacements:
+            spent -= 1
+            owed += 1
+        elif _trainer_finished(row):
+            owed += 1
+    most = max(most, min(phase.n_trials - spent, complete.launches + owed))
+    adds = max(adds, conditional_retries(phase, spent + most, most))
+    return most + again, min(adds, max(0, phase.n_trials - spent - most))
+
+
+def _project(
+    experiment: Experiment,
+    phase: Phase,
+    mirror: optuna.Study,
+    others: Sequence[optuna.Study],
+    pool: list[_Candidate],
+    assumed: optuna.trial.TrialState,
+) -> _Projection:
+    """Walk a phase's kept and lent attempts once, giving every re-read the same outcome.
+
+    :param Experiment experiment: Current config.
+    :param Phase phase: The phase.
+    :param optuna.Study mirror: In-memory copy of the addressed study, which the walk advances.
+    :param Sequence[optuna.Study] others: The phase's other studies the run can adopt from.
+    :param list[_Candidate] pool: Kept and lent attempts.
+    :param optuna.trial.TrialState assumed: COMPLETE, or FAIL.
+    :return _Projection: The projection.
+    """
+    adoption = Adoption()
+    assume = assumed_reader(experiment, assumed)
+    unread: list[_Candidate] = []
+
+    def read(candidate: _Candidate) -> optuna.trial.FrozenTrial:
+        if candidate.rereads:
+            unread.append(candidate)
+        return assume(candidate)
+
+    def stopped() -> bool:
+        """Say whether the failure limit stops the next launch.
+
+        :return bool: Whether an abort stands.
+        """
+        abort, retired = _standing_abort(
+            phase, mirror, _load_phase_policy_state(mirror, experiment)
+        )
+        return abort is not None and not retired
+
+    origin = failure_origin(mirror, others, pool)
+    decision = accepted_boundary(mirror, experiment, phase, origin)
+    _retire_partial_decision(mirror)
+    if decision is not None:
+        asked: int | None = None
+        for step in walk(experiment, phase, mirror, pool, read, origin=origin):
+            if isinstance(step, Adopt):
+                adoption.count(step, experiment, phase)
+            else:
+                asked = step.asked
+        left = mirror_study(experiment, phase, mirror, study_name=mirror.study_name, upto=asked)
+        partial = carry_partial_decision(left, experiment, phase, decision)
+        draws = DrawHistory(left.get_trials(deepcopy=False))
+        target = draws.target(phase)
+        # Without a trial that ranks no boundary carries, and the phase trains on.
+        launches = 0 if partial or stopped() else max(0, target - len(draws.finished))
+        conditional = conditional_retries(phase, target, launches)
+        return _Projection(
+            left, adoption, adoption, (), launches, conditional, partial, bool(unread)
+        )
+    whole_run = Adoption()
+    later: list[optuna.trial.FrozenTrial] = []
+    first: optuna.Study | None = None
+    # Every slot is adopted or launched, so the launches are the finished trials the target
+    # still needs after the adopted ones, unless a stop comes first. The target is read once
+    # the walk has projected the re-reads, since a draw whose re-read fails owes a retry the
+    # target's remainder pays for.
+    launches = 0
+    kept = {trial.number for trial in mirror.get_trials(deepcopy=False)}
+    adaptive = draws_by_result(phase, pool)
+    unknown_result = open_draws = False
+    for step in walk(experiment, phase, mirror, pool, read, through_launches=True, origin=origin):
+        if isinstance(step, Adopt):
+            if (
+                unknown_result
+                and not step.candidate.unasked
+                and RERUN_OF_ATTR not in step.row.user_attrs
+            ):
+                open_draws = True
+            if adaptive and ASSUMED_ATTR in step.row.user_attrs:
+                unknown_result = True
+            whole_run.count(step, experiment, phase)
+            if first is None:
+                adoption.count(step, experiment, phase)
+            else:
+                later.append(step.row)
+            kept.add(step.row.number)
+            continue
+        if first is None and step.waits:
+            # The run launches it with the first batch, unless the failure limit stops the phase.
+            launches += 1
+            continue
+        if first is None:
+            first = mirror_study(
+                experiment, phase, mirror, study_name=mirror.study_name, upto=step.asked
+            )
+        if stopped():
+            break
+        if unknown_result and step.slot.rerun is None:
+            open_draws = True
+        unknown_result = adaptive
+        launches += 1
+    draws = DrawHistory(mirror.get_trials(deepcopy=False))
+    stops = stopped()
+    if first is None:
+        launches = 0
+        first = mirror_study(experiment, phase, mirror, study_name=mirror.study_name)
+    conditional = 0
+    if not stops:
+        # The walked target less the rows finished before the walk or adopted in it counts
+        # the launches the walk projected as finished rows and every slot left after them.
+        target = draws.target(phase)
+        launches = max(0, target - sum(t.number in kept for t in draws.finished))
+        conditional = conditional_retries(phase, target, launches)
+    return _Projection(
+        first,
+        adoption,
+        whole_run,
+        tuple(later),
+        launches,
+        conditional,
+        partial=False,
+        unread=bool(unread),
+        open_draws=open_draws,
+    )
+
+
+@dataclass(frozen=True)
+class PendingNotice:
+    """What a phase's counts stand for until the next run settles them."""
+
+    message: str
+
+    def __str__(self) -> str:
+        """Return the notice's text.
+
+        :return str: :attr:`message`.
+        """
+        return self.message
+
+
+@dataclass(frozen=True)
+class PendingRereadNotice(PendingNotice):
+    """A phase not started under the current reading settings, which a run re-reads, not retrains."""
+
+    #: :attr:`message` with the changed keys but not their values, for the status payload.
+    statement: str
+    #: Finished trials the next run re-reads or keeps as recorded, retraining none.
+    finished_trials: int
+
+
+def _pending_notice(
+    rereads: int, changes: ReadingChanges, phase: str, unsettled: Sequence[str]
+) -> PendingRereadNotice:
+    """Build both texts of a :class:`PendingRereadNotice` from one description of the re-read.
+
+    :param int rereads: Finished trials the next run re-reads or keeps as recorded.
+    :param ReadingChanges changes: The reading settings that changed since those trials were read.
+    :param str phase: The phase's name.
+    :param Sequence[str] unsettled: Parents whose next winner decides which trials those are.
+    :return PendingRereadNotice: The notice, with its :attr:`PendingRereadNotice.statement`.
+    """
+    condition = ""
+    if unsettled:
+        keep = "keeps its winner" if len(unsettled) == 1 else "keep their winners"
+        condition = f" if {and_list([repr(parent) for parent in unsettled])} {keep}"
+    reuses = f"the next run reuses up to {plural(rereads, 'finished trial')}{condition}."
+    if not changes.keys:
+        text = f"Phase {phase!r} has not run under the current config; {reuses}"
+        return PendingRereadNotice(message=text, statement=text, finished_trials=rereads)
+    opening = f"Phase {phase!r} has not started under the current reading settings"
+    statement = f"{opening} ({changes.keys} changed); {reuses}"
+    return PendingRereadNotice(
+        message=statement
+        if changes.text == changes.keys
+        else f"{opening} ({changes.text}); {reuses}",
+        statement=statement,
+        finished_trials=rereads,
+    )
+
+
+def pending_reread(
+    experiment: Experiment,
+    phase: Phase,
+    address: StudyAddress,
+    studies: Sequence[optuna.Study],
+    pool: TrainingPool,
+    *,
+    unsettled: Sequence[str] = (),
+) -> PendingRereadNotice | TrialEvidenceMissingError | None:
+    """Say that a phase's addressed study holds no rows yet and would re-read kept attempts, also those of the phase's former name.
+
+    :param Experiment experiment: Current config.
+    :param Phase phase: The phase.
+    :param StudyAddress address: The study it addresses.
+    :param Sequence[optuna.Study] studies: Every study of the phase, oldest first.
+    :param TrainingPool pool: What the experiment trained.
+    :param Sequence[str] unsettled: Parents whose winner the next run selects again first,
+        defaults to none.
+    :raises StudyFingerprintMismatchError: The training identity changed or the kept trials
+        would mix trainer environments.
+    :raises StudySchemaMismatchError: A kept trial lacks its environment identity.
+    :return PendingRereadNotice | TrialEvidenceMissingError | None: The notice, the run's refusal
+        when the recorded winner's evidence is gone or changed, or ``None`` when the next run
+        has no finished trial to reuse.
+    """
+    addressed = study_named(studies, address.name)
+    if addressed is not None and addressed.get_trials(deepcopy=False):
+        return None
+    others, environment = reusable_studies(experiment, phase, address.inherited, addressed, studies)
+    lending = lend(experiment, phase, address.inherited, pool, environment)
+    if not others and not lending.former:
+        return None
+    # The run can take another phase's scores as well as the ones under its former name.
+    # A projected result from a trainer still running is not a finished trial.
+    available = [
+        each for each in lending.attempts if ASSUMED_ATTR not in each.owner.trial.user_attrs
+    ]
+    plan = plan_adoption(
+        experiment,
+        phase,
+        address.inherited,
+        addressed,
+        others,
+        study_name=address.name,
+        lending=lending._replace(attempts=available),
+    )
+    if plan is None:
+        return None
+    validate_adopted_environment(experiment, phase, plan)
+    reused = plan.whole_run
+    finished = reused.finished + sum(plan.taken.values())
+    if not finished:
+        return None
+    if not (reused.rereads or reused.taken_rereads or unsettled):
+        # Every score is recorded, so the run selects from the carried rows and refuses as
+        # ``run --dry-run`` does when the winner's evidence is gone or changed.
+        try:
+            _selection_evidence(
+                experiment,
+                phase,
+                plan.failed,
+                siblings=(*lending.former, *plan.siblings),
+            )
+        except TrialEvidenceMissingError as exc:
+            return exc
+    changes = reused.reading_changes(reading_settings(experiment, phase))
+    return _pending_notice(finished, changes, phase.name, unsettled)

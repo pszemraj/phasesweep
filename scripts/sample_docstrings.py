@@ -45,31 +45,6 @@ PROSE_RULES = (
 )
 
 
-def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    """Parse the source directory, sampling options, and audit mode."""
-    parser = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter
-    )
-    parser.add_argument(
-        "src",
-        nargs="?",
-        type=Path,
-        default=Path(__file__).resolve().parent.parent / "src",
-        help="Python source directory",
-    )
-    parser.add_argument("-n", "--count", type=int, default=10, help="Maximum docstrings to sample")
-    parser.add_argument("--seed", type=int, help="Seed for repeatable docstring sampling")
-    parser.add_argument(
-        "--audit",
-        action="store_true",
-        help="Scan all docstrings and comments; --count applies only to sampling",
-    )
-    args = parser.parse_args(argv)
-    if args.count < 1:
-        parser.error("--count must be positive")
-    return args
-
-
 def collect_prose(src: Path, *, comments: bool = False) -> list[tuple[Path, int, str]]:
     """Collect standalone documentation strings and optionally adjacent comments."""
     docstrings: list[tuple[Path, int, str]] = []
@@ -135,10 +110,31 @@ def audit_prose(blocks: list[tuple[Path, int, str]]) -> list[tuple[Path, int, st
     ]
 
 
-def main(argv: list[str] | None = None) -> int:
+def main() -> int:
     """Print a random sample or all audit candidates and return its exit status."""
     try:
-        args = parse_args(argv)
+        parser = argparse.ArgumentParser(
+            description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter
+        )
+        parser.add_argument(
+            "src",
+            nargs="?",
+            type=Path,
+            default=Path(__file__).resolve().parent.parent / "src",
+            help="Python source directory",
+        )
+        parser.add_argument(
+            "-n", "--count", type=int, default=10, help="Maximum docstrings to sample"
+        )
+        parser.add_argument("--seed", type=int, help="Seed for repeatable docstring sampling")
+        parser.add_argument(
+            "--audit",
+            action="store_true",
+            help="Scan all docstrings and comments; --count applies only to sampling",
+        )
+        args = parser.parse_args()
+        if args.count < 1:
+            parser.error("--count must be positive")
         if not args.src.is_dir():
             print(f"error: not a directory: {args.src}", file=sys.stderr)
             return 2

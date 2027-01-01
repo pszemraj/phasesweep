@@ -96,7 +96,12 @@ def test_darwin_guardian_settle_waits_through_an_unreadable_exit(
         lambda pid: None if signals else darwin.ProcessInfo(101, pid, "R"),
     )
 
-    assert reaper.cleanup_stale_trial_process(identity, guardian_completed=read_verdict) is reaped
+    assert (
+        reaper.cleanup_stale_trial_process(
+            identity, subject="Trial 0 of phase 'p'", guardian_completed=read_verdict
+        )
+        is reaped
+    )
     assert signals == [signal.SIGTERM]
     if reaped:
         assert 0 < clock.now < deadline

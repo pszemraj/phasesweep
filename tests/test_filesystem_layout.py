@@ -6,6 +6,7 @@ import errno
 import os
 import stat
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -87,7 +88,7 @@ def test_a_refused_artifact_root_of_the_users_own_files_gets_no_ignore_files(
     source.parent.mkdir(parents=True)
     source.write_text("print('mine')\n")
 
-    with pytest.raises(ArtifactRootConflictError, match="unmarked PhaseSweep state entry 'p'"):
+    with pytest.raises(ArtifactRootConflictError, match="holds 'p' but no "):
         run_experiment(exp)
     assert not (_experiment_dir(exp) / ".gitignore").exists()
     assert not (_experiment_dir(exp) / ".ignore").exists()
@@ -98,51 +99,38 @@ def test_inspection_does_not_create_workdir(tmp_path: Path) -> None:
     """Dry runs and refused inspection leave missing artifact directories absent."""
     exp = make_experiment(workdir=str(tmp_path / "runs"))
     run_experiment(exp, dry_run=True)
-    with pytest.raises(StudyStorageUnavailableError, match="contains a started study"):
+    with pytest.raises(StudyStorageUnavailableError, match="No run has started at "):
         experiment_status(exp)
     assert not Path(exp.workdir).exists()
 
 
-@pytest.mark.parametrize(("mask", "expected_mode"), [(0o022, 0o644), (0o077, 0o600)])
-def test_atomic_write_text_applies_process_umask_to_new_artifacts(
-    tmp_path: Path, mask: int, expected_mode: int
+@pytest.mark.parametrize(
+    ("write", "existing", "mask", "expected_mode"),
+    [
+        pytest.param(atomic_write_text, None, 0o022, 0o644, id="shared"),
+        pytest.param(atomic_write_text, None, 0o077, 0o600, id="restricted"),
+        pytest.param(atomic_write_text, 0o640, 0o077, 0o640, id="preserve"),
+        pytest.param(private_atomic_write_text, None, 0o000, 0o600, id="private-open"),
+        pytest.param(private_atomic_write_text, None, 0o022, 0o600, id="private-shared"),
+        pytest.param(private_atomic_write_text, None, 0o777, 0o600, id="private-closed"),
+    ],
+)
+def test_atomic_write_modes(
+    tmp_path: Path,
+    write: Callable[[Path, str], None],
+    existing: int | None,
+    mask: int,
+    expected_mode: int,
 ) -> None:
-    """Fresh shared artifacts use the kernel-masked ordinary file mode."""
-    path = tmp_path / "winner.yaml"
-
+    """New shared files respect umask, replacements keep their mode and private files stay owner-only."""
+    path = tmp_path / "result"
+    if existing is not None:
+        path.write_text("old\n", encoding="utf-8")
+        path.chmod(existing)
     with temporary_umask(mask):
-        atomic_write_text(path, "value: 1\n")
-
-    assert path.read_text(encoding="utf-8") == "value: 1\n"
-    assert stat.S_IMODE(path.stat().st_mode) == expected_mode
-
-
-def test_atomic_write_text_preserves_existing_artifact_mode(tmp_path: Path) -> None:
-    """Rewriting an existing artifact keeps whatever mode the operator left on
-    it, even under a umask that would have created it more restrictively.
-    """
-    path = tmp_path / "summary.yaml"
-    path.write_text("old\n", encoding="utf-8")
-    path.chmod(0o640)
-
-    with temporary_umask(0o077):
-        atomic_write_text(path, "new\n")
-
+        write(path, "new\n")
     assert path.read_text(encoding="utf-8") == "new\n"
-    assert stat.S_IMODE(path.stat().st_mode) == 0o640
-
-
-@pytest.mark.parametrize("mask", [0o000, 0o022, 0o777])
-def test_private_atomic_write_text_stays_owner_only_under_any_umask(
-    tmp_path: Path, mask: int
-) -> None:
-    """Private artifacts remain exactly ``0600`` regardless of process umask."""
-    path = tmp_path / "state.json"
-
-    with temporary_umask(mask):
-        private_atomic_write_text(path, "{}\n")
-
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(path.stat().st_mode) == expected_mode
 
 
 def test_private_file_in_shared_tree_creates_umask_governed_parents(tmp_path: Path) -> None:

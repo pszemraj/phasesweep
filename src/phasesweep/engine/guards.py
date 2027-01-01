@@ -15,12 +15,12 @@ from phasesweep.engine.errors import (
     StudyFingerprintMismatchError,
     StudySchemaMismatchError,
     StudyStorageUnavailableError,
-    TrialTargetRefusedError,
 )
-from phasesweep.engine.fingerprints import _recorded_goal, phase_study_name
+from phasesweep.engine.fingerprints import _recorded_goal, addressed_by, study_address
 from phasesweep.engine.ledger import (
     ClaimedLedger,
     claim_ledger,
+    every_study,
     read_every_phase_study,
     validate_ledger,
 )
@@ -29,13 +29,13 @@ from phasesweep.engine.study_policy import (
     _validate_study_direction,
     _validate_study_schema,
 )
+from phasesweep.engine.trainings import training_pool
 from phasesweep.errors import (
     ForeignPidNamespaceError,
     OperatorAction,
     PhaseSweepError,
     ProcessCleanupUncertainError,
     UnsafeProcessCleanupError,
-    operator_step,
 )
 
 
@@ -53,7 +53,7 @@ def _validate_known_study_direction(
     if (
         goal is None
         and not phase.inherits
-        and study.study_name == phase_study_name(experiment, phase, {})
+        and addressed_by(study.study_name, study_address(experiment, phase, {}))
     ):
         goal = experiment.metric.goal
     if goal is not None:
@@ -74,7 +74,8 @@ def _preflight_existing_studies(
     :param _PreflightCleanupReport | None cleanup_report: Optional shared report to
         accumulate cleanup evidence into; a fresh one is created if omitted.
     :param str | None from_phase: Optional resume point. Recovery and schema checks
-        still cover every phase; trial-target validation starts at this reached phase.
+        still cover every phase; :func:`phasesweep.engine.study_policy._reached_study_refusals`
+        starts at this phase.
     :param bool after_run: Claim the ledger afresh first, keeping ``ledger``'s in-memory
         studies, to reconcile what the ending run left, defaults to False.
     :return dict[str, tuple[optuna.Study, ...]]: Every checked study of each phase, oldest
@@ -87,9 +88,6 @@ def _preflight_existing_studies(
         be read while its stale trials were recovered.
     :raises StudySchemaMismatchError: A phase's study uses an incompatible
         storage schema.
-    :raises TrialTargetRefusedError: A phase's study already accepted a
-        higher trial target than the current config requests, or a fixed
-        configuration asks for more attempts than its trials let it retry.
     :raises ProcessCleanupUncertainError: Stale-trial cleanup could not be
         confirmed safe for a phase's study.
     :raises StudyFingerprintMismatchError: A reached study recorded another experiment or
@@ -97,7 +95,7 @@ def _preflight_existing_studies(
         trainer-environment cohort; see
         :func:`phasesweep.engine.study_policy._reached_study_refusals` for the order.
     :raises PhaseSweepError: A reached phase that needs new trials could not start them
-        (see :func:`phasesweep.engine.study_policy._launch_preflight`), or multiple studies
+        (see :func:`phasesweep.engine.launch_environment._launch_preflight`), or multiple studies
         failed preflight for mixed expected reasons not covered by a more specific common
         exception type.
     :raises RuntimeError: Multiple studies failed and at least one error is an
@@ -151,9 +149,13 @@ def _preflight_existing_studies(
     studies = _checked_studies(experiment, loaded, errors, settle=settle)
     recovery.refresh_trials_csv(loaded)
     # An unreadable tracker leaves finished training pending. Until it answers, neither the
-    # retry ceiling nor the need for a trainer is known, and the run reports pending evidence.
+    # effective target nor the need for a trainer is known, and the run reports pending evidence.
     if not report.unreadable_evidence:
-        errors.extend(_reached_study_refusals(experiment, studies, from_phase=from_phase))
+        # Every study of the ledger can fill a draw.
+        pool = training_pool(experiment, every_study(studies))
+        errors.extend(
+            _reached_study_refusals(experiment, studies, pool=pool, from_phase=from_phase)
+        )
     _raise_collected_errors(errors)
     return studies
 
@@ -197,7 +199,6 @@ def _raise_collected_errors(errors: Sequence[Exception]) -> None:
     :raises StudySchemaMismatchError: Every collected refusal is one, or the only one.
     :raises StudyFingerprintMismatchError: Every collected refusal is one.
     :raises StudyStorageUnavailableError: Every collected refusal is one.
-    :raises TrialTargetRefusedError: Every collected refusal is one.
     :raises LaunchEnvironmentError: Every collected refusal is one.
     :raises ForeignPidNamespaceError: At least one collected refusal is one.
     :raises UnsafeProcessCleanupError: Every collected refusal is one.
@@ -212,9 +213,7 @@ def _raise_collected_errors(errors: Sequence[Exception]) -> None:
     # An experiment-wide refusal comes once per study; one copy says it all, with its fix line.
     if all(type(error) is type(first) and str(error) == str(first) for error in errors):
         raise first
-    message = "Experiment recovery preflight found multiple unsafe studies: " + "; ".join(
-        str(error) for error in errors
-    )
+    message = "\n".join(dict.fromkeys(str(error) for error in errors))
     # No single error speaks for an aggregate, whatever its types: it
     # routes to a remediation only when every collected error names the
     # same one, and otherwise to reading the refusals it lists. An error that
@@ -224,13 +223,9 @@ def _raise_collected_errors(errors: Sequence[Exception]) -> None:
         for error in errors
     }
     shared = remediations.pop() if len(remediations) == 1 else OperatorAction.INSPECT_LOGS
-    # Each distinct step once, in order of first appearance; a refusal with no remediation of its
-    # own contributes its action's step. With no remediation anywhere, the action speaks alone.
-    routed = [error for error in errors if isinstance(error, PhaseSweepError)]
-    remediation = None
-    if any(error.remediation for error in routed):
-        steps = (operator_step(error) for error in routed)
-        remediation = " ".join(dict.fromkeys(step[:1].upper() + step[1:] for step in steps))
+    # A step is right for the aggregate only when every refusal gives it.
+    steps = {error.remediation if isinstance(error, PhaseSweepError) else None for error in errors}
+    remediation = steps.pop() if len(steps) == 1 else None
     # Another namespace's processes can be proven gone only from a shell outside it, whatever
     # else was collected, so one such refusal keeps the aggregate's class and its outside-sandbox
     # step. Its FIX_CONFIG means the shell recovery runs from, while another refusal's means the
@@ -245,7 +240,6 @@ def _raise_collected_errors(errors: Sequence[Exception]) -> None:
         StudySchemaMismatchError,
         StudyFingerprintMismatchError,
         StudyStorageUnavailableError,
-        TrialTargetRefusedError,
         LaunchEnvironmentError,
         UnsafeProcessCleanupError,
     ):

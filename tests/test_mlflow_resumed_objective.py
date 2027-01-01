@@ -34,48 +34,41 @@ def _rerun(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
-    earlier_steps: list[tuple[int, float]],
     run_mode: str = "managed",
     gate: MlflowRequiredGate | None = None,
     own_metrics: dict[str, float] | None = None,
     earlier_status: str = "FINISHED",
-    empty_newer: bool = False,
+    newer_metrics: dict[str, float] | None = None,
+    bound: bool = True,
+    renamed: bool = False,
 ) -> tuple[dict[str, str | int], TrialContext]:
-    """Bind a rerun in a reused directory whose own run logged ``own_metrics``, over one earlier run.
+    """Set up a rerun in a reused directory with an earlier run that holds its objective.
 
-    The earlier run logged ``eval/loss`` at ``earlier_steps``, ``n_params``, the param ``lr``
-    and the tag ``dataset``; the fake MLflow serves the runs to an in-process worker. With
-    ``empty_newer``, a newer earlier attempt bound run ``empty``, which logged nothing.
+    The earlier run logged ``eval/loss`` at step 100, ``n_params``, the param ``lr`` and the tag ``dataset``. The fake MLflow serves the runs to an in-process worker.
 
     :param Path tmp_path: The attempt directory.
     :param pytest.MonkeyPatch monkeypatch: Replaces the MLflow client and worker launch.
-    :param list[tuple[int, float]] earlier_steps: The earlier run's objective history.
     :param str run_mode: Ownership of both runs, defaults to ``managed``.
     :param MlflowRequiredGate | None gate: Optional gate in the query, defaults to None.
-    :param dict[str, float] | None own_metrics: What the rerun's own run logged, defaults to
-        nothing.
+    :param dict[str, float] | None own_metrics: What the rerun's own run logged, defaults to nothing.
     :param str earlier_status: The earlier run's MLflow status, defaults to ``FINISHED``.
-    :param bool empty_newer: Add a newer earlier attempt whose run logged nothing, defaults to
-        False.
+    :param dict[str, float] | None newer_metrics: Metrics of a newer earlier run. None omits its binding.
+    :param bool bound: Whether the rerun bound its own run, defaults to True.
+    :param bool renamed: Bind the earlier run under a former name of the phase, defaults to False.
     :return tuple[dict[str, str | int], TrialContext]: The earlier binding and the rerun's context.
     """
     import mlflow
 
-    binding, ctx = bind_mlflow_attempt(tmp_path)
-    binding = {**binding, "run_mode": run_mode}
-    directory = session.attempt_tracking_dir(tmp_path, ctx.generation_id, ctx.attempt_id)
-    session.write_record(
-        directory / session.EXPECTED_BINDING_FILE,
-        {k: v for k, v in binding.items() if k != "run_id"},
-    )
-    session.write_record(directory / session.BINDING_FILE, binding)
+    binding, ctx = bind_mlflow_attempt(tmp_path, run_mode=run_mode, bound=bound)
     prior = {**binding, "run_id": "stopped", "generation_id": "d" * 32, "attempt_id": "e" * 32}
+    if renamed:
+        prior["phase"] = f"former_{binding['phase']}"
     session.write_record(
         session.attempt_tracking_dir(tmp_path, "d" * 32, "e" * 32) / session.BINDING_FILE, prior
     )
     attempts = [("d" * 32, "e" * 32)]
     newer = {**binding, "run_id": "empty", "generation_id": "f" * 32, "attempt_id": "a" * 32}
-    if empty_newer:
+    if newer_metrics is not None:
         attempts.append(("f" * 32, "a" * 32))
         session.write_record(
             session.attempt_tracking_dir(tmp_path, "f" * 32, "a" * 32) / session.BINDING_FILE,
@@ -101,22 +94,20 @@ def _rerun(
     own = mlflow_run(binding)
     own.data.metrics = dict(own_metrics or {})
     earlier = mlflow_run(
-        prior, status=earlier_status, metrics={"eval/loss": earlier_steps[-1][1], "n_params": 42.0}
+        prior, status=earlier_status, metrics={"eval/loss": 0.25, "n_params": 42.0}
     )
     earlier.data.params = {"lr": "0.1"}
     earlier.data.tags = {**earlier.data.tags, "dataset": "v2"}
     histories = {
         ("native-id", "eval/loss"): [],
         ("empty", "eval/loss"): [],
-        ("stopped", "eval/loss"): [
-            SimpleNamespace(value=v, step=s, timestamp=s) for s, v in earlier_steps
-        ],
+        ("stopped", "eval/loss"): [SimpleNamespace(value=0.25, step=100, timestamp=100)],
         ("stopped", "n_params"): [SimpleNamespace(value=42.0, step=0, timestamp=1)],
     }
-    empty = mlflow_run(newer)
-    empty.data.metrics = {}
+    newer_run = mlflow_run(newer)
+    newer_run.data.metrics = dict(newer_metrics or {})
     client = SimpleNamespace(
-        get_run={"native-id": own, "stopped": earlier, "empty": empty}.__getitem__,
+        get_run={"native-id": own, "stopped": earlier, "empty": newer_run}.__getitem__,
         get_metric_history=lambda run_id, key: histories[run_id, key],
     )
     monkeypatch.setattr(mlflow, "MlflowClient", lambda tracking_uri: client)
@@ -130,10 +121,8 @@ def test_a_rerun_that_logged_other_metrics_but_not_the_objective_is_not_scored_f
 ) -> None:
     """A rerun whose own run logged a metric but not the objective ran without reporting it, so the point its earlier attempt's run holds is not its result: it leaves nothing to score, and a metric PhaseSweep delivered to the run does not count as the trainer's."""
     logged = {"train/loss": 0.4, "phasesweep.objective": 0.9}
-    _, ctx = _rerun(
-        tmp_path, monkeypatch, earlier_steps=[(100, 0.25)], run_mode=run_mode, own_metrics=logged
-    )
-    with pytest.raises(NothingToScoreError, match="though its trainer logged train/loss,"):
+    _, ctx = _rerun(tmp_path, monkeypatch, run_mode=run_mode, own_metrics=logged)
+    with pytest.raises(NothingToScoreError, match=r"; its trainer logged train/loss\."):
         run_extractor(ctx, _OBJECTIVE)
     assert ctx.earlier_files == []
 
@@ -142,7 +131,7 @@ def test_a_rerun_that_logged_other_metrics_but_not_the_objective_is_not_scored_f
 def test_an_empty_rerun_meets_its_gate_from_the_earlier_runs_metric_param_and_tag(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unbound: bool
 ) -> None:
-    """A rerun can borrow an earlier score and the newest required metadata."""
+    """A rerun can borrow an earlier score and the newest required metadata, when MLflow sampled system metrics in it too."""
     import mlflow
 
     gate = MlflowRequiredGate(
@@ -154,14 +143,13 @@ def test_an_empty_rerun_meets_its_gate_from_the_earlier_runs_metric_param_and_ta
     prior, ctx = _rerun(
         tmp_path,
         monkeypatch,
-        earlier_steps=[(100, 0.25)],
         run_mode="trainer" if unbound else "managed",
+        own_metrics={"system/cpu_utilization_percentage": 3.0},
         gate=gate,
-        empty_newer=unbound,
+        newer_metrics={} if unbound else None,
+        bound=not unbound,
     )
     if unbound:
-        directory = session.attempt_tracking_dir(tmp_path, ctx.generation_id, ctx.attempt_id)
-        (directory / session.BINDING_FILE).unlink()
         newer = mlflow.MlflowClient(tracking_uri="http://localhost:5000").get_run("empty")
         newer.data.params["lr"] = "0.2"
         newer.data.tags["dataset"] = "v3"
@@ -188,23 +176,17 @@ def test_an_unbound_rerun_is_not_scored_past_a_newer_run_that_trained_without_th
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A trainer-owned rerun that bound no run stands on its trial's newest earlier run with trainer metrics; when that run trained without reporting the objective, the point an older run holds is not the trial's result and the rerun leaves nothing to score."""
-    import mlflow
-
     _, ctx = _rerun(
         tmp_path,
         monkeypatch,
-        earlier_steps=[(100, 0.25)],
         run_mode="trainer",
-        empty_newer=True,
+        newer_metrics={"train/loss": 0.4},
+        bound=False,
     )
-    directory = session.attempt_tracking_dir(tmp_path, ctx.generation_id, ctx.attempt_id)
-    (directory / session.BINDING_FILE).unlink()
-    client = mlflow.MlflowClient(tracking_uri="http://localhost:5000")
-    client.get_run("empty").data.metrics["train/loss"] = 0.4
 
     expected = (
-        "The rerun bound no MLflow run, and its trial's newest earlier run is without metric "
-        "'eval/loss' though its trainer logged train/loss,"
+        "This attempt bound no MLflow run, and the trial's earlier run empty has no metric "
+        r"'eval/loss'; its trainer logged train/loss\."
     )
     with pytest.raises(NothingToScoreError, match=expected):
         run_extractor(ctx, _OBJECTIVE)
@@ -219,13 +201,10 @@ def test_a_trainer_owned_rerun_is_scored_from_an_earlier_run_its_trainer_never_e
     _, ctx = _rerun(
         tmp_path,
         monkeypatch,
-        earlier_steps=[(100, 0.25)],
         run_mode="trainer",
         earlier_status="RUNNING",
+        bound=bound,
     )
-    if not bound:
-        directory = session.attempt_tracking_dir(tmp_path, ctx.generation_id, ctx.attempt_id)
-        (directory / session.BINDING_FILE).unlink()
     provenance: JsonObject = {}
     assert run_extractor(ctx, _OBJECTIVE, provenance=provenance) == 0.25
     assert ctx.earlier_files == ["mlflow:stopped"]
@@ -267,3 +246,12 @@ def test_a_stand_in_that_logs_and_finishes_during_capture_is_read_again() -> Non
 
     assert capture["run_state"] == "FINISHED"
     assert capture["observations"][observation_id(spec)]["value"] == 0.25
+
+
+def test_a_renamed_phase_scores_a_rerun_from_the_run_bound_under_its_former_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A rerun that finds its training finished logs nothing, and its objective is in the run the earlier attempt bound before the phase was renamed."""
+    _, ctx = _rerun(tmp_path, monkeypatch, renamed=True)
+
+    assert run_extractor(ctx, _OBJECTIVE) == 0.25

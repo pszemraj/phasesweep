@@ -173,6 +173,27 @@ def parse_query(value: object) -> MlflowQuery:
     }
 
 
+def query_covers(captured: MlflowQuery, wanted: MlflowQuery) -> bool:
+    """Say whether a capture's query read everything another query reads, the objective and constraints alike.
+
+    A child phase whose gates are among its parent's takes the parent winner's capture, which read the parent's other gates too; their selections only add observations beside the objective's and the constraints'.
+
+    :param MlflowQuery captured: The query a capture recorded.
+    :param MlflowQuery wanted: The query the reading phase compiles.
+    :return bool: Whether the captured query reads the same objective and constraints and every gate and selection of ``wanted``.
+    """
+    return (
+        captured["revision"] == wanted["revision"]
+        and captured["objective"] == wanted["objective"]
+        and captured["constraints"] == wanted["constraints"]
+        and all(gate in captured["gates"] for gate in wanted["gates"])
+        and all(
+            captured["selections"].get(identity) == selection
+            for identity, selection in wanted["selections"].items()
+        )
+    )
+
+
 def validate_capture(capture: Mapping[str, object]) -> MlflowCapture:
     """Validate the retained MLflow subset without constructing a client.
 

@@ -239,6 +239,15 @@ def plural(count: int, noun: str) -> str:
     return f"{count:,} {noun}{'' if count == 1 else 's'}"
 
 
+def and_list(items: Sequence[str]) -> str:
+    """Join items for a sentence: ``a``, ``a and b``, ``a, b and c``.
+
+    :param Sequence[str] items: At least one item.
+    :return str: The items, the last joined by "and".
+    """
+    return items[0] if len(items) == 1 else f"{', '.join(items[:-1])} and {items[-1]}"
+
+
 def numbered(noun: str, numbers: Sequence[int], *, ranges: bool = False) -> str:
     """Name trials or groups by number, the noun in the plural for more than one.
 
@@ -283,22 +292,32 @@ def objective_text(value: float) -> str:
     return significant(value, 6)
 
 
-def param_text(value: object) -> str:
-    """Format one sampled param for display, floats to four significant digits.
+def param_text(value: object, digits: int | None = 4) -> str:
+    """Format one sampled param for display.
 
     :param object value: The recorded param value.
+    :param int | None digits: Significant digits, defaults to 4. Use ``None`` for a YAML float that round-trips.
     :return str: Terminal text for the value.
     """
-    return significant(value, 4) if isinstance(value, float) else str(value)
+    if not isinstance(value, float):
+        return str(value)
+    if digits is not None:
+        return significant(value, digits)
+    text = repr(value)
+    mantissa, separator, exponent = text.partition("e")
+    if separator and "." not in mantissa:
+        return f"{mantissa}.0{separator}{exponent}"
+    return text
 
 
-def param_facts(params: Mapping[str, object]) -> list[str]:
+def param_facts(params: Mapping[str, object], digits: int | None = 4) -> list[str]:
     """Spell each sampled param as ``key=value``, in the mapping's order.
 
     :param Mapping[str, object] params: Param values by name.
+    :param int | None digits: Significant digits of a float, or ``None`` for exact YAML floats.
     :return list[str]: One fact per param, each value as :func:`param_text` formats it.
     """
-    return [f"{key}={param_text(value)}" for key, value in params.items()]
+    return [f"{key}={param_text(value, digits)}" for key, value in params.items()]
 
 
 def pack(

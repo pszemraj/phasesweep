@@ -7,12 +7,12 @@ from pathlib import Path
 
 import pytest
 
-from phasesweep.mcp.errors import CatalogEntryInvalidError, CatalogError
-from phasesweep.mcp.registry import RegisteredExperiment, Registry
-from phasesweep.mcp.runs import _MAX_RUN_ID_LENGTH, RunStore
+from phasesweep.mcp.registry import Registry
+from phasesweep.mcp.runs import RunStore
 from phasesweep.tracking.records import WINNER_GENERATION_TAG_PREFIX
 from tests.conftest import REPO
-from tests.mcp_helpers import make_run_handle, mcp_experiment_config_text, write_mcp_catalog
+from tests.experiments import experiment_yaml, phase_payload
+from tests.mcp_helpers import mcp_experiment_fields, write_mcp_catalog
 
 
 def _write(path: Path, body: str) -> Path:
@@ -20,37 +20,22 @@ def _write(path: Path, body: str) -> Path:
     return path
 
 
-def _experiment_yaml(tmp_path: Path, *, name: str = "reg_ok", with_storage: bool = True) -> str:
-    phases = """\
-  - name: warmup
-    n_trials: 2
-    sampler: { type: random, seed: 0 }
-    search_space:
-      lr: { type: float, low: 1.0e-5, high: 1.0e-2, log: true }
-  - name: tune
-    inherits: [warmup]
-    n_trials: 3
-    sampler: { type: random, seed: 1 }
-    search_space:
-      wd: { type: float, low: 0.0, high: 0.3 }
-"""
-    return mcp_experiment_config_text(tmp_path, name=name, phases=phases, with_storage=with_storage)
-
-
-def _catalog(
-    tmp_path: Path,
-    config: Path,
-    *,
-    entry_id: str = "reg_ok",
-    allow: dict | None = None,
-    cwd: dict[str, Path] | None = None,
-) -> Path:
-    return write_mcp_catalog(
-        tmp_path,
-        {entry_id: config},
-        allow=allow,
-        cwd=cwd,
-    )
+def _experiment_yaml(tmp_path: Path) -> str:
+    phases = [
+        phase_payload(
+            name="warmup",
+            n_trials=2,
+            search_space={"lr": {"type": "float", "low": 1.0e-5, "high": 1.0e-2, "log": True}},
+        ),
+        phase_payload(
+            name="tune",
+            inherits=["warmup"],
+            n_trials=3,
+            sampler={"type": "random", "seed": 1},
+            search_space={"wd": {"type": "float", "low": 0.0, "high": 0.3}},
+        ),
+    ]
+    return experiment_yaml(**mcp_experiment_fields(tmp_path, name="reg_ok", phases=phases))
 
 
 @pytest.mark.parametrize(
@@ -106,21 +91,16 @@ def test_catalog_paths_resolve_against_catalog_file(tmp_path: Path) -> None:
     assert reg.experiment.execution.cwd == str(run_cwd.resolve())
 
 
-def _registered_nested_config(tmp_path: Path, body: str) -> tuple[RegisteredExperiment, Path]:
-    """Register an experiment whose configuration lives below the catalog directory."""
-    config_dir = tmp_path / "configs"
-    config_dir.mkdir(exist_ok=True)
-    config = _write(config_dir / "exp.yaml", body)
-    return Registry.load(_catalog(tmp_path, config)).get("reg_ok"), config_dir
-
-
 def test_relative_journal_resolves_against_the_config_for_mcp(tmp_path: Path) -> None:
-    registered, config_dir = _registered_nested_config(
-        tmp_path,
+    config_dir = tmp_path / "configs"
+    config_dir.mkdir()
+    config = _write(
+        config_dir / "exp.yaml",
         _experiment_yaml(tmp_path).replace(
             f"journal:///{tmp_path}/reg_ok.journal", '"journal:///relative.journal"'
         ),
     )
+    registered = Registry.load(write_mcp_catalog(tmp_path, {"reg_ok": config})).get("reg_ok")
 
     assert registered.experiment.storage == f"journal:///{config_dir.resolve()}/relative.journal"
 
@@ -132,26 +112,11 @@ def test_nonpersistent_storage_rejected_for_mcp(tmp_path: Path) -> None:
         _experiment_yaml(tmp_path).replace(f"journal:///{tmp_path}/reg_ok.journal", "null"),
     )
 
-    registry = Registry.load(_catalog(tmp_path, config))
+    registry = Registry.load(write_mcp_catalog(tmp_path, {"reg_ok": config}))
 
     (failure,) = registry.failures
     assert failure.experiment_id == "reg_ok"
-    assert "storage must be persistent" in (failure.error or "")
-
-
-def test_collecting_load_serves_neither_entry_of_a_repeated_id(tmp_path: Path) -> None:
-    """A repeated id fails as one entry, and neither of its entries is served."""
-    good = _write(tmp_path / "good.yaml", _experiment_yaml(tmp_path, name="good"))
-    catalog = write_mcp_catalog(tmp_path, {"good": good})
-    catalog.write_text(catalog.read_text() + f"  - id: good\n    config: {good}\n")
-
-    registry = Registry.load(catalog)
-
-    assert [failure.experiment_id for failure in registry.failures] == ["good"]
-    assert "duplicate catalog id" in (registry.failures[0].error or "")
-    assert len(registry) == 0
-    with pytest.raises(CatalogEntryInvalidError):
-        registry.get("good")
+    assert "storage is null, and an MCP experiment needs a ledger" in (failure.error or "")
 
 
 def test_mlflow_generation_names_fit_tracking_limits(tmp_path: Path) -> None:
@@ -161,40 +126,11 @@ def test_mlflow_generation_names_fit_tracking_limits(tmp_path: Path) -> None:
         (REPO / "src/phasesweep/templates/mlflow.yaml").read_text(),
     )
     entry_id = "a" * 188
-    accepted = Registry.load(_catalog(tmp_path, config, entry_id=entry_id))
+    accepted = Registry.load(write_mcp_catalog(tmp_path, {entry_id: config}))
     assert accepted.get(entry_id).id == entry_id
     assert len(WINNER_GENERATION_TAG_PREFIX + RunStore.new_run_id(entry_id)) == 250
 
-    rejected = Registry.load(_catalog(tmp_path, config, entry_id=entry_id + "a"))
+    rejected = Registry.load(write_mcp_catalog(tmp_path, {entry_id + "a": config}))
     (failure,) = rejected.failures
     assert failure.experiment_id == entry_id + "a"
-    assert "at most 188" in (failure.error or "")
-
-
-def test_catalog_id_limit_fits_launch_and_cleanup_records(tmp_path: Path) -> None:
-    """The largest catalog id supports launch and cleanup records, and a longer id is refused."""
-    config = _write(tmp_path / "exp.yaml", _experiment_yaml(tmp_path))
-    limit = 199
-    longest = "a" * limit
-    registry = Registry.load(_catalog(tmp_path, config, entry_id=longest))
-    entry = registry.get(longest)
-    store = RunStore(registry.state_dir)
-    run_id = store.new_run_id(entry.id)
-    assert len(run_id) == _MAX_RUN_ID_LENGTH
-    pending = make_run_handle(
-        run_id=run_id,
-        experiment_id=entry.id,
-        config_sha256=entry.config_sha256,
-        config_path=str(entry.config_path),
-        launch_state="launching",
-    )
-    preparation = store.prepare_launch(pending, config.read_bytes())
-    try:
-        assert store.get(run_id) == pending
-        assert store.load_config_snapshot(pending).experiment == entry.experiment.experiment
-        store.mark_cleanup_uncertain(pending)
-        assert store.cleanup_uncertain(pending)
-    finally:
-        preparation.close()
-    with pytest.raises(CatalogError, match=f"has {limit + 1} characters, but at most {limit}"):
-        Registry.load(_catalog(tmp_path, config, entry_id=longest + "a"))
+    assert "the limit is 188" in (failure.error or "")

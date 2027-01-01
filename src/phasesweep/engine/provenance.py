@@ -74,7 +74,7 @@ def _load_generation_provenance(artifact_root: Path, generation_id: str) -> Gene
         )
         snapshot = json_object(record.get("config_snapshot"))
         if snapshot["path"] != GENERATION_CONFIG_SNAPSHOT_FILENAME:
-            raise ValueError("reproducibility record does not anchor the configuration snapshot")
+            raise ValueError(f"{record_path.name} does not match {path.name}")
         visible_params: VisibleParamsPolicy | None
         match record["visible_params_at_launch"]:
             case None:
@@ -88,9 +88,7 @@ def _load_generation_provenance(artifact_root: Path, generation_id: str) -> Gene
                     json_required(name, str, label="visible_params_at_launch") for name in names
                 ]
             case _:
-                raise ValueError(
-                    "visible_params_at_launch must be null, none, all or a list of names"
-                )
+                raise ValueError(f"{record_path.name} is damaged")
         # The snapshot names the workdir its run used, and the trainer directory relative to the
         # directory holding it; the tree may have moved since, so both resolve where it is now,
         # and the root the run used is kept for judging which directory the name meant.

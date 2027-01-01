@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 690" role="img" aria-labelledby="t d">
+  <title id="t">What a rerun does with finished trials after a config edit</title>
+  <desc id="d">Changed limits, labels, bounds or metric goal keep every trial and train nothing. A higher n_trials, more grid numbers or a wider range train only the new trials. A changed metric key or file, constraint or gate reads the saved results again and trains nothing. A changed trainer command, trainer setting or tracked environment value stops the run until the value is put back or the experiment gets a new name. A parent phase with a new winner makes the child train with the new values and keeps the old trials.</desc>
+  <style>
+    svg { --bg: #fdfbf6; --card: #ffffff; --line: #d8d2c4; --ink: #22262b; --soft: #636a72; --run: #b9500a; --keep: #0d7168; --tint: #d5ece8; --stop: #b3261e; }
+    @media (prefers-color-scheme: dark) { svg { --bg: #121315; --card: #1c1e21; --line: #3b3f45; --ink: #efe9dd; --soft: #a8a297; --run: #f59a4a; --keep: #58c4b6; --tint: #1b3d39; --stop: #ff8a7d; } }
+    text { font-family: system-ui, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; fill: var(--ink); font-size: 16px; }
+    .title { font-size: 25px; font-weight: 650; }
+    .head { font-size: 14px; font-weight: 650; fill: var(--soft); }
+    .big { font-size: 18px; font-weight: 650; }
+    .soft { fill: var(--soft); }
+    .run { fill: var(--run); }
+    .keep { fill: var(--keep); }
+    .stop { fill: var(--stop); }
+    .rule { stroke: var(--line); stroke-width: 1.5; }
+    .icon { fill: none; stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; }
+  </style>
+  <defs>
+    <g id="kept"><rect width="44" height="44" rx="8" fill="var(--tint)" stroke="var(--keep)" stroke-width="2"/><path d="M13 23 l6.500 7 L31.500 15" class="icon" stroke="var(--keep)"/></g>
+    <g id="new"><rect width="44" height="44" rx="8" fill="var(--card)" stroke="var(--run)" stroke-width="2.500"/><path d="M22 13 V31 M13 22 H31" class="icon" stroke="var(--run)"/></g>
+    <g id="read"><rect width="44" height="44" rx="8" fill="var(--card)" stroke="var(--keep)" stroke-width="2" stroke-dasharray="6 4"/><path d="M31.500 17 A11 11 0 1 0 33 24" class="icon" stroke="var(--keep)"/><path d="M33 9.500 V18 H24.500" class="icon" stroke="var(--keep)"/></g>
+    <g id="held"><rect width="44" height="44" rx="8" fill="var(--card)" stroke="var(--stop)" stroke-width="2"/><path d="M17 14 V30 M27 14 V30" class="icon" stroke="var(--stop)"/></g>
+    <g id="aside"><rect width="44" height="44" rx="8" fill="var(--card)" stroke="var(--line)" stroke-width="2"/><path d="M13 23 l6.500 7 L31.500 15" class="icon" stroke="var(--soft)"/></g>
+  </defs>
+  <rect width="960" height="690" rx="14" fill="var(--bg)"/>
+  <text x="32" y="48" class="title">You edit the config and run again</text>
+  <text x="32" y="84" class="head">You change</text>
+  <text x="372" y="84" class="head">Finished trials (storage: auto)</text>
+  <text x="656" y="84" class="head">What the next run does</text>
+
+  <path d="M32 98 H928" class="rule"/>
+  <text x="32" y="136" class="big">Limits, labels or bounds</text>
+  <text x="32" y="160" class="soft">timeouts, n_jobs, comment,</text>
+  <text x="32" y="181" class="soft">metric goal, min and max</text>
+  <use href="#kept" x="372" y="128"/><use href="#kept" x="424" y="128"/><use href="#kept" x="476" y="128"/>
+  <text x="656" y="136" class="big keep">Keeps them all</text>
+  <text x="656" y="160">Trains nothing. New bounds pick</text>
+  <text x="656" y="181">the winner from saved scores.</text>
+
+  <path d="M32 208 H928" class="rule"/>
+  <text x="32" y="246" class="big">How much to try</text>
+  <text x="32" y="270" class="soft">a higher n_trials, more grid</text>
+  <text x="32" y="291" class="soft">numbers or a wider range</text>
+  <use href="#kept" x="372" y="238"/><use href="#kept" x="424" y="238"/><use href="#kept" x="476" y="238"/><use href="#new" x="528" y="238"/>
+  <text x="656" y="246" class="big run">Trains only the new ones</text>
+  <text x="656" y="270">Finished trials count toward</text>
+  <text x="656" y="291">the new total.</text>
+
+  <path d="M32 318 H928" class="rule"/>
+  <text x="32" y="356" class="big">How results are read</text>
+  <text x="32" y="380" class="soft">the metric's key or file,</text>
+  <text x="32" y="401" class="soft">constraints, gates</text>
+  <use href="#read" x="372" y="348"/><use href="#read" x="424" y="348"/><use href="#read" x="476" y="348"/>
+  <text x="656" y="356" class="big keep">Reads them again</text>
+  <text x="656" y="380">Trains nothing. The files each</text>
+  <text x="656" y="401">trial saved give the new score.</text>
+
+  <path d="M32 428 H928" class="rule"/>
+  <text x="32" y="466" class="big">What the trainer runs</text>
+  <text x="32" y="490" class="soft">trial_command, trainer_config,</text>
+  <text x="32" y="511" class="soft">a tracked environment variable</text>
+  <use href="#held" x="372" y="458"/><use href="#held" x="424" y="458"/><use href="#held" x="476" y="458"/>
+  <text x="656" y="466" class="big stop">Stops and shows old → new</text>
+  <text x="656" y="490">Undo the edit to continue, or use</text>
+  <text x="656" y="511">a new experiment name.</text>
+
+  <path d="M32 538 H928" class="rule"/>
+  <text x="32" y="576" class="big">Nothing, but a parent</text>
+  <text x="32" y="598" class="big">phase has a new winner</text>
+  <text x="32" y="621" class="soft">so this phase inherits new values</text>
+  <use href="#aside" x="372" y="568"/><use href="#aside" x="424" y="568"/><use href="#aside" x="476" y="568"/><use href="#new" x="528" y="568"/><use href="#new" x="580" y="568"/>
+  <text x="656" y="576" class="big run">Trains with the new values</text>
+  <text x="656" y="600">The old trials stay, and are used</text>
+  <text x="656" y="621">again if the old winner returns.</text>
+
+  <path d="M32 648 H928" class="rule"/>
+  <text x="32" y="673" class="soft">Preview any edit with phasesweep run CONFIG --dry-run. It trains nothing and prints how many trials would launch.</text>
+</svg>

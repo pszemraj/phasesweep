@@ -105,11 +105,14 @@ def compose_mlflow_environment(
         )
     )
     for key, value in configured.items():
+        if key == "MLFLOW_RUN_ID":
+            raise ValueError(f"PhaseSweep sets {key} itself; `env` cannot.")
         if key == "MLFLOW_TRACKING_URI":
             with suppress(ValueError):
                 value = MlflowSettings._target(value)
-        if key == "MLFLOW_RUN_ID" or (key in bindings and value != bindings[key]):
-            raise ValueError(f"env.{key} conflicts with PhaseSweep's MLflow run binding.")
+        if key in bindings and value != bindings[key]:
+            target = "does not" if bindings[key] is None else f"sets {bindings[key]!r}"
+            raise ValueError(f"env.{key} is {value!r}, but the `mlflow` block {target}.")
     result = dict(environment)
     result.pop("MLFLOW_RUN_ID", None)
     for key, bound in bindings.items():

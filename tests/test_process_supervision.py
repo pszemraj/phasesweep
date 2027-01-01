@@ -206,20 +206,8 @@ def test_cleanup_retains_cancellation_after_guardian_dies_before_final_publicati
         assert lifecycle.cleanup_confirmed and lifecycle.duration_seconds is None
 
 
-def test_hard_parent_death_before_identity_commit_never_starts_trainer(tmp_path: Path) -> None:
-    """The supervisor exits on acknowledgement-pipe EOF without execing the trainer."""
-    attempt_dir = tmp_path / "trial"
-    attempt_dir.mkdir()
-    trainer_started = tmp_path / "trainer-started"
-    command = (
-        f'{sys.executable} -c "from pathlib import Path; '
-        f"Path({str(trainer_started)!r}).write_text('started')\""
-    )
-    parent_code = f"""
-import os
+_STALL_IDENTITY_WRITE = """
 import time
-from pathlib import Path
-import phasesweep.runtime.process as process
 import phasesweep.runtime.reaper as reaper
 
 real_atomic_write_text = process.atomic_write_text
@@ -232,6 +220,33 @@ def stall_identity_write(path: Path, text: str) -> None:
         time.sleep(1)
 
 process.atomic_write_text = stall_identity_write
+"""
+
+
+def _spawn_supervised_parent(
+    tmp_path: Path, *, attempt_id: str, before_identity_commit: bool
+) -> tuple[subprocess.Popen[str], Path, Path]:
+    """Stage a launch parent whose supervisor a test can observe across SIGKILL.
+
+    :param Path tmp_path: Directory holding the attempt and the trainer's start marker.
+    :param str attempt_id: Attempt identifier passed to the supervisor.
+    :param bool before_identity_commit: Hold the write and report the supervisor PID, or let the trainer start and wait.
+    :return tuple: Parent process, attempt directory and trainer start marker.
+    """
+    attempt_dir = tmp_path / "trial"
+    attempt_dir.mkdir()
+    trainer_started = tmp_path / "trainer-started"
+    trainer_pause = "" if before_identity_commit else "; time.sleep(60)"
+    command = (
+        f'{sys.executable} -c "from pathlib import Path; import time; '
+        f"Path({str(trainer_started)!r}).write_text('started'){trainer_pause}\""
+    )
+    parent_setup = _STALL_IDENTITY_WRITE if before_identity_commit else ""
+    parent_code = f"""
+import os
+from pathlib import Path
+import phasesweep.runtime.process as process
+{parent_setup}
 env = os.environ.copy()
 env["PHASESWEEP_TRIAL_DIR"] = {str(attempt_dir)!r}
 with open(os.devnull, "w") as output:
@@ -242,14 +257,20 @@ with open(os.devnull, "w") as output:
         stderr=output,
         timeout=None,
         attempt_dir=Path({str(attempt_dir)!r}),
-        attempt_id="pre-commit-attempt",
+        attempt_id={attempt_id!r},
     )
 """
+    capture = subprocess.PIPE if before_identity_commit else None
     parent = subprocess.Popen(
-        [sys.executable, "-c", parent_code],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
+        [sys.executable, "-c", parent_code], stdout=capture, stderr=capture, text=True
+    )
+    return parent, attempt_dir, trainer_started
+
+
+def test_hard_parent_death_before_identity_commit_never_starts_trainer(tmp_path: Path) -> None:
+    """The supervisor exits on acknowledgement-pipe EOF without execing the trainer."""
+    parent, attempt_dir, trainer_started = _spawn_supervised_parent(
+        tmp_path, attempt_id="pre-commit-attempt", before_identity_commit=True
     )
     supervisor_pid: int | None = None
     try:
@@ -282,32 +303,10 @@ with open(os.devnull, "w") as output:
 
 def test_hard_parent_death_after_ack_leaves_recoverable_identity(tmp_path: Path) -> None:
     """Once the trainer starts, a complete identity exists and can reap its group."""
-    attempt_dir = tmp_path / "trial"
-    attempt_dir.mkdir()
-    trainer_started = tmp_path / "trainer-started"
-    command = (
-        f'{sys.executable} -c "from pathlib import Path; import time; '
-        f"Path({str(trainer_started)!r}).write_text('started'); time.sleep(60)\""
+    attempt_id = "post-ack-attempt"
+    parent, attempt_dir, trainer_started = _spawn_supervised_parent(
+        tmp_path, attempt_id=attempt_id, before_identity_commit=False
     )
-    parent_code = f"""
-import os
-from pathlib import Path
-from phasesweep.runtime.process import run_supervised
-
-env = os.environ.copy()
-env["PHASESWEEP_TRIAL_DIR"] = {str(attempt_dir)!r}
-with open(os.devnull, "w") as output:
-    run_supervised(
-        {command!r},
-        env=env,
-        stdout=output,
-        stderr=output,
-        timeout=None,
-        attempt_dir=Path({str(attempt_dir)!r}),
-        attempt_id="post-ack-attempt",
-    )
-"""
-    parent = subprocess.Popen([sys.executable, "-c", parent_code])
     identity = None
     try:
         deadline = time.time() + 10
@@ -315,7 +314,7 @@ with open(os.devnull, "w") as output:
             if trainer_started.exists() and (attempt_dir / PROCESS_IDENTITY_FILE).exists():
                 identity = read_stale_process_identity(
                     attempt_dir,
-                    expected_attempt_id="post-ack-attempt",
+                    expected_attempt_id=attempt_id,
                 )
                 break
             if parent.poll() is not None:
@@ -325,7 +324,7 @@ with open(os.devnull, "w") as output:
 
         os.kill(parent.pid, signal.SIGKILL)
         parent.wait(timeout=5)
-        assert cleanup_stale_trial_process(identity) is True
+        assert cleanup_stale_trial_process(identity, subject="Trial 0 of phase 'p'") is True
     finally:
         if parent.poll() is None:
             parent.kill()
@@ -516,7 +515,7 @@ def test_unexpected_status_read_failure_preserves_cleanup_evidence(
     message = (
         "injected execution status read failure"
         if cleanup_confirmed
-        else "cleanup could not be confirmed"
+        else "could not be confirmed gone"
     )
     with pytest.raises(error_type, match=message) as excinfo:
         _run_supervised(
@@ -598,7 +597,7 @@ def test_phase_deadline_expiring_before_payload_prevents_trainer_start(
 
     monkeypatch.setattr(module, name, delayed_call)
 
-    with pytest.raises(TimeoutError, match="timed out via (phase|run) guard after 0/1"):
+    with pytest.raises(TimeoutError, match=r"timeout_seconds_per_phase=0\.2 before it finished a"):
         run_experiment(experiment)
     assert not marker.exists(), "trainer started after the phase deadline expired"
 
@@ -725,7 +724,8 @@ def test_uncertain_cleanup_aborts_without_reusing_gpu_and_preserves_csv(
         n_trials=n_trials,
         n_jobs=n_jobs,
         gpu_ids=gpu_ids,
-        timeout_seconds_per_trial=0.2,
+        # Long enough for a busy machine to start the trainer and record its identity.
+        timeout_seconds_per_trial=1.0,
         max_consecutive_failures=failure_limit,
         trial_command=f"{sys.executable} -c 'import time; time.sleep(60)' {{overrides}}",
     )

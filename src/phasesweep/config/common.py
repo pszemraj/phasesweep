@@ -70,10 +70,7 @@ def anchor_relative_path(value: str, info: ValidationInfo) -> str:
     :return str: The anchored path, or the input when absolute or home-relative.
     """
     if value == "":
-        raise ValueError(
-            "must be a nonempty path; write '.' for the config file's directory, or omit the "
-            "key for its default."
-        )
+        raise ValueError("must be a nonempty path.")
     context = info.context
     config_dir = context.get(CONFIG_DIR_CONTEXT) if isinstance(context, dict) else None
     if value.startswith("~"):
@@ -148,7 +145,7 @@ def unshared(value: object, *, ancestors: frozenset[int] = frozenset()) -> objec
 
 #: Trainer values by key, for ``trainer_config`` and a phase's ``fixed_overrides``. The values
 #: skip pydantic's JsonValue check, whose bare "not a valid JSON value" would refuse before the
-#: override-format validator names the key and the fix, so they would reach the model as the
+#: override-format validator names the key and the value, so they would reach the model as the
 #: caller's own objects; the field holds copies that share no mapping or list instead.
 TrainerValues: TypeAlias = Annotated[
     dict[str, SkipValidation[JsonValue]], BeforeValidator(unshared)
@@ -184,21 +181,20 @@ def check_bounds(
     """
     low_name, high_name = names
     if required and low is None and high is None:
-        raise ValueError(f"neither {low_name} nor {high_name} is set; set at least one.")
+        raise ValueError(f"neither {low_name} nor {high_name} is set.")
     if low is not None and high is not None and low > high:
-        raise ValueError(f"{low_name} ({low}) exceeds {high_name} ({high}); swap them.")
+        raise ValueError(f"{low_name} ({low}) exceeds {high_name} ({high}).")
 
 
-def _validate_safe_name(kind: str, value: str) -> str:
+def _validate_safe_name(value: str) -> str:
     """Require a nonempty name of only ``[A-Za-z0-9_-]``.
 
-    :param str kind: What the name names, for the error.
     :param str value: Candidate name.
     :raises ValueError: The name is empty or holds another character.
     :return str: The name, unchanged.
     """
     if not SAFE_NAME_PATTERN.fullmatch(value):
-        raise ValueError(f"{kind} name {value!r} must be non-empty and [A-Za-z0-9_-] only.")
+        raise ValueError(f"{value!r} must be one or more of A-Z a-z 0-9 _ and -.")
     return value
 
 

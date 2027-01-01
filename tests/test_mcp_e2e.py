@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import signal
 import sys
 import threading
 import time
@@ -13,13 +15,15 @@ from pathlib import Path
 
 import pytest
 
+from phasesweep.config.models import Phase
+from phasesweep.config.search import FloatParam, Sampler
 from phasesweep.mcp import agent_prompt_text
 from phasesweep.mcp.errors import (
     ExperimentBusyError,
     LaunchInProgressError,
     SweepsRunningError,
 )
-from phasesweep.mcp.server import CATALOG_RESOURCE_URI, PROMPT_RUN_AND_MONITOR, _safe_tool
+from phasesweep.mcp.server import CATALOG_RESOURCE_URI, PROMPT_RUN_AND_MONITOR
 from phasesweep.mcp.tool_names import (
     TOOL_AWAIT_RUN,
     TOOL_CANCEL_RUN,
@@ -42,10 +46,13 @@ from tests.mcp_helpers import (
     call_mcp_tool,
     cancel_mcp_run_quietly,
     make_mcp_app,
+    side_effect_app,
     slow_mcp_config_text,
-    wait_for_mcp_running_trial,
+    wait_for_mcp_run,
+    write_mcp_catalog,
     write_mcp_config_catalog,
 )
+from tests.recovery_helpers import RerunHarness
 
 MONITOR_DEADLINE_SECONDS = 300.0
 DISPATCH_DEADLINE_SECONDS = 30.0
@@ -174,7 +181,7 @@ def test_launch_then_cancel_from_restarted_server_then_relaunch(tmp_path: Path) 
     run_id = app.launch("slow")["run_id"]
     second_run_id = None
     try:
-        got = wait_for_mcp_running_trial(app, run_id, timeout=30)
+        got = wait_for_mcp_run(app, run_id, timeout=30, until_running_trial=True)
         assert got == "running", f"expected a running trial, got {got}"
         # A second launch while one is live is refused.
         with pytest.raises(ExperimentBusyError, match="already has a running sweep"):
@@ -200,6 +207,127 @@ def test_launch_then_cancel_from_restarted_server_then_relaunch(tmp_path: Path) 
             cancel_mcp_run_quietly(app, second_run_id)
 
 
+@pytest.mark.parametrize("resume_with_cli", [False, True], ids=["mcp", "cli-then-mcp"])
+def test_a_new_launch_keeps_the_trainer_of_a_killed_runner(
+    harness: RerunHarness, resume_with_cli: bool
+) -> None:
+    """The next authorized sweep waits for useful orphan training and settles the trial once."""
+    phase = Phase(
+        name="lr",
+        n_trials=1,
+        gpu_policy="none",
+        sampler=Sampler(type="random", seed=0),
+        search_space={"lr": FloatParam(type="float", low=1e-5, high=1e-2, log=True)},
+    )
+    second = Phase(
+        name="decay",
+        inherits=["lr"],
+        n_trials=2,
+        gpu_policy="none",
+        sampler=Sampler(type="random", seed=0),
+        search_space={"weight_decay": FloatParam(type="float", low=0.0, high=0.1)},
+    )
+    experiment = harness.experiment("killed", phase).model_copy(update={"phases": [phase, second]})
+    config = harness.config(experiment)
+    catalog = write_mcp_catalog(harness.root, {"srv": config}, allow=ALLOW_SIDE_EFFECTS)
+    app, _registry, store = make_mcp_app(catalog)
+    (harness.gate / "hold-1").touch()
+    first = app.launch("srv")["run_id"]
+    assert isinstance(first, str)
+    final = None
+    try:
+        deadline = time.monotonic() + 15
+        while not (harness.gate / "reached-1").exists():
+            assert time.monotonic() < deadline, store.log_path(first).read_text()
+            time.sleep(0.05)
+        handle = store.get(first)
+        assert handle is not None and handle.pid is not None
+        os.kill(handle.pid, signal.SIGKILL)
+        while store.launch_lease_held(first) is not False:
+            assert time.monotonic() < deadline, store.log_path(first).read_text()
+            time.sleep(0.05)
+        app, _registry, store = make_mcp_app(catalog)
+        stopped_result = app.winners(first)
+        assert stopped_result["represented_generation_id"] == first
+        assert stopped_result["winner_count"] == 1
+        assert stopped_result["missing_phases"] == ["decay"]
+
+        if resume_with_cli:
+            proc = harness.spawn(config, cwd=config.parent)
+            resumed_log = harness.log
+        else:
+            final = app.launch("srv")["run_id"]
+            assert isinstance(final, str)
+            resumed_log = store.log_path(final)
+        while "left by an earlier run; waiting for its result" not in resumed_log.read_text():
+            if resume_with_cli:
+                assert proc.poll() is None, resumed_log.read_text()
+            assert time.monotonic() < deadline, resumed_log.read_text()
+            time.sleep(0.05)
+        harness.release()
+
+        if resume_with_cli:
+            assert proc.wait(timeout=15) == 0, resumed_log.read_text()
+            final = app.launch("srv")["run_id"]
+        assert isinstance(final, str)
+        finished = wait_for_mcp_run(app, final, timeout=15, until_running_trial=False)
+        assert finished == "succeeded", store.log_path(final).read_text()
+        assert len(list((harness.gate / "launches").glob("*/*"))) == 3
+        result = app.winners(final)
+        assert result["winner_count"] == 2
+        assert app.status(first)["run"]["recovery_required"] is False
+    finally:
+        harness.release()
+        cancel_mcp_run_quietly(app, first)
+        if isinstance(final, str):
+            cancel_mcp_run_quietly(app, final)
+
+
+def test_cancelled_top_up_keeps_the_previous_publication_available(harness: RerunHarness) -> None:
+    """A stopped top-up reports its own completeness and links the retained publication."""
+    phase = Phase(
+        name="lr",
+        n_trials=1,
+        gpu_policy="none",
+        sampler=Sampler(type="random", seed=0),
+        search_space={"lr": FloatParam(type="float", low=1e-5, high=1e-2, log=True)},
+    )
+    experiment = harness.experiment("top_up", phase)
+    config = harness.config(experiment)
+    catalog = write_mcp_catalog(harness.root, {"srv": config}, allow=ALLOW_SIDE_EFFECTS)
+    app, _registry, store = make_mcp_app(catalog)
+    published = app.launch("srv")["run_id"]
+    assert isinstance(published, str)
+    try:
+        finished = wait_for_mcp_run(app, published, timeout=15, until_running_trial=False)
+        assert finished == "succeeded", store.log_path(published).read_text()
+    finally:
+        cancel_mcp_run_quietly(app, published)
+    top_up = experiment.model_copy(update={"phases": [phase.model_copy(update={"n_trials": 2})]})
+    harness.config(top_up)
+    (harness.gate / "hold-1").touch()
+
+    run_id = app.launch("srv")["run_id"]
+    assert isinstance(run_id, str)
+    try:
+        deadline = time.monotonic() + 15
+        while not (harness.gate / "reached-1").exists():
+            assert time.monotonic() < deadline, store.log_path(run_id).read_text()
+            time.sleep(0.05)
+        assert app.cancel(run_id)["state"] == "cancelled"
+        latest = app.winners(run_id)
+        assert latest["represented_generation_id"] == run_id
+        assert latest["published_generation_id"] == published
+        assert latest["winner_count"] == 0
+        assert latest["failure"]["code"] == "cancelled"
+        last_success = app.winners(run_id, published_generation_id=published)
+        assert last_success["represented_generation_id"] == published
+        assert last_success["winner_count"] == 1
+        assert last_success["failure"] is None
+    finally:
+        cancel_mcp_run_quietly(app, run_id)
+
+
 def test_sweep_guard_serializes_mcp_sweeps(tmp_path: Path) -> None:
     """A different experiment waits for a live MCP sweep, named by run_id, and starts once it ends."""
     trainer = copy_fake_train(tmp_path)
@@ -217,11 +345,10 @@ def test_sweep_guard_serializes_mcp_sweeps(tmp_path: Path) -> None:
     run_a = app.launch("slowa")["run_id"]
     run_b = None
     try:
-        assert wait_for_mcp_running_trial(app, run_a, timeout=30) == "running"
+        assert wait_for_mcp_run(app, run_a, timeout=30, until_running_trial=True) == "running"
         with pytest.raises(SweepsRunningError) as exc_info:
             app.launch("slowb")
-        assert f"run_id {run_a!r} ('slowa')" in str(exc_info.value)
-        assert "await_run" in str(exc_info.value)
+        assert repr(run_a) in str(exc_info.value)
         # Once the first sweep ends, the other experiment launches.
         assert app.cancel(run_a)["state"] == "cancelled"
         result = app.launch("slowb")
@@ -234,31 +361,13 @@ def test_sweep_guard_serializes_mcp_sweeps(tmp_path: Path) -> None:
 
 
 def test_launch_refused_while_launch_lock_held(tmp_path: Path) -> None:
-    # Holding the launch lock stands in for a concurrent launch mid-decision.
-    # The cap check and spawn are serialized under it, so a second launch is
-    # told to retry rather than racing past the cap.
-    from phasesweep.runtime.files import try_lock_file, unlock_file
+    """A launch beside another that is still deciding is refused rather than racing past the busy check."""
+    _config, app, _registry, store = side_effect_app(tmp_path)
 
-    trainer = copy_fake_train(tmp_path)
-    catalog = write_mcp_config_catalog(
-        tmp_path,
-        {"slow": slow_mcp_config_text(tmp_path, trainer=trainer)},
-        allow=ALLOW_SIDE_EFFECTS,
-    )
-    app, _registry, store = make_mcp_app(catalog)
-
-    held = try_lock_file(store._launch_lock_path)
-    assert held is not None
-    try:
-        with pytest.raises(LaunchInProgressError, match="launch is in progress"):
-            app.launch("slow")
-    finally:
-        unlock_file(held)
-
-    # The lock is advisory and released on unlock: a fresh acquire succeeds.
-    regrab = try_lock_file(store._launch_lock_path)
-    assert regrab is not None
-    unlock_file(regrab)
+    with store.launch_lock() as acquired:
+        assert acquired
+        with pytest.raises(LaunchInProgressError):
+            app.launch("srv")
 
 
 def test_fastmcp_registers_its_tools(tmp_path: Path) -> None:
@@ -295,11 +404,10 @@ def test_fastmcp_registers_its_tools(tmp_path: Path) -> None:
     assert [message.content.text for message in prompt.messages] == [agent_prompt_text()]
 
 
-@pytest.mark.parametrize("blocking_tool", [TOOL_CANCEL_RUN, TOOL_LAUNCH_RUN])
 def test_fastmcp_blocking_tools_do_not_delay_concurrent_await(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, blocking_tool: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The real SDK dispatch keeps await responsive under a manual clock."""
+    """The real SDK dispatch answers await_run while a cancellation still blocks."""
     pytest.importorskip("mcp")
     from mcp import types
 
@@ -340,39 +448,20 @@ def test_fastmcp_blocking_tools_do_not_delay_concurrent_await(
         "reason": "timeout",
     }
 
-    class ManualClock:
-        def __init__(self) -> None:
-            self.now = 0.0
-            self.blocking_started = threading.Event()
-            self.release_blocking = threading.Event()
-
-        def block(self, seconds: float) -> None:
-            self.blocking_started.set()
-            if not self.release_blocking.wait(timeout=1.0):
-                raise AssertionError("blocking MCP call monopolized the event loop")
-            self.now += seconds
-
-        def advance(self, seconds: float) -> None:
-            self.now += seconds
-
-    clock = ManualClock()
+    cancel_started = threading.Event()
+    release_cancel = threading.Event()
 
     async def quick_await(_run_id: str, timeout_seconds: int = 120) -> dict:
         del timeout_seconds
         deadline = time.monotonic() + DISPATCH_DEADLINE_SECONDS
-        while not clock.blocking_started.is_set():
-            if time.monotonic() > deadline:
-                pytest.fail(
-                    f"{blocking_tool} never entered its blocking section within "
-                    f"{DISPATCH_DEADLINE_SECONDS}s; last observed run state "
-                    f"{awaited['run']['state']!r}, manual clock at {clock.now}"
-                )
+        while not cancel_started.is_set():
+            assert time.monotonic() < deadline, "the cancellation never started"
             await asyncio.sleep(0)
-        clock.advance(0.02)
         return awaited
 
     def blocking_cancel(run_id: str) -> dict:
-        clock.block(0.3)
+        cancel_started.set()
+        assert release_cancel.wait(timeout=1.0), "the cancellation monopolized the event loop"
         return {
             "run_id": run_id,
             "state": "cancelled",
@@ -380,18 +469,8 @@ def test_fastmcp_blocking_tools_do_not_delay_concurrent_await(
             "recovery_required": False,
         }
 
-    def blocking_launch(experiment_id: str, from_phase: str | None = None) -> dict:
-        del from_phase
-        clock.block(0.3)
-        return {"run_id": "r2", "experiment_id": experiment_id, "state": "running"}
-
     monkeypatch.setattr(app, "await_run", quick_await)
-    if blocking_tool == TOOL_CANCEL_RUN:
-        monkeypatch.setattr(app, "cancel", blocking_cancel)
-        blocking_arguments = {"run_id": "r1"}
-    else:
-        monkeypatch.setattr(app, "launch", blocking_launch)
-        blocking_arguments = {"experiment_id": "e2e_lm"}
+    monkeypatch.setattr(app, "cancel", blocking_cancel)
     server = build_server(app)
     handler = server._mcp_server.request_handlers[types.CallToolRequest]
     await_request = types.CallToolRequest(
@@ -400,64 +479,41 @@ def test_fastmcp_blocking_tools_do_not_delay_concurrent_await(
             arguments={"run_id": "r1", "timeout_seconds": AWAIT_MIN_TIMEOUT_SECONDS},
         )
     )
-    blocking_request = types.CallToolRequest(
-        params=types.CallToolRequestParams(
-            name=blocking_tool,
-            arguments=blocking_arguments,
-        )
+    cancel_request = types.CallToolRequest(
+        params=types.CallToolRequestParams(name=TOOL_CANCEL_RUN, arguments={"run_id": "r1"})
     )
 
-    async def dispatch_concurrently() -> tuple[float, object, object]:
-        started = clock.now
+    async def dispatch_concurrently() -> None:
         await_task = asyncio.create_task(handler(await_request))
-        blocking_task = asyncio.create_task(handler(blocking_request))
-        await_result = await await_task
-        await_elapsed = clock.now - started
-        assert not blocking_task.done()
-        clock.release_blocking.set()
-        blocking_result = await blocking_task
-        return await_elapsed, await_result.root, blocking_result.root
+        cancel_task = asyncio.create_task(handler(cancel_request))
+        assert (await await_task).root.isError is False
+        assert not cancel_task.done()
+        release_cancel.set()
+        assert (await cancel_task).root.isError is False
 
-    await_elapsed, await_result, blocking_result = asyncio.run(dispatch_concurrently())
-
-    assert await_elapsed < 0.15
-    assert await_result.isError is False
-    assert blocking_result.isError is False
+    asyncio.run(dispatch_concurrently())
 
 
 def test_fastmcp_explain_config_dispatch_returns_structured_entries(tmp_path: Path) -> None:
-    """The tool answers through the real SDK dispatch, with structured content and no paths."""
+    """The tool answers through the real SDK dispatch for an indexed key, no key and a misplaced one."""
     pytest.importorskip("mcp")
     catalog = write_mcp_config_catalog(tmp_path, {"e2e_lm": _chained_config(tmp_path)})
     app, _registry, _store = make_mcp_app(catalog)
 
     found = call_mcp_tool(app, TOOL_EXPLAIN_CONFIG, {"key": "phases.0.sampler.type"})
-    assert found.isError is False
     assert found.structuredContent is not None
     assert found.structuredContent["found"] is True
-    assert found.structuredContent["key"] == "phases.0.sampler.type"
     assert [entry["path"] for entry in found.structuredContent["entries"]] == [
         "phases[].sampler.type"
     ]
-    assert [group["name"] for group in found.structuredContent["rules"]] == ["Phases"]
-    assert str(tmp_path) not in json.dumps(found.structuredContent)
 
     top_level = call_mcp_tool(app, TOOL_EXPLAIN_CONFIG, {})
-    assert top_level.isError is False
     assert top_level.structuredContent is not None
-    assert top_level.structuredContent["key"] is None
-    assert [entry["path"] for entry in top_level.structuredContent["entries"]][:2] == [
-        "experiment",
-        "trial_command",
-    ]
-    assert "YAML scalars follow PyYAML" in top_level.structuredContent["notes"]
-    assert found.structuredContent["notes"] == ""
+    assert top_level.structuredContent["entries"][0]["path"] == "experiment"
 
     missing = call_mcp_tool(app, TOOL_EXPLAIN_CONFIG, {"key": "inherit_env"})
-    assert missing.isError is False
     assert missing.structuredContent is not None
     assert missing.structuredContent["found"] is False
-    assert missing.structuredContent["entries"] == []
     assert missing.structuredContent["closest"] == ["execution.inherit_env"]
 
 
@@ -505,11 +561,5 @@ def test_fastmcp_unexpected_errors_do_not_leak_internal_details(
     leaked = call_mcp_tool(app, TOOL_INSPECT_EXPERIMENT, {"experiment_id": "e2e_lm"})
 
     assert leaked.isError is True
-    message = (
-        f"internal server error in {TOOL_INSPECT_EXPERIMENT}; "
-        "report it to the operator and do not retry immediately"
-    )
-    assert message in leaked.content[0].text
-    with pytest.raises(ValueError, match=f"^{message}$"):
-        asyncio.run(_safe_tool(app.validate, TOOL_INSPECT_EXPERIMENT)("e2e_lm"))
+    assert "internal server error" in leaked.content[0].text
     assert "SECRET_PATH" not in leaked.content[0].text

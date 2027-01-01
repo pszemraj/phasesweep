@@ -242,21 +242,30 @@ def mlflow_trial_context(tmp_path: Path) -> TrialContext:
     )
 
 
-def bind_mlflow_attempt(tmp_path: Path) -> tuple[dict[str, str | int], TrialContext]:
-    """Write the expected record and the binding of the native example's attempt.
+def bind_mlflow_attempt(
+    tmp_path: Path, *, run_mode: str = "managed", bound: bool = True
+) -> tuple[dict[str, str | int], TrialContext]:
+    """Write the expected record and, for a bound attempt, the native example's binding.
 
     :param Path tmp_path: The attempt directory.
-    :return tuple[dict[str, str | int], TrialContext]: The binding and the attempt's context.
+    :param str run_mode: Who owns the run, defaults to ``managed``.
+    :param bool bound: Whether the attempt recorded its run ID, defaults to True.
+    :return tuple[dict[str, str | int], TrialContext]: The fake run's binding data and the attempt's context.
     """
     ctx = mlflow_trial_context(tmp_path)
     # The run is recorded at the address the example configures, so a missing run is a deleted one.
-    binding = {**mlflow_binding(), "tracking_uri": ctx.mlflow_settings["tracking_uri"]}
+    binding = {
+        **mlflow_binding(),
+        "tracking_uri": ctx.mlflow_settings["tracking_uri"],
+        "run_mode": run_mode,
+    }
     directory = session.attempt_tracking_dir(tmp_path, ctx.generation_id, ctx.attempt_id)
     session.write_record(
         directory / session.EXPECTED_BINDING_FILE,
         {k: v for k, v in binding.items() if k != "run_id"},
     )
-    session.write_record(directory / session.BINDING_FILE, binding)
+    if bound:
+        session.write_record(directory / session.BINDING_FILE, binding)
     return binding, ctx
 
 
@@ -340,8 +349,31 @@ def leave_cleanup_uncertain_attempt(experiment, monkeypatch, **run_kwargs):
     return trial.user_attrs[ATTEMPT_ID_ATTR]
 
 
-def remote_mlflow_example(tmp_path, monkeypatch):
-    """Patch the MLflow request operations with in-process answers; return the native example config and the list collecting uploads."""
+def patch_mlflow_requests(
+    monkeypatch: pytest.MonkeyPatch, respond: Callable[..., JsonObject]
+) -> None:
+    """Install one fake for the MLflow session and worker request entry points.
+
+    :param pytest.MonkeyPatch monkeypatch: Patch scope for the fake.
+    :param Callable[..., JsonObject] respond: Callback that answers the requests.
+    """
+    monkeypatch.setattr(session, "request_operation", respond)
+    monkeypatch.setattr(worker, "request_operation", respond)
+
+
+def remote_mlflow_example(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    metrics: Callable[[RunBinding], Mapping[str, float]] | None = None,
+) -> tuple[JsonObject, list[JsonObject]]:
+    """Answer the example's tracking requests in process.
+
+    :param Path tmp_path: Scratch root for the runs.
+    :param pytest.MonkeyPatch monkeypatch: Installs the in-process tracker.
+    :param Callable[[RunBinding], Mapping[str, float]] | None metrics: Values the bound run reports, overriding the example's unit loss and cost.
+    :return tuple[JsonObject, list[JsonObject]]: The config and the list collecting uploads.
+    """
     config = yaml.safe_load(
         (Path(__file__).parents[1] / "src/phasesweep/templates/mlflow.yaml").read_text()
     )
@@ -364,21 +396,40 @@ def remote_mlflow_example(tmp_path, monkeypatch):
         if request["action"] == "create":
             return {**request["binding"], "run_id": "run-" + request["binding"]["attempt_id"]}
         if request["action"] == "capture":
-            run = mlflow_run(request["binding"], metrics={"eval/loss": 1.0, "cost": 1.0})
+            values = {"eval/loss": 1.0, "cost": 1.0}
+            if metrics is not None:
+                values.update(metrics(request["binding"]))
+            run = mlflow_run(request["binding"], metrics=values)
             run.data.params = {"depth": "1", "rate": "0"}
             run.data.tags["trainer"] = "none"
-            point = SimpleNamespace(value=1.0, step=1, timestamp=1)
             earlier = {prior["run_id"]: mlflow_run(prior) for prior in request["earlier"]}
             client = SimpleNamespace(
                 get_run=lambda run_id: earlier.get(run_id, run),
-                get_metric_history=lambda *_: [point],
+                get_metric_history=lambda _, key: [
+                    SimpleNamespace(value=values.get(key, 1.0), step=1, timestamp=1)
+                ],
             )
             return _capture(client, request)
         uploads.append(request)
         return {}
 
-    monkeypatch.setattr(session, "request_operation", respond)
-    monkeypatch.setattr(worker, "request_operation", respond)
+    patch_mlflow_requests(monkeypatch, respond)
+    return config, uploads
+
+
+def one_trial_mlflow_example(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[JsonObject, list[JsonObject]]:
+    """Prepare one managed draw whose journal survives recovery.
+
+    :param Path tmp_path: Scratch root for the sweep and its journal.
+    :param pytest.MonkeyPatch monkeypatch: Installs the in-process tracker.
+    :return tuple[JsonObject, list[JsonObject]]: The editable config and its upload log.
+    """
+    config, uploads = remote_mlflow_example(tmp_path, monkeypatch)
+    config["storage"] = f"journal:///{tmp_path}/study.journal"
+    config["phases"] = config["phases"][:1]
+    config["phases"][0].update(n_trials=1, sampler={"type": "random", "seed": 123})
     return config, uploads
 
 
@@ -428,11 +479,10 @@ def leak_tracking_worker(monkeypatch, *, action="publish", name=None):
             cleanup_confirmed=False,
         )
         raise UnsafeProcessCleanupError(
-            f"mlflow worker cleanup is uncertain for attempt {operation_id!r}; recover {directory}."
+            f"The MLflow worker of attempt {operation_id!r} could not be confirmed gone."
         )
 
-    monkeypatch.setattr(session, "request_operation", leaky)
-    monkeypatch.setattr(worker, "request_operation", leaky)
+    patch_mlflow_requests(monkeypatch, leaky)
     return leaked
 
 
@@ -496,17 +546,14 @@ def hang_uploads_until_killed(monkeypatch: pytest.MonkeyPatch, started: list[str
             )
         raise OperationOutcomeUnknownError(f"MLflow worker failed (exit {result.return_code}).")
 
-    monkeypatch.setattr(session, "request_operation", upload_until_killed)
-    monkeypatch.setattr(worker, "request_operation", upload_until_killed)
+    patch_mlflow_requests(monkeypatch, upload_until_killed)
 
 
 class RunnerKilled(BaseException):
     """Stands in for the orchestrator dying, which no handler of the run may observe."""
 
 
-def killed_sweep(
-    tmp_path, monkeypatch, *, n_jobs, generation_id=None, in_flight=True, persistent=True
-):
+def killed_sweep(tmp_path, monkeypatch, *, n_jobs, generation_id=None, in_flight=True):
     """Kill a sweep of ``n_jobs`` managed attempts outright, by default with all of them in flight.
 
     Each attempt's managed run and the generation's summary run exist. With the attempts in
@@ -518,13 +565,10 @@ def killed_sweep(
     :param bool in_flight: Kill the run with its trials in flight; ``False`` lets every trial
         finish, its accepted outcome sent, and kills the run before it publishes, so no trial is
         left for recovery to settle.
-    :param bool persistent: Record the trials in a journal; ``False`` keeps them in memory, so
-        they are gone with the killed run and only their bound attempt directories remain.
     :return tuple[Experiment, list, list[str]]: The experiment, the upload log, and the attempt ids.
     """
     config, uploads = remote_mlflow_example(tmp_path, monkeypatch)
-    if persistent:
-        config["storage"] = f"journal:///{tmp_path}/study.journal"
+    config["storage"] = f"journal:///{tmp_path}/study.journal"
     config["phases"] = config["phases"][:1]
     config["phases"][0].update(
         n_trials=n_jobs,
@@ -562,10 +606,6 @@ def killed_sweep(
         with pytest.raises(RunnerKilled):
             run_experiment(experiment, generation_id=generation_id)
     assert not any(session.tracking_root(experiment).glob("*/delivery/generation.json"))
-    if not persistent:
-        bindings = session.attempt_tracking_records(experiment, session.BINDING_FILE, generation_id)
-        assert len(bindings) == n_jobs
-        return experiment, uploads, [session.read_binding(b.parent)["attempt_id"] for b in bindings]
     trials = addressed_phase_study(experiment, "depth").get_trials(deepcopy=False)
     state = TrialState.RUNNING if in_flight else TrialState.COMPLETE
     assert [trial.state for trial in trials] == [state] * n_jobs
@@ -628,6 +668,37 @@ def wandb_run(
     )
 
 
+def serve_wandb_lookups(
+    monkeypatch: pytest.MonkeyPatch,
+    lookup: Callable[[str, int], object],
+    *,
+    one_lookup_per_client: bool = False,
+) -> tuple[ManualClock, list[str]]:
+    """Serve public API lookups on a manual clock.
+
+    :param pytest.MonkeyPatch monkeypatch: Fixture replacing the SDK client and clock.
+    :param Callable[[str, int], object] lookup: Answers a run path and its zero-based lookup index.
+    :param bool one_lookup_per_client: Require a new client for every lookup, defaults to False.
+    :return tuple[ManualClock, list[str]]: The clock and the paths looked up.
+    """
+    public = pytest.importorskip("wandb.apis.public")
+    clock = install_manual_clock(monkeypatch, wandb_reader)
+    paths: list[str] = []
+
+    class Api:
+        def __init__(self, **kwargs: object) -> None:
+            self.used = False
+
+        def run(self, path: str) -> object:
+            assert not (one_lookup_per_client and self.used), "a client served a second lookup"
+            self.used = True
+            paths.append(path)
+            return lookup(path, len(paths) - 1)
+
+    monkeypatch.setattr(public, "Api", Api)
+    return clock, paths
+
+
 def serve_wandb_runs(
     monkeypatch: pytest.MonkeyPatch, runs: Mapping[str, object]
 ) -> tuple[ManualClock, list[str]]:
@@ -639,23 +710,14 @@ def serve_wandb_runs(
     :param Mapping[str, object] runs: The runs W&B holds, by run ID.
     :return tuple[ManualClock, list[str]]: The clock and the paths looked up.
     """
-    public = pytest.importorskip("wandb.apis.public")
-    clock = install_manual_clock(monkeypatch, wandb_reader)
-    paths: list[str] = []
 
-    class Api:
-        def __init__(self, **kwargs: object) -> None:
-            pass
+    def lookup(path: str, _read: int) -> object:
+        run_id = path.rsplit("/", 1)[-1]
+        if run_id not in runs:
+            raise ValueError(f"Could not find run {path}")
+        return runs[run_id]
 
-        def run(self, path: str) -> object:
-            paths.append(path)
-            run_id = path.rsplit("/", 1)[-1]
-            if run_id not in runs:
-                raise ValueError(f"Could not find run {path}")
-            return runs[run_id]
-
-    monkeypatch.setattr(public, "Api", Api)
-    return clock, paths
+    return serve_wandb_lookups(monkeypatch, lookup)
 
 
 def attach_wandb_transport(api: object, transport: object) -> None:
@@ -739,7 +801,6 @@ def wandb_objective_experiment(
     n_jobs: int = 1,
     switch_at_launch: tuple[SwitchableWandb, int, str] | None = None,
     max_consecutive_failures: int = 5,
-    metric_max: float | None = None,
     timeout_seconds: float = 30,
 ) -> tuple[Experiment, Path]:
     """Build a persistent sweep whose objective W&B reports once its trainer exits cleanly.
@@ -754,7 +815,6 @@ def wandb_objective_experiment(
         launch number and a mode: that launch's trainer switches the server to the mode, so
         its own evidence and every later lookup see it.
     :param int max_consecutive_failures: The phase's failure limit.
-    :param float | None metric_max: Upper bound above which the objective is infeasible.
     :param float timeout_seconds: One W&B capture's polling budget, defaults to 30.
     :return tuple[Experiment, Path]: The experiment and its trainer launch log.
     """
@@ -796,7 +856,7 @@ def wandb_objective_experiment(
     experiment = make_experiment(
         persistent=tmp_path,
         trainer=trainer,
-        metric=Metric(extractor=remote, max=metric_max),
+        metric=Metric(extractor=remote, max=None),
         n_trials=n_trials,
         n_jobs=n_jobs,
         max_consecutive_failures=max_consecutive_failures,

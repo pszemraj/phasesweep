@@ -1,8 +1,7 @@
 # phasesweep template: two chained phases on the packaged toy trainer, the smallest complete setup
 # Details on any key: phasesweep explain <key>, e.g. phasesweep explain 'phases[].sampler'
 #
-# Runnable PhaseSweep starter. To use your own trainer, replace trial_command,
-# the trainer_config keys and the metric extractor.
+# For your own trainer, replace the command, the metric and every trainer key, the searched ones included.
 experiment: phasesweep_starter
 storage: auto
 provenance:
@@ -10,23 +9,16 @@ provenance:
 # Relative paths here resolve against this file's directory, not the shell's.
 workdir: ./runs
 execution:
-  # Pins the trainer's cwd to this file's directory: a run from another directory resumes
-  # the same study. Unset, the cwd follows the invocation directory and is fingerprinted.
+  # Pins the trainer's cwd to this file's directory.
   cwd: .
-  # none is the default: the trainer gets only PATH, HOME, LANG, LC_ALL, TMPDIR,
-  # USER, LOGNAME and TZ, plus env. To pass a shell variable such as PYTHONPATH,
-  # write inherit_env: [PYTHONPATH]; inherit_env: all passes the whole shell.
+  # none: the trainer sees only a minimal environment. See phasesweep explain execution.inherit_env.
   inherit_env: none
 
-# This trainer ships inside the installed PhaseSweep package as the
-# phasesweep-fake-train console script. Replace it with your own command after
-# the local smoke test. What a trainer must do, including where to save checkpoints
-# so an interrupted trial continues: phasesweep explain trial_command
+# A console script of the PhaseSweep package. What a trainer must do, including where to save
+# checkpoints so an interrupted trial continues: phasesweep explain trial_command
 trial_command: "phasesweep-fake-train --config {config_path}"
 
-# This is the trainer's ordinary base configuration. PhaseSweep copies it for
-# every trial, applies inherited/fixed/sampled dotted-path values, and passes
-# the complete generated YAML to trial_command via {config_path}.
+# The trainer's base configuration; each trial gets a copy with its own values.
 trainer_config:
   model:
     n_layers: 8
@@ -36,12 +28,10 @@ trainer_config:
     weight_decay: 0.05
 
 metric:
-  # This toy trainer chooses the optional envelope reporter. Existing trainers
-  # may use json, log_regex, wandb, or mlflow (with a top-level mlflow block)
-  # without a PhaseSweep reporting import.
   name: eval_loss
   goal: minimize
-  # Goal ranks trial scalars.
+  # The toy trainer reports through phasesweep.report_objective(). A trainer that writes plain JSON,
+  # a log line, W&B or MLflow uses another extractor: phasesweep explain metric.extractor.
   extractor:
     type: json_envelope
     path: result.json

@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 480" role="img" aria-labelledby="t d">
+  <title id="t">Four checks on every winner</title>
+  <desc id="d">evaluation_point: were all trials scored at the same point in training? survivorship: did any setting end without a result? tie: is the lead bigger than the noise? code_revision: did the trainer code change between trials? Each can only warn; none changes the winner.</desc>
+  <style>
+    svg { --bg: #fdfbf6; --card: #ffffff; --line: #d8d2c4; --ink: #22262b; --soft: #636a72; --run: #b9500a; --keep: #0d7168; --tint: #d5ece8; --warm: #f9e3d0; --stop: #b3261e; }
+    @media (prefers-color-scheme: dark) { svg { --bg: #121315; --card: #1c1e21; --line: #3b3f45; --ink: #efe9dd; --soft: #a8a297; --run: #f59a4a; --keep: #58c4b6; --tint: #1b3d39; --warm: #432a16; --stop: #ff8a7d; } }
+    text { font-family: system-ui, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; fill: var(--ink); font-size: 16px; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 15px; }
+    .title { font-size: 25px; font-weight: 650; }
+    .big { font-size: 18px; font-weight: 650; }
+    .head { font-size: 14px; font-weight: 650; fill: var(--soft); }
+    .tag { font-size: 14px; font-weight: 650; }
+    .small { font-size: 14px; }
+    .soft { fill: var(--soft); }
+    .run { fill: var(--run); }
+    .keep { fill: var(--keep); }
+    .stop { fill: var(--stop); }
+    .mid { text-anchor: middle; }
+    .end { text-anchor: end; }
+    .card { fill: var(--card); stroke: var(--line); stroke-width: 1.5; }
+    .rule { stroke: var(--line); stroke-width: 1.5; }
+    .arrow { fill: none; stroke: var(--soft); stroke-width: 2.5; }
+    .icon { fill: none; stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; }
+  </style>
+  <rect width="960" height="480" rx="14" fill="var(--bg)"/>
+  <text x="32" y="48" class="title">Four checks on every winner</text>
+  <rect x="32" y="72" width="440" height="184" rx="10" class="card"/>
+  <text x="50" y="102" class="big">Same training length?</text><text x="50" y="124" class="mono soft">evaluation_point</text>
+  <rect x="50" y="146" width="150" height="16" rx="4" fill="var(--keep)"/><rect x="50" y="172" width="150" height="16" rx="4" fill="var(--keep)"/><rect x="50" y="198" width="84" height="16" rx="4" fill="var(--run)"/><path d="M200 138 V222" stroke="var(--soft)" stroke-width="2" stroke-dasharray="4 4"/>
+  <text x="244" y="172" class="small">Flags trials scored at a</text><text x="244" y="193" class="small">different training step.</text>
+  <rect x="488" y="72" width="440" height="184" rx="10" class="card"/>
+  <text x="506" y="102" class="big">Did every setting finish?</text><text x="506" y="124" class="mono soft">survivorship</text>
+  <circle cx="520" cy="176" r="11" fill="var(--keep)"/><circle cx="556" cy="176" r="11" fill="var(--keep)"/><path d="M583 167 l18 18 m0 -18 l-18 18" class="icon" stroke="var(--stop)"/><circle cx="628" cy="176" r="11" fill="var(--keep)"/>
+  <text x="700" y="172" class="small">Flags settings that only</text><text x="700" y="193" class="small">crashed or failed a gate.</text>
+  <rect x="32" y="268" width="440" height="184" rx="10" class="card"/>
+  <text x="50" y="298" class="big">Is the lead real?</text><text x="50" y="320" class="mono soft">tie</text>
+  <path d="M92 356 V416 M80 356 H104 M80 416 H104 M158 344 V404 M146 344 H170 M146 404 H170" stroke="var(--run)" stroke-width="2.5" fill="none"/><circle cx="92" cy="386" r="8" fill="var(--keep)"/><circle cx="158" cy="374" r="8" fill="var(--soft)"/>
+  <text x="244" y="368" class="small">Flags equal scores, or a lead</text><text x="244" y="389" class="small">smaller than repeat runs vary.</text>
+  <rect x="488" y="268" width="440" height="184" rx="10" class="card"/>
+  <text x="506" y="298" class="big">Same trainer code?</text><text x="506" y="320" class="mono soft">code_revision</text>
+  <rect x="506" y="348" width="80" height="44" rx="7" fill="var(--tint)" stroke="var(--keep)" stroke-width="2"/><text x="546" y="375" class="mono mid">a1b2c3</text><rect x="600" y="348" width="80" height="44" rx="7" fill="var(--warm)" stroke="var(--run)" stroke-width="2"/><text x="640" y="375" class="mono mid">d4e5f6</text>
+  <text x="700" y="368" class="small">Flags trials that ran under</text><text x="700" y="389" class="small">different code.</text>
+</svg>

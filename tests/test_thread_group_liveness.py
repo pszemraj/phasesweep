@@ -14,8 +14,6 @@ import shlex
 import signal
 import subprocess
 import sys
-import time
-from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import NoReturn
 
@@ -23,7 +21,7 @@ import pytest
 
 from phasesweep.runtime import reaper, supervisor
 from phasesweep.runtime.process import read_attempt_lifecycle, run_supervised
-from tests.conftest import is_pid_zombie, use_guardian_timing
+from tests.conftest import is_pid_zombie, use_guardian_timing, wait_for_condition
 
 pytestmark = pytest.mark.skipif(
     sys.platform != "linux", reason="reads Linux procfs thread listings"
@@ -36,50 +34,6 @@ _LEADER_EXIT_SCRIPT = (
     "pathlib.Path(sys.argv[1]).write_text(str(os.getpid()))\n"
     "ctypes.CDLL(None).pthread_exit(None)\n"
 )
-
-
-def _wait_for(condition: Callable[[], bool], what: str) -> None:
-    """Poll ``condition`` for up to five seconds.
-
-    :param Callable[[], bool] condition: Check to repeat until it holds.
-    :param str what: Description used in the failure message.
-    """
-    deadline = time.monotonic() + 5.0
-    while not condition():
-        if time.monotonic() >= deadline:
-            pytest.fail(f"timed out waiting for {what}")
-        time.sleep(0.02)
-
-
-def _leader_exited(pid: int) -> bool:
-    """Return whether ``pid`` reads ``Z`` while ``/proc/<pid>/task`` lists another thread.
-
-    :param int pid: Process to inspect.
-    :return bool: Whether its main thread has ended and another thread still runs.
-    """
-    stat = reaper.process_info(pid)
-    try:
-        tasks = os.listdir(f"/proc/{pid}/task")
-    except FileNotFoundError:
-        return False
-    return stat is not None and stat.state == "Z" and tasks != [str(pid)]
-
-
-@pytest.fixture
-def leader_exited(tmp_path: Path) -> Iterator[subprocess.Popen[bytes]]:
-    """Start a process, in its own group, whose main thread has ended while a thread runs."""
-    marker = tmp_path / "pid"
-    proc = subprocess.Popen(
-        [sys.executable, "-c", _LEADER_EXIT_SCRIPT, str(marker)], start_new_session=True
-    )
-    try:
-        _wait_for(lambda: _leader_exited(proc.pid), "the main thread to end")
-        yield proc
-    finally:
-        if proc.poll() is None:
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(proc.pid, signal.SIGKILL)
-        proc.wait(timeout=5)
 
 
 @pytest.mark.integration
@@ -120,14 +74,16 @@ def test_guardian_terminates_a_leader_exited_descendant(
             )
 
         assert result.failure_reason is not None
-        assert "still had live descendants 0.2s later" in result.failure_reason
+        assert "left processes running 0.2s later" in result.failure_reason
         assert result.cleanup_confirmed
         lifecycle = read_attempt_lifecycle(
             attempt_dir, expected_attempt_id="leader-exited-descendant"
         )
         assert lifecycle is not None and lifecycle.cleanup_confirmed
         descendant = int(marker.read_text())
-        _wait_for(lambda: not reaper.is_pid_alive(descendant), "the descendant to be reaped")
+        assert wait_for_condition(
+            lambda: not reaper.is_pid_alive(descendant), timeout=5, interval=0.02
+        ), "timed out waiting for the descendant to be reaped"
     finally:
         if marker.exists() and marker.read_text():
             with contextlib.suppress(ProcessLookupError):
@@ -140,7 +96,9 @@ def test_dead_unreaped_zombie_still_counts_as_gone() -> None:
     proc = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
     try:
         starttime = reaper.read_proc_starttime(proc.pid)
-        _wait_for(lambda: is_pid_zombie(proc.pid), "the child to exit")
+        assert wait_for_condition(lambda: is_pid_zombie(proc.pid), timeout=5, interval=0.02), (
+            "timed out waiting for the child to exit"
+        )
         assert os.listdir(f"/proc/{proc.pid}/task") == [str(proc.pid)]
 
         assert not supervisor.group_alive(proc.pid)

@@ -97,30 +97,21 @@ class JsonExtractor(_Frozen):
     """Extract a scalar from a JSON file via a dot-separated key path."""
 
     type: Literal["json"]
-    path: _TrialFilePath = Field(description="Path relative to trial_dir, e.g. 'result.json'.")
-    key: _JsonKey = Field(description="Dot-separated key into the JSON, e.g. 'eval.loss'.")
+    path: _TrialFilePath
+    key: _JsonKey
 
 
 class JsonEnvelopeExtractor(_Frozen):
     """Extract a scalar from a versioned, attempt-bound result envelope."""
 
     type: Literal["json_envelope"]
-    path: _TrialFilePath = Field(default="result.json", description="Path relative to trial_dir.")
+    path: _TrialFilePath = "result.json"
     objective_name: str = Field(min_length=1)
     split: str = Field(min_length=1)
     policy: str = Field(min_length=1)
     checkpoint: str | None = Field(default=None, min_length=1)
     expected_step: ConfigInt | None = Field(default=None, ge=0)
-    evaluation_axis: str = Field(
-        default="step",
-        min_length=1,
-        description=(
-            "Training-progress axis the sweep holds fixed, which selection's "
-            "evaluation_point check compares ranked objectives on. 'step' is the "
-            "envelope's evaluation step; any other name must appear in the "
-            "envelope's evaluation.progress, e.g. 'tokens' for a fixed-token sweep."
-        ),
-    )
+    evaluation_axis: str = Field(default="step", min_length=1)
 
     @field_validator("path")
     @classmethod
@@ -143,19 +134,8 @@ class LogRegexExtractor(_Frozen):
     """Extract a scalar from a log file via regex with a named 'value' group."""
 
     type: Literal["log_regex"]
-    file: _TrialFilePath = Field(
-        default="stdout.log",
-        description=(
-            "File relative to trial_dir. 'stdout.log' and 'stderr.log' name the attempt's "
-            "own captured streams; supply a custom path if your trainer logs elsewhere."
-        ),
-    )
-    pattern: str = Field(
-        description=(
-            "Python regex with a named group 'value' that captures the metric. "
-            r"Example: r'eval_loss=(?P<value>\S+)'."
-        )
-    )
+    file: _TrialFilePath = "stdout.log"
+    pattern: str
     select: Literal["last", "first", "min", "max"] = "last"
 
     @field_validator("pattern")
@@ -177,6 +157,12 @@ class LogRegexExtractor(_Frozen):
 
 
 WANDB_DESTINATION_ENV = ("WANDB_BASE_URL", "WANDB_ENTITY", "WANDB_PROJECT")
+
+# The values that keep a run off the W&B service, by the variable that takes them.
+_WANDB_OFFLINE_SETTINGS = {
+    "WANDB_MODE": {"offline", "dryrun", "disabled"},
+    "WANDB_DISABLED": {"1", "true", "yes", "on"},
+}
 
 
 class WandbDestination(NamedTuple):
@@ -247,21 +233,8 @@ class WandbExtractor(_WandbSummarySource):
 
     type: Literal["wandb"]
     metric_key: str = Field(min_length=1)
-    merge_attempts: bool = Field(
-        default=False,
-        description="Reduce a .min or .max across checkpoint attempts instead of taking its summary value.",
-    )
-    evaluation_axis: str = Field(
-        default="_step",
-        min_length=1,
-        description=(
-            "History key logged alongside metric_key that marks where it was "
-            "measured, e.g. 'eval/step' under define_metric('eval/*', "
-            "step_metric='eval/step'). The W&B objective's axis marks its evaluation "
-            "position and the progress used to retain min/max history on reruns. "
-            "'_step' is W&B's own history step."
-        ),
-    )
+    merge_attempts: bool = False
+    evaluation_axis: str = Field(default="_step", min_length=1)
 
     @model_validator(mode="after")
     def _validate_series(self) -> WandbExtractor:
@@ -356,10 +329,7 @@ def best_value_position_reason(select: str) -> str:
     :param str select: The MLflow selector, ``min`` or ``max``.
     :return str: A clause without a final period.
     """
-    return (
-        f"mlflow select: {select} records the step where the best value fell, "
-        "not how far each trial trained"
-    )
+    return f"mlflow select: {select} records where the best value fell"
 
 
 class RequiredFileGate(_Frozen):
@@ -650,24 +620,16 @@ def compose_wandb_environment(
                 actual = _WandbSummarySource._normalized_endpoint(actual)
             if actual != expected:
                 raise ValueError(
-                    f"env.{key} conflicts with managed W&B evidence; remove it or match the evidence target."
+                    f"env.{key} is {configured[key]!r}, but the config reads its W&B evidence "
+                    f"from {expected!r}."
                 )
-    if "WANDB_RUN_ID" in configured:
-        raise ValueError(
-            "env.WANDB_RUN_ID conflicts with the W&B run ID PhaseSweep sets per attempt; remove it."
-        )
-    if "WANDB_RESUME" in configured:
-        raise ValueError(
-            "env.WANDB_RESUME conflicts with the resume policy PhaseSweep sets: every attempt "
-            "starts a new W&B run; remove it."
-        )
-    if require_online and (
-        environment.get("WANDB_MODE", "online").lower() in {"offline", "dryrun", "disabled"}
-        or environment.get("WANDB_DISABLED", "").lower() in {"1", "true", "yes", "on"}
-    ):
-        raise ValueError(
-            "W&B evidence requires online logging; remove offline/disabled W&B settings."
-        )
+    for key in ("WANDB_RUN_ID", "WANDB_RESUME"):
+        if key in configured:
+            raise ValueError(f"PhaseSweep sets {key} itself; `env` cannot.")
+    if require_online:
+        for key, offline in _WANDB_OFFLINE_SETTINGS.items():
+            if (value := environment.get(key, "")).lower() in offline:
+                raise ValueError(f"{key} is {value!r}, but W&B evidence needs online logging.")
     result = dict(environment)
     result.update(bindings)
     result.pop("WANDB_RUN_ID", None)
