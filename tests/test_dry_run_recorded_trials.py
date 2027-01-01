@@ -265,6 +265,46 @@ def test_mixed_gate_results_can_reject_a_replacement_and_still_launch(
 
 
 @pytest.mark.integration
+def test_tpe_can_draw_a_result_combined_from_separate_searches(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The joint search can draw both earlier winners together after its startup trials."""
+    trainer, launches = write_xy_trainer(tmp_path)
+    axis = FloatParam(type="float", low=3.1, high=4.1)
+
+    def search(*keys: str) -> Phase:
+        return Phase(
+            name="p",
+            gpu_policy="none",
+            n_trials=3,
+            sampler=Sampler(type="tpe", seed=7, n_startup_trials=2),
+            search_space={key: axis for key in keys},
+        )
+
+    def experiment(*phases: Phase) -> Experiment:
+        return make_experiment(
+            persistent=tmp_path,
+            trainer=trainer,
+            trainer_config={"x": 0, "y": 0},
+            metric=json_key_metric("loss"),
+            phases=list(phases),
+        )
+
+    point = {key: run_experiment(experiment(search(key)))["p"].params[key] for key in ("x", "y")}
+    fixed = Phase(name="q", gpu_policy="none", n_trials=1, fixed_overrides=point)
+    donor = run_experiment(experiment(fixed))["q"]
+    joint = experiment(fixed, search("x", "y"))
+    lines = _preview(joint, tmp_path, caplog)
+    winner = run_experiment(joint)["p"]
+    after = launches.read_text().splitlines()
+    assert len(after) == len(set(after)) == 9
+    assert winner.attempt_id == donor.attempt_id
+    assert "p  would launch 2 to 3 trials, depending on the values its sampler draws" in lines
+    assert run_experiment(joint)["p"].attempt_id == winner.attempt_id
+    assert launches.read_text().splitlines() == after
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize("rank_changes", [False, True], ids=["same-ranking", "changed-ranking"])
 @pytest.mark.parametrize("retest_by", ["sibling", "parent", "sibling-after-dropping-axis"])
 def test_a_continuous_tpe_retest_can_fill_a_draw_after_startup(

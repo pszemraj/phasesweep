@@ -463,7 +463,7 @@ def kept_attempts(
             measurements=each.measurements,
             lent=not each.continued,
             unasked=each.unasked,
-            retested=each.retested,
+            baseline=each.baseline,
         )
         for each in lending.attempts
         if each.owner.trial.user_attrs[ATTEMPT_ID_ATTR] not in present

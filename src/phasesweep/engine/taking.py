@@ -105,8 +105,8 @@ class LentAttempt(NamedTuple):
     measurements: Sequence[GateMeasurement] = ()
     #: Whether it belongs to the phase's own search under a former name, which preserves its trial spending and interrupted draws.
     continued: bool = False
-    #: Whether this phase previously sampled the offered continuous values under another input.
-    retested: bool = False
+    #: An ordinary inherited or trainer baseline, independent of adaptive draws.
+    baseline: bool = False
 
 
 class Lending(NamedTuple):
@@ -129,7 +129,7 @@ def draws_by_result(
 ) -> bool:
     """Say whether results to come decide which known points the sampler draws.
 
-    A seeded search can revisit a point it once sampled and another phase retested. An ordinary baseline leaves all workers free, whoever trained it.
+    A seeded search can reproduce a point even when it never drew all its coordinates together. An ordinary baseline leaves all workers free, whoever trained it.
 
     :param Phase phase: The phase.
     :param Iterable[LentAttempt | _Candidate] | None lenders: Candidates offering results, or None for the sampler alone.
@@ -141,7 +141,7 @@ def draws_by_result(
         return True
     return phase.sampler.seed is not None and (
         lenders is None
-        or any(each.retested and taken_from(each.owner.trial) is not None for each in lenders)
+        or any(not each.baseline and taken_from(each.owner.trial) is not None for each in lenders)
     )
 
 
@@ -277,22 +277,20 @@ def lend(
         for attempt, params, unasked in matches
     )
     attempts = [each for each in lent if each is not None]
-    if attempts and draws_by_result(phase) and distinct_trials(phase) is None:
-        # A seed can reproduce a continuous point even if a fixed choice moved
-        # out of the search. drawn_params already checked the full trainer input.
-        continuous = [key for key, param in phase.search_space.items() if param.size() is None]
-
-        def point(row: optuna.trial.FrozenTrial) -> tuple[object, ...]:
-            """Project a draw onto the current continuous axes."""
-            return tuple(row.params.get(key) for key in continuous)
-
-        # The seed follows the name even when a different search used it.
-        sampled = {
-            point(row)
-            for study in (*lineage.by_phase.get(phase.name, ()), *former)
-            for row in study.get_trials(deepcopy=False)
-        }
-        attempts = [each._replace(retested=point(each.owner.trial) in sampled) for each in attempts]
+    if start is not None and draws_by_result(phase) and distinct_trials(phase) is None:
+        # Before a phase has sampled anything, an ancestor may also have trained
+        # the trainer default that the parent replaced on the way to this start.
+        base = None
+        history_by_name = (*lineage.by_phase.get(phase.name, ()), *former)
+        if not any(study.get_trials(deepcopy=False) for study in history_by_name):
+            base = inherited_start(phase, inherited_baselines(experiment, phase, {}))
+        attempts = [
+            each._replace(
+                baseline=_starts_at(start, each.owner.trial.params)
+                or _starts_at(base, each.owner.trial.params)
+            )
+            for each in attempts
+        ]
     # Also those that only an earlier search of the phase went on from.
     held = {
         each.owner.study.study_name
