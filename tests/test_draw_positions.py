@@ -38,6 +38,7 @@ from tests.conftest import (
     make_experiment,
     phase_trials,
     trial_outcome,
+    write_counting_trainer,
     write_launching_trainer,
 )
 
@@ -301,6 +302,36 @@ def test_a_finite_search_never_draws_a_configuration_twice(
 
     drawn = [params for _, params in _finished_draws(study)]
     assert len(drawn) == len(set(drawn)) == target
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("low", "high", "step", "points"),
+    [
+        (0.9, 0.90000002, 1e-8, [0.9, 0.90000001, 0.90000002]),
+        # Optuna accepts the float sum at the upper bound but rejects the decimal endpoint.
+        (0.99899999, 0.998999995, 5e-9, [0.99899999, 0.9989999949999999]),
+    ],
+)
+def test_rereading_fine_steps_keeps_each_draw(
+    tmp_path: Path, low: float, high: float, step: float, points: list[float]
+) -> None:
+    """A metric edit reuses every sampled step even when one float ulp exceeds the step tolerance."""
+    trainer, launches = write_counting_trainer(tmp_path)
+    original = make_experiment(
+        persistent=tmp_path,
+        trainer=trainer,
+        gpu_policy="none",
+        n_trials=len(points),
+        metric=json_key_metric("loss"),
+        search_space={"y": FloatParam(type="float", low=low, high=high, step=step)},
+    )
+    run_experiment(original)
+    assert sorted(row.params["y"] for row in phase_trials(original)) == points
+
+    edited = original.model_copy(update={"metric": json_key_metric("loss2")})
+    run_experiment(edited)
+    assert len(launches.read_text().splitlines()) == len(points)
 
 
 def test_a_finite_search_replaces_only_a_repeated_draw() -> None:

@@ -112,8 +112,8 @@ class FloatParam(_RangeParam):
     def sampled_point(self, value: float) -> float | None:
         """Normalize a sampler's floating-point proposal to the configured lattice.
 
-        Optuna's float arithmetic can miss the decimal step. Use its step tolerance before a
-        proposal is stored or launched. Explicit inputs keep their exact values.
+        Optuna adds a whole number of steps in float arithmetic. Prefer the decimal
+        point unless Optuna itself rejects that spelling. Explicit inputs stay exact.
 
         :param float value: A sampler's proposed float.
         :return float | None: The matching point, or None outside the space.
@@ -121,9 +121,16 @@ class FloatParam(_RangeParam):
         if self.step is None:
             return value if self.low <= value <= self.high else None
         offset = Fraction(str(value)) - Fraction(str(self.low))
-        point = self.value_at(round(offset / Fraction(str(self.step))))
-        close = value == point or abs(value - point) < 1e-8 * self.step
-        return point if close and self.low <= point <= self.high else None
+        index = round(offset / Fraction(str(self.step)))
+        point = self.value_at(index)
+        if not self.low <= point <= self.high:
+            return None
+        if value == point:
+            return point
+        if value == self.low + index * self.step and self.low <= value <= self.high:
+            # FloatDistribution checks the distance in steps, not in units of the value.
+            return point if abs((point - self.low) / self.step - index) < 1e-8 else value
+        return point if abs(value - point) < 1e-8 * self.step else None
 
 
 class IntParam(_RangeParam):
