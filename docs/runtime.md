@@ -601,7 +601,7 @@ A child draws the inherited configuration first if every starting value matches 
 
 Two trials have the same input when all of these match:
 
-- **Values:** the trainer config with every override applied, whether a value was set, fixed, inherited, searched or a repeat value. Numeric zeros match across types and signs. All other values match at full precision and retain their types. A trainer's implicit default never matches a value set explicitly. See [phase composition](config.md#phase-composition) for warnings about types and missing defaults.
+- **Values:** the trainer config with every override applied, whether a value was set, fixed, inherited, searched or a repeat value. Numeric zeros match across types and signs, including when resuming a phase after changing `0` to `-0.0` in `trainer_config`. All other values match at full precision and retain their types. A trainer's implicit default never matches a value set explicitly. See [phase composition](config.md#phase-composition) for warnings about types and missing defaults.
 - **Launch:** `trial_command`, `override_format`, `execution`, `provenance`, the GPU policy and the device count under `whole_node`. The GPU indices can differ.
 - **Environment:** the [tracked environment](#resolve-a-changed-study-or-trainer-environment). When only that differs, the configuration trains again, and the plan and the run name the variable with its old and new value.
 

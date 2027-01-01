@@ -190,6 +190,31 @@ def test_a_target_below_the_finished_trials_keeps_them_and_launches_nothing(tmp_
 
 
 @pytest.mark.integration
+def test_resuming_matches_numeric_zeros_in_the_trainer_config(tmp_path: Path) -> None:
+    """The same phase shares the numeric zero rule with a phase borrowing its result."""
+    trainer, launches = write_launching_trainer(tmp_path, 'out.write_text(json.dumps({"loss": 1}))')
+
+    def config(value: JsonValue) -> Experiment:
+        return make_experiment(
+            persistent=tmp_path,
+            trainer=trainer,
+            trainer_config={"optimizer": {"lr": value, "schedule": [value]}},
+            metric=json_key_metric("loss"),
+            n_trials=1,
+        )
+
+    winner = run_experiment(config(0))["p"]
+    for value in (-0.0, 0.0, 0):
+        edited = config(value)
+        run_experiment(edited, dry_run=True)
+        assert run_experiment(edited)["p"].attempt_id == winner.attempt_id
+    for other in (False, 1):
+        with pytest.raises(StudyFingerprintMismatchError, match="trainer_config.optimizer.lr"):
+            run_experiment(config(other))
+    assert count_launches(launches) == 1
+
+
+@pytest.mark.integration
 def test_a_base_value_every_trial_overrides_is_outside_the_study_identity(tmp_path: Path) -> None:
     """A trainer_config value a phase searches or inherits in every trial reaches none of its trials, so editing it continues every study and keeps the published result current; a base value a trial receives still refuses."""
     original = _two_phase_experiment(

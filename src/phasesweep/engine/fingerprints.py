@@ -1199,6 +1199,11 @@ def _judge_record(
             **payload,
             "trainer_config": without_replaced(json_object(payload["trainer_config"]), moved),
         }
+    # Compare numeric zeros as a phase borrowing the same trainer config would.
+    from phasesweep.engine.trainings import same_trainer_value
+
+    if same_trainer_value(aligned["trainer_config"], payload["trainer_config"]):
+        aligned["trainer_config"] = payload["trainer_config"]
     changes = _changed_payload_keys(aligned, payload)
     if not trials or not changes:
         return _IdentityVerdict(fingerprint, fresh)
