@@ -105,7 +105,7 @@ class LentAttempt(NamedTuple):
     measurements: Sequence[GateMeasurement] = ()
     #: Whether it belongs to the phase's own search under a former name, which preserves its trial spending and interrupted draws.
     continued: bool = False
-    #: An ordinary inherited or trainer baseline, independent of adaptive draws.
+    #: Whether this input is the inherited starting point.
     baseline: bool = False
 
 
@@ -129,7 +129,7 @@ def draws_by_result(
 ) -> bool:
     """Say whether results to come decide which known points the sampler draws.
 
-    A seeded search can reproduce a point even when it never drew all its coordinates together. An ordinary baseline leaves all workers free, whoever trained it.
+    A seeded search can reproduce a point even when it never drew all its coordinates together. The starting point leaves all workers free, whoever trained it.
 
     :param Phase phase: The phase.
     :param Iterable[LentAttempt | _Candidate] | None lenders: Candidates offering results, or None for the sampler alone.
@@ -278,18 +278,10 @@ def lend(
     )
     attempts = [each for each in lent if each is not None]
     if start is not None and draws_by_result(phase) and distinct_trials(phase) is None:
-        # Before a phase has sampled anything, an ancestor may also have trained
-        # the trainer default that the parent replaced on the way to this start.
-        base = None
-        history_by_name = (*lineage.by_phase.get(phase.name, ()), *former)
-        if not any(study.get_trials(deepcopy=False) for study in history_by_name):
-            base = inherited_start(phase, inherited_baselines(experiment, phase, {}))
+        # Only the actual start is independent of later scores. A parent can override a
+        # measured trainer default that the adaptive sampler will draw again.
         attempts = [
-            each._replace(
-                baseline=_starts_at(start, each.owner.trial.params)
-                or _starts_at(base, each.owner.trial.params)
-            )
-            for each in attempts
+            each._replace(baseline=_starts_at(start, each.owner.trial.params)) for each in attempts
         ]
     # Also those that only an earlier search of the phase went on from.
     held = {

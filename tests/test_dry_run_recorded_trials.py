@@ -265,6 +265,45 @@ def test_mixed_gate_results_can_reject_a_replacement_and_still_launch(
 
 
 @pytest.mark.integration
+def test_tpe_can_return_to_a_trainer_default_overridden_by_the_parent(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A measured default can fill a later adaptive draw when the child starts elsewhere."""
+    trainer, launches = write_xy_trainer(tmp_path)
+    parent = Phase(name="parent", gpu_policy="none", n_trials=1, fixed_overrides={"x": 0.5})
+    child = Phase(
+        name="child",
+        gpu_policy="none",
+        inherits=["parent"],
+        n_trials=3,
+        sampler=Sampler(type="tpe", seed=7, n_startup_trials=2),
+        search_space={"x": FloatParam(type="float", low=0, high=1)},
+    )
+    pilot = make_experiment(
+        persistent=tmp_path, trainer=trainer, metric=json_key_metric("loss"), phases=[parent, child]
+    )
+    point = run_experiment(pilot)["child"].params["x"]
+    assert phase_trials(pilot, "child")[2].params["x"] == point
+    before = count_launches(launches)
+    base = Phase(name="base", gpu_policy="none", n_trials=1)
+    staged = make_experiment(
+        workdir=tmp_path / "second",
+        storage="auto",
+        trainer=trainer,
+        metric=json_key_metric("loss"),
+        trainer_config={"x": point},
+        phases=[base, parent],
+    )
+    saved = run_experiment(staged)["base"]
+    joint = staged.model_copy(update={"phases": [base, parent, child]})
+    lines = _preview(joint, tmp_path, caplog)
+    winner = run_experiment(joint)["child"]
+    assert count_launches(launches) - before == 3
+    assert winner.attempt_id == saved.attempt_id
+    assert any("child  would launch 1 to 2 trials" in line for line in lines)
+
+
+@pytest.mark.integration
 def test_tpe_can_draw_a_result_combined_from_separate_searches(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:

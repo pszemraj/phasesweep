@@ -37,7 +37,7 @@ from tests.conftest import (
     write_experiment_config,
     write_trainer,
 )
-from tests.plan_helpers import plan_total
+from tests.plan_helpers import plan_lines, plan_total
 from tests.recovery_helpers import PhasesweepRuns
 
 pytestmark = pytest.mark.integration
@@ -1442,7 +1442,7 @@ def test_chained_search_launches_at_once(
     sampler: str,
     parent: str,
 ) -> None:
-    """Both workers stay busy whether the parent trained its winner, took it or changed the baseline."""
+    """Both workers launch together. Only a second saved input calls for a check between batches."""
     caplog.set_level(logging.INFO)
     phases = [_range("x", 0, 1)]
     if parent != "direct":
@@ -1487,8 +1487,12 @@ def test_chained_search_launches_at_once(
     run_experiment(both, dry_run=True)
     run_experiment(both)
 
-    assert batches == [11]
-    assert "would launch 11 trials" in plan_total(caplog)
+    if parent == "changed":
+        assert batches == [2, 2, 2, 2, 2, 1]
+        assert any("width  would launch 10 to 11 trials" in line for line in plan_lines(caplog))
+    else:
+        assert batches == [11]
+        assert "would launch 11 trials" in plan_total(caplog)
     assert len(sweep.launches()) - before == 11
 
 
