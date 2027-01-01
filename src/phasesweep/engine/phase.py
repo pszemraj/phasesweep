@@ -49,6 +49,7 @@ from phasesweep.engine.launch_environment import (
     _launch_preflight,
     _left_training,
     checkpoint_from_elsewhere,
+    same_cohort,
     warn_unset_listed,
 )
 from phasesweep.engine.ledger import (
@@ -565,6 +566,7 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
             attempt_id=attempt_id,
             recovered=frozenset(_cleanup_recovered_trial_numbers(run.study)),
             attempts=attempts,
+            continues=lambda source: same_cohort(run.environment_identity, source),
         )
         reusing_directory = directory.opener_attempt_id != attempt_id
         earlier_attempts: tuple[tuple[str, str], ...] = ()

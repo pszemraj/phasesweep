@@ -111,6 +111,7 @@ from phasesweep.engine.study_policy import (
 from phasesweep.engine.taking import NOTHING_LENT, Lending, counted_takes, draws_by_result, lend
 from phasesweep.engine.trainings import NO_PARENT, ParentLayer, TrainingPool, training_pool
 from phasesweep.engine.trial import EnvironmentIdentity, _environment_identity
+from phasesweep.engine.trial_dirs import numbered_trials, retry_sources
 from phasesweep.errors import PhaseSweepError
 from phasesweep.plan_report import PhaseOutlook
 from phasesweep.run_report import nothing_to_run_clauses, rerun_clause
@@ -530,6 +531,7 @@ def _preview_recorded(
         reruns,
         finished,
         out,
+        study=study,
         least=remaining,
         reached=reached,
         open_takes=addressed.open_takes,
@@ -702,6 +704,7 @@ def _preview_adoption(
         _pending_reruns(study, phase, _experiment_dir(experiment), plan.later)[:most],
         own,
         out,
+        study=study,
         least=launching,
         reached=reached and not stops,
         open_takes=addressed.open_takes,
@@ -1102,6 +1105,7 @@ def _preview_launches(
     finished: int,
     out: PhaseOutlook,
     *,
+    study: optuna.Study | None,
     least: int,
     reached: bool,
     open_takes: int,
@@ -1119,6 +1123,7 @@ def _preview_launches(
     :param Sequence[optuna.trial.FrozenTrial] reruns: The trials that launches resume or retry.
     :param int finished: Trials that already count toward the target, none of them in ``taken``.
     :param PhaseOutlook out: Receives the verdict and the example command.
+    :param optuna.Study | None study: Study holding earlier attempts of the reruns, if any.
     :param int least: Fewest launches among the re-read outcomes that let the run proceed.
     :param bool reached: Whether every outcome lets the run reach those launches.
     :param int open_takes: The most launches that a value yet to be selected or drawn can make needless.
@@ -1165,6 +1170,13 @@ def _preview_launches(
     environment = _environment_identity(experiment, phase.name)
     # A run that only waits for its trainers launches none of these, and refuses if one left nothing.
     over = [row for row in reruns if not same_cohort(environment, row)]
+    if over and study is not None:
+        trials = numbered_trials(study.get_trials(deepcopy=False))
+        over = [
+            row
+            for row in over
+            if not any(same_cohort(environment, source) for source in retry_sources(trials, row))
+        ]
     if over and launches > surviving:
         numbers = and_list([str(row.number) for row in over])
         where = f"trial {numbers} in a new directory"

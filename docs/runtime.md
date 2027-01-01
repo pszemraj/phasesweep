@@ -95,7 +95,7 @@ Prune keeps a directory while any study still needs it:
 
 - **Winners,** saved and current, and the members of incomplete repeat groups.
 - **Trials outside the bounds, in every phase, while the bounds may be withholding a phase's winner,** at its target or stopped by its failure limit. The bounds are the experiment's, so a corrected one judges the trials of its parents again too. Once every phase has a winner they are deleted like other losers, except in a repeat group that still lacks a result.
-- **Work that could resume,** such as an interrupted trial or a failed one that no current score replaces.
+- **Work that could resume,** including unfinished attempts under earlier environments while the draw still needs a retry.
 - **A trial that another phase [reuses](#reuse-the-parents-result),** while that phase can still take it, also after a raise of its `n_trials`, or selects it as a winner. For a possible match in a seeded continuous search, a stored result permits pruning unless the taking phase still needs to read an artifact gate. The keep row gives the reason of the phase that trained it when it has one, such as `current winner`, and otherwise starts with `for phase <name>:`.
 - **Another finished attempt at a kept trial's [input](#reuse-the-parents-result),** whatever keeps that trial, a link or symlink included. A retry can win without a file that the attempt it replaced saved, and a phase whose gate requires that file takes the earlier attempt.
 - **Trials of an omitted phase,** including directories it took from another phase before an interruption. After a rename, run the new config first. Prune lists the directories the renamed phase took over under its current name and keeps their original paths. It protects the winners of other readings under the former name, including readings interrupted before publication.
@@ -507,7 +507,7 @@ Each trial stores the [tracked environment](config.md#trainer-contract) in plain
 
 PhaseSweep checks [which trials bind the environment](invariants.md#12-a-persistent-study-holds-one-environment-cohort) before a launch. Finished training counts even if another phase supplied the result or the original reading failed. An interrupted trainer may have left a [checkpoint](#interrupted-trials-rerun). If a refusal names its directory, inspect the contents. Delete the directory and run again only if it holds nothing worth continuing, such as a copy of the trainer's config.
 
-If the trainer itself failed because a variable in `execution.inherit_env` was missing or wrong, correct it, raise `n_trials` as instructed and run again. The dry run shows that the retry starts at step 0 in a fresh directory to avoid continuing under a different environment.
+If the trainer itself failed because a variable in `execution.inherit_env` was missing or wrong, correct it, raise `n_trials` as instructed and run again. The dry run flags a fresh start when the previous trainer used a different environment and no earlier attempt matches. Restoring a tracked value lets the retry continue the latest unfinished attempt with the same environment.
 
 If only some measured trials recorded a variable, adding it back to `inherit_env` cannot make them agree. This includes trials carried from another reading, even when they fill a raised target and nothing would launch. Keep it in `execution.passthrough_env` if it does not affect results. Otherwise start a new `experiment`.
 

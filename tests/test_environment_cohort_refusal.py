@@ -22,6 +22,7 @@ from phasesweep.engine.errors import (
 )
 from phasesweep.engine.launch_environment import _validate_environment_cohort
 from phasesweep.engine.paths import _experiment_dir
+from phasesweep.engine.prune import prune_trial_directories
 from phasesweep.engine.state import (
     TRAINER_ENV_ATTR,
     TRAINER_ENV_DIGEST_ATTR,
@@ -484,6 +485,44 @@ def test_a_failed_trials_checkpoint_never_continues_in_another_environment(
     first, retry = phase_trials(listed(2), "p")
     assert (winner.trial_number, winner.metric) == (1, 0.5)
     assert first.user_attrs[TRIAL_DIR_ATTR] != retry.user_attrs[TRIAL_DIR_ATTR]
+
+
+def test_restoring_the_environment_resumes_its_own_checkpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A retry under another dataset leaves the first dataset's work available when restored."""
+    trainer, launches = write_launching_trainer(
+        tmp_path,
+        """
+        checkpoint = out.parent / "last.ckpt"
+        start = int(checkpoint.read_text()) if checkpoint.exists() else 0
+        if launch <= 2:
+            checkpoint.write_text("90" if os.environ["DATASET"] == "a" else "20")
+            raise SystemExit(1)
+        out.write_text(json.dumps({"loss": 100 - start}))
+        """,
+    )
+    monkeypatch.setenv("PATH", _REAL_PATH)
+    for target, dataset in enumerate(("a", "b"), 1):
+        monkeypatch.setenv("DATASET", dataset)
+        with pytest.raises(PhaseSweepError, match="has no winner"):
+            run_experiment(_one_cell(tmp_path, trainer, target))
+
+    prune_trial_directories(
+        _one_cell(tmp_path, trainer, 2), planned=lambda _: None, deleted=lambda *_: None
+    )
+    monkeypatch.setenv("DATASET", "a")
+    restored = _one_cell(tmp_path, trainer, 3)
+    with caplog.at_level(logging.INFO):
+        run_experiment(restored, dry_run=True)
+    winner = run_experiment(restored)["p"]
+    assert winner.metric == 10
+    first, other, retry = phase_trials(restored, "p")
+    assert first.user_attrs[TRIAL_DIR_ATTR] != other.user_attrs[TRIAL_DIR_ATTR]
+    assert retry.user_attrs[TRIAL_DIR_ATTR] == first.user_attrs[TRIAL_DIR_ATTR]
+    assert "in a new directory" not in " ".join(plan_lines(caplog))
+    assert run_experiment(restored)["p"].attempt_id == winner.attempt_id
+    assert count_launches(launches) == 3
 
 
 def _resume_after_dataset_refusal(
