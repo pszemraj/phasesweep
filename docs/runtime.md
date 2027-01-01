@@ -613,7 +613,7 @@ For a new draw, the sampler decides which results from other searches count. Whe
 
 #### Rename, split or merge a search
 
-PhaseSweep compares successive configs to [identify renamed phases](invariants.md#55-an-edit-says-once-which-phase-each-phase-was). With matching [trainer inputs](#reuse-the-parents-result), a renamed phase continues from its finished results, spent failures, interrupted trials and surviving trainers. You can rename `lr` to `rate` while changing the sampler or widening the range. You can also rename it to `lr_coarse` and keep `lr` for a narrower range, or rename it to `lr_adam` and use `lr` for another optimizer.
+PhaseSweep compares successive configs to [identify renamed phases](invariants.md#55-an-edit-says-once-which-phase-each-phase-was). With matching [trainer inputs](#reuse-the-parents-result), a renamed phase continues from its finished results, spent failures, interrupted trials and surviving trainers. If you rename a phase while correcting an environment variable that caused a trainer to exit with an error, raise `n_trials` to retry a spent trial. The retry can only continue a checkpoint from a matching environment. You can rename `lr` to `rate` while changing the sampler or widening the range. You can also rename it to `lr_coarse` and keep `lr` for a narrower range, or rename it to `lr_adam` and use `lr` for another optimizer.
 
 If you remove `phase1` and renumber `phase2` and `phase3`, each keeps its trials even if you restore `phase1` later. Two overlapping grids can each gain a cell and keep their own trials, even if one widens to the other's old range. You can comment out an optimizer's branch for one run and resume it from its trials and checkpoints when you put it back.
 
