@@ -184,7 +184,7 @@ Versions already uploaded to PyPI cannot be replaced; duplicate uploads fail vis
 - `phasesweep.run_report` builds the [live run report](runtime.md#following-a-run). Progress blocks and `PhaseWarning` records share a one-line representation for `run.log` and a width-aware console rendering. A warning about a phase or one of its trials is a `PhaseWarning` (`runtime/terminal.py`), logged at `WARNING` by whichever layer finds it; a warning about the whole experiment, the ledger file, the lock or the machine stays a plain record. A supervisor with no phase context returns notices for `launch_trial` to log. The CLI writes the banner and closing report directly.
 - `phasesweep.plan_report` renders [validation and dry-run reports](runtime.md#validate-and-preview).
 - `phasesweep.errors`: the shared operator-facing error taxonomy and the wording that several refusals share.
-- `phasesweep.formats`: every persisted-format version constant, grouped by where the record lives (Optuna ledger, artifact root, attempt directories, MCP state) under the front-door stamp that guards it. It imports nothing from PhaseSweep. The guardian (`runtime/supervisor.py`) runs without the package, so the controller passes it the lifecycle record's version on its command line.
+- `phasesweep.formats` defines the persisted-format versions. Internal records are grouped under their front-door stamp for the Optuna ledger, artifact tree or MCP state. The objective envelope has its own public version, described under [Reporting an objective](config.md#reporting-an-objective). The module imports nothing from PhaseSweep. The guardian (`runtime/supervisor.py`) runs without the package, so the controller passes it the lifecycle record's version on its command line.
 - `phasesweep._metadata`: `__version__`, read from the installed distribution's metadata.
 - `phasesweep.examples`: the toy trainers `fake_train` and `mlflow_train`, which the templates and examples run as the `phasesweep-fake-train` and `phasesweep-mlflow-train` console scripts.
 - Packaged data: `templates/` (the `init` templates), `config_reference.yaml` (parsed by `config/reference.py`, which expands its shared blocks into every key path for `explain`, `explain_config`, typo suggestions and validation hints), and `mcp/agent_prompt.md` (the agent guide that the MCP `get_guide` tool and `phasesweep_run_and_monitor` prompt return).
@@ -227,36 +227,38 @@ Within `phasesweep.engine`, responsibilities map to modules as follows:
 
 `mcp.recovery.recover_run` implements [operator recovery](mcp.md#run-state-and-recovery); the CLI owns its arguments and rendering.
 
-The run [claims the ledger](invariants.md#lock-and-ledger-order) before checking for [surviving trainers](invariants.md#54-a-run-waits-for-a-killed-runs-trainers-before-recovery). The artifact root's binding determines [when the run checks trainer readiness](invariants.md#11-only-work-claims-a-generation-after-every-check-that-could-refuse-it).
+The CLI and detached MCP runner both enter `run.run_experiment`. The artifact root's binding determines [when the run checks trainer readiness](invariants.md#11-only-work-claims-a-generation-after-every-check-that-could-refuse-it). If there are registered attempts or a recorded child phase to run, PhaseSweep replays the plan to check refusals and parent selections before recovery. It [waits for surviving trainers](invariants.md#54-a-run-waits-for-a-killed-runs-trainers-before-recovery) whose work can count and stops those it no longer needs.
 
 ```mermaid
 flowchart TD
-    cli["CLI or detached MCP runner"] --> run["run.run_experiment"]
-    run --> locks["take experiment lock and check the host sweep guard"]
-    locks --> ledger["validate and claim the ledger"]
-    ledger --> readiness["check trainer readiness for reachable phases without studies if the root is bound"]
-    readiness --> left{"registered attempts?"}
-    left -->|yes| wait["check refusals, stop unused trainers and await the ones the run needs"]
-    wait --> preflight["recover attempts and check continuation"]
-    left -->|no| preflight
-    preflight --> phase["phase._run_phase"]
-    phase --> retained["reuse matching trials and re-read retained evidence as needed"]
-    retained --> work{"trials to launch?"}
-    work -->|yes| claim["pass launch checks and claim the generation once"]
-    work -->|no| select
-    claim --> optimize["Optuna optimize"]
-    optimize --> launch["supervise trainer"]
-    launch --> evidence["read configured scalar and gates"]
-    evidence --> select["select feasible winner"]
-    select --> next{"more phases?"}
-    next -->|yes| phase
-    next -->|no| changed{"claimed, or no matching publication?"}
-    changed -->|yes| generation["claim if needed and write immutable generation"]
-    changed -->|no| replay["reuse the matching publication and restore it as current if needed"]
-    generation --> prepare["prepare an MCP snapshot when applicable"]
-    prepare --> pointer["commit last-successful pointer"]
-    pointer --> snapshot["record the MCP publication receipt when applicable"]
+    accTitle: From trainer readiness to publication
+    tree["New tree only<br/>Check trainer readiness"] --> lock["Take experiment lock<br/>Check host sweep guard"]
+    lock --> ledger["Validate and claim ledger"]
+    ledger --> bound["Bound tree only<br/>Check new phases in reach"]
+    bound --> recover["Check the plan<br/>Settle surviving trainers<br/>Verify continuation"]
+    recover --> phases["Run phases in order<br/>Pass winners to children"]
+    phases --> changed{"No generation claimed<br/>and publication matches?"}
+    changed -->|Yes| replay["Replay the publication<br/>Make it current if needed"]
+    changed -->|No| write["Claim if needed<br/>Publish a new generation"]
 ```
+
+Within `phase._run_phase`, [reuse](runtime.md#reuse-the-parents-result) can fill the target before any launch. When the next draw depends on earlier scores, `launch_batch` can limit how many trials Optuna runs at once. After a bounded batch, PhaseSweep checks again for matching saved inputs before spending another slot.
+
+```mermaid
+flowchart TD
+    accTitle: When a phase needs to launch a trainer
+    reuse["Take matching results<br/>Re-read as needed"] --> work{"More trials needed?"}
+    work -->|No| select["Select the feasible winner"]
+    work -->|Yes| claim["Check launch requirements<br/>Claim the generation once"]
+    claim --> batch["Choose the batch size<br/>Run trials with Optuna"]
+    batch --> evidence["Supervise trainers<br/>Read scores and gates"]
+    evidence -->|Target met| select
+    evidence -->|Bounded batch, work left| check["Recheck saved inputs"]
+    check -->|Slots remain| batch
+    check -->|Target met| select
+```
+
+A run [claims the ledger](invariants.md#lock-and-ledger-order) before recovery. It claims a generation only when it needs to launch a trial or publish a changed result. For a new publication, the MCP runner prepares its snapshot before the last-successful pointer changes and records the publication receipt afterwards.
 
 ## Test map
 
@@ -482,4 +484,4 @@ A finding on a hand-made state is declined as a class and needs no entry of its 
 - **Treating every occurrence of the same continuous value as one draw.** A long CMA-ES search can converge to the same float twice. Rereading its results under another metric must keep both independent scores and checkpoints. Only a retry shares the original draw's position. See [how a changed reading uses kept evidence](invariants.md#36-a-changed-reading-setting-re-reads-kept-evidence-and-never-retrains).
 - **Combining searches on a reused name alone.** Switching every searched key and the phase name in one edit gives no evidence that the two phases are the same. If `p` searches `x`, then `r` searches `y`, restoring the `x` search as `r` follows the original `p`. Counting the `y` trials unasked would also give a renumbered phase trials of the one it replaced. [Matching phases](invariants.md#55-an-edit-says-once-which-phase-each-phase-was) still lets the sampler take matching results when it draws them.
 - **Treating a lower target as a request to train again.** Narrowing six values at `n_trials: 6` to three at `n_trials: 4` lowers the target. It can discard spent trials from the threshold for the next raise, but a failed reading still needs [a raise or a corrected reading](runtime.md#retry-fixed-configurations-and-grids). This also keeps a raise spent on an earlier expansion from paying for a retry when the expansion is undone.
-- **Limiting result-dependent reuse to finite searches.** A seeded continuous search can draw an input another phase retested after the original search was removed. Restoring the search can reuse that measurement. A phase with only parent baselines it never sampled can keep launching trials without waiting for a batch to finish.
+- **Limiting result-dependent reuse to finite searches.** A seeded continuous search can draw a saved input from another phase even if it never sampled those coordinates together. A phase with only an inherited starting point or an initial trainer baseline can keep launching trials without waiting for a batch to finish.

@@ -10,39 +10,25 @@ Module names are relative to `phasesweep`. Test paths start at the repository ro
 
 `engine.ledger` alone constructs Optuna storage. Its configured-ledger handles prove the preceding checks ran. `open_registry_study` instead validates and repairs the tree's own ledger for a registered attempt ([invariant 49](#49-a-trees-recovery-writes-only-the-journal-the-tree-is-bound-to)). [Development](development.md#quality-gates) describes the contract checks.
 
+The chart follows persistent storage. `status` briefly probes existing locks with a shared lock. Only runs and confirmed recovery take the experiment lock for the operations shown. Inspection never claims a ledger.
+
 ```mermaid
 flowchart TD
-    run["run: CLI or MCP runner"] --> lock["experiment lock"]
-    recover["recover-run"] -->|"confirmed"| lock
-    recover -->|"inspection, holds no lock"| check
-    reads["status, show-winners, MCP reads"] -->|"holds no lock"| check
-    lock --> check
-    subgraph validate["validate_ledger: writes nothing"]
-        check["artifact-root binding check"] --> scan["ledger format scan<br/>unreadable is tolerated only on a bound tree"]
-    end
-    scan --> handle["ValidatedLedger<br/>records whether the scan completed"]
-    handle -->|"read paths stop here"| ro["read_every_phase_study<br/>phase unavailable if the scan did not complete"]
-    handle -->|"recover-run, never claims; repairs first when confirmed"| existing["open_existing_studies<br/>refuses a scan that did not complete"]
-    handle -->|"run"| rescan
-    subgraph claim["claim_ledger"]
-        rescan["strict rescan if the scan did not complete"] --> repair["cut a partial final journal record<br/>under the PhaseSweep inode lock"]
-        repair --> discover["load all existing studies of configured phases"]
-        discover --> publication["check publication and its required study history"]
-        publication --> roots["check each loaded study's root before any binding or claim"]
-        roots --> recheck["re-check the tree binding is unchanged"]
-        recheck --> mkdir["create the ledger's directory"]
-        mkdir --> bind["write the tree binding if unbound"]
-        bind --> claimst["claim empty studies for this root"]
-    end
-    claimst --> claimed["ClaimedLedger"]
-    claimed --> pre["environment and continuation preflight"]
-    pre --> open["open_phase_study: open or create the study that runs trials"]
-    open --> gen["generation claim at first launch or for a changed publication"]
-    check -.->|"tree names another ledger"| refused["refused before binding or claim"]
-    scan -.->|"wrong format, or on an unbound tree unreadable or holding trials run in it"| refused
-    publication -.->|"unusable publication or missing study history"| refused
-    roots -.->|"a study names another root"| refused
+    accTitle: Ledger validation, inspection and mutation order
+    writer["Run or confirmed recovery"] --> lock["Take the experiment lock"]
+    lock --> validate
+    reader["Status, winners, MCP reads<br/>or recovery inspection"] --> validate
+    validate["validate_ledger<br/>Check binding and format"] --> handle["ValidatedLedger"]
+    handle -->|Read| read["read_every_phase_study<br/>Incomplete scan: unavailable"]
+    handle -->|Recovery| recover["open_existing_studies<br/>Incomplete scan: refuse"]
+    handle -->|Run| rescan["claim_ledger<br/>Rescan if incomplete"]
+    rescan --> repair["Repair a partial journal tail<br/>Load existing studies"]
+    repair --> check["Verify published history<br/>Check study roots<br/>Recheck binding"]
+    check --> bind["Create journal directory<br/>Bind tree and study roots"]
+    bind --> claimed["ClaimedLedger<br/>Check continuation"]
 ```
+
+Only a [bound tree](#2-validation-writes-nothing) can pass validation with an incomplete scan. Confirmed recovery repairs a partial tail before opening studies. A run refuses a conflicting binding, incompatible ledger, missing publication history or mismatched study root before writing a binding or claiming studies. The [generation claim](#11-only-work-claims-a-generation-after-every-check-that-could-refuse-it) comes later, at the first launch or when publishing changed winners without a launch.
 
 #### 1. Mutations hold the experiment lock
 
@@ -695,7 +681,7 @@ Seeded random with repeats whose target leaves part of the space undrawn has the
 
 **Which attempt scores a draw.** `engine.optuna.DrawHistory.draw_keys` identifies a draw by its parameters and, when a continuous sampler converges to the same float, its occurrence. Retries share a position. Independently sampled draws each keep their score and checkpoint (`tests/test_draw_positions.py::test_rereading_converged_draws_keeps_each_result`). When a grid takes several independent scores at one input, `engine.optuna.DrawHistory.cell` identifies one cell for the target, the retry advice and the retry queue. A crash there takes no retry from a cell with no score (`engine.study_policy._failed_draws`). A draw's score is its last row, since a retry follows the last row. `engine.candidates._read_one` prefers the phase's own recorded score under the current reading. That choice survives a change to a search that cannot retry failures (`tests/test_reread.py::test_removing_a_float_step_keeps_the_scored_retry`). Without one, read its finished attempts in turn, the newest first, then the borrowed ones, and take the first that scores. `engine.taking.lend` puts a selected parent first and orders all other attempts at that input newest first (`tests/test_path_independence.py::test_borrower_uses_the_newest_attempt_its_gate_accepts`). What one scored under another reading does not count. The draw's other finished attempts keep the trials they spent and fail unread (`engine.candidates._spent_only`), which leaves the failure streak as it is, since their trainers finished. The last row names the attempts that got none, so the study neither reads them again nor spends a raise on one.
 
-**Which attempt the next launch continues.** A draw without a score goes on from its newest attempt, and so from the newest checkpoint. After a rename an [in-place rerun](#33-a-trials-rerun-continues-in-its-directory-alone-and-the-files-there-are-the-trials-result) keeps the recorded directory and its phase name. An attempt whose trainer exited 0 but left nothing to score is a finished one, also where its study recorded it as interrupted (`engine.state._trainer_ended`). Other settings, or another phase, read its result, and prune keeps its directory until its draw has a score. In whole repeat groups a retry that was queued and never started is queued again (`engine.study_policy.queue_rerun`).
+**Which attempt the next launch continues.** A draw without a score uses its newest unfinished checkpoint source under the [current tracked environment](#12-a-persistent-study-holds-one-environment-cohort), subject to the [directory reuse checks](#33-a-trials-rerun-continues-in-its-directory-alone-and-the-files-there-are-the-trials-result). After a rename an in-place rerun keeps the recorded directory and its phase name. An attempt whose trainer exited 0 but left nothing to score is a finished one, also where its study recorded it as interrupted (`engine.state._trainer_ended`). Other settings, or another phase, read its result, and prune keeps its directory until its draw has a score. In whole repeat groups a retry that was queued and never started is queued again (`engine.study_policy.queue_rerun`).
 
 **Results of other phases.** `engine.taking._unfinished_inputs` finds unfinished draws, including continuous ones, and missing members of started repeat groups. A matching measurement can score a draw that spent its trial without a result, even at a full target (`engine.reread.needs_results`). For whole repeat groups, `engine.candidates.phase_history` uses the same score for admission and placement. This includes a new repeat and a borrowed score for a crashed member (`tests/test_path_independence.py::test_expanded_groups_take_measured_members_before_ranking` and `test_borrowed_score_replaces_a_crash_before_choosing_a_group_to_extend`). Other results fill slots that the history leaves open. They fill them before sampling when the target covers the space, an earlier study of the phase took them or the phase goes on from the study that holds them. Other borrowed results can only fill a draw the phase already made or the sampler chooses. At a draw that a raised `n_trials` tries again, `engine.reread.walk` checks the result under the receiving phase's settings. If no offer scores, the retry still launches. A sibling's checkpoint can supply its starting directory without spending that slot (`tests/test_path_independence.py::test_a_failed_reread_leaves_the_retry_for_training` and `test_a_retry_with_an_empty_directory_takes_a_siblings_checkpoint`). An adaptive sampler ends a batch before a predicted draw that a borrowed result fills. While an unknown result can steer it to a saved input, a batch holds at most `n_jobs` launches. TPE's workers launch those predicted draws. CMA-ES draws for itself, since it records its generation as it draws.
 
