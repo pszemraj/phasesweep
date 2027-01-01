@@ -442,7 +442,7 @@ Use the [trainer environment](#trainer-contract) to pass rotating credentials an
 
 ## Trainer contract
 
-![PhaseSweep combines the base settings, inherited overrides, fixed overrides, sampled values and any repeat value. It runs the trainer command and reads one score. A score within bounds that passes every gate is COMPLETE and can win. A bound or constraint violation is INFEASIBLE. A crash, per-trial timeout, missing score or failed gate is FAIL. An external stop or a phase or run deadline leaves the trial INTERRUPTED. That trial spends no budget slot and reruns with the same sampled values.](images/one-trial.svg)
+![PhaseSweep combines the base settings, inherited overrides, fixed overrides, sampled values and any repeat value. It runs the trainer command and reads one score. A score within bounds that passes every gate is COMPLETE and can win. A bound or constraint violation is INFEASIBLE. A trainer crash, per-trial timeout or failed gate is FAIL. Stopping the sweep or reaching a phase or run deadline during training leaves the trial INTERRUPTED. A checkpoint retry that leaves nothing to score after another trial scored is also INTERRUPTED. Interrupted trials spend no slot and rerun with the same sampled values.](images/one-trial.svg)
 
 `execution.cwd` sets the trainer's directory. Relative values are anchored to the config file. When unset, the CLI uses its starting directory and MCP uses the catalog entry's `cwd`. Relative program paths and `PATH` entries resolve in the trainer's directory. See [trainer directory mismatches](runtime.md#resolve-a-changed-study-or-trainer-environment) and [moving a project](runtime.md#moving-a-project-or-its-runs).
 

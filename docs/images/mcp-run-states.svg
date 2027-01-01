@@ -39,7 +39,7 @@
   <text x="52" y="347">When it ends, call get_run_results.</text>
   <rect x="436" y="265" width="492" height="106" rx="10" fill="var(--card)" stroke="var(--stop)" stroke-width="2"/>
   <text x="456" y="295" class="big stop">true</text>
-  <text x="456" y="323">Another launch of this experiment is blocked.</text>
+  <text x="456" y="323">While running, it blocks relaunch through MCP.</text>
   <text x="456" y="347">The operator inspects the run with recover-run.</text>
   <text x="32" y="412" class="soft">Recovery can resolve an uncertain launch, confirm cleanup or finish a result snapshot.</text>
 </svg>

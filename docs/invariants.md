@@ -28,7 +28,7 @@ flowchart TD
     bind --> claimed["ClaimedLedger<br/>Check continuation"]
 ```
 
-Only a [bound tree](#2-validation-writes-nothing) can pass validation with an incomplete scan. Confirmed recovery repairs a partial tail before opening studies. A run refuses a conflicting binding, incompatible ledger, missing publication history or mismatched study root before writing a binding or claiming studies. The [generation claim](#11-only-work-claims-a-generation-after-every-check-that-could-refuse-it) comes later, at the first launch or when publishing changed winners without a launch.
+Only a [bound tree](#2-validation-writes-nothing) can pass validation with an incomplete scan. Confirmed recovery repairs a partial tail before opening studies. A run refuses a conflicting binding, incompatible ledger, missing publication history or mismatched study root before writing a binding or claiming studies. The [generation claim](#11-only-work-claims-a-generation-after-every-check-that-could-refuse-it) comes later, at the first launch or when writing a new publication without a launch.
 
 #### 1. Mutations hold the experiment lock
 

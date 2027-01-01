@@ -258,7 +258,7 @@ flowchart TD
     check -->|Target met| select
 ```
 
-A run [claims the ledger](invariants.md#lock-and-ledger-order) before recovery. It claims a generation only when it needs to launch a trial or publish a changed result. For a new publication, the MCP runner prepares its snapshot before the last-successful pointer changes and records the publication receipt afterwards.
+A run [claims the ledger](invariants.md#lock-and-ledger-order) before recovery. It claims a generation only when it needs to launch a trial or write a new publication. Even a phase comment can require a new publication with the same winners. For a new publication, the MCP runner prepares its snapshot before the last-successful pointer changes and records the publication receipt afterwards.
 
 ## Test map
 

@@ -121,7 +121,7 @@ echo "$out" | jq '.run'
 
 A live `get_run_results` can show winners recorded before final publication. Check completion with `get_run_status` or `await_run`. A terminal MCP read uses that run's frozen snapshot when available. A killed runner that left no snapshot can still report winners from phases its generation completed while that generation is current. If confirmed recovery settles a trial in a frozen snapshot, the verdict comes from the study that launched the attempt. `catalog_status` and the config-match check reflect the current catalog.
 
-A refused, failed or cancelled run can report missing phases while an earlier publication still stands. If the response gives a `published_generation_id` different from `represented_generation_id`, pass it to `get_run_results` with the same run ID or the experiment ID to read the standing publication. Label those winners as belonging to the earlier publication. The response uses that generation's configuration and visibility policy. If it has been superseded, read status by experiment ID for the current published ID.
+A refused, failed or cancelled run can report missing phases while an earlier publication still stands. If `published_generation_id` differs from `represented_generation_id` and the catalog entry still points to the same experiment tree, pass `published_generation_id` to `get_run_results` with the run ID or experiment ID to read the standing publication. Label those winners as belonging to the earlier publication. The response uses that generation's configuration and visibility policy. If it has been superseded, read status by experiment ID for the current published ID.
 
 | Field | Interpretation |
 | --- | --- |
@@ -187,7 +187,7 @@ A run's reported `state` and `recovery_required` follow that durable evidence. A
 
 ![launch_run starts a detached runner. The usual path is running, then succeeded, failed or cancelled. A runner killed in the same PID namespace can leave training for the next launch. A running or terminal state can carry recovery_required. An operator uses recover-run to settle the run.](images/mcp-run-states.svg)
 
-A run reporting `recovery_required: true` blocks another MCP launch of the same experiment until recovery. By default, a live runner or a surviving trainer holding its sweep marker also blocks a different experiment. The other experiment can opt into [concurrent sweeps](runtime.md#journal-access-and-host-locks) with `allow_concurrent_sweeps: true`.
+MCP blocks another launch of the same experiment while `state` is `running`. After a reboot, a terminal run can still have `recovery_required: true` without blocking a new launch. Use `recover-run` to settle that record. By default, a live runner or a surviving trainer holding its sweep marker also blocks a different experiment. The other experiment can opt into [concurrent sweeps](runtime.md#journal-access-and-host-locks) with `allow_concurrent_sweeps: true`.
 
 Status, results and cancellation errors give the operator's cleanup remedy and retain the underlying failure. Once recovery settles the run, reads keep its failure diagnosis and identify any missing results. A successful run with uncertain MLflow worker cleanup can still expose its published winners, and its remedy is `recover-run`.
 
