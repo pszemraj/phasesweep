@@ -987,7 +987,7 @@ class GateMeasurement(NamedTuple):
 class ArtifactGateVerdicts(NamedTuple):
     """A reading's artifact gates for a finished attempt whose trial directory is gone."""
 
-    #: Gates the attempt's measurement judged under the same definition, with that verdict.
+    #: Gates decided by an exact verdict or a stronger check that passed.
     measured: tuple[tuple[Gate, GateResult], ...]
     #: Gates the measurement never judged whose artifact is gone with the trial directory,
     #: which fail.
@@ -1057,6 +1057,35 @@ def recorded_artifact_gates(
     return judged
 
 
+def _proves_artifact_gate(passed: Gate, wanted: Gate) -> bool:
+    """Check whether passing one gate proves another without the artifact.
+
+    :param Gate passed: A gate the attempt passed.
+    :param Gate wanted: The gate to decide for this reading.
+    :return bool: Whether the earlier check guarantees a pass.
+    """
+    from phasesweep.evidence.models import ArtifactSizeGate, RequiredFileGate, Sha256Gate
+
+    if isinstance(wanted, RequiredFileGate):
+        if isinstance(passed, Sha256Gate):
+            return passed.path == wanted.path
+        return (
+            isinstance(passed, ArtifactSizeGate)
+            and passed.source == "file"
+            and passed.path == wanted.path
+        )
+    return (
+        isinstance(wanted, ArtifactSizeGate)
+        and isinstance(passed, ArtifactSizeGate)
+        and (passed.path, passed.source, passed.key) == (wanted.path, wanted.source, wanted.key)
+        and (passed.min_bytes or 0) >= (wanted.min_bytes or 0)
+        and (
+            wanted.max_bytes is None
+            or (passed.max_bytes is not None and passed.max_bytes <= wanted.max_bytes)
+        )
+    )
+
+
 def artifact_gate_verdicts(
     record: _AttemptRecord,
     *,
@@ -1067,7 +1096,8 @@ def artifact_gate_verdicts(
 
     Gates with retained files are read again. Otherwise the original measurement stands. A later
     reading can supply a missing pass, but a failed re-read may itself have run after pruning and
-    says nothing about the original artifact. A gate no measurement judged fails.
+    says nothing about the original artifact. Only a gate without an exact verdict can
+    use a stronger check that passed.
 
     :param _AttemptRecord record: The attempt, with its trial directory.
     :param Sequence[Gate] gates: The gates of the current reading.
@@ -1080,7 +1110,7 @@ def artifact_gate_verdicts(
     """
     from phasesweep.engine.trial_dirs import _unavailable_trial_directory
     from phasesweep.evidence.baseline import artifact_path
-    from phasesweep.evidence.evaluation import retained_evidence_files
+    from phasesweep.evidence.evaluation import GateResult, retained_evidence_files
     from phasesweep.evidence.models import ArtifactSizeGate
 
     artifacts = [(gate, path) for gate in gates if (path := artifact_path(gate)) is not None]
@@ -1097,6 +1127,11 @@ def artifact_gate_verdicts(
         if not directory and retained_evidence_files(record.attempt_dir, path):
             continue
         verdict = judged.get(_gate_key(gate))
+        if verdict is None:
+            for (checked, _), result in judged.items():
+                if result.passed and _proves_artifact_gate(checked, gate):
+                    verdict = GateResult(gate.type, True, result.detail)
+                    break
         if verdict is not None:
             measured.append((gate, verdict))
         else:

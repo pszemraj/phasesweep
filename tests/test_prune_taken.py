@@ -691,6 +691,30 @@ def test_producer_can_use_the_borrowers_checkpoint_verdict_after_prune(tmp_path:
     assert count_launches(launches) == 2
 
 
+@pytest.mark.parametrize(("limit", "expected_launches"), [(3, 2), (1, 3)])
+def test_pruned_parent_checkpoint_proves_only_weaker_child_gates(
+    tmp_path: Path, limit: int, expected_launches: int
+) -> None:
+    """A passed file size check proves presence and wider bounds, even after the winner changes."""
+    size = {"type": "artifact_size", "source": "file", "path": "best.ckpt"}
+    parent = _phase("p", {"x": [1, 2]}, gates=[{**size, "min_bytes": 1, "max_bytes": 2}])
+    original, launches = _saving_experiment(tmp_path, [parent])
+    assert run_experiment(original)["p"].params == {"x": 2}
+    one = _experiment_dir(original) / _parent_reference(original, 1)
+    prune_ops.prune_trial_directories(original, planned=lambda _: None, deleted=lambda *_: None)
+    assert not one.exists()
+
+    gates = [*_CHECKPOINT, {**size, "max_bytes": limit}]
+    child = _phase("c", {}, inherits=["p"], gates=gates)
+    edited = original.model_copy(
+        update={"metric": json_key_metric("loss", goal="maximize"), "phases": [parent, child]}
+    )
+    winners = run_experiment(edited)
+    assert winners["p"].params == {"x": 1}
+    assert (winners["c"].attempt_id == winners["p"].attempt_id) == (expected_launches == 2)
+    assert count_launches(launches) == expected_launches
+
+
 @pytest.mark.parametrize("prior", ["rename", "borrower", "new"])
 def test_unchecked_gate_after_prune_preserves_spent_trials(tmp_path: Path, prior: str) -> None:
     """A missing checkpoint costs only a new borrower a launch at an unchanged target."""
