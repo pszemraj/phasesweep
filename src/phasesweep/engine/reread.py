@@ -1054,6 +1054,10 @@ def _add_adopted(
     row.user_attrs.pop(LEFT_UNDER_ATTR, None)
     if match.left_under > launched_under:
         row.user_attrs[LEFT_UNDER_ATTR] = match.left_under
+    if match.measured and row.state != _COMPLETE:
+        # A rejected score settles the reading, but a later raise can still
+        # continue unfinished work another phase offered for this draw.
+        passed = [kept for kept in passed if kept.measured or not kept.lent or kept.counted]
     if passed:
         row.user_attrs[PASSED_OVER_ATTR] = [
             kept.owner.trial.user_attrs[ATTEMPT_ID_ATTR] for kept in passed
@@ -1138,7 +1142,8 @@ def walk(
             and result[1].state != _COMPLETE
             and draws.positions[slot.rerun.number] in draws.reopened(phase)
         ):
-            result = None
+            checkpoints = [kept for kept in fits if not kept.measured]
+            result = _read_one(checkpoints, read) if checkpoints else None
         if result is None:
             yield Launch(slot, None if asked is None else asked.number, waits=owed)
             if slot.rerun is not None and owed:

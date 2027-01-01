@@ -627,7 +627,7 @@ If you split a range or give each optimizer its own phase, each part keeps the r
 
 Some edits have two plausible explanations. Suppose `phase1` searched 0 to 1 and `phase2` searched the same key from 0 to 0.5. A single remaining `phase1` covering 0 to 0.5 could be a narrower `phase1` or a renumbered `phase2`. Matching trials from both histories count toward `n_trials`, so you may need to raise it to rerun an interrupted trial. If you also shift the range, only the closer match may count.
 
-The first phase to draw an interrupted trial can [rerun it in its original directory](#interrupted-trials-rerun), even if another phase started it. A matching draw can also continue a checkpoint left by a timeout or crash, including when you raise `n_trials` to retry an earlier failure in another phase. The original phase still counts the failure and can take the new result.
+The first phase to draw an interrupted trial can [rerun it in its original directory](#interrupted-trials-rerun), even if another phase started it. A matching draw can also continue a checkpoint left by a timeout or crash, including when you raise `n_trials` to retry an earlier failure in another phase. If a finished attempt fails your gate, a checkpoint from a separate unfinished attempt at the same input is still available for the retry. The original phase still counts the failure and can take the new result.
 
 See [trainer code state](#trainer-code-state) for reuse after code edits and [when to start a fresh experiment](#timeouts-cleanup-and-continuation) after a trainer defect.
 
