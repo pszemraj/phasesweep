@@ -96,10 +96,6 @@ def _warnings(tmp_path: Path, **fields: object) -> list[str]:
     return experiment_warnings(load_experiment(write_experiment(tmp_path / "sweep.yaml", **fields)))
 
 
-# Both warnings about a searched key and the value its inherited phases run at hold this.
-_INHERITED_VALUE = "its inherited phases run at"
-
-
 def _chained(child_space: dict[str, object], **parent: object) -> list[dict[str, object]]:
     """Build a root phase ``a`` and a phase ``b`` that inherits it and searches ``child_space``."""
     return [
@@ -137,7 +133,7 @@ def test_a_space_that_leaves_out_the_inherited_value_warns(
 def test_a_grid_that_draws_the_inherited_number_as_another_type_names_both_spellings(
     tmp_path: Path,
 ) -> None:
-    """A different number type means retraining except for zero, even on a continuous axis."""
+    """A different number type means retraining except for zero."""
     phases = _chained({"lr": {"type": "float", "low": 0.0, "high": 1.0, "step": 0.5}})
     phases[1] |= {"sampler": {"type": "grid"}, "n_trials": 2, "allow_partial_grid": True}
 
@@ -145,8 +141,22 @@ def test_a_grid_that_draws_the_inherited_number_as_another_type_names_both_spell
 
     assert "lr draws 1.0 where its inherited phases run at 1" in warning
     assert _warnings(tmp_path, trainer_config={"lr": 0}, phases=phases) == []
-    continuous = _chained({"lr": {"type": "float", "low": 0.0, "high": 1.0}})
-    assert _warnings(tmp_path, trainer_config={"lr": 0}, phases=continuous) == []
+
+
+def test_a_continuous_search_names_the_spelling_for_an_inherited_start(tmp_path: Path) -> None:
+    """Both previews explain how to include an inherited integer in a float search."""
+    phases = _chained({"lr": {"type": "float", "low": 0.0, "high": 2.0}})
+    path = write_experiment(tmp_path / "sweep.yaml", trainer_config={"lr": 1}, phases=phases)
+    for args in (["validate", str(path)], ["run", str(path), "--dry-run"]):
+        plan = " ".join(invoke_cli(args).output.split())
+        assert "phases[b].search_space.lr cannot start at the inherited int 1." in plan
+        assert "Write 1.0 in trainer_config" in plan
+
+    for base in (0, 1.0):
+        assert _warnings(tmp_path, trainer_config={"lr": base}, phases=phases) == []
+    phases[0]["fixed_overrides"] = {"lr": 2}
+    (warning,) = _warnings(tmp_path, trainer_config={"lr": 1.0}, phases=phases)
+    assert "Write 2.0 in the parent's fixed_overrides" in warning
 
 
 _CELL_WARNING = "trains again what its parent measured"
@@ -183,10 +193,9 @@ _PACKAGED_CONFIGS = sorted(
 @pytest.mark.parametrize("config", _PACKAGED_CONFIGS, ids=lambda path: str(path.relative_to(REPO)))
 def test_packaged_configs_search_the_values_their_inherited_phases_ran_at(config: Path) -> None:
     """Every shipped config's later phases search a space that holds what they inherit, over keys that something sets."""
-    experiment = load_experiment(config)
-    warnings = [*experiment_warnings(experiment), *plan_warnings(experiment)]
+    warnings = plan_warnings(load_experiment(config))
 
-    assert not [warning for warning in warnings if _INHERITED_VALUE in warning]
+    assert not [w for w in warnings if ".search_space." in w and "inherited" in w]
     assert not [warning for warning in warnings if _CELL_WARNING in warning]
 
 

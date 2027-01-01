@@ -76,7 +76,9 @@ A local fixed, sampled or repeat value replaces the inherited value and removes 
 
 To make the parent's result eligible for reuse in a child's search, include the value the parent received for each key the child searches. See [which trainer inputs match](runtime.md#reuse-the-parents-result).
 
-The plan warns when a search excludes an inherited value or a finite search draws the same nonzero number with a different type. It skips repeat axes and values that need runtime substitution. If unknown trainer defaults alone prevent reuse, the plan lists the missing keys. Set those defaults explicitly. For example, nest `lr` under `optimizer` in `trainer_config`. A literal `optimizer.lr` key that a phase also sets is refused.
+`validate` and `run --dry-run` warn when a search excludes an inherited value or expects the same nonzero number with a different type. For example, a continuous float search skips the inherited starting point if the parent ran with `weight_decay: 1`. Write `weight_decay: 1.0` in `trainer_config` or the parent's `fixed_overrides` before the first run. Numeric zeros match across types.
+
+The plan skips these warnings for repeat axes and values that need runtime substitution. If unknown trainer defaults alone prevent reuse, the plan lists the missing keys. Set those defaults explicitly. For example, nest `lr` under `optimizer` in `trainer_config`. A literal `optimizer.lr` key that a phase also sets is refused.
 
 `phasesweep explain phases` prints the load-time rules on which keys a phase may fix, search or inherit, such as that `optimizer` and `optimizer.lr` cannot coexist, and `phasesweep explain 'phases[].name'` the naming rules.
 

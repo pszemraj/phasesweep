@@ -292,12 +292,12 @@ def _inherited_layers(experiment: Experiment) -> Iterator[tuple[Phase, JsonObjec
 
 
 def _baseline_warnings(experiment: Experiment) -> Iterator[str]:
-    """Warn about each searched key whose space excludes a stable value its inherited phases run at, or draws it as the other number type.
+    """Warn when a search excludes an inherited value or requires a different number type.
 
-    A parent's repeat key took several values even if its winner exports none of them. A zero already has the axis's spelling. Only a finite search can promise to draw a respelled number.
+    A parent's repeat key took several values even if its winner exports none of them. A zero already has the axis's spelling. A continuous search can skip the inherited point entirely.
 
     :param Experiment experiment: Loaded experiment.
-    :return Iterator[str]: One sentence per such key.
+    :return Iterator[str]: One warning per such key.
     """
     for phase, layer in _inherited_layers(experiment):
         repeated = {
@@ -307,25 +307,31 @@ def _baseline_warnings(experiment: Experiment) -> Iterator[str]:
         }
         baselines = inherited_baselines(experiment, phase, layer)
         for key, value in baselines.items():
-            if key in repeated:
+            param = phase.search_space[key]
+            if key in repeated or space_draws(param, value):
                 continue
             where = f"phases[{phase.name}].search_space.{key}"
-            contained = space_draws(phase.search_space[key], value)
-            drawn = respelled_number(phase.search_space[key], value)
-            if drawn is not None and distinct_trials(phase) is not None:
+            drawn = respelled_number(param, value)
+            if drawn is None:
+                yield f"{where} leaves out {value}, the value its inherited phases run at."
+            elif distinct_trials(phase) is None:
+                source = "the parent's fixed_overrides" if key in layer else "trainer_config"
+                yield (
+                    f"{where} cannot start at the inherited {type(value).__name__} {value}. "
+                    f"Write {drawn} in {source} before the first run."
+                )
+            else:
                 yield (
                     f"{where} draws {drawn} where its inherited phases run at {value}, so that "
                     "value trains again."
                 )
-            elif drawn is None and not contained:
-                yield f"{where} leaves out {value}, the value its inherited phases run at."
 
 
 def experiment_warnings(experiment: Experiment) -> list[str]:
     """List experiment-wide advisory warnings; none blocks a run.
 
     :param Experiment experiment: Loaded experiment.
-    :return list[str]: One sentence per warning.
+    :return list[str]: One message per warning.
     """
     warnings: list[str] = []
     values = list(_configured_values(experiment))
