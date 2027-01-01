@@ -1253,8 +1253,8 @@ def with_next_launch(
         else:
             if all_trainers_failed(draws.trials):
                 text = (
-                    f"{text} If you correct trial_command, env or trainer_config, use "
-                    "run --dry-run before raising n_trials. A fresh study needs no increase."
+                    f"{text} If you correct trial_command, env, trainer_config or fixed_overrides, "
+                    "use run --dry-run before raising n_trials. A fresh study needs no increase."
                 )
             outside = sum(_trial_count_state(trial, experiment) == "INFEASIBLE" for trial in ended)
             if outside:

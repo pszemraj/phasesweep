@@ -358,7 +358,9 @@ def test_corrected_training_after_every_trainer_failed(
     broken = corrected.model_copy(update={setting: wrong[setting]})
     with pytest.raises(NoFeasibleTrialError, match="all 3 trials failed") as failure:
         run_experiment(broken)
+    assert "fixed_overrides" in str(failure.value)
     assert "run --dry-run before raising n_trials" in str(failure.value)
+    assert "A fresh study needs no increase" in str(failure.value)
     failed = phase_study(broken)
     original = failed.trials
     before = count_launches(calls)
