@@ -121,7 +121,7 @@ echo "$out" | jq '.run'
 
 A live `get_run_results` can show winners recorded before final publication. Check completion with `get_run_status` or `await_run`. A terminal MCP read uses that run's frozen snapshot when available. A killed runner that left no snapshot can still report winners from phases its generation completed while that generation is current. If confirmed recovery settles a trial in a frozen snapshot, the verdict comes from the study that launched the attempt. `catalog_status` and the config-match check reflect the current catalog.
 
-After a refusal, cancellation or runner death before a generation is claimed, `get_run_results` can report no winners even when an earlier publication stands. Pass its `published_generation_id` back to `get_run_results` with the same run ID or the experiment ID to read that publication while it stands. The response uses the publication's generation, configuration and visibility policy. If it has been superseded, read status by experiment ID for the current published ID.
+A refused, failed or cancelled run can report missing phases while an earlier publication still stands. If the response gives a `published_generation_id` different from `represented_generation_id`, pass it to `get_run_results` with the same run ID or the experiment ID to read the standing publication. Label those winners as belonging to the earlier publication. The response uses that generation's configuration and visibility policy. If it has been superseded, read status by experiment ID for the current published ID.
 
 | Field | Interpretation |
 | --- | --- |
@@ -183,17 +183,17 @@ A run's handle lives in `state_dir/runs/`. Its saved config, status, lease, reco
 
 [CLI inspection](runtime.md#inspection-commands) shows the current study. For the attempts of an earlier run, open a [copy of the ledger](runtime.md#inspect-the-ledger-with-optuna) in `optuna-dashboard` and filter its trials on the `phasesweep_generation_id` user attribute, which holds the run ID. Both can expose catalog-hidden values and require separate authorization for agent access.
 
-A run's reported `state` and `recovery_required` follow that durable evidence. Within one host boot, a run moves like this:
+A run's reported `state` and `recovery_required` follow that durable evidence. A run can need recovery while reporting `running` or a terminal state.
 
-![launch_run starts a runner and the run reports running. It ends as succeeded, failed or cancelled. A killed runner can leave training for the next launch. Unconfirmed cleanup or an unfinished snapshot can require recover-run.](images/mcp-run-states.svg)
+![launch_run starts a detached runner. The usual path is running, then succeeded, failed or cancelled. A runner killed in the same PID namespace can leave training for the next launch. A running or terminal state can carry recovery_required. An operator uses recover-run to settle the run.](images/mcp-run-states.svg)
 
-A run reporting `recovery_required: true` blocks another launch of the same experiment until recovery. By default, a live runner or a surviving trainer holding its sweep marker also blocks a different experiment. The other experiment can opt into [concurrent sweeps](runtime.md#journal-access-and-host-locks) with `allow_concurrent_sweeps: true`.
+A run reporting `recovery_required: true` blocks another MCP launch of the same experiment until recovery. By default, a live runner or a surviving trainer holding its sweep marker also blocks a different experiment. The other experiment can opt into [concurrent sweeps](runtime.md#journal-access-and-host-locks) with `allow_concurrent_sweeps: true`.
 
 Status, results and cancellation errors give the operator's cleanup remedy and retain the underlying failure. Once recovery settles the run, reads keep its failure diagnosis and identify any missing results. A successful run with uncertain MLflow worker cleanup can still expose its published winners, and its remedy is `recover-run`.
 
 An operator can inspect or remove an abandoned launch with `recover-run`. A later launch can remove it automatically if the launch lease proves no runner can still start. Removal saves any runner log as `state_dir/logs/<run-id>.log.recovered`. If the runner exits before its startup receipt, the launch fails and reports the exit code when available. Read `state_dir/logs/<run-id>.log`.
 
-Nothing restarts a detached run. It survives client disconnects and server restarts while its host session remains alive. A runner killed before it can record its outcome reports `failed`. The next authorized launch of that experiment, through MCP or the CLI, [waits for surviving trainers whose results it can use](runtime.md#interrupted-trials-rerun) and keeps their results. A recorded cleanup uncertainty can still require `recover-run`. Confirming cleanup stops any surviving trainers it finds. After a reboot a pending result snapshot can still need finalizing. Check `run.recovery_required` before launching again.
+Nothing restarts a detached run. It survives client disconnects and server restarts while its host session remains alive. When the server can see that a runner died before recording an outcome and there is no cleanup uncertainty, the run reports `failed`. The next authorized launch of that experiment, through MCP or the CLI, [waits for surviving trainers whose results it can use](runtime.md#interrupted-trials-rerun) and keeps their results. Recorded cleanup uncertainty or the loss of a runner in [another PID namespace](#pid-namespaces) can require `recover-run` first. Confirming cleanup stops any surviving trainers it finds. After a reboot a pending result snapshot can still need finalizing. Check `run.recovery_required` before launching again.
 
 For automatic restart use a [service-managed CLI run](runtime.md#leaving-a-sweep-unattended) with the entry's config and working directory. Match the [tracked environment](config.md#trainer-contract) before switching launch methods. An authorized MCP launch can replay a matching CLI publication.
 

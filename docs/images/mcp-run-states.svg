@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 440" role="img" aria-labelledby="t d">
-  <title id="t">What a run started over MCP can report</title>
-  <desc id="d">launch_run starts a detached runner and the run reports running. It ends as succeeded, failed or cancelled. If the runner is killed, the next launch can keep a surviving trainer's result. Cleanup uncertainty or an unfinished snapshot can keep the run reporting running with recovery_required true until recover-run. A launch that never started is removed.</desc>
+  <title id="t">Read both the run state and the recovery flag</title>
+  <desc id="d">A detached run can report running, succeeded, failed or cancelled. Check recovery_required separately in every state. An uncertain launch, unconfirmed cleanup or an unfinished snapshot can block another launch until the operator recovers the run.</desc>
   <style>
     svg { --bg: #fdfbf6; --card: #ffffff; --line: #d8d2c4; --ink: #22262b; --soft: #636a72; --run: #b9500a; --keep: #0d7168; --tint: #d5ece8; --warm: #f9e3d0; --stop: #b3261e; }
     @media (prefers-color-scheme: dark) { svg { --bg: #121315; --card: #1c1e21; --line: #3b3f45; --ink: #efe9dd; --soft: #a8a297; --run: #f59a4a; --keep: #58c4b6; --tint: #1b3d39; --warm: #432a16; --stop: #ff8a7d; } }
@@ -23,15 +23,23 @@
     .icon { fill: none; stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; }
   </style>
   <rect width="960" height="440" rx="14" fill="var(--bg)"/>
-  <text x="32" y="48" class="title">What a run started over MCP can report</text>
-  <rect x="32" y="96" width="220" height="92" rx="10" fill="var(--card)" stroke="var(--line)" stroke-width="2"/><text x="142.0" y="126" class="big mid ">launch_run</text><text x="142.0" y="148" class="small mid soft">the agent starts a run</text>
+  <text x="32" y="48" class="title">Read both the run state and the recovery flag</text>
+  <text x="32" y="79" class="head">run.state</text>
+  <rect x="32" y="96" width="220" height="92" rx="10" fill="var(--card)" stroke="var(--line)" stroke-width="2"/><text x="142.0" y="134" class="big mid">launch_run</text><text x="142.0" y="158" class="small mid soft">returns a run ID</text>
   <rect x="370" y="96" width="220" height="92" rx="10" fill="var(--card)" stroke="var(--run)" stroke-width="2"/><text x="480.0" y="126" class="big mid run">running</text><text x="480.0" y="148" class="small mid soft">it needs no client</text><text x="480.0" y="168" class="small mid soft">connection to continue</text>
-  <rect x="708" y="96" width="220" height="92" rx="10" fill="var(--card)" stroke="var(--keep)" stroke-width="2"/><text x="818.0" y="126" class="big mid keep">finished</text><text x="818.0" y="148" class="small mid soft">succeeded, failed</text><text x="818.0" y="168" class="small mid soft">or cancelled</text>
+  <rect x="708" y="96" width="220" height="92" rx="10" fill="var(--card)" stroke="var(--keep)" stroke-width="2"/><text x="818.0" y="126" class="big mid keep">terminal state</text><text x="818.0" y="148" class="small mid soft">succeeded, failed</text><text x="818.0" y="168" class="small mid soft">or cancelled</text>
   <path d="M252 142 H358" class="arrow"/><path d="M370 142 l-14 -7.5 v15 Z" fill="var(--soft)"/><text x="308" y="130" class="small soft mid">starts</text>
-  <path d="M590 142 H696" class="arrow"/><path d="M708 142 l-14 -7.5 v15 Z" fill="var(--soft)"/><text x="646" y="130" class="small soft mid">runner exits</text>
-  <rect x="330" y="282" width="300" height="92" rx="10" fill="var(--card)" stroke="var(--stop)" stroke-width="2"/><text x="480.0" y="312" class="big mid stop">running, needs recovery</text><text x="480.0" y="334" class="small mid soft">recovery_required: true</text><text x="480.0" y="354" class="small mid soft">blocks another launch</text>
-  <path d="M480 188 V270" class="arrow" style="stroke:var(--stop)"/><path d="M480 282 l-7.5 -14 h15 Z" fill="var(--stop)"/><text x="494" y="226" class="small stop">cleanup is uncertain or</text><text x="494" y="246" class="small stop">the snapshot is unfinished</text>
-  <path d="M630 328 H818 V200" class="arrow" style="stroke:var(--keep)"/><path d="M818 188 l-7.5 14 h15 Z" fill="var(--keep)"/><text x="724" y="352" class="small keep mid">you run recover-run</text>
-  <path d="M142 188 V328 H318" class="arrow" style="stroke:var(--stop)"/><path d="M330 328 l-14 -7.5 v15 Z" fill="var(--stop)"/><text x="156" y="292" class="small stop">the server stopped</text><text x="156" y="313" class="small stop">before it started</text>
-  <text x="32" y="415" class="soft">A launch that never started a runner is removed instead, by recover-run or by the next launch.</text>
+  <path d="M590 142 H696" class="arrow"/><path d="M708 142 l-14 -7.5 v15 Z" fill="var(--soft)"/><text x="646" y="130" class="small soft mid">outcome</text>
+  <path d="M32 218 H928" class="rule"/>
+  <text x="32" y="248" class="head">run.recovery_required</text>
+  <text x="928" y="248" class="soft end">Check this even after a run ends.</text>
+  <rect x="32" y="265" width="384" height="106" rx="10" class="card"/>
+  <text x="52" y="295" class="big keep">false</text>
+  <text x="52" y="323">While running, keep calling await_run.</text>
+  <text x="52" y="347">When it ends, call get_run_results.</text>
+  <rect x="436" y="265" width="492" height="106" rx="10" fill="var(--card)" stroke="var(--stop)" stroke-width="2"/>
+  <text x="456" y="295" class="big stop">true</text>
+  <text x="456" y="323">Another launch of this experiment is blocked.</text>
+  <text x="456" y="347">The operator inspects the run with recover-run.</text>
+  <text x="32" y="412" class="soft">Recovery can resolve an uncertain launch, confirm cleanup or finish a result snapshot.</text>
 </svg>
