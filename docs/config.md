@@ -74,11 +74,11 @@ Each exported key has an origin. Two paths can carry a key from the same origin.
 
 A local fixed, sampled or repeat value replaces the inherited value and removes it from the study's inherited inputs. A child can search a new key or one it inherits as fixed. It cannot search a key it inherits as sampled, even through several phases. If an intermediate phase fixes that key, it becomes the new origin and its children can search the key again.
 
-To make the parent's result eligible for reuse in a child's search, include the value the parent received for each key the child searches. See [which trainer inputs match](runtime.md#reuse-the-parents-result).
+To reuse a parent's result, include the value it received for each key the child searches. A new child search tries that configuration first if every value fits. PhaseSweep looks for each value in the parent's overrides, then in `trainer_config`. If the trainer inputs and tracked environment match and the child can score the result, it counts toward `n_trials` without a new launch. See [which trainer inputs match](runtime.md#reuse-the-parents-result).
 
 `validate` and `run --dry-run` warn when a search excludes an inherited value or expects the same nonzero number with a different type. For example, a continuous float search skips the inherited starting point if the parent ran with `weight_decay: 1`. Write `weight_decay: 1.0` in `trainer_config` or the parent's `fixed_overrides` before the first run. Numeric zeros match across types.
 
-The plan skips these warnings for repeat axes and values that need runtime substitution. If unknown trainer defaults alone prevent reuse, the plan lists the missing keys. Set those defaults explicitly. For example, nest `lr` under `optimizer` in `trainer_config`. A literal `optimizer.lr` key that a phase also sets is refused.
+The plan skips these warnings for keys a parent uses as a repeat axis and values that need runtime substitution. When unknown trainer defaults alone prevent reuse in a finite search, the plan lists the missing keys. Set those defaults explicitly before the first run. For example, nest `lr` under `optimizer` in `trainer_config`. A literal `optimizer.lr` key that a phase also sets is refused.
 
 `phasesweep explain phases` prints the load-time rules on which keys a phase may fix, search or inherit, such as that `optimizer` and `optimizer.lr` cannot coexist, and `phasesweep explain 'phases[].name'` the naming rules.
 
@@ -108,7 +108,7 @@ phases:
     fixed_overrides: {optimizer.family: adamw}
 ```
 
-![Phase architecture searches model.depth and picks 8. Phases optimizer_a and optimizer_b inherit depth 8 and fix optimizer.family to adamw and sgd. Phase resolved_comparison inherits depth 8 from both, must fix optimizer.family itself because they disagree, and takes optimizer.lr from optimizer_a.](images/phase-inheritance.svg)
+![Phase architecture searches model.depth and picks 8. Phases optimizer_a and optimizer_b inherit depth 8 and fix optimizer.family to adamw and sgd. Phase resolved_comparison receives model.depth through both parents from one origin. It fixes optimizer.family to resolve two origins and inherits optimizer.lr from optimizer_a.](images/phase-inheritance.svg)
 
 `model.depth` reaches the last phase twice from one origin, so nothing needs settling. `optimizer.family` has two origins, so validation refuses the phase until it fixes that key, and its `adamw` becomes the origin for phases that inherit it.
 
@@ -158,7 +158,7 @@ Use a trainer that rejects unknown settings. PhaseSweep passes search keys throu
 
 A search space is finite if each key is categorical, an integer range or a float range with a `step` or equal bounds. A float range with distinct bounds and no `step` is continuous. For a stepped float range, the sampler records and launches the decimal lattice point, so a step from `0.05` by `0.1` trains at `0.15` under every sampler. For very fine steps, if Optuna accepts only its floating-point sum, PhaseSweep keeps that exact value for training and reuse. In a finite space, the sampler draws each configuration at most once. After exhausting the space, a phase can only [retry failures](runtime.md#retry-fixed-configurations-and-grids).
 
-`grid` shuffles up to 4,096 cells (including repeats) using the sampler seed. Every float needs a `step`, even with equal bounds. For logarithmic spacing, supply categorical choices because `grid` rejects `log: true`. Set `allow_partial_grid` to run fewer trials than the grid has cells.
+`grid` shuffles configurations using the sampler seed. Its 4,096-cell limit includes repeats. Every float needs a `step`, even with equal bounds. For logarithmic spacing, supply categorical choices because `grid` rejects `log: true`. Set `allow_partial_grid` to run fewer trials than the grid has cells.
 
 See `phasesweep explain 'phases[].sampler'` for valid settings and [Noisy objectives and small budgets](#noisy-objectives-and-small-budgets) for choosing a sampler.
 
@@ -221,7 +221,7 @@ Add a value while the promising region, its slope or curvature, or an interactio
 
 - **Read the trend across distinct values.** Ten learning rates with one trial each can expose a peak that two rates with five seeds cannot locate. Look for worse values on both sides of the promising region. See the [numeric-edge advisory](runtime.md#a-winner-at-the-edge-of-the-search).
 
-  Use a dense log-spaced `grid` or seeded `random` with `log: true`, a positive `low` and no custom `step`. Inspect [trial results](runtime.md#read-status) to see whether neighboring values support the winner. PhaseSweep ranks the measurements directly, and `trials.csv` keeps them in trial order.
+  Use a dense `grid` of log-spaced categorical choices, or seeded `random` over a float range with `log: true`, a positive `low` and no `step`. Inspect [trial results](runtime.md#read-status) to see whether neighboring values support the winner. PhaseSweep ranks the measurements directly, and `trials.csv` keeps them in trial order.
 
 - **Replicate when noise limits the decision.** Use [repeats](#repeats) to compare close discrete finalists or measure a chosen configuration's spread. Repeats spend trials that could go to new values. The standard error of a mean is `sd / sqrt(R)` for `R` independent repeats.
 
@@ -232,7 +232,7 @@ Add a value while the promising region, its slope or curvature, or an interactio
   When the tie check flags a gap inside the noise band, use cost to choose between options. [Stop between stages](#stopping-between-stages) to decide before a child runs. Choosing by a held-out observation makes it a selection signal.
 
 - **Audit one baseline if its noise affects a decision.** Leave `search_space` empty, set `sampler: {type: grid}`, and set `repeats` with `n_trials` equal to the number of values. Compare the group's score and spread in `phasesweep show-winners CONFIG`. The audit samples no parameters for a child to inherit.
-- **Size TPE startup to the budget.** TPE starts with `n_startup_trials` random measurements, ten by default. COMPLETE and INFEASIBLE trials count, so failures extend startup. Use seeded `random` or lower `n_startup_trials` if the budget leaves no adaptive draws. TPE and CMA-ES learn from single trials, so pin the trainer seed if its variation would obscure the search.
+- **Size TPE startup to the budget.** TPE proposes random values until it has `n_startup_trials` measurements, ten by default. COMPLETE and INFEASIBLE trials count, including measured inherited starting points, so failures extend startup. Use seeded `random` or lower `n_startup_trials` if the budget leaves no adaptive draws. TPE and CMA-ES learn from single trials, so pin the trainer seed if its variation would obscure the search.
 - **Give TPE a score for a diverged run.** TPE learns nothing from a failed trial, and a NaN score fails the trial, so a search whose best values lie near divergence can spend its remaining trials on values that diverge. Have the trainer write a large finite loss for such a run. `metric.max` below that loss marks it `INFEASIBLE`, which TPE also steers away from. Do not do this for CMA-ES: it ignores failed trials safely, but a flat penalty can hold it in the diverging region.
 - **Set a time limit.** Use `timeout_seconds_per_phase` with a trial ceiling you would accept running in full. Use `allow_incomplete_on_timeout: true` only if a [partial winner](runtime.md#timeouts-cleanup-and-continuation) is useful.
 - **Set viability bounds from ordinary runs.** A bound inside their spread can create an `INFEASIBLE` streak and abort the phase. See [metric bounds](#objective-evidence-constraints-and-gates).
@@ -442,7 +442,7 @@ Use the [trainer environment](#trainer-contract) to pass rotating credentials an
 
 ## Trainer contract
 
-![PhaseSweep writes the trial's settings, runs your command and reads one score back. A score inside your bounds is COMPLETE and can win. One outside a bound or constraint is INFEASIBLE. A crash, trial timeout, missing score or failed gate is FAIL. A trial stopped from outside is INTERRUPTED, uses up no trial and runs again.](images/one-trial.svg)
+![PhaseSweep combines the base settings, inherited overrides, fixed overrides, sampled values and any repeat value. It runs the trainer command and reads one score. A score within bounds that passes every gate is COMPLETE and can win. A bound or constraint violation is INFEASIBLE. A crash, per-trial timeout, missing score or failed gate is FAIL. An external stop or a phase or run deadline leaves the trial INTERRUPTED. That trial spends no budget slot and reruns with the same sampled values.](images/one-trial.svg)
 
 `execution.cwd` sets the trainer's directory. Relative values are anchored to the config file. When unset, the CLI uses its starting directory and MCP uses the catalog entry's `cwd`. Relative program paths and `PATH` entries resolve in the trainer's directory. See [trainer directory mismatches](runtime.md#resolve-a-changed-study-or-trainer-environment) and [moving a project](runtime.md#moving-a-project-or-its-runs).
 
@@ -523,7 +523,7 @@ writes this file and returns its path:
 
 The helper writes atomically to `PHASESWEEP_OBJECTIVE_PATH`, set only for a `json_envelope` metric and defaulting to `result.json` within the trial directory. It embeds the managed generation ID, attempt ID, and input digest. The digest covers the exact generated trainer configuration or the resolved CLI input record. A later call replaces the envelope. A path edit changes new attempts' destination, and a re-read uses each producing attempt's original path.
 
-`extra` adds finite JSON fields beside the envelope fields. It cannot replace `schema_version`, `status`, `generation_id`, `attempt_id`, `overrides_sha256`, `objective`, or `evaluation`. Convert tensors or NumPy scalars with `.item()` where needed. `observe`, constraints, and gates read those fields with dotted keys, such as `{type: json, path: result.json, key: peak_memory_gb}`.
+`extra` adds fields beside the envelope fields. It cannot replace `schema_version`, `status`, `generation_id`, `attempt_id`, `overrides_sha256`, `objective`, or `evaluation`. Convert tensors or NumPy scalars with `.item()` where needed. Extra metrics can contain `NaN` or infinities. Use finite values for metrics that `observe`, constraints or gates read. Select them with dotted keys such as `{type: json, path: result.json, key: peak_memory_gb}`.
 
 Outside a trial, or in a trial whose metric extractor is not `json_envelope`, `PHASESWEEP_OBJECTIVE_PATH` is unset. With valid arguments, the call raises `RuntimeError: report_objective() needs PHASESWEEP_OBJECTIVE_PATH, which PhaseSweep sets in a trial whose metric.extractor is json_envelope.` and writes nothing; an unset identity variable raises the same error naming that variable. A trainer that is also run by hand guards the call with `if os.environ.get("PHASESWEEP_OBJECTIVE_PATH"):`.
 
@@ -561,7 +561,7 @@ phases:
 
 ### Check the trainer contract with one trial
 
-Before a long sweep, copy the config to a new experiment such as `contract_check` and use `storage: null` with one fixed trial. Keep the trainer command, environment, evidence readers, and the needed fixed overrides, device settings, and gates.
+Before a long sweep, copy your config to `contract_check.yaml` and set `experiment: contract_check`. Keep your trainer command, environment and evidence readers. Replace the storage and phase settings with the following, adding any fixed overrides, device settings and gates you need for the trial.
 
 ```yaml
 storage: null
@@ -582,7 +582,7 @@ cat runs/contract_check/contract_check/trial_00000__*/result.json
 
 Use the trial's `reason:` to check its expected objective name, split, policy, checkpoint, or step. Compare with the local result or bound tracking run and the [attempt logs](runtime.md#following-a-run). On success, `show-winners` prints the metric and its observations.
 
-To test resume, repeat the smoke with `experiment: resume_check` and `storage: auto`. Interrupt after a checkpoint is saved, then run again. The next run should identify the retry:
+To test resume, save a second config as `resume_check.yaml` with `experiment: resume_check` and `storage: auto`. Use a trainer that saves and loads checkpoints under `{trial_dir}`. Run it, interrupt after it saves a checkpoint, then run it again. The next run should identify the retry:
 
 ```text
 04:23:00  contract_check  trial 1  RERUN of trial 0
