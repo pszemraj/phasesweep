@@ -1129,11 +1129,12 @@ def walk(
                 draw = configuration_id(asked.params)
                 fits = [kept for kept in offers if kept.draw == draw]
         result = _read_one(fits, read) if fits else None
-        # A raise pays for another training unless an offer scores under this
-        # phase's own gates. Only the re-read can settle that.
+        # A refused result cannot spend a raise. A borrowed checkpoint leaves
+        # the launch owed and supplies the directory that launch continues.
         if (
             result is not None
             and slot.rerun is not None
+            and result[0].measured
             and result[1].state != _COMPLETE
             and draws.positions[slot.rerun.number] in draws.reopened(phase)
         ):
