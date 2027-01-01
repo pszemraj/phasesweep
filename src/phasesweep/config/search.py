@@ -103,7 +103,27 @@ class FloatParam(_RangeParam):
         """Return the value ``index`` steps above ``low``, which a range without a step holds alone.
 
         :param int index: Steps from ``low``.
-        :return float: The value in its shortest decimal spelling.
+        :raises ValueError: Neither spelling of the step point is accepted by Optuna.
+        :return float: The decimal point if Optuna accepts it, or the point float arithmetic gives.
+        """
+        step = self.step
+        if index == 0 or step is None:
+            return self.low
+        decimal = self._decimal_value_at(index)
+        # Optuna's FloatDistribution measures roundoff in units of the step.
+        for point in (decimal, self.low + index * step):
+            if self.low <= point <= self.high and abs((point - self.low) / step - index) < 1e-8:
+                return point
+        raise ValueError(
+            f"Optuna cannot represent step point {decimal} with low={self.low}, "
+            f"high={self.high} and step={step}."
+        )
+
+    def _decimal_value_at(self, index: int) -> float:
+        """Convert the point on the decimal lattice to a float, preserving the sign of zero at low.
+
+        :param int index: Steps from ``low``.
+        :return float: The intended decimal point.
         """
         if index == 0:
             return self.low
@@ -121,15 +141,16 @@ class FloatParam(_RangeParam):
         if self.step is None:
             return value if self.low <= value <= self.high else None
         offset = Fraction(str(value)) - Fraction(str(self.low))
-        index = round(offset / Fraction(str(self.step)))
-        point = self.value_at(index)
-        if not self.low <= point <= self.high:
+        spacing = Fraction(str(self.step))
+        index = round(offset / spacing)
+        try:
+            point = self.value_at(index)
+        except ValueError:
             return None
-        if value == point:
+        if value == point or offset == index * spacing:
             return point
         if value == self.low + index * self.step and self.low <= value <= self.high:
-            # FloatDistribution checks the distance in steps, not in units of the value.
-            return point if abs((point - self.low) / self.step - index) < 1e-8 else value
+            return point
         return point if abs(value - point) < 1e-8 * self.step else None
 
 
@@ -637,6 +658,17 @@ def _validate_sampler_search_space(phase: Phase, *, persistent: bool) -> None:
             raise ValueError(
                 f"phases[{name}].sampler.type cmaes needs the cmaes package: pip install cmaes"
             ) from exc
+    if sampler.type != "grid" and phase_draws(phase):
+        for key, param in phase.search_space.items():
+            if isinstance(param, FloatParam) and param.step is not None:
+                count = param.size() or 1
+                # Check small axes in full. A random search can span billions of steps.
+                indices = range(1, count) if count <= _MAX_GRID_CARDINALITY else (count - 1,)
+                try:
+                    for index in indices:
+                        param.value_at(index)
+                except ValueError as exc:
+                    raise ValueError(f"phases[{name}].search_space.{key}: {exc}") from exc
     if sampler.type == "grid" and phase_draws(phase):
         grid = grid_search_space(sampler_search_space(phase.search_space, repeats), phase_name=name)
         cardinality = math.prod(len(values) for values in grid.values())
@@ -694,7 +726,7 @@ def grid_search_space(
             continue
         assert param.step is not None
         count = counts[name]
-        points = [param.value_at(i) for i in range(count)]
+        points = [param._decimal_value_at(i) for i in range(count)]
         origin, spacing = Fraction(str(param.low)), Fraction(str(param.step))
         if len(set(points)) != count or any(
             round(value, 12) != value
@@ -706,7 +738,10 @@ def grid_search_space(
                 f"phases[{phase_name}].search_space.{name}: grid points round to 12 decimal "
                 f"places, which breaks low={param.low}, high={param.high} or step={param.step}."
             )
-        grid[name] = list(points)
+        try:
+            grid[name] = [param.value_at(i) for i in range(count)]
+        except ValueError as exc:
+            raise ValueError(f"phases[{phase_name}].search_space.{name}: {exc}") from exc
     return grid
 
 

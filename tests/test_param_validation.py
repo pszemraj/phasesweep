@@ -41,6 +41,18 @@ def test_int_param_rejects_bounds_optuna_cannot_round_trip(low: int, high: int) 
         IntParam(type="int", low=low, high=high)
 
 
+def test_random_sampling_rejects_an_unrepresentable_step() -> None:
+    """Random proposals and duplicate replacements must fit the Optuna distribution."""
+    with pytest.raises(
+        ValidationError, match=r"search_space.x: Optuna cannot represent step point 1"
+    ):
+        make_experiment(
+            n_trials=3,
+            sampler=Sampler(type="random", seed=7),
+            search_space={"x": FloatParam(type="float", low=0.99999999, high=1.0, step=5e-9)},
+        )
+
+
 def test_validate_rejects_invalid_grid_configs() -> None:
     """Grid sampler configs must be exactly enumerable and complete by default."""
     cases = [
@@ -79,6 +91,12 @@ def test_validate_rejects_invalid_grid_configs() -> None:
             {"x": {"type": "float", "low": 0.0, "high": 1.0e-12, "step": 1.0e-13}},
             11,
             "grid points round to 12 decimal places, which breaks",
+        ),
+        (
+            "unrepresentable_endpoint",
+            {"x": {"type": "float", "low": 0.99999999, "high": 1.0, "step": 5e-9}},
+            3,
+            "Optuna cannot represent step point 1.0",
         ),
         (
             "partial_matrix",

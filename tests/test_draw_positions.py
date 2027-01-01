@@ -19,6 +19,7 @@ from phasesweep.config.search import (
     Repeats,
     Sampler,
     SearchParam,
+    space_draws,
 )
 from phasesweep.engine.attempts import _record_stale_trial_outcome
 from phasesweep.engine.errors import NoFeasibleTrialError
@@ -305,6 +306,7 @@ def test_a_finite_search_never_draws_a_configuration_twice(
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("sampler", ["random", "grid"])
 @pytest.mark.parametrize(
     ("low", "high", "step", "points"),
     [
@@ -314,20 +316,29 @@ def test_a_finite_search_never_draws_a_configuration_twice(
     ],
 )
 def test_rereading_fine_steps_keeps_each_draw(
-    tmp_path: Path, low: float, high: float, step: float, points: list[float]
+    tmp_path: Path,
+    sampler: Literal["random", "grid"],
+    low: float,
+    high: float,
+    step: float,
+    points: list[float],
 ) -> None:
     """A metric edit reuses every sampled step even when one float ulp exceeds the step tolerance."""
     trainer, launches = write_counting_trainer(tmp_path)
+    axis = FloatParam(type="float", low=low, high=high, step=step)
     original = make_experiment(
         persistent=tmp_path,
         trainer=trainer,
         gpu_policy="none",
         n_trials=len(points),
         metric=json_key_metric("loss"),
-        search_space={"y": FloatParam(type="float", low=low, high=high, step=step)},
+        sampler=Sampler(type=sampler),
+        search_space={"y": axis},
     )
     run_experiment(original)
     assert sorted(row.params["y"] for row in phase_trials(original)) == points
+    assert all(space_draws(axis, point) for point in points)
+    assert space_draws(axis, high) == (high == points[-1])
 
     edited = original.model_copy(update={"metric": json_key_metric("loss2")})
     run_experiment(edited)
