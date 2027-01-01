@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 500" role="img" aria-labelledby="t d">
   <title id="t">The starter's four trials take three training runs</title>
-  <desc id="d">Phase depth trains n_layers 8 and 6 at lr 0.0001; n_layers 8 wins with eval_loss 0.4138. Phase learning_rate keeps n_layers 8 and tries lr 0.0001 and 0.0003. The first is the configuration depth already trained, so its result is reused. Only lr 0.0003 trains, and wins with 0.3000.</desc>
+  <desc id="d">Phase depth trains n_layers 8 and 6 at lr 0.0001. Depth 8 wins with eval_loss 0.4138. Phase learning_rate keeps n_layers 8 and tries lr 0.0001 and 0.0003. The first is the configuration depth already trained, so its result is reused. Only lr 0.0003 trains, and wins with 0.3000.</desc>
   <style>
     svg { --bg: #fdfbf6; --card: #ffffff; --line: #d8d2c4; --ink: #22262b; --soft: #636a72; --run: #b9500a; --keep: #0d7168; --tint: #e3f3f0; }
     @media (prefers-color-scheme: dark) { svg { --bg: #121315; --card: #1c1e21; --line: #3b3f45; --ink: #efe9dd; --soft: #a8a297; --run: #f59a4a; --keep: #58c4b6; --tint: #17302d; } }
@@ -20,7 +20,7 @@
   </style>
   <rect width="960" height="500" rx="14" fill="var(--bg)"/>
   <text x="32" y="48" class="title">Four trials, three training runs</text>
-  <text x="32" y="75" class="soft">A grid phase starts from its parent's winner, so it does not train that configuration again.</text>
+  <text x="32" y="75" class="soft">In the starter, the first learning rate gives the trainer exactly the same inputs as the depth winner.</text>
 
   <rect x="32" y="100" width="392" height="314" rx="12" class="panel"/>
   <text x="52" y="132" class="phase">Phase 1: depth</text>
@@ -58,5 +58,5 @@
   <text x="480" y="252" text-anchor="middle" class="tag keep">settings</text>
 
   <text x="32" y="453" class="soft">Numbers are eval_loss, lower is better. The reused result counts as one of the phase's trials.</text>
-  <text x="32" y="477" class="soft">If the parent's winner is not among the values this phase tries, every trial trains.</text>
+  <text x="32" y="477" class="soft">A result from any phase can count if the inputs and tracked environment match and the child can score it.</text>
 </svg>

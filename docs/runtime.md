@@ -83,9 +83,9 @@ A trial that launches under a different code state from the latest earlier trial
 
 A run keeps every trial directory and its attempt records. Budget disk space for both and set the trainer's own checkpoint retention, for example to keep the last or best checkpoint. See [in-place reruns](#interrupted-trials-rerun) for protecting checkpoints you want to keep.
 
-Run `phasesweep prune CONFIG` with the run's `--set` overrides to preview directory sizes and retention reasons. Add `--confirm` to delete only the rows marked `delete`. Stop a [service unit](#leaving-a-sweep-unattended) before pruning and restart it afterwards. Keep the rest of the experiment directory intact for result reads and reruns.
+With persistent storage, run `phasesweep prune CONFIG` with the run's `--set` overrides to preview directory sizes and retention reasons. Add `--confirm` to delete only the rows marked `delete`. Stop a [service unit](#leaving-a-sweep-unattended) before pruning and restart it afterwards. Keep the rest of the experiment directory intact for result reads and reruns.
 
-![The winner's folder and that of a stopped trial that still has to finish are kept. Folders of finished trials that did not win are deleted, but their scores, logs and the files their metric and JSON gates read stay.](images/prune-directories.svg)
+![In this prune example, the winner's folder and a stopped trial's checkpoint are kept. Two unneeded folders are deleted and their recorded scores, logs and retained evidence stay.](images/prune-directories.svg)
 
 Each row names a directory by its `trial_NNNNN` prefix. If a rerun scored in another trial's directory, the delete row gives the rerun's trial number and state from `status --trials`. The report prints full paths on delete rows and on keep rows with ambiguous prefixes or a former phase name. Retained copies and hard links can reduce the space reclaimed.
 
@@ -111,7 +111,7 @@ Prune ranks the requested reading under the current bounds and `repeats.reduce` 
 - A trainer in a configured phase finished with an [unread result](#interrupted-trials-rerun). For other `RUNNING` trials, prune uses the dry run's recovery prediction.
 - A parent's next winner determines a child's study, and another of the child's studies holds finished trials.
 
-Run the config and retry pruning. If that run would mix [tracked environments](#resolve-a-changed-study-or-trainer-environment), the run refuses and names the conflict to resolve first. If a run already holds the lock, the preview exits 75; retry it once the run has recorded the pending result or ended.
+Run the config and retry pruning. If that run would mix [tracked environments](#resolve-a-changed-study-or-trainer-environment), the run refuses and names the conflict to resolve first. A preview waiting for an active run to settle the results exits 75. Retry it once the run has recorded the pending result or ended.
 
 **If you are short of disk space,** you don't have to finish that run before pruning. It normally places the finished trials before it starts a new one, so press Ctrl-C when the first new trial starts, prune, and run the config again to continue. Prune still refuses if that trial belongs to a phase whose winner decides a later phase's study. Leave the later phase out of the config for the prune, which then keeps every directory of that phase, and put it back afterwards.
 
@@ -120,6 +120,8 @@ A pruned trial keeps its recorded score, rank and attempt records. A [re-read](#
 - Captured `stdout.log` and `stderr.log` remain available to readers and gates.
 - Prune retains the files that the metric, constraints, observations and JSON gates of the current config and of every saved reading read, and the files completed JSON gates checked. This includes files read only by another phase or reading of the same attempt, even if the file changed before pruning. Presence, size and digest gates on those paths check the retained bytes, even for new or changed gates. A metric or constraint moved to a file no earlier reading read has no copy, so it fails each pruned trial with that reason; a constraint read from a JSON envelope at its own path counts too, while the objective's envelope is always kept. An observation never fails a trial: a re-read that cannot find its file records no value for it. Both the dry run and the re-read report how many trials that is and name the file.
 - For a directory or a file without a retained copy, the original gate verdict takes precedence, even if another gate failed the trial. If that verdict is missing, a pass from another reading of the same attempt counts. A passing file size or digest check also proves `required_file` at that path. A passing size check covers wider bounds on the same source, path and JSON key. The dry run and the re-read report how many pruned trials lack proof for a requested gate.
+
+A trial the phase already counted still spends a slot if its re-read fails for missing evidence. A phase that has yet to take the result leaves the slot open when a required file or gate verdict is missing.
 
 A pruned trial can still win, for example after you correct `metric.goal` or a bound. The run publishes its recorded score without training it again. The run, `winner.yaml`, `show-winners` and `status --trials` say that its checkpoint is gone. The same applies to a trial directory you moved or deleted yourself.
 
@@ -255,7 +257,7 @@ A [retry](#retry-fixed-configurations-and-grids) or [rerun](#interrupted-trials-
 
 ## Confound verdicts
 
-![Four checks on every winner. evaluation_point flags trials scored at a different training step. survivorship flags settings that only crashed or failed a gate. tie flags equal scores or a lead smaller than repeat runs vary. code_revision flags trials that ran under different code.](images/confound-checks.svg)
+![Four checks on a winner. evaluation_point flags a spread over 1% of the highest recorded progress position. survivorship flags configurations with only failed attempts and no rerun pending. tie flags exact ties and, for mean repeats, differences within the noise band. code_revision flags ranked trials that ran under different code.](images/confound-checks.svg)
 
 Each phase's `winner.yaml` freezes its `confound` verdicts at selection. They are advisory and have no YAML switches or threshold settings. In a repeats phase, checks compare groups and `ranked_groups` lists their member trial numbers. See [invariant 26](invariants.md#26-a-confound-verdict-never-joins-a-fingerprint-or-gets-read-as-clean) for publication, top-ups and inheritance.
 
@@ -263,7 +265,7 @@ The block runs four checks, each `ok` (checked, nothing found), `heterogeneous` 
 
 - `evaluation_point` checks whether the ranked objectives share a training-progress position. Positions within 1% of the highest count as the same point. The record keeps the exact positions. See [training-length comparison](config.md#training-length-comparison) for axes and MLflow selectors and [W&B evidence](config.md#wb-evidence) for aggregate positions. The verdict is `n/a` with only one ranked trial, different axes, an absent position or unreadable provenance. Extractors without a progress position include `json`, `log_regex` and MLflow's `min` and `max`.
 - `survivorship` checks whether any tried configuration has no result. It counts each configuration or repeat group once as `ranked`, `infeasible` or `failed`. Measurements outside constraints or metric bounds count as `infeasible`. A configuration with no ranked or infeasible result counts as `failed`, and flags the check, once one of its draws ended only in failed attempts, including gate and extraction failures, with no rerun pending; in a repeats phase one such member is enough. A retried configuration counts by its latest result, and an interrupted trial through its rerun. `failed_trials` lists the latest failed attempt of each failed configuration. The warning names up to five configurations by trial number and params and counts the rest. Fix the cause and follow the [retry rules](#retry-fixed-configurations-and-grids). The `incomplete` winner reports work left by an [accepted timeout](#timeouts-cleanup-and-continuation). This check always runs.
-- `tie` checks whether draw order or run-to-run noise could have decided the winner. It flags an exact tie between different configurations, which the lowest [draw position](#interrupted-trials-rerun) wins: the lowest trial number, unless the phase holds reruns. With `repeats` it also flags a lead within the noise, as described after this list. Without, `ok` only means that no other configuration scored exactly the same; it says nothing about the margin. The verdict is `n/a` with only one ranked configuration or group.
+- `tie` checks whether draw order or run-to-run noise could have decided the winner. It flags an exact tie between different configurations. The lowest [draw position](#interrupted-trials-rerun) wins. Without reruns, this is the lowest trial number. With `repeats.reduce: mean` it also flags a lead within the noise, as described after this list. With no repeats, `ok` means no other configuration scored exactly the same. The verdict is `n/a` with only one ranked configuration or group.
 - `code_revision`: whether the ranked trials ran under different trainer code. At launch each trial tries to record its [code state](#trainer-code-state). For an `ok` or `heterogeneous` verdict, `states` in `winner.yaml` lists each distinct state by commit and digests alongside the ranked trials that ran under it. Two states are the same code when their file and diff digests match, so commits that differ only in the sweep config, and identical uncommitted changes across reruns, are one state. Earlier launches in a ranked rerun's directory contribute their states, including launches in sibling reading studies. They identify possible checkpoint ancestry. PhaseSweep cannot confirm whether the trainer loaded any particular checkpoint. In a repeats phase the comparison covers every member of every ranked group. With only one ranked trial or no recorded states, the check is `n/a`. More than one distinct recorded state gives `heterogeneous` even if some launches lack a record. With one state, if any ranked trial recorded no state at its own launch, the verdict is `n/a` and the reason in `winner.yaml` names the trials missing a record. A missing record from an earlier attempt does not affect the verdict. The warning names each state by its short commit and diff digest with its trials. A top-up under changed code stays allowed; whether the difference can move the objective is the reader's call.
 
 **Noise with `repeats`.** `tied_trials` names the groups whose reduced value equals the winner's. `within_noise` (`confound.checks.tie.detail.within_noise` in `winner.yaml`) names those whose mean differs from the winner's by at most `t * pooled_sd * sqrt(1/n_winner + 1/n_other)`, exact ties included. Either list flags the check. Groups are named by their last member, and a group with the winner's params is skipped. Without `repeats`, `within_noise`, `pooled_sd` and `df` are `null`.
@@ -483,7 +485,7 @@ If the first run stopped in a later phase before publishing, rerun the original 
 
 For a completed sweep with `storage: auto`, the effect of an edit depends on whether it changes the trainer's input. Preview the edit with [`run --dry-run`](#validate-and-preview), especially if the phase has [failed trials](#retry-fixed-configurations-and-grids) or an [accepted partial result](#timeouts-cleanup-and-continuation).
 
-![Bounds and labels keep the measured trials. A larger search can add trials. A new reader uses saved evidence. Changes to the trainer command or tracked settings can block continuation. A child can reuse trials that match the input it inherits.](images/edit-and-rerun.svg)
+![Examples of config edits. Bounds and labels keep measured trials. A higher target can launch or reuse trials. A changed reading uses saved evidence. A changed training setting can block continuation. New inherited values can lead to reuse or new training.](images/edit-and-rerun.svg)
 
 A study's address depends on the phase's [inherited inputs](#run-in-stages), [reading settings](#correct-a-reading-setting), sampler type and seed, `search_space`, repeat key and values, and `fixed_overrides`. An address change uses [matching trials across studies](#reuse-the-parents-result), including after you restore an earlier search. See [retry and top-up budgets](#retry-fixed-configurations-and-grids) for how those trials count.
 
@@ -557,7 +559,17 @@ When `n_trials` covers the whole search, a value you add always gets its first t
 
 For a finite search or fixed configuration, the [refusal](#timeouts-cleanup-and-continuation) can name a target that covers the missing results. The winner's `survivorship` warning gives a retry target only when `n_trials` covers the whole space. Otherwise a raise can draw different values first. Adding the missing count to the finished count can fall short when new draws use those slots. Preview with `run --dry-run`. For trainer timeouts, raise `timeout_seconds_per_trial` first. See [checkpoint reuse](#interrupted-trials-rerun) for the retry's starting point.
 
-For a two-cell grid with two failures, `n_trials: 3` retries one and `n_trials: 4` retries both.
+**Example with two failed trials.** Both trainers in a two-cell grid exited with errors at `n_trials: 2`. Fix the cause and run `phasesweep run CONFIG --dry-run` at the original target. A corrected `trial_command` can start a fresh study at two. If the command and inputs stay the same, the two failed trials still count. Raise the target to three for one retry or four for both.
+
+```mermaid
+flowchart TD
+    accTitle: How many trials will the corrected grid launch?
+    preview["Dry run at n_trials = 2"]
+    preview -->|"Would launch 2 trials"| fresh["Fresh study<br/>Keep n_trials = 2"]
+    preview -->|"All 2 trials failed"| spent["Both slots spent<br/>Choose how many to retry"]
+    spent --> one["n_trials = 3<br/>Retry one cell"]
+    spent --> both["n_trials = 4<br/>Retry both cells"]
+```
 
 A finite search draws every configuration its target has room for first, even after a stop or after values were added. Failures are then retried, the configuration with the fewest trials first and, among equals, one whose trainer did not finish. A [new study](#resolve-a-changed-study-or-trainer-environment) keeps every trial spent on the same training inputs, so a search edit pays for no extra retry. One attempt gives its score: the one already scored under the current reading settings, else the newest that they score. In `status --trials` a finished attempt passed over this way reads `FAIL` with the reason `another attempt with these values counts`. A target up to the number of configurations keeps exploring untried ones, so such a phase lacks as many results as its `n_trials` asked for and does not have, whichever configurations supply them.
 
@@ -569,7 +581,7 @@ In a continuous search without `repeats`, raising `n_trials` gives each timed-ou
 
 ### A winner at the edge of the search
 
-![Left, the best learning rate is the highest one tried, so a better one may lie further along. Right, trials on both sides of the best one did worse, so the best value is near it.](images/winner-at-the-edge.svg)
+![In the first search, the winning learning rate is the highest one tried and triggers an edge warning. In the second, the search tried values on both sides of the winner and the edge warning stays quiet.](images/winner-at-the-edge.svg)
 
 Fresh selection warns, whatever the sampler, when the winner's value of a searched numeric parameter is the lowest or highest of at least three distinct values the phase's finished trials tried: no trial ran beyond it, so the best value is not located on that side. Int and float ranges, log or linear, count, and so do numeric categorical choices, ordered by value; choices containing booleans or strings and the repeat axis do not. A FAIL or INFEASIBLE trial beyond the winner counts as tried, so a diverged run above the best learning rate silences that side; an interrupted trial tried nothing.
 
@@ -597,7 +609,7 @@ Two trials have the same input when all of these match:
 
 A phase keeps matching trials from its own search, including results it already took. Those trials can count toward `n_trials` even on a partial grid. Another phase can also supply a missing result for an input already drawn, including a missing member of a repeat group.
 
-For a new draw, the sampler decides which results from other searches count. When `n_trials` covers the whole space, the phase can take all matching results before launching a trainer. Otherwise a finite search or a seeded continuous search takes a result when it draws that input. An unseeded continuous search can still take its inherited starting point.
+For a new draw, the sampler decides which results from other searches count. When `n_trials` covers the whole space, the phase can take all matching results before launching a trainer. Otherwise a finite search or a seeded continuous search takes a result when it draws that input. A seeded adaptive search checks again between batches because new scores can steer it to a saved input, including a combination the phase has never drawn before. An unseeded continuous search can still take its inherited starting point.
 
 #### Rename, split or merge a search
 
@@ -662,11 +674,11 @@ The trial's recorded cause distinguishes a run stopped by a signal (`stopped by 
 
 An interrupted trial reads `INTERRUPTED` in `status --trials` and `trials.csv`. It spends no `n_trials` slot and leaves the failure streak unchanged. Its rerun keeps the interrupted trial's parameters and gets a new trial number and attempt ID, linked by `rerun_of`. Interrupted trials rerun before new draws, oldest first, each rerun taking one trial of the remaining target. In a finite search, an interrupted retry of a failure waits until every configuration the target has room for was tried. After `n_trials` is lowered below the reruns owed, the run launches those that fit, and the rest stay queued, with their directories, until a raised `n_trials` reaches them; the dry run, the launch line and the `RERUN` lines count only the reruns that launch. A draw stopped before its trainer started, even after allocating a directory or while waiting for a GPU, gets an ordinary replacement. The reports omit the `RERUN` line and `rerun of` value, exclude it from rerun counts and end the stopped trial's `status --trials` reason with `never launched, replaced by trial N`. See [accepted partial results](#timeouts-cleanup-and-continuation) for when continuation fills unused slots.
 
-Once cleanup is confirmed, a rerun reuses `{trial_dir}`, `{trial_id}` and `{run_name}` when the directory is available. See [changed trainer environments](#resolve-a-changed-study-or-trainer-environment) for when a changed variable blocks a rerun or sends it to a fresh directory. PhaseSweep looks nowhere else, so save checkpoints under `{trial_dir}`. Training kept outside it is vulnerable to a changed variable. The trainer must find and load its checkpoint there. Keep a shared name such as `last.ckpt` for resuming. Save models you want to keep under an attempt-specific name such as `checkpoints/<PHASESWEEP_ATTEMPT_ID>/best.ckpt`, using the environment variable's value.
+Once cleanup is confirmed, a rerun can reuse `{trial_dir}`, `{trial_id}` and `{run_name}` from the most recent unfinished attempt under the same [tracked environment](#resolve-a-changed-study-or-trainer-environment). If no unfinished attempt matches the environment, a launch that can proceed starts in a fresh directory. Save checkpoints under `{trial_dir}` so the trainer can find and load them there. Keep a shared name such as `last.ckpt` for resuming. Save models you want to keep under an attempt-specific name such as `checkpoints/<PHASESWEEP_ATTEMPT_ID>/best.ckpt`, using the environment variable's value.
 
 Captured logs, W&B and MLflow history and the code revision check include earlier launches in that directory across readings.
 
-If the directory is missing, its symlink is unusable, or the MLflow run of an earlier attempt there no longer exists in the study's own store (after [`--new-store`](mlflow.md#replace-a-lost-tracking-store) gave up the store that held it), PhaseSweep warns and starts the same configuration at step 0 in a fresh directory. PhaseSweep leaves the old path and any symlink target alone. Later reruns use the new directory. Mount a missing checkpoint volume before resuming if you want to continue from its checkpoint.
+If the directory is missing, its symlink is unusable, or the MLflow run of an earlier attempt there no longer exists in the study's own store (after [`--new-store`](mlflow.md#replace-a-lost-tracking-store) gave up the store that held it), PhaseSweep warns and starts the same configuration at step 0 in a fresh directory. PhaseSweep leaves the old path and any symlink target alone. Mount a missing checkpoint volume before resuming if you want to continue from its checkpoint.
 
 A failed trial's retry follows the same rules. If any trainer finished in that directory, even one from another phase that continued the checkpoint, the retry starts at step 0 in a fresh directory to preserve the finished result and checkpoint. Otherwise it continues with the logs of every attempt that trained there.
 
@@ -729,7 +741,7 @@ The dry run reports finished, remaining and [rerun](#interrupted-trials-rerun) c
 
 A dry run's `plan` section gives each phase's verdict, such as `would launch 4 trials` or `nothing to run, 4 trials already finished`. A phase that would [take trials from another phase](#reuse-the-parents-result) says `would launch 1 trial and take 1 from depth`, `would launch 3 trials, 1 of them a rerun, and take 1 from depth` or, with nothing to launch, `would take 1 trial from depth and launch none`, and an `(N already finished)` clause counts the trials earlier runs finished, their takes included. The packaged starter's second phase reads `would launch 1 trial and take 1 from depth` even before `depth` has run.
 
-When launch counts depend on unresolved parent selections or sampler draws, the plan gives a range such as `would launch 1 to 3 trials, depending on the values earlier phases draw or select`. It includes possible reuse when a parent or sibling retested an earlier draw, even after a single choice moved into `trainer_config`.
+When launch counts depend on unresolved parent selections or sampler draws, the plan gives a range such as `would launch 1 to 3 trials, depending on the values earlier phases draw or select`. When the phase's own scores can steer it to a saved input, the range says `depending on the values its sampler draws`. The sampler can revisit an earlier draw, even after a single choice moved into `trainer_config`, or pick a combination that only another phase has tried.
 
 Below the verdict are the study name, notes and warnings. Each preview warning appears once, under its phase or with the plan's warnings. The `total` counts settled launches, reruns and takes, as in `would launch 3 trials across 2 phases and take 1 from depth`. It reports how many phases still have unresolved launch counts separately. Phases marked `skipped` by `--from-phase` stay out of the total. Both previews warn when another process holds the experiment lock, and the dry run adds that its counts can change until that process ends. When the lock probe fails, both warn that a launch would be refused. On refusal, both previews print warnings collected before the error. If the run would launch trials in earlier phases first, the dry run prints the plan of those phases, then the error, and exits with its status. Otherwise it prints no plan.
 
@@ -811,7 +823,6 @@ effective_overrides:
 
 See [phase composition](config.md#phase-composition) for how inherited and fixed values join the sampled params in `effective_overrides`.
 
-> [!TIP]
-> You can run `status` and `show-winners` during a sweep. See [storage and locks](#storage-and-locks) for the brief idle probe used by `status`.
+You can run `status` and `show-winners` during a sweep. See [storage and locks](#storage-and-locks) for the brief idle probe used by `status`.
 
 See [MCP results](mcp.md#reading-status-responses) for inspection of detached runs by run ID.
