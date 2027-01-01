@@ -284,7 +284,7 @@ With [`cost_key`](config.md#repeats), selection advises the cheapest complete fe
 
 By default, `storage: auto` saves trials to `<workdir>/<experiment>/study.journal`. Rerun the same config to resume or raise `n_trials` to top up. The journal supports parallel trials on one host. Set [`storage: null`](config.md#experiment-yaml) to run in memory. An in-memory run still binds `<workdir>/<experiment>` to in-memory storage. Give that run its own `experiment` or `workdir` before using the same config for persistent work.
 
-A new `experiment` name or, with `storage: auto`, a new `workdir` trains every phase again. Changing only `workdir` leaves an explicit journal's studies in place. The old study stays in its ledger, readable under the config that created it.
+A new `experiment` name or, with `storage: auto`, a new `workdir` starts fresh studies. Phases can still [reuse results](#reuse-the-parents-result) from earlier phases in the same run, even with `storage: null`. Changing only `workdir` leaves an explicit journal's studies in place. The old study stays in its ledger, readable under the config that created it.
 
 When PhaseSweep refuses an older artifact or study format, start with a fresh artifact root and journal. With `storage: auto`, changing the artifact root changes the journal path too. With an explicit journal, choose a fresh path because the format check covers every study in that journal. Use the release or source checkout that wrote older records to read them through PhaseSweep. The raw artifacts (`summary.yaml`, `winner.yaml`, trial logs and journal) remain readable as files.
 
@@ -472,7 +472,7 @@ See [generation claims](invariants.md#11-only-work-claims-a-generation-after-eve
 
 `--from-phase NAME` skips the phases before `NAME` and uses their published winners, without retraining them even with `storage: null`. Every ancestor of the phases it runs needs a published winner; an unpublished one can be inspected but does not count. Winners of unrelated earlier phases are carried too. Each is checked against its evidence and keeps its original provenance.
 
-If the first run stopped in a later phase before publishing, rerun the original command. A `--from-phase` refusal names the first skipped phase that has to run. With persistent storage, starting there reuses its recorded trials; with `storage: null`, that phase and those after it train again.
+If the first run stopped in a later phase before publishing, rerun the original command. A `--from-phase` refusal names the first skipped phase that has to run. With persistent storage, starting there reuses its recorded trials. With `storage: null`, a child can inherit the skipped parent's winning settings, but the new ledger has no trial for that score. If the child draws the same configuration, it trains it unless another phase in this run has already supplied the result.
 
 - **A skipped phase has no published winner.** Start from that phase. If the experiment has earlier results, check the `workdir` first: a mistyped `--set workdir=...` is the usual cause. Nothing is written. See [moving a project or its runs](#moving-a-project-or-its-runs).
 - **Bounds or a skipped phase's `repeats.reduce` changed.** Started there, the phase reselects from its recorded trials.
