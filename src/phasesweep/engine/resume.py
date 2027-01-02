@@ -185,8 +185,7 @@ def _load_winner(
     :raises ResumeSelectionChangedError: The current bounds, ``repeats.reduce``, reading
         settings or any other part of the config require the phase to run or reselect first.
     :raises TrialEvidenceMissingError: The winner's source trial evidence is missing or changed.
-    :return Winner: The accepted winner; a copy fingerprinted in the current trainer directory
-        when it was accepted in the recorded one that moved.
+    :return Winner: The accepted winner, fingerprinted with the config of the run carrying it.
     """
     inherited_winners = {parent: winners[parent] for parent in phase.inherits}
     # Skipped phases are checked in order, so every phase before this one has its winner.
@@ -235,7 +234,9 @@ def _load_winner(
             judge,
             recorded_root,
             stored_fp,
-            lambda config: fingerprint_ops._phase_fingerprint(config, phase, inherited_winners),
+            lambda config: fingerprint_ops._phase_fingerprint(
+                config, phase, inherited_winners, recorded=previous
+            ),
         )
     study = None if studies is None else study_named(studies.get(phase.name, ()), winner.study_name)
     if stored_fp != current_fp:
@@ -249,7 +250,7 @@ def _load_winner(
                 recorded_root,
                 stored_fp,
                 lambda config: fingerprint_ops._phase_fingerprint(
-                    config, read_phase, inherited_winners
+                    config, read_phase, inherited_winners, recorded=previous
                 ),
             )
             if read_fp == stored_fp:
@@ -314,10 +315,8 @@ def _load_winner(
         )
     evidence_ops._verify_winner_evidence(experiment, phase, winner)
     if stored_fp != carried_fp:
-        # Accepted in the trainer directory it moved from. A later resume judges the winner in
-        # the directory named by the snapshot of the generation it is carried into, the current
-        # one, so it carries that directory's fingerprint, as the studies record the move. Only
-        # the run that publishes writes this copy; a check before it discards it.
+        # A later resume judges this winner against the snapshot of the generation carrying it.
+        # Use that generation's directory and numeric zero spellings for its fingerprint.
         return replace(winner, phase_fingerprint=carried_fp)
     return winner
 
