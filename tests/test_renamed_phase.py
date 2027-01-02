@@ -533,6 +533,50 @@ def test_rename_back_counts_trials_since(sweep: _Sweep) -> None:
     assert winner.params == {"x": min(fitting)}
 
 
+def test_rename_back_reuses_results_after_a_retry_in_another_reading(
+    sweep: _Sweep, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A retried interruption cannot hide results under the environment of a renamed phase."""
+    monkeypatch.setenv("DATASET", "a")
+    gate = {"type": "required_file", "path": "checkpoint"}
+    original = sweep.experiment(_grid("lr", 1, 2, gates=[gate]))
+    experiment = original.model_copy(
+        update={"execution": original.execution.model_copy(update={"inherit_env": ["DATASET"]})}
+    )
+    for value in (1, 2):
+        (sweep.root / f"hold-{value}").touch()
+    sweep.interrupt_when(
+        write_experiment_config(sweep.root / "exp.yaml", experiment),
+        lambda: any(sweep.root.glob("reached-*")),
+        signal.SIGINT,
+        waiting_for="the first checkpoint",
+    )
+    sweep.release()
+    [(interrupted, _)] = sweep.launches()
+    for value in (1, 2):
+        (sweep.root / f"crash-{value}").touch()
+
+    with pytest.raises(PhaseTrialsFailedError, match="all 3 trials failed"):
+        run_experiment(experiment.model_copy(update={"phases": [_grid("lr", 1, 2, n_trials=3)]}))
+    assert sweep.launches()[1] == (interrupted, True)
+    for value in (1, 2):
+        (sweep.root / f"crash-{value}").unlink()
+
+    monkeypatch.setenv("DATASET", "b")
+    run_experiment(experiment.model_copy(update={"phases": [_grid("rate", 1, 2, n_trials=4)]}))
+    before = sweep.launches()
+    assert sorted(before[-2:]) == [(1, False), (2, False)]
+
+    back = experiment.model_copy(update={"phases": [_grid("lr", 1, 2, n_trials=5)]})
+    caplog.set_level(logging.INFO)
+    run_experiment(back, dry_run=True)
+    assert "lr  would take 2 trials from rate and launch none (3 already finished)" in plan_lines(
+        caplog
+    )
+    assert run_experiment(back)["lr"].params == {"x": 1}
+    assert sweep.launches() == before
+
+
 def test_third_name_continues_second(sweep: _Sweep) -> None:
     """A search is renamed while a value is added, stopped, and renamed again without that value. The third name runs the search of the first exactly, and still goes on from the checkpoint that the second left."""
     first, second, held = _order(sweep, _grid("lr", 1, 2, 3))

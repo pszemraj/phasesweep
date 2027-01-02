@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from stat import S_ISDIR, S_ISREG
@@ -29,6 +29,7 @@ from phasesweep.engine.fingerprints import (
 from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.progress import _warn_once
 from phasesweep.engine.state import (
+    ATTEMPT_ID_ATTR,
     RERUN_OF_ATTR,
     RETURN_CODE_ATTR,
     TRAINER_ENV_ATTR,
@@ -265,6 +266,18 @@ def _may_resume_training(launch: TrainerLaunch) -> bool:
     return not launch.never_started and _left_training(launch)
 
 
+def _started_rerun_sources(launches: Iterable[TrainerLaunch]) -> Iterator[int]:
+    """Yield the trial numbers superseded by a retry that actually started.
+
+    :param Iterable[TrainerLaunch] launches: The trials of one study.
+    :return Iterator[int]: Source trial numbers in that study.
+    """
+    for launch in launches:
+        number = launch.trial.user_attrs.get(RERUN_OF_ATTR)
+        if isinstance(number, int) and not launch.never_started:
+            yield number
+
+
 def _environment_holders(
     trials: Sequence[optuna.trial.FrozenTrial],
     root: Path,
@@ -292,11 +305,7 @@ def _environment_holders(
     holders = [launch for launch in (*own, *kept) if _trainer_finished(launch.trial)]
     if launching:
         # Trial numbers in a kept study do not refer to this study's retries.
-        retried = {
-            launch.trial.user_attrs[RERUN_OF_ATTR]
-            for launch in own
-            if RERUN_OF_ATTR in launch.trial.user_attrs and not launch.never_started
-        }
+        retried = set(_started_rerun_sources(own))
         remaining = (launch for launch in own if launch.trial.number not in retried)
         holders.extend(
             launch
@@ -338,7 +347,8 @@ def phase_environment(
 
     The first study with a trial that holds one (:func:`_environment_holders`) decides, whatever
     this invocation composes, so a launch refused for another environment names the one that
-    every trial of the study shares. Where none does, the launch decides.
+    every trial of the study shares. An interrupted attempt that another study retried no longer
+    holds its original study. Where none does, the launch decides.
 
     :param EnvironmentIdentity current: The environment this invocation composes.
     :param Sequence[optuna.Study] studies: The phase's own studies, the one that decides first.
@@ -347,9 +357,25 @@ def phase_environment(
     :return EnvironmentIdentity | None: The environment, as the current config compares it, or
         ``None`` when only a launch from a shell this invocation cannot know decides it.
     """
-    for study in studies:
-        for launch in _environment_holders(study.get_trials(deepcopy=False), root):
-            recorded = _recorded_environment(current, launch.trial)
+    snapshots = [study.get_trials(deepcopy=False) for study in studies]
+    retried: set[object] = set()
+    if len(snapshots) > 1:
+        # A reading edit can retry a copy of an interrupted row. The physical attempt
+        # ID identifies its source under the old reading, where the retry has no row.
+        for trials in snapshots:
+            sources = _started_rerun_sources(TrainerLaunch(row, root) for row in trials)
+            by_number = {row.number: row for row in trials}
+            retried.update(
+                by_number[number].user_attrs[ATTEMPT_ID_ATTR]
+                for number in sources
+                if number in by_number and ATTEMPT_ID_ATTR in by_number[number].user_attrs
+            )
+    for trials in snapshots:
+        for launch in _environment_holders(trials, root):
+            trial = launch.trial
+            if trial.user_attrs.get(ATTEMPT_ID_ATTR) in retried and not _trainer_finished(trial):
+                continue
+            recorded = _recorded_environment(current, trial)
             if recorded is not None:
                 return replace(current, digest=environment_digest(recorded), tracked=recorded)
     return None if any_shell else current
