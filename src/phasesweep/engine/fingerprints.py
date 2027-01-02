@@ -28,7 +28,7 @@ from phasesweep.config.search import inherited_start
 from phasesweep.engine.bounds import selection_bounds
 from phasesweep.engine.errors import StudyFingerprintMismatchError
 from phasesweep.engine.optuna import _phase_namespace
-from phasesweep.engine.paths import _artifact_root_identity
+from phasesweep.engine.paths import _artifact_root_identity, _experiment_dir
 from phasesweep.engine.state import (
     ARTIFACT_ROOT_ATTR,
     PHASE_IDENTITY_ATTR,
@@ -1231,13 +1231,15 @@ def _judge_record(
             **payload,
             "trainer_config": without_replaced(json_object(payload["trainer_config"]), moved),
         }
-    # A phase can reuse its results across numeric zero spellings. If all its trainers
-    # crashed, the spelling may be the correction that lets it train.
-    from phasesweep.engine.launch_environment import all_trainers_failed
+    # A phase can reuse its results across numeric zero spellings. After failed training,
+    # the spelling may be the correction that lets it train.
+    from phasesweep.engine.launch_environment import can_restart_failed_training
     from phasesweep.engine.trainings import same_trainer_value
 
     previous_base, current_base = aligned["trainer_config"], payload["trainer_config"]
-    if same_trainer_value(previous_base, current_base) and not all_trainers_failed(trials):
+    if same_trainer_value(previous_base, current_base) and not can_restart_failed_training(
+        trials, _experiment_dir(experiment)
+    ):
         aligned["trainer_config"] = current_base
     changes = _changed_payload_keys(aligned, payload)
     if not trials or not changes:
@@ -1275,7 +1277,7 @@ def refuse_changed_training(
     :param Sequence[optuna.Study] others: The phase's other studies, oldest first.
     :raises StudyFingerprintMismatchError: The edit would leave the phase's training behind.
     """
-    from phasesweep.engine.launch_environment import all_trainers_failed
+    from phasesweep.engine.launch_environment import can_restart_failed_training
 
     if not others:
         return
@@ -1288,10 +1290,11 @@ def refuse_changed_training(
     )
     alternatives = []
     refusal: StudyFingerprintMismatchError | None = None
+    root = _experiment_dir(experiment)
     for study in reversed(others):
         record, trials = _recorded_identity(study), study.get_trials(deepcopy=False)
         # A matching failed launch cannot justify leaving a later result behind.
-        if record is None or not trials or all_trainers_failed(trials):
+        if record is None or not trials or can_restart_failed_training(trials, root):
             continue
         previous = _recorded_inheritance(record)
         if values is not None and not _same_value(previous, values):

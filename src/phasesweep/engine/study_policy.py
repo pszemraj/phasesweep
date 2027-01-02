@@ -33,7 +33,7 @@ from phasesweep.engine.launch_environment import (
     _launch_preflight,
     _trainer_finished,
     _validate_environment_cohort,
-    all_trainers_failed,
+    can_restart_failed_training,
 )
 from phasesweep.engine.ledger import refuse_unsupported_schemas
 from phasesweep.engine.lineage import StudyLineage
@@ -1280,7 +1280,7 @@ def with_next_launch(
             else:
                 return text
         else:
-            if all_trainers_failed(draws.trials):
+            if can_restart_failed_training(draws.trials, _experiment_dir(experiment)):
                 text = (
                     f"{text} If you correct trial_command, env, trainer_config or fixed_overrides, "
                     "use run --dry-run before raising n_trials. A fresh study needs no increase."

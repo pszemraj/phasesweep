@@ -232,15 +232,6 @@ def _trainer_failed(trial: optuna.trial.FrozenTrial) -> bool:
     )
 
 
-def all_trainers_failed(trials: Sequence[optuna.trial.FrozenTrial]) -> bool:
-    """Say whether a study has only ordinary trainer failures.
-
-    :param Sequence[optuna.trial.FrozenTrial] trials: All trials of the study.
-    :return bool: Whether each launch exited with an error of its own.
-    """
-    return bool(trials) and all(map(_trainer_failed, trials))
-
-
 def _left_training(launch: TrainerLaunch) -> bool:
     """Say whether a stopped trial's directory may hold training that its retry would continue.
 
@@ -264,6 +255,25 @@ def _may_resume_training(launch: TrainerLaunch) -> bool:
     :return bool: Whether the trainer may have started and left work to continue.
     """
     return not launch.never_started and _left_training(launch)
+
+
+def can_restart_failed_training(trials: Sequence[optuna.trial.FrozenTrial], root: Path) -> bool:
+    """Say whether a config correction can start a new study after a trainer failure.
+
+    Require an ordinary trainer failure. Any other trial must be settled as interrupted,
+    with no finished result or work its trainer could continue.
+
+    :param Sequence[optuna.trial.FrozenTrial] trials: All trials of the study.
+    :param Path root: The current artifact root holding their attempt records.
+    :return bool: Whether these trials can be left in their own study after a correction.
+    """
+    others = [trial for trial in trials if not _trainer_failed(trial)]
+    return len(others) < len(trials) and all(
+        _trial_interrupted(trial)
+        and not _trainer_finished(trial)
+        and not _may_resume_training(TrainerLaunch(trial, root))
+        for trial in others
+    )
 
 
 def _started_rerun_sources(launches: Iterable[TrainerLaunch]) -> Iterator[int]:
