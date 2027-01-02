@@ -8,8 +8,12 @@ import pytest
 
 from phasesweep import run_experiment
 from phasesweep.config.models import Experiment, Phase
-from phasesweep.engine.errors import NoFeasibleTrialError, ReplayWithoutFeasibleTrialError
-from phasesweep.engine.state import RERUN_OF_ATTR, TRIAL_DIR_ATTR
+from phasesweep.engine.errors import (
+    NoFeasibleTrialError,
+    PhaseAbortRefusedError,
+    ReplayWithoutFeasibleTrialError,
+)
+from phasesweep.engine.state import RERUN_OF_ATTR, TRIAL_DIR_ATTR, TRIAL_TARGET_ATTR
 from tests.conftest import (
     bounded_metric,
     cli_refusal_text,
@@ -26,6 +30,28 @@ def _fixed(tmp_path: Path, trainer: Path, n_trials: int) -> Experiment:
     return make_experiment(
         persistent=tmp_path, trainer=trainer, phases=[fixed], metric=bounded_metric(max=1.0)
     )
+
+
+def test_a_failed_retry_before_directory_allocation_has_a_finite_recovery_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A retry that fails during setup still records the budget a later raise must pass."""
+    trainer, calls = write_flaky_trainer(tmp_path, failures=1)
+    with pytest.raises(NoFeasibleTrialError):
+        run_experiment(_fixed(tmp_path, trainer, 1))
+
+    def fail_setup(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("cannot allocate directory")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("phasesweep.engine.phase._trial_dir_for_attempt", fail_setup)
+        with pytest.raises(RuntimeError, match="cannot allocate directory"):
+            run_experiment(_fixed(tmp_path, trainer, 2))
+    assert phase_trials(_fixed(tmp_path, trainer, 2))[-1].user_attrs[TRIAL_TARGET_ATTR] == 2
+    with pytest.raises(PhaseAbortRefusedError, match=r"n_trials=3 runs the 1 missing result"):
+        run_experiment(_fixed(tmp_path, trainer, 2), dry_run=True)
+    assert run_experiment(_fixed(tmp_path, trainer, 3))["p"].metric == 1.0
+    assert count_launches(calls) == 2
 
 
 def test_failed_fixed_configuration_is_retried_by_raising_n_trials(tmp_path: Path) -> None:
