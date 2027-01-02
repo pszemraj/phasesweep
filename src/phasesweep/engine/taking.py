@@ -41,7 +41,6 @@ from phasesweep.engine.fingerprints import (
 )
 from phasesweep.engine.launch_environment import (
     _may_resume_training,
-    _trainer_failed,
     environment_changes,
     same_cohort,
 )
@@ -225,13 +224,9 @@ def lend(
         if not _may_offer(experiment, attempt, own_search=own_search, checkpoint=may_come):
             continue
         certain = (unasked or first_drawn) and not own.get(unnamed or attempt.trained.key)
-        # A corrected variable cannot refund a crash under the former name.
-        # Retry directory selection checks the environment separately.
-        if (
-            environment is None
-            or same_cohort(environment, attempt.owner.trial)
-            or (own_search and _trainer_failed(attempt.owner.trial))
-        ):
+        # A crash under a different dataset says nothing about this draw.
+        # Even a former name may supply a spent trial only in the same cohort.
+        if environment is None or same_cohort(environment, attempt.owner.trial):
             if unnamed is None and (unasked or may_come or attempt.trained.key in unfinished):
                 matches.append((attempt, params, unasked))
             elif unnamed is not None and certain and attempt.finished:
