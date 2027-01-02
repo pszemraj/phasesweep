@@ -1138,7 +1138,11 @@ def _addressed_phase_studies(
             or any(continuing_phases(captured.lineage, study, replayed.layers) for study in found)
         )
     ]
-    unsettled = LeftTrials(sum(each.running for each in left), sum(each.wanted for each in left))
+    unsettled = LeftTrials(
+        sum(each.running for each in left),
+        sum(each.wanted for each in left),
+        unsupervised=sum(each.unsupervised for each in left),
+    )
     return _AddressedPhases(replayed.current(), pending, unsettled, replayed)
 
 

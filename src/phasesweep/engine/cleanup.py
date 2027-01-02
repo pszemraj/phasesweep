@@ -77,6 +77,7 @@ from phasesweep.run_report import report as run_report
 from phasesweep.runtime.json import JsonObject, json_object
 from phasesweep.runtime.reaper import (
     PROCESS_IDENTITY_FILE,
+    StaleProcessDecision,
     StaleProcessIdentity,
     _stale_guardian_state,
     _stop_stale_guardian,
@@ -118,6 +119,8 @@ class LeftTrials(NamedTuple):
     wanted: int
     #: How many of those have a trainer that runs on, whose result needs no launch, by the phase that waits for it.
     surviving: Mapping[str, int] = MappingProxyType({})
+    #: How many still have running trainer processes after their guardian exited.
+    unsupervised: int = 0
 
 
 def left_trials(
@@ -135,7 +138,7 @@ def left_trials(
     :param Collection[str] | None reached: Phase names that can take a result, including all by default.
     :return LeftTrials: The counts over all of them.
     """
-    running = wanted = 0
+    running = wanted = unsupervised = 0
     surviving: Counter[str] = Counter()
     experiment = captured.lineage.experiment
     root = _experiment_dir(experiment)
@@ -144,21 +147,26 @@ def left_trials(
         if not trials:
             continue
         running += len(trials)
+        actions = {
+            trial.number: decision.action
+            for trial, _, _, decision in _left_processes(experiment, phase_name, trials)
+        }
+        unsupervised += sum(action == "terminate" for action in actions.values())
         held = len(trials)
         # A damaged study has a refusal of its own.
         with contextlib.suppress(PhaseSweepError):
             held = 0
             for each in _awaited(captured, study, layers, reached=reached):
                 held += min(len(each.training), each.slots) + len(each.ended)
-                live = _live(experiment, phase_name, each.training)
-                surviving[each.phase.name] += min(len(live), each.slots)
+                supervised = sum(actions.get(row.number) == "guardian" for row in each.training)
+                surviving[each.phase.name] += min(supervised, each.slots)
                 trials = [trial for trial in trials if trial not in (*each.training, *each.ended)]
             if not continuing_phases(captured.lineage, study, layers):
                 # The run reads what a trainer of a dropped phase finished, for whichever phase takes it.
                 states = [_stale_trial_settlement(trial, None, root).state for trial in trials]
                 held += states.count("EVIDENCE_PENDING")
         wanted += held
-    return LeftTrials(running, wanted, surviving)
+    return LeftTrials(running, wanted, surviving, unsupervised)
 
 
 def stale_running_notice(left: LeftTrials) -> str:
@@ -168,10 +176,22 @@ def stale_running_notice(left: LeftTrials) -> str:
     these trials as reruns can be too high.
 
     :param LeftTrials left: The trials.
-    :return str: One sentence.
+    :return str: The recovery notice.
     """
     one = left.running == 1
     recorded = f"{plural(left.running, 'trial')} {'is' if one else 'are'} recorded RUNNING"
+    if left.unsupervised:
+        if one:
+            return f"{recorded}. Its trainer lost its supervisor, so the next run stops it."
+        groups = plural(left.unsupervised, "trainer process group")
+        lost = (
+            "has lost its supervisor" if left.unsupervised == 1 else "have lost their supervisors"
+        )
+        return (
+            f"{recorded}. {groups} {lost}. The next run stops "
+            f"{'it' if left.unsupervised == 1 else 'them'} and waits only for supervised trainers "
+            "whose results it can use."
+        )
     if not left.wanted:
         result, trainer = (
             ("its result", "its trainer") if one else ("their results", "their trainers")
@@ -835,6 +855,26 @@ def _live(
         with its attempt, its processes and the seconds since its trainer's launch.
     """
     left = []
+    for trial, record, identity, decision in _left_processes(experiment, phase_name, trials):
+        if decision.action == "guardian":
+            # The identity is written once, just before the trainer starts.
+            launched = (record.attempt_dir / PROCESS_IDENTITY_FILE).stat().st_mtime
+            left.append((trial, record, identity, time.time() - launched))
+    return left
+
+
+def _left_processes(
+    experiment: Experiment, phase_name: str, trials: Sequence[optuna.trial.FrozenTrial]
+) -> Iterator[
+    tuple[optuna.trial.FrozenTrial, _AttemptRecord, StaleProcessIdentity, StaleProcessDecision]
+]:
+    """Inspect the process identities of stale trials without signalling or writing.
+
+    :param Experiment experiment: Experiment supplying the artifact root.
+    :param str phase_name: Phase that owns the trials, in the config or not.
+    :param Sequence[optuna.trial.FrozenTrial] trials: RUNNING trials.
+    :return Iterator: Each readable trial attempt, its process identity and cleanup decision.
+    """
     root = _experiment_dir(experiment)
     for trial in trials:
         # Recovery words the refusal of a record that cannot be used.
@@ -844,8 +884,4 @@ def _live(
                 record.attempt_dir, expected_attempt_id=record.attempt_id
             )
             decision = stale_trial_process_decision(identity, subject=_attempt_subject(record))
-            if decision.action == "guardian":
-                # The identity is written once, just before the trainer starts.
-                launched = (record.attempt_dir / PROCESS_IDENTITY_FILE).stat().st_mtime
-                left.append((trial, record, identity, time.time() - launched))
-    return left
+            yield trial, record, identity, decision

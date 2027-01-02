@@ -9,7 +9,9 @@ import pytest
 
 import phasesweep.mcp.errors as mcp_errors
 from phasesweep.engine.errors import StudyStorageUnavailableError
+from phasesweep.engine.locking import sweep_marker
 from phasesweep.mcp.errors import (
+    McpToolError,
     PermissionDeniedError,
 )
 from phasesweep.mcp.failures import cleanup_uncertain_payload, terminal_failure_payload
@@ -211,6 +213,31 @@ def test_cancel_requires_a_live_runner_to_exit_before_recovery(
     message = cancelled.content[0].text
     assert f"runner PID {handle.pid}" in message
     assert message.index("after it exits") < message.index("recover-run")
+
+
+def test_cancel_of_a_dead_runner_names_recovery_while_its_sweep_lock_is_held(
+    tmp_path: Path,
+) -> None:
+    """A detached trainer still holding this run's marker needs operator recovery to stop."""
+    config, app, registry, store = side_effect_app(tmp_path)
+    handle = stage_dead_run(
+        store, "srv-killed", config, "srv", cleanup_uncertain=False, allow_cancel=True
+    )
+    experiment = registry.get("srv").experiment
+    with sweep_marker(experiment, generation_id=handle.run_id):
+        with pytest.raises(McpToolError) as error:
+            app.cancel(handle.run_id)
+        assert mcp_errors.recover_run_step(handle.run_id) in str(error.value)
+        assert "--confirm" in str(error.value)
+        assert not store.cleanup_uncertain(handle)
+
+    with sweep_marker(experiment, generation_id="srv-newer"):
+        assert app.cancel(handle.run_id) == {
+            "run_id": handle.run_id,
+            "state": "failed",
+            "cleanup_confirmed": None,
+            "recovery_required": False,
+        }
 
 
 def test_a_cancel_that_leaves_recovery_names_the_operators_step(tmp_path: Path) -> None:
