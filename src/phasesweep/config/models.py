@@ -43,7 +43,7 @@ from phasesweep.config.search import (
     SearchParam,
     _placeholder_values_for,
     _validate_sampler_search_space,
-    distinct_trials,
+    draws_whole_space,
     exponent_spelling,
     phase_draws,
     respelled_number,
@@ -76,7 +76,7 @@ from phasesweep.runtime.files import (
     journal_file_path,
     local_storage_url,
 )
-from phasesweep.runtime.json import JsonObject, number_or_none
+from phasesweep.runtime.json import JsonObject, JsonValue, number_or_none
 from phasesweep.runtime.terminal import Fact, ReportFields, and_list
 from phasesweep.tracking.models import MlflowSettings
 
@@ -272,21 +272,24 @@ def _strings(value: object) -> Iterator[str]:
             yield from _strings(item)
 
 
-def _inherited_layers(experiment: Experiment) -> Iterator[tuple[Phase, JsonObject]]:
-    """Walk the phases in order with the values each inherits from its parents.
+def _inherited_layers(
+    experiment: Experiment,
+) -> Iterator[tuple[Phase, dict[str, tuple[str, JsonValue]]]]:
+    """Walk the phases in order with each inherited fixed value and the phase that set it.
 
     :param Experiment experiment: Loaded experiment.
-    :return Iterator[tuple[Phase, JsonObject]]: Each phase and its parent layer.
+    :return Iterator[tuple[Phase, dict[str, tuple[str, JsonValue]]]]: Each phase and its inherited values as (source phase, value) pairs.
     """
     # Each phase's fixed exports; a sampled export has no value before a run, and validation
     # refuses a later phase that searches it.
-    exports: dict[str, JsonObject] = {}
+    exports: dict[str, dict[str, tuple[str, JsonValue]]] = {}
     for phase in experiment.phases:
         layer = parent_layer(phase, exports)
         yield phase, layer
+        fixed = {key: (phase.name, value) for key, value in phase.fixed_overrides.items()}
         exports[phase.name] = {
             key: value
-            for key, value in winner_overrides(phase, layer, phase.fixed_overrides, {}).items()
+            for key, value in winner_overrides(phase, layer, fixed, {}).items()
             if key not in phase.search_space
         }
 
@@ -294,18 +297,20 @@ def _inherited_layers(experiment: Experiment) -> Iterator[tuple[Phase, JsonObjec
 def _baseline_warnings(experiment: Experiment) -> Iterator[str]:
     """Warn when a search excludes an inherited value or requires a different number type.
 
-    A parent's repeat key took several values even if its winner exports none of them. A zero already has the axis's spelling. A continuous search can skip the inherited point entirely.
+    A parent's repeat key took several values even if its winner exports none of them. A zero already has the axis's spelling. Only a search that covers its entire space is guaranteed to draw the other spelling.
 
     :param Experiment experiment: Loaded experiment.
     :return Iterator[str]: One warning per such key.
     """
-    for phase, layer in _inherited_layers(experiment):
+    for phase, origins in _inherited_layers(experiment):
         repeated = {
             repeats.key
             for parent in phase.inherits
             if (repeats := experiment.phase(parent).repeats) is not None
         }
-        baselines = inherited_baselines(experiment, phase, layer)
+        baselines = inherited_baselines(
+            experiment, phase, {key: value for key, (_source, value) in origins.items()}
+        )
         for key, value in baselines.items():
             param = phase.search_space[key]
             if key in repeated or space_draws(param, value):
@@ -314,17 +319,17 @@ def _baseline_warnings(experiment: Experiment) -> Iterator[str]:
             drawn = respelled_number(param, value)
             if drawn is None:
                 yield f"{where} leaves out {value}, the value its inherited phases run at."
-            elif distinct_trials(phase) is None:
-                source = "the parent's fixed_overrides" if key in layer else "trainer_config"
-                yield (
-                    f"{where} cannot start at the inherited {type(value).__name__} {value}. "
-                    f"Write {drawn} in {source} before the first run."
-                )
-            else:
-                yield (
-                    f"{where} draws {drawn} where its inherited phases run at {value}, so that "
-                    "value trains again."
-                )
+                continue
+            origin = origins.get(key)
+            source = f"phases[{origin[0]}].fixed_overrides" if origin else "trainer_config"
+            spelling = exponent_spelling(str(drawn)) or str(drawn)
+            action = "draws" if draws_whole_space(phase) else "may draw"
+            yield (
+                f"{where} cannot start at the inherited {type(value).__name__} {value}. "
+                f"It {action} {spelling} as a different trainer input. "
+                f"Write {spelling} in {source} before the first run. "
+                "Keep the original value when continuing after a parent has trained."
+            )
 
 
 def experiment_warnings(experiment: Experiment) -> list[str]:

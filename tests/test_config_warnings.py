@@ -133,14 +133,38 @@ def test_a_space_that_leaves_out_the_inherited_value_warns(
 def test_a_grid_that_draws_the_inherited_number_as_another_type_names_both_spellings(
     tmp_path: Path,
 ) -> None:
-    """A different number type means retraining except for zero."""
+    """A fully covered grid draws the alternative spelling as a different input except for zero."""
     phases = _chained({"lr": {"type": "float", "low": 0.0, "high": 1.0, "step": 0.5}})
-    phases[1] |= {"sampler": {"type": "grid"}, "n_trials": 2, "allow_partial_grid": True}
+    phases[1] |= {"sampler": {"type": "grid"}, "n_trials": 3}
 
     (warning,) = _warnings(tmp_path, trainer_config={"lr": 1}, phases=phases)
 
-    assert "lr draws 1.0 where its inherited phases run at 1" in warning
+    assert "lr cannot start at the inherited int 1." in warning
+    assert "It draws 1.0 as a different trainer input." in warning
     assert _warnings(tmp_path, trainer_config={"lr": 0}, phases=phases) == []
+
+
+@pytest.mark.parametrize(
+    ("space", "base", "spelling"),
+    [
+        ({"type": "float", "low": 0.0, "high": 5.0, "step": 0.01}, 1, "1.0"),
+        ({"type": "int", "low": 0, "high": 50}, 1.0, "1"),
+        ({"type": "float", "low": 1.0e16, "high": 1.0e18}, 10**17, "1.0e+17"),
+    ],
+    ids=["stepped-float", "integer", "exponent-spelling"],
+)
+def test_a_partial_range_may_draw_the_other_spelling(
+    tmp_path: Path, space: dict[str, object], base: int | float, spelling: str
+) -> None:
+    """A partial search may skip the inherited point and gives the spelling YAML reads as numeric."""
+    phases = _chained({"decay": space})
+    phases[1] |= {"sampler": {"type": "tpe", "n_startup_trials": 3}, "n_trials": 5}
+
+    (warning,) = _warnings(tmp_path, trainer_config={"decay": base}, phases=phases)
+
+    assert f"decay cannot start at the inherited {type(base).__name__} {base}." in warning
+    assert f"It may draw {spelling} as a different trainer input." in warning
+    assert f"Write {spelling} in trainer_config before the first run." in warning
 
 
 def test_a_continuous_search_names_the_spelling_for_an_inherited_start(tmp_path: Path) -> None:
@@ -150,13 +174,30 @@ def test_a_continuous_search_names_the_spelling_for_an_inherited_start(tmp_path:
     for args in (["validate", str(path)], ["run", str(path), "--dry-run"]):
         plan = " ".join(invoke_cli(args).output.split())
         assert "phases[b].search_space.lr cannot start at the inherited int 1." in plan
-        assert "Write 1.0 in trainer_config" in plan
+        assert "Write 1.0 in trainer_config before the first run." in plan
+        assert "Keep the original value when continuing after a parent has trained." in plan
 
     for base in (0, 1.0):
         assert _warnings(tmp_path, trainer_config={"lr": base}, phases=phases) == []
-    phases[0]["fixed_overrides"] = {"lr": 2}
-    (warning,) = _warnings(tmp_path, trainer_config={"lr": 1.0}, phases=phases)
-    assert "Write 2.0 in the parent's fixed_overrides" in warning
+
+
+def test_an_inherited_mismatch_names_the_fixed_value_source(tmp_path: Path) -> None:
+    """Name the ancestor that sets the value through an intermediate phase and multiple parents."""
+    phases = [
+        phase_payload(name="source", fixed_overrides={"decay": 2}, search_space={}),
+        phase_payload(name="parent", inherits=["source"], search_space={}),
+        phase_payload(name="sibling", search_space={}),
+        phase_payload(
+            name="child",
+            inherits=["parent", "sibling"],
+            search_space={"decay": {"type": "float", "low": 0.0, "high": 3.0}},
+        ),
+    ]
+
+    (warning,) = _warnings(tmp_path, trainer_config={"decay": 1.0}, phases=phases)
+
+    assert "Write 2.0 in phases[source].fixed_overrides before the first run." in warning
+    assert "Keep the original value when continuing after a parent has trained." in warning
 
 
 _CELL_WARNING = "trains again what its parent measured"
