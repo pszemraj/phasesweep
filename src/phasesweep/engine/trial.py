@@ -33,7 +33,8 @@ from phasesweep.config.models import (
     Observation,
     looks_like_credential,
 )
-from phasesweep.engine.errors import LaunchEnvironmentError
+from phasesweep.engine.errors import LaunchEnvironmentError, TrialEvidenceMissingError
+from phasesweep.engine.evidence import _measured_files, _preserve_shared_measurements
 from phasesweep.engine.locking import held_sweep_marker_fds
 from phasesweep.engine.progress import _warn_once
 from phasesweep.engine.state import (
@@ -166,8 +167,10 @@ def _fresh_rerun_reason(reason: str) -> str:
     )
 
 
-def record_trial_result(previous: Mapping[str, object], result: TrialResult) -> JsonObject:
-    """Return the extracted evidence attributes that differ from what the trial already records.
+def record_trial_result(
+    previous: Mapping[str, object], result: TrialResult, *, trial_dir: Path, attempt_id: str
+) -> JsonObject:
+    """Retain measured files and return the evidence attributes that changed.
 
     Each attribute set is a journal record taken under the journal lock, and the launch (or the
     recovery that settles it) records the return code and duration as soon as the trainer exits,
@@ -176,6 +179,9 @@ def record_trial_result(previous: Mapping[str, object], result: TrialResult) -> 
 
     :param Mapping[str, object] previous: The trial's attributes recorded so far.
     :param TrialResult result: Canonical extraction result.
+    :param Path trial_dir: Current location of the trainer's output directory.
+    :param str attempt_id: Physical attempt that supplied the result, including for borrowed rows.
+    :raises TrialEvidenceMissingError: A measured file could not be saved for later readings.
     :return JsonObject: Attributes to set, in recording order, before the terminal outcome.
     """
     attrs: JsonObject = {
@@ -184,6 +190,17 @@ def record_trial_result(previous: Mapping[str, object], result: TrialResult) -> 
     }
     optional: dict[str, str | float | None] = {}
     if result.objective_provenance is not None:
+        # A manual replay of command.txt can overwrite trainer files. Save the bytes
+        # before committing the score so a new reading cannot rank the replay instead.
+        measured = _measured_files(attempt_id, result.objective_provenance)
+        try:
+            changed = _preserve_shared_measurements(trial_dir, measured)
+        except OSError as exc:
+            raise TrialEvidenceMissingError(f"Could not keep measured files: {exc}") from exc
+        if changed:
+            raise TrialEvidenceMissingError(
+                f"{changed[0]} changed while recording its measurement."
+            )
         optional[OBJECTIVE_PROVENANCE_ATTR] = json.dumps(
             result.objective_provenance, sort_keys=True
         )

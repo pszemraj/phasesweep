@@ -1568,7 +1568,12 @@ def _recover_completed_trial(
         return False
     # A failure is committed, so finished training is never trained again.
     try:
-        for key, value in record_trial_result(active_trial.user_attrs, result).items():
+        for key, value in record_trial_result(
+            active_trial.user_attrs,
+            result,
+            trial_dir=finished.trial_dir,
+            attempt_id=record.attempt_id,
+        ).items():
             active_trial.set_user_attr(key, value)
         _record_stale_trial_outcome(
             study,

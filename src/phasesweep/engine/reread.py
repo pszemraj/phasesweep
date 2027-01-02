@@ -1349,7 +1349,11 @@ def _evidence_reader(
             result = replace(result, evidence_unreadable=False, failure_reason=lost)
             verdict = ResultVerdict("failure", None, lost)
         attrs = dict(trial.user_attrs)
-        attrs.update(record_trial_result(attrs, result))
+        attrs.update(
+            record_trial_result(
+                attrs, result, trial_dir=record.trial_dir, attempt_id=record.attempt_id
+            )
+        )
         if verdict.cause is None:
             attrs.pop(FAILURE_REASON_ATTR, None)
         else:

@@ -821,7 +821,9 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
             raise left_running
 
     with _persist_trial_evidence(run, trial):
-        for key, value in record_trial_result(trial.user_attrs, result).items():
+        for key, value in record_trial_result(
+            trial.user_attrs, result, trial_dir=trial_dir, attempt_id=attempt_id
+        ).items():
             trial.set_user_attr(key, value)
 
     if verdict.cause is not None:

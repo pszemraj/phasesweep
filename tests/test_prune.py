@@ -839,7 +839,7 @@ def test_pruned_trial_keeps_a_gate_pass_from_a_later_reading(
 def test_pruned_trial_file_gates_use_the_retained_bytes(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A changed result retained at prune is checked by both existing and new file gates."""
+    """After pruning, existing and new gates check the bytes that supplied the original score."""
     from phasesweep.evidence.models import Sha256Gate
     from phasesweep.runtime.files import file_sha256
 
@@ -849,10 +849,12 @@ def test_pruned_trial_file_gates_use_the_retained_bytes(
     (winner,) = [row for row in _rows(experiment) if row.number != loser.number]
     expected_digest = file_sha256(_directory(winner) / "r.json")
     result = _directory(loser) / "r.json"
+    original_digest = file_sha256(result)
+    assert result.stat().st_size <= 50
     data = json.loads(result.read_text())
     data["notes"] = "x" * 128
     result.write_text(json.dumps(data))
-    size, digest = result.stat().st_size, file_sha256(result)
+    assert result.stat().st_size > 50 and file_sha256(result) != original_digest
 
     _prune_losers(experiment, loser)
     rekeyed = _experiment(
@@ -873,8 +875,7 @@ def test_pruned_trial_file_gates_use_the_retained_bytes(
     (failed,) = [row for row in _rows(rekeyed) if row.state == optuna.trial.TrialState.FAIL]
     assert failed.user_attrs[ATTEMPT_ID_ATTR] == loser.user_attrs[ATTEMPT_ID_ATTR]
     assert failed.user_attrs[FAILURE_REASON_ATTR] == (
-        f"evidence gates failed: r.json file size {size} > max 50; "
-        f"r.json sha256 {digest} != {expected_digest}"
+        f"evidence gates failed: r.json sha256 {original_digest} != {expected_digest}"
     )
 
 
@@ -1028,7 +1029,7 @@ def test_prune_keeps_changed_files_measured_only_by_a_sibling(tmp_path: Path) ->
     )
     assert run_experiment(sibling)["p"].metric == 1
     result = _directory(loser) / "eval.json"
-    result.write_text(json.dumps({**json.loads(result.read_text()), "notes": "checked"}))
+    result.write_text(json.dumps({**json.loads(result.read_text()), "corrected": 99}))
     _prune_back_at(experiment)
     assert not _directory(loser).exists()
     corrected = experiment.model_copy(
