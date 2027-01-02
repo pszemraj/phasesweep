@@ -154,6 +154,12 @@ def test_partly_failed_grid_retries_the_failed_cell_only(tmp_path: Path, repeats
         pytest.param(
             {"sampler": "random", "high": None}, "FFFF", 9, 4, 8, True, 4, id="all-crashed-random"
         ),
+        pytest.param(
+            {"sampler": "random", "high": None}, "NN", 9, 2, 4, True, 2, id="unread-endless"
+        ),
+        pytest.param(
+            {"sampler": "tpe", "high": None}, "NN", 2, 3, 5, True, 3, id="unread-endless-streak"
+        ),
         # Nothing is left to retry, so 7 and 8 fill no new group of three and launch nothing.
         pytest.param(
             {"sampler": "random", "repeats": 3, "high": 9},
@@ -1051,8 +1057,8 @@ def test_a_streak_that_left_trials_names_the_limit_that_runs_them(
     step = f"phases[p].max_consecutive_failures above {limit} runs the rest."
     if "N" in script:
         step = f"without retraining. If you can skip the failed values, {step}"
-        if shape["high"] is not None:
-            step += " If you fixed the trainer's output, phases[p].n_trials=11 runs the 6 missing results."
+        target = 8 if shape["high"] is None else 11
+        step += f" If you fixed the trainer's output, phases[p].n_trials={target} runs the 6 missing results."
     elif shape["high"] is None:
         step = (
             "phases[p].max_consecutive_failures=3 runs the 4 remaining trials. "
@@ -1070,19 +1076,30 @@ def test_a_streak_that_left_trials_names_the_limit_that_runs_them(
 
 
 @pytest.mark.integration
-def test_repeated_crashes_keep_the_original_continuous_result_target(tmp_path: Path) -> None:
-    """After two failed attempts to collect six results, each raise pays only for the crashes so far."""
-    trainer, calls = write_flaky_trainer(tmp_path, failures=6)
-    shaped = partial(_shaped, tmp_path, trainer, sampler="random", high=None, limit=3)
-    for target in (6, 9):
+@pytest.mark.parametrize(
+    ("steps", "limit", "failures"),
+    [
+        pytest.param([(6, 9, 6), (9, 12, 6)], 3, 6, id="replace-crashes"),
+        pytest.param([(2, 4, 2), (8, 15, 8)], 5, 7, id="request-more-results"),
+    ],
+)
+def test_repeated_crashes_respect_the_continuous_result_target(
+    tmp_path: Path, steps: list[tuple[int, int, int]], limit: int, failures: int
+) -> None:
+    """A recovery raise replaces failed attempts. A larger raise requests more measured results."""
+    trainer, calls = write_flaky_trainer(tmp_path, failures=failures)
+    shaped = partial(_shaped, tmp_path, trainer, sampler="random", high=None, limit=limit)
+    for target, named, goal in steps:
         with pytest.raises(
-            NoFeasibleTrialError, match=f"n_trials={target + 3} runs the 6 missing results"
+            NoFeasibleTrialError, match=rf"n_trials={named} runs the {goal} missing results\.$"
         ):
             run_experiment(shaped(target))
 
-    run_experiment(shaped(12))
-    assert count_launches(calls) == 12
-    assert sum(row.state.name == "COMPLETE" for row in phase_trials(shaped(12))) == 6
+    _, target, goal = steps[-1]
+    recovered = shaped(target)
+    run_experiment(recovered)
+    assert count_launches(calls) == target
+    assert sum(row.state.name == "COMPLETE" for row in phase_trials(recovered)) == goal
 
 
 @pytest.mark.integration
