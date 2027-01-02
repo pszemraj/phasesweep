@@ -609,7 +609,7 @@ Two trials have the same input when all of these match:
 
 A phase keeps matching trials from its own search, including results it already took. Those trials can count toward `n_trials` even on a partial grid. Another phase can also supply a missing result for an input already drawn, including a missing member of a repeat group.
 
-For a new draw, the sampler decides which results from other searches count. When `n_trials` covers the whole space, the phase can take all matching results before launching a trainer. Otherwise a finite search or a seeded continuous search takes a result when it draws that input. A seeded adaptive search checks again between batches because new scores can steer it to a saved input, including a combination the phase has never drawn before. An unseeded continuous search can still take its inherited starting point.
+For a new draw, the sampler decides which results from other searches count. When `n_trials` covers the whole space, the phase can take all matching results before launching a trainer. Otherwise a finite search or a seeded continuous search takes a result when it draws that input. A seeded adaptive search checks between batches when new scores can steer it to a saved input, including a combination the phase has never drawn before. Independent continuous draws in a differently named phase use a different seed stream and do not by themselves make workers wait. An unseeded continuous search can still take its inherited starting point.
 
 #### Rename, split or merge a search
 

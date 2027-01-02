@@ -105,8 +105,8 @@ class LentAttempt(NamedTuple):
     measurements: Sequence[GateMeasurement] = ()
     #: Whether it belongs to the phase's own search under a former name, which preserves its trial spending and interrupted draws.
     continued: bool = False
-    #: Whether this input is the inherited starting point.
-    baseline: bool = False
+    #: Whether the phase can reproduce these continuous values after the inherited start.
+    retest: bool = False
 
 
 class Lending(NamedTuple):
@@ -139,9 +139,11 @@ def draws_by_result(
         return False
     if distinct_trials(phase) is not None:
         return True
+    if phase.sampler.type == "tpe" and phase.n_trials <= phase.sampler.n_startup_trials:
+        # Seeded startup draws can be walked in advance, independent of their scores.
+        return False
     return phase.sampler.seed is not None and (
-        lenders is None
-        or any(not each.baseline and taken_from(each.owner.trial) is not None for each in lenders)
+        lenders is None or any(each.retest for each in lenders)
     )
 
 
@@ -278,12 +280,34 @@ def lend(
         for attempt, params, unasked in matches
     )
     attempts = [each for each in lent if each is not None]
-    if start is not None and draws_by_result(phase) and distinct_trials(phase) is None:
-        # Only the actual start is independent of later scores. A parent can override a
-        # measured trainer default that the adaptive sampler will draw again.
-        attempts = [
-            each._replace(baseline=_starts_at(start, each.owner.trial.params)) for each in attempts
-        ]
+    if attempts and draws_by_result(phase) and distinct_trials(phase) is None:
+        # Draw seeds include the phase name. An independent continuous sample from
+        # another name is no reason to idle workers between batches. A fixed input
+        # can be a saved pilot point, and a retest can combine earlier draws.
+        axes = [key for key, param in phase.search_space.items() if param.size() is None]
+        sampled = {
+            (key, row.params[key])
+            for study in (*lineage.by_phase.get(phase.name, ()), *former)
+            for row in study.get_trials(deepcopy=False)
+            for key in axes
+            if key in row.params
+        }
+
+        def retest(row: optuna.trial.FrozenTrial) -> bool:
+            """Check the borrower's values against the producer's original distributions."""
+            if _starts_at(start, row.params):
+                return False
+            for key in axes:
+                source = row.distributions.get(key)
+                if (
+                    isinstance(source, optuna.distributions.FloatDistribution)
+                    and source.step is None
+                    and (key, row.params[key]) not in sampled
+                ):
+                    return False
+            return True
+
+        attempts = [each._replace(retest=retest(each.owner.trial)) for each in attempts]
     # Also those that only an earlier search of the phase went on from.
     held = {
         each.owner.study.study_name

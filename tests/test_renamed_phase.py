@@ -1433,7 +1433,7 @@ def test_swapped_phases_share_winner(sweep: _Sweep, sampler: str) -> None:
 
 
 @pytest.mark.parametrize("sampler", ["tpe", "cmaes"])
-@pytest.mark.parametrize("parent", ["direct", "taken", "changed"])
+@pytest.mark.parametrize("parent", ["direct", "taken", "changed", "coarse"])
 @pytest.mark.filterwarnings("error")
 def test_chained_search_launches_at_once(
     sweep: _Sweep,
@@ -1442,10 +1442,10 @@ def test_chained_search_launches_at_once(
     sampler: str,
     parent: str,
 ) -> None:
-    """Both workers launch together. Only a second saved input calls for a check between batches."""
+    """Independent samples and the inherited point keep workers busy. A fixed retest can require a wait."""
     caplog.set_level(logging.INFO)
     phases = [_range("x", 0, 1)]
-    if parent != "direct":
+    if parent not in ("direct", "coarse"):
         phases.append(
             Phase(
                 name="mid",
@@ -1466,6 +1466,11 @@ def test_chained_search_launches_at_once(
         _range("width", 0, 1).model_dump()
         | {"search_space": width, "sampler": {"type": sampler, "seed": 0}, **fields}
     )
+    if parent == "coarse":
+        second = Phase.model_validate(
+            second.model_dump()
+            | {"inherits": [], "search_space": {"x": {"type": "float", "low": 0.001, "high": 1}}}
+        )
     winners = run_experiment(sweep.experiment(*phases))
     if parent == "taken":
         assert winners["mid"].attempt_id == winners["x"].attempt_id
@@ -1487,6 +1492,11 @@ def test_chained_search_launches_at_once(
     run_experiment(both, dry_run=True)
     run_experiment(both)
 
+    if parent == "coarse":
+        assert batches == [12]
+        assert "would launch 12 trials" in plan_total(caplog)
+        assert len(sweep.launches()) - before == 12
+        return
     if parent == "changed":
         assert batches == [2, 2, 2, 2, 2, 1]
         assert any("width  would launch 10 to 11 trials" in line for line in plan_lines(caplog))
