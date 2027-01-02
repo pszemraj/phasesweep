@@ -724,7 +724,7 @@ def test_a_phase_of_one_value_wins_with_the_result_it_took(tmp_path: Path) -> No
 def test_a_value_without_a_result_waits_for_the_search_of_an_earlier_phase(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, case: str
 ) -> None:
-    """The one value a phase trained crashed, and an earlier phase that is added may draw it. Or the earlier phase trained it for both without writing the metric, and a raise tries it again there. The dry run cannot know the result, so it names no refusal, and the run ends with a winner. If the earlier phase searches other values only, the crash is final."""
+    """A scheduled retry supplies the child if it measures. A possible draw leaves the count open, and a search that excludes the input leaves the failure final."""
     retried = case == "tries-it-again"
 
     def earlier(*cells: int, n_trials: int) -> Phase:
@@ -758,7 +758,13 @@ def test_a_value_without_a_result_waits_for_the_search_of_an_earlier_phase(
     run_experiment(both, dry_run=True)
     winners = run_experiment(both)
 
-    assert "c  launch count unresolved until the results it waits for are in" in plan_lines(caplog)
+    if retried:
+        assert "c  would take 1 trial from a and launch none" in plan_lines(caplog)
+        assert winners["c"].attempt_id == winners["a"].attempt_id
+    else:
+        assert "c  launch count unresolved until the results it waits for are in" in plan_lines(
+            caplog
+        )
     assert winners["c"].params == {"y": 1}
     assert count_launches(launches) == (1 + 1 if retried else 1 + 2)
 
