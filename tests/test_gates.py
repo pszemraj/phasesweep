@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from phasesweep.engine.attempts import _gate_key, _implied_artifact_verdict
 from phasesweep.evidence.evaluation import ExtractorError, evaluate_gates, run_extractor
 from phasesweep.evidence.models import (
     ArtifactSizeGate,
@@ -66,6 +67,21 @@ def test_directory_size_gate_follows_a_link_at_its_root(tmp_path: Path) -> None:
     (result,) = evaluate_gates(make_trial_context(tmp_path), [gate])
 
     assert result.passed, result.detail
+
+
+def test_a_failed_size_check_cannot_prove_a_weaker_bound_after_prune(tmp_path: Path) -> None:
+    """A passing upper bound cannot combine with a failed lower bound to admit the file."""
+    (tmp_path / "model.bin").write_bytes(b"abcd")
+    lower = ArtifactSizeGate(type="artifact_size", source="file", path="model.bin", min_bytes=8)
+    upper = ArtifactSizeGate(type="artifact_size", source="file", path="model.bin", max_bytes=10)
+    checks = [lower, upper]
+    results = evaluate_gates(make_trial_context(tmp_path), checks)
+    assert [result.passed for result in results] == [False, True]
+    judged = {_gate_key(gate): result for gate, result in zip(checks, results, strict=True)}
+
+    wanted = lower.model_copy(update={"min_bytes": 5})
+    assert _implied_artifact_verdict(wanted, judged) is None
+    assert _implied_artifact_verdict(wanted.model_copy(update={"max_bytes": 12}), judged) is None
 
 
 def test_artifact_size_gate_supports_file_directory_and_json_estimate(tmp_path: Path) -> None:
