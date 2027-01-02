@@ -32,9 +32,10 @@ from phasesweep.engine.fingerprints import (
     current_draws,
     study_address,
 )
-from phasesweep.engine.launch_environment import all_trainers_failed
+from phasesweep.engine.launch_environment import can_restart_failed_training
 from phasesweep.engine.ledger import experiment_studies_for
 from phasesweep.engine.optuna import _study_phase
+from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.repeats import _SEARCH_SPACE
 from phasesweep.engine.state import CONFIG_ATTR, OPENED_ATTR, _recorded_identity
 from phasesweep.runtime.json import (
@@ -150,6 +151,7 @@ class StudyLineage:
         by_phase: dict[str, list[optuna.Study]] = {}
         empty: set[str] = set()
         phases = {phase.name: phase for phase in experiment.phases}
+        root = _experiment_dir(experiment)
         failed_elsewhere: set[str] = set()
         for study in studies:
             attrs = study.user_attrs
@@ -166,7 +168,9 @@ class StudyLineage:
                 continue
             # Preserve the failed launches under their original identity. Corrected training
             # gets its own budget and directories, even if a crash left a checkpoint.
-            if (phase := phases.get(named[1])) is not None and all_trainers_failed(trials):
+            if (phase := phases.get(named[1])) is not None and can_restart_failed_training(
+                trials, root
+            ):
                 try:
                     _verify_recorded_identity(study, experiment, phase)
                 except StudyFingerprintMismatchError:

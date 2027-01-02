@@ -14,12 +14,12 @@ import pytest
 
 from phasesweep import run_experiment
 from phasesweep.config.models import Constraint, ExecutionContext, Experiment, Metric
-from phasesweep.engine.errors import TrialEvidenceMissingError
+from phasesweep.engine.errors import StudyStorageUnavailableError, TrialEvidenceMissingError
 from phasesweep.engine.ledger import validate_ledger
 from phasesweep.engine.paths import _experiment_dir, _last_successful_generation_path, _phase_dir
 from phasesweep.engine.read import inspect_status, read_result
 from phasesweep.engine.state import _trial_attempt_dir
-from phasesweep.evidence.models import JsonExtractor, WandbExtractor
+from phasesweep.evidence.models import JsonExtractor, RequiredFileGate, WandbExtractor
 from tests.conftest import (
     addressed_phase_study,
     count_launches,
@@ -185,8 +185,9 @@ def test_a_trainer_that_clears_its_output_directory_keeps_each_score(tmp_path: P
     assert [trial.value for trial in phase_trials(experiment)] == [1.0, 2.0]
 
 
-def test_rerunning_the_winner_command_keeps_the_original_reading(tmp_path: Path) -> None:
-    """Replaying the command changes trainer outputs, while only a new reading extracts their new values."""
+@pytest.mark.parametrize("edit", ["gate", "key"])
+def test_rerunning_the_winner_command_keeps_the_original_reading(tmp_path: Path, edit: str) -> None:
+    """New readings use the original files even if a hand run overwrites the winner's outputs."""
     trainer, launches = write_call_indexed_trainer(
         tmp_path,
         """
@@ -195,14 +196,25 @@ def test_rerunning_the_winner_command_keeps_the_original_reading(tmp_path: Path)
         parser = argparse.ArgumentParser()
         parser.add_argument("--out", type=Path, required=True)
         args, _ = parser.parse_known_args()
-        values = [(0.30, 0.20), (0.777, 0.60), (0.95, 0.01)]
+        values = [(0.30, 0.20), (0.777, 0.60), (0.95, 0.99)]
         loss, error = values[seen]
         args.out.write_text(json.dumps({"loss": loss, "error": error}), encoding="utf-8")
+        args.out.with_name("cost.json").write_text(json.dumps({"cost": seen + 1}))
         """,
     )
     extractor = JsonExtractor(type="json", path="r.json", key="loss")
     experiment = make_experiment(
-        persistent=tmp_path, trainer=trainer, metric=Metric(extractor=extractor), n_trials=2
+        persistent=tmp_path,
+        trainer=trainer,
+        metric=Metric(extractor=extractor),
+        constraints=[
+            Constraint(
+                name="cost",
+                max=4,
+                extractor=JsonExtractor(type="json", path="cost.json", key="cost"),
+            )
+        ],
+        n_trials=2,
     )
     winner = run_experiment(experiment)["p"]
     recorded, other = phase_trials(experiment)
@@ -211,7 +223,7 @@ def test_rerunning_the_winner_command_keeps_the_original_reading(tmp_path: Path)
     command = (attempt / "command.txt").read_text(encoding="utf-8")
     subprocess.run(shlex.split(command), cwd=tmp_path, check=True, timeout=10)
     metrics = (_trial_dir(experiment, 0) / "r.json").read_text(encoding="utf-8")
-    assert json.loads(metrics) == {"loss": 0.95, "error": 0.01}
+    assert json.loads(metrics) == {"loss": 0.95, "error": 0.99}
 
     run_experiment(experiment, dry_run=True)
     assert inspect_status(experiment, validate_ledger(experiment)).refusals == {}
@@ -219,16 +231,69 @@ def test_rerunning_the_winner_command_keeps_the_original_reading(tmp_path: Path)
     assert (replayed.attempt_id, replayed.metric) == (winner.attempt_id, 0.30)
     assert [trial.value for trial in phase_trials(experiment)] == [0.30, 0.777]
 
+    if edit == "key":
+        changed = experiment.model_copy(
+            update={"metric": Metric(extractor=extractor.model_copy(update={"key": "error"}))}
+        )
+    else:
+        gate = RequiredFileGate(type="required_file", path="r.json")
+        phase = experiment.phase("p").model_copy(update={"gates": [gate]})
+        changed = experiment.model_copy(update={"phases": [phase]})
+    changed_winner = run_experiment(changed)["p"]
+    expected = (0.20, 0.60) if edit == "key" else (0.30, 0.777)
+    assert (changed_winner.attempt_id, changed_winner.metric) == (winner.attempt_id, expected[0])
+    assert changed_winner.constraints == {"cost": 1}
+    reread, untouched = addressed_phase_study(changed).get_trials(deepcopy=False)
+    assert (reread.params, reread.value) == (recorded.params, expected[0])
+    assert (untouched.params, untouched.value) == (other.params, expected[1])
+
+    for trial in (recorded, other):
+        path = _trial_dir(experiment, trial.number) / "evaluation.json"
+        path.write_text(json.dumps({"loss": 2 - trial.number}))
+    evaluated = experiment.model_copy(
+        update={
+            "metric": Metric(extractor=extractor.model_copy(update={"path": "evaluation.json"}))
+        }
+    )
+    assert run_experiment(evaluated)["p"].trial_number == other.number
+    assert run_experiment(experiment)["p"].metric == 0.30
+    assert count_launches(launches) == 3
+
+
+def test_recovery_retains_a_measurement_without_relaunching_after_a_copy_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed evidence write leaves finished training for the next run to record and reuse."""
+    trainer, launches = write_call_indexed_trainer(
+        tmp_path,
+        """
+        import os
+        output = Path(os.environ["PHASESWEEP_TRIAL_DIR"]) / "r.json"
+        output.write_text('{"loss": 1, "error": 2}')
+        """,
+    )
+    extractor = JsonExtractor(type="json", path="r.json", key="loss")
+    experiment = make_experiment(
+        persistent=tmp_path, trainer=trainer, metric=Metric(extractor=extractor), n_trials=1
+    )
+
+    def no_space(*args: object, **kwargs: object) -> None:
+        raise OSError("no space for measured files")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("phasesweep.engine.evidence.NamedTemporaryFile", no_space)
+        with pytest.raises(StudyStorageUnavailableError, match="no space for measured files"):
+            run_experiment(experiment)
+    assert count_launches(launches) == 1
+    recovered = run_experiment(experiment)["p"]
+    assert recovered.metric == 1
+    (_trial_dir(experiment, 0) / "r.json").write_text('{"loss": 3, "error": 4}')
     changed = experiment.model_copy(
         update={"metric": Metric(extractor=extractor.model_copy(update={"key": "error"}))}
     )
-    changed_winner = run_experiment(changed)["p"]
-    assert (changed_winner.attempt_id, changed_winner.metric) == (winner.attempt_id, 0.01)
-    reread, untouched = addressed_phase_study(changed).get_trials(deepcopy=False)
-    assert (reread.params, reread.value) == (recorded.params, 0.01)
-    assert (untouched.params, untouched.value) == (other.params, 0.60)
-    assert run_experiment(experiment)["p"].metric == 0.30
-    assert count_launches(launches) == 3
+    reread = run_experiment(changed)["p"]
+    assert (reread.attempt_id, reread.metric) == (recovered.attempt_id, 2)
+    assert count_launches(launches) == 1
 
 
 def test_a_winner_whose_log_changed_is_never_published_again(tmp_path: Path) -> None:

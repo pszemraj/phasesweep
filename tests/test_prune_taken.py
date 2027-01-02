@@ -153,6 +153,7 @@ def _phase(name: str, space: dict[str, list[int]], **fields: object) -> Phase:
 
 
 _CHECKPOINT: list[JsonObject] = [{"type": "required_file", "path": "best.ckpt"}]
+_CHECKPOINT_SIZE: JsonObject = {"type": "artifact_size", "source": "file", "path": "best.ckpt"}
 
 
 @pytest.mark.parametrize("gated", [False, True], ids=["score-only", "artifact-gate"])
@@ -689,6 +690,81 @@ def test_producer_can_use_the_borrowers_checkpoint_verdict_after_prune(tmp_path:
     winners = run_experiment(edited)
     assert winners["p"].params == winners["q"].params == {"x": 1}
     assert count_launches(launches) == 2
+
+
+@pytest.mark.parametrize(
+    ("parent_gates", "borrower_gates", "requested_bounds", "expected_launches"),
+    [
+        pytest.param(
+            [{**_CHECKPOINT_SIZE, "min_bytes": 1, "max_bytes": 2}],
+            [],
+            {"max_bytes": 3},
+            2,
+            id="wider-bounds",
+        ),
+        pytest.param(
+            [{**_CHECKPOINT_SIZE, "min_bytes": 1, "max_bytes": 2}],
+            [],
+            {"max_bytes": 1},
+            3,
+            id="tighter-bounds",
+        ),
+        pytest.param(
+            [{**_CHECKPOINT_SIZE, "min_bytes": 1}, {**_CHECKPOINT_SIZE, "max_bytes": 2}],
+            [],
+            {"min_bytes": 1, "max_bytes": 2},
+            2,
+            id="separate-checks",
+        ),
+        pytest.param(
+            [{**_CHECKPOINT_SIZE, "min_bytes": 1}],
+            [{**_CHECKPOINT_SIZE, "max_bytes": 2}],
+            {"min_bytes": 1, "max_bytes": 2},
+            2,
+            id="separate-readings",
+        ),
+        pytest.param(
+            [
+                {**_CHECKPOINT_SIZE, "min_bytes": 1},
+                {**_CHECKPOINT_SIZE, "path": "r.json", "max_bytes": 100},
+            ],
+            [],
+            {"min_bytes": 1, "max_bytes": 100},
+            3,
+            id="different-file",
+        ),
+        pytest.param(_CHECKPOINT, [], {"min_bytes": 0}, 2, id="file-exists"),
+        pytest.param(_CHECKPOINT, [], {"min_bytes": 1}, 3, id="file-size-unmeasured"),
+    ],
+)
+def test_pruned_parent_checkpoint_proves_only_weaker_child_gates(
+    tmp_path: Path,
+    parent_gates: list[JsonObject],
+    borrower_gates: list[JsonObject],
+    requested_bounds: JsonObject,
+    expected_launches: int,
+) -> None:
+    """A new child takes the pruned winner when its bounds follow from earlier checks."""
+    space = {"x": [1, 2]}
+    parent = _phase("p", space, gates=parent_gates)
+    phases = [parent]
+    if borrower_gates:
+        phases.append(_phase("q", space, gates=borrower_gates))
+    original, launches = _saving_experiment(tmp_path, phases)
+    run_experiment(original)
+    one = _experiment_dir(original) / _parent_reference(original, 1)
+    prune_ops.prune_trial_directories(original, planned=lambda _: None, deleted=lambda *_: None)
+    assert not one.exists()
+
+    gate = {**_CHECKPOINT_SIZE, **requested_bounds}
+    child = _phase("c", {}, inherits=["p"], gates=[*_CHECKPOINT, gate])
+    edited = original.model_copy(
+        update={"metric": json_key_metric("loss", goal="maximize"), "phases": [*phases, child]}
+    )
+    winners = run_experiment(edited)
+    assert winners["p"].params == winners["c"].effective_overrides == {"x": 1}
+    assert (winners["c"].attempt_id == winners["p"].attempt_id) == (expected_launches == 2)
+    assert count_launches(launches) == expected_launches
 
 
 @pytest.mark.parametrize("prior", ["rename", "borrower", "new"])

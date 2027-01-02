@@ -35,7 +35,7 @@ pytest tests/test_ledger_read_paths.py
 
 When the front-door stamps change under the [persisted-format rules](../../../AGENTS.md#compatibility-and-persisted-formats), match `TARGET_STUDY_SCHEMA_VERSION` and `TARGET_BINDING_SCHEMA_VERSION` in [`make_ledger_fixtures.py`](../make_ledger_fixtures.py) to `STUDY_SCHEMA_VERSION` and `ARTIFACT_ROOT_BINDING_SCHEMA_VERSION` in [`formats.py`](../../../src/phasesweep/formats.py). Update the inventory when its schema values change and regenerate the fixture after every layout change, even when the stamps stay the same.
 
-The generator isolates the run's state, cache and locks in a temporary directory. Its trainer environment and fingerprint are independent of the generating host.
+The generator isolates the run's state, cache and locks in a temporary directory. Its recorded trainer environment and fingerprint are independent of the generating host.
 
 - The trainer uses the shell's `printf` builtin, and with `execution.inherit_env: none` and no `env` the ledger records no ambient value, as the [trainer contract](../../../docs/config.md#trainer-contract) describes.
 - `execution.cwd: /` keeps the experiment fingerprints independent of the generating checkout and invocation directory.

@@ -33,7 +33,7 @@ from phasesweep.engine.launch_environment import (
     _launch_preflight,
     _trainer_finished,
     _validate_environment_cohort,
-    all_trainers_failed,
+    can_restart_failed_training,
 )
 from phasesweep.engine.ledger import refuse_unsupported_schemas
 from phasesweep.engine.lineage import StudyLineage
@@ -1049,6 +1049,36 @@ def _lowest_raise(phase: Phase, abort: Mapping[str, object] | None) -> int:
     return max(phase.n_trials, stopped_at) + 1
 
 
+def _continuous_result_goal(phase: Phase, draws: DrawHistory, borrowed: AbstractSet[int]) -> int:
+    """Recover the requested coverage of a continuous search whose own trials lack scores.
+
+    Raises that only make room for missing results leave the goal alone. A larger raise sets a
+    new goal. Each finished attempt spends a slot, and measured borrowed draws count toward the goal.
+
+    :param Phase phase: The phase and its current target.
+    :param DrawHistory draws: Finished attempts in trial order, including borrowed ones.
+    :param AbstractSet[int] borrowed: Trial numbers supplied by other phases.
+    :return int: The requested result count.
+    """
+    previous: int | None = None
+    requested = phase.n_trials
+    measured: set[int] = set()
+    for spent, trial in enumerate(draws.finished):
+        if trial.number in borrowed:
+            if trial.state == optuna.trial.TrialState.COMPLETE:
+                measured.add(draws.positions[trial.number])
+            continue
+        target = _launch_target(phase, trial)
+        if previous is None:
+            requested = target
+        elif target != previous:
+            recovery = max(previous + 1, spent + requested - len(measured))
+            if target > recovery or target < requested:
+                requested = target
+        previous = target
+    return min(phase.n_trials, requested)
+
+
 def _raised_target(
     phase: Phase,
     study: optuna.Study,
@@ -1059,8 +1089,8 @@ def _raised_target(
 
     A finite search space or fixed configuration that lacks results needs a slot for each
     (:func:`_covering_target`). A smaller raise launches too, and can then publish a winner chosen
-    without the values it left out, which later phases train on. A continuous search that lost
-    every trainer still needs its original number of results, including any it took.
+    without the values it left out, which later phases train on. A continuous search whose trainers
+    yielded no scores still needs its requested number of results, including any it took.
     Otherwise suggest the next draw or whole repeat group. Every raise passes the target an
     abort stopped at (:func:`_target_raised`).
 
@@ -1080,9 +1110,8 @@ def _raised_target(
     if distinct is None and phase.repeats is None:
         borrowed = borrowed_rows(study)
         own = [trial for trial in draws.finished if trial.number not in borrowed]
-        if own and not any(map(_trainer_finished, own)):
-            # A raise pays for failed attempts without increasing the requested result count.
-            requested = min(phase.n_trials, _launch_target(phase, own[0]))
+        if own and all(trial.state != optuna.trial.TrialState.COMPLETE for trial in own):
+            requested = _continuous_result_goal(phase, draws, borrowed)
             missing = requested - len(measured)
             if missing > draws.budget(phase).remaining:
                 target = max(lowest, finished + missing)
@@ -1251,10 +1280,10 @@ def with_next_launch(
             else:
                 return text
         else:
-            if all_trainers_failed(draws.trials):
+            if can_restart_failed_training(draws.trials, _experiment_dir(experiment)):
                 text = (
-                    f"{text} If you correct trial_command, env or trainer_config, use "
-                    "run --dry-run before raising n_trials. A fresh study needs no increase."
+                    f"{text} If you correct trial_command, env, trainer_config or fixed_overrides, "
+                    "use run --dry-run before raising n_trials. A fresh study needs no increase."
                 )
             outside = sum(_trial_count_state(trial, experiment) == "INFEASIBLE" for trial in ended)
             if outside:

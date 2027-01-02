@@ -279,6 +279,98 @@ def test_a_retry_keeps_another_phases_work_in_its_directory(tmp_path: Path, fini
             assert winners["c"].metric == other.metric
 
 
+@pytest.mark.parametrize("borrow_first", [False, True])
+def test_a_refused_score_keeps_the_siblings_checkpoint_for_a_retry(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, borrow_first: bool
+) -> None:
+    """Reading a gated result leaves another attempt's checkpoint available for a later raise."""
+    target = 3 if borrow_first else 2
+    trainer, launches = write_launching_trainer(
+        tmp_path,
+        f"""
+        checkpoint = out.parent / "last.ckpt"
+        if launch == {target}:
+            checkpoint.write_text("90")
+            raise SystemExit(1)
+        if launch > {target}:
+            (out.parent / "best.ckpt").touch()
+        start = int(checkpoint.read_text()) if checkpoint.exists() else 0
+        out.write_text(json.dumps({{"loss": 100 - start}}))
+        """,
+    )
+
+    def config(target: int, borrow: int = 0) -> Experiment:
+        first, _ = _search(1, n_trials=target)
+        first["gates"] = [{"type": "required_file", "path": "best.ckpt"}]
+        if not borrow:
+            return parent_child_experiment(tmp_path, trainer, parent=first, parent_only=True)
+        return parent_child_experiment(
+            tmp_path,
+            trainer,
+            parent={**first, "name": "c", "n_trials": borrow},
+            child={**first, "name": "p", "inherits": []},
+        )
+
+    # The borrower can see both attempts together, or see a new refusal and
+    # checkpoint only after raising its own target.
+    history = [config(1)]
+    if borrow_first:
+        history.extend([config(1, 1), config(2), config(3)])
+    else:
+        history.extend([config(2), config(2, 1)])
+    for experiment in history:
+        with pytest.raises(NoFeasibleTrialError, match="no winner"):
+            run_experiment(experiment)
+    assert len(launches.read_text().splitlines()) == target
+    raised = config(target, 2)
+    with caplog.at_level(logging.INFO):
+        run_experiment(raised, dry_run=True)
+    assert most_launches(caplog, "c") == 1
+    winners = run_experiment(raised)
+    assert winners["c"].metric == 10
+    assert winners["p"].attempt_id == winners["c"].attempt_id
+    assert run_experiment(raised)["c"].attempt_id == winners["c"].attempt_id
+    assert len(launches.read_text().splitlines()) == target + 1
+
+
+def test_a_retry_with_an_empty_directory_takes_a_siblings_checkpoint(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A raise pays for one retry, starting from work a sibling saved after the first failure."""
+    trainer, launches = write_launching_trainer(
+        tmp_path,
+        """
+        checkpoint = out.parent / "last.ckpt"
+        if args.x == 1 and not saves:
+            if out.parent.parent.name == "c":
+                checkpoint.write_text("90")
+            raise SystemExit(1)
+        steps = 100 - int(checkpoint.read_text()) if checkpoint.exists() else 100
+        out.write_text(json.dumps({"loss": steps if args.x == 1 else 50}))
+        """,
+        arguments=('"--out", required=True', '"--x", type=int'),
+    )
+
+    def config(target: int) -> Experiment:
+        first, _ = _search(1, 2, n_trials=target)
+        second, _ = _search(1, 3, n_trials=2)
+        first["gates"] = second["gates"] = []
+        second["inherits"] = []
+        return parent_child_experiment(tmp_path, trainer, parent=first, child=second)
+
+    run_experiment(config(2))
+    assert len(launches.read_text().splitlines()) == 4
+    (tmp_path / "saves").touch()
+    raised = config(3)
+    with caplog.at_level(logging.INFO):
+        run_experiment(raised, dry_run=True)
+    assert most_launches(caplog, "p") == 1
+    for _ in range(2):
+        winner = run_experiment(raised)["p"]
+        assert winner.metric == 10
+        assert len(launches.read_text().splitlines()) == 5
+
+
 def test_tied_borrower_keeps_its_first_draw(tmp_path: Path) -> None:
     """The borrower drew 2 before 3, though the producer trained 3 before 2."""
     trainer, log = write_xy_trainer(tmp_path)

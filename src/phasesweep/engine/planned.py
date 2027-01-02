@@ -259,19 +259,29 @@ class PlannedTrainings:
                 params: JsonObject = dict(zip(space, cell, strict=True))
                 if configuration_id(params) not in finished:
                     fresh.append(params)
-            # A retained crash still spends a slot. New cells take priority over failed draws,
-            # so a crashed cell can supply a result only if the target has room for its retry.
-            future = (
-                self.certain if launches is not None and launches >= len(fresh) else self.chosen
-            )
-            for params in fresh:
-                future.extend(attempts(params))
-            if phase.n_trials > len(finished) + len(fresh) and (
-                launches is None or launches > len(fresh)
-            ):
-                for row in finished.values():
-                    if row.state != _COMPLETE:
-                        self.chosen.extend(attempts(json_object(row.params)))
+            # A full search's fresh cells do not depend on draw order. A retained crash
+            # spends a slot, and a retry needs a slot beyond those spent on new cells.
+            retries = None if launches is None else launches - len(fresh)
+            if retries is None or retries <= 0 or plan is None or not plan.later or plan.unread:
+                future = self.certain if retries is not None and retries >= 0 else self.chosen
+                for params in fresh:
+                    future.extend(attempts(params))
+                if retries is None or (retries > 0 and plan is not None and plan.unread):
+                    if phase.n_trials > len(finished) + len(fresh):
+                        for row in finished.values():
+                            if row.state != _COMPLETE:
+                                self.chosen.extend(attempts(json_object(row.params)))
+                elif retries > 0:
+                    # Reruns of interrupted new cells are already covered by the fresh set.
+                    owed = (
+                        row
+                        for row in _rerun_slots(trials, phase)
+                        if configuration_id(row.params) in finished
+                    )
+                    for row in itertools.islice(owed, retries):
+                        self.certain.extend(attempts(json_object(row.params)))
+                return
+            # Walk only when adoption between launches can change which retries get a slot.
         elif (
             launches is None
             or draws_adaptively(phase)
@@ -288,28 +298,26 @@ class PlannedTrainings:
                 reruns = _rerun_slots(study.get_trials(deepcopy=False), phase)
                 for row in reruns[:launches]:
                     future.extend(attempts(json_object(row.params)))
-        else:
-            pool = (
-                []
-                if plan is None
-                else kept_attempts(experiment, phase, study, plan.siblings, lending)
-            )
-            slots = walk(
-                experiment,
-                phase,
-                study,
-                pool,
-                assumed_reader(experiment, _COMPLETE),
-                through_launches=True,
-                through_target=True,
-            )
-            draws = (step for step in slots if isinstance(step, Launch))
-            for launch in itertools.islice(draws, launches):
-                trial = launch.slot.rerun
-                if trial is None:
-                    assert launch.asked is not None  # Non-adaptive draws are asked in the walk.
-                    trial = study.get_trials(deepcopy=False)[launch.asked]
-                self.certain.extend(attempts(json_object(trial.params)))
+            return
+        pool = (
+            [] if plan is None else kept_attempts(experiment, phase, study, plan.siblings, lending)
+        )
+        slots = walk(
+            experiment,
+            phase,
+            study,
+            pool,
+            assumed_reader(experiment, _COMPLETE),
+            through_launches=True,
+            through_target=True,
+        )
+        draws = (step for step in slots if isinstance(step, Launch))
+        for launch in itertools.islice(draws, launches):
+            trial = launch.slot.rerun
+            if trial is None:
+                assert launch.asked is not None
+                trial = study.get_trials(deepcopy=False)[launch.asked]
+            self.certain.extend(attempts(json_object(trial.params)))
 
     def _hoped(self, phase: Phase) -> list[ExperimentAttempt]:
         """Let the draws yet to come train what the phase trained without a measurement, as many as they can.

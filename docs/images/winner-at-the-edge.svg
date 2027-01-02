@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 410" role="img" aria-labelledby="t d">
   <title id="t">Did the search go far enough?</title>
-  <desc id="d">Left: the best learning rate is the highest one tried, so a better one may lie further right; PhaseSweep warns. Right: trials on both sides of the best one did worse, so the best value is near it.</desc>
+  <desc id="d">The left search ends at its best learning rate, so PhaseSweep warns. The right search tried values on both sides of its winner. That alone cannot locate the optimum.</desc>
   <style>
     svg { --bg: #fdfbf6; --card: #ffffff; --line: #d8d2c4; --ink: #22262b; --soft: #636a72; --run: #b9500a; --keep: #0d7168; --tint: #d5ece8; --warm: #f9e3d0; --stop: #b3261e; }
     @media (prefers-color-scheme: dark) { svg { --bg: #121315; --card: #1c1e21; --line: #3b3f45; --ink: #efe9dd; --soft: #a8a297; --run: #f59a4a; --keep: #58c4b6; --tint: #1b3d39; --warm: #432a16; --stop: #ff8a7d; } }
@@ -35,5 +35,5 @@
   <path d="M540 144 V296 H904" fill="none" class="rule"/>
   <text x="516" y="222" class="small soft mid" transform="rotate(-90 516 222)">eval_loss</text><text x="722" y="318" class="small soft mid">learning rate</text>
   <path d="M566 176 L630 222 L694 264 L758 272 L822 236 L882 172" fill="none" stroke="var(--soft)" stroke-width="2" opacity="0.6"/><circle cx="566" cy="176" r="6" fill="var(--soft)"/><circle cx="630" cy="222" r="6" fill="var(--soft)"/><circle cx="694" cy="264" r="6" fill="var(--soft)"/><circle cx="758" cy="272" r="9" fill="var(--keep)"/><circle cx="822" cy="236" r="6" fill="var(--soft)"/><circle cx="882" cy="172" r="6" fill="var(--soft)"/>
-  <text x="516" y="348">Trials on both sides did worse, so the</text><text x="516" y="369">best value is somewhere near here.</text>
+  <text x="516" y="348">Both neighbors did worse. The search</text><text x="516" y="369">could still miss a better value.</text>
 </svg>

@@ -33,7 +33,7 @@ The smoke requires final evaluation on CUDA or MPS. The recorded device type in 
 
 ## Full CLI sweep
 
-On a fresh study, the dry run for [`experiment.yaml`](experiment.yaml) should say `would launch 7 trials across 3 phases`. The learning-rate phase launches three trials. Weight decay and gradient clipping each [reuse their parent's result](../../docs/runtime.md#reuse-the-parents-result) and launch two more. Each launch trains for 1,000 batches. The full sweep accepts CPU results.
+On a fresh study, the dry run for [`experiment.yaml`](experiment.yaml) should say `would launch 7 trials across 3 phases`. Each phase has a target of three results. The learning-rate phase launches all three trials. Weight decay and gradient clipping each include the value their parent ran at, `weight_decay: 0.0` and `grad_clip_norm: 1.0` respectively, so each [reuses its parent's result](../../docs/runtime.md#reuse-the-parents-result) and launches two more. Each launch trains for 1,000 batches. The full sweep accepts CPU results.
 
 ```bash
 phasesweep validate examples/tiny_decoder_enwik8/experiment.yaml
@@ -67,7 +67,8 @@ The last command replays the finished study under `/tmp/phasesweep-tiny-decoder-
 
 ## Continue one checkpoint
 
-When PhaseSweep [reruns an interrupted trial](../../docs/runtime.md#interrupted-trials-rerun), `run_trial.py` starts training from scratch even if the trial directory contains a checkpoint.
+> [!NOTE]
+> PhaseSweep can [reuse the trial directory on a rerun](../../docs/runtime.md#interrupted-trials-rerun). This example's `run_trial.py` starts training from scratch each time. Use the command below to continue a saved checkpoint.
 
 Choose a seed from `repeats.members` in [`show-winners`](../../docs/runtime.md#read-winners). Use the path to `trainer/final.pt` inside that member's `trial_dir` below. The upstream trainer's `--resume` counts `num_batches` as additional optimizer updates. Starting from step 80, set it to 5 to finish at step 85. Setting it to 85 would finish at step 165.
 

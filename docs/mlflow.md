@@ -47,13 +47,13 @@ metric:
   extractor: {type: mlflow, metric_key: eval/loss, select: last}
 ```
 
-The `mlflow` block requires an MLflow objective and one existing active experiment. Use an HTTP(S) tracking server or a [Databricks target](#databricks-status). Local constraints and gates can accompany MLflow evidence. W&B readers and gates are incompatible with this block. Use `phasesweep explain mlflow` for the [connection and polling settings](../src/phasesweep/config_reference.yaml).
+The `mlflow` block requires an MLflow objective and one existing active experiment. Use an HTTP(S) tracking server or a [Databricks target](#databricks-status). Local constraints, gates and [report-only observations](config.md#report-only-observations) can accompany MLflow evidence. W&B readers and gates are incompatible with this block. Use `phasesweep explain mlflow` for the [connection and polling settings](../src/phasesweep/config_reference.yaml).
 
 The controller needs permission to create and end runs, log metrics, parameters and tags, and upload artifacts. The trainer needs the native MLflow API and needs PhaseSweep only if it calls `bind_mlflow_run`. Pass credentials through the [trainer environment](config.md#trainer-contract).
 
-`validate` and `run --dry-run` check the configuration locally. A live run resolves the experiment and binds a summary run for the generation before allocating the first trial. It checks the target before each phase and trial launch. A publication with no launches creates its summary during delivery.
+`validate` and `run --dry-run` check the configuration locally. A live run resolves the experiment and binds a summary run for the generation before allocating the first trial. It checks the target before every phase that needs to launch a trainer and before each trial launch. A new publication based entirely on retained results creates its summary during delivery. A replay of an unchanged publication keeps that publication's summary.
 
-If a check fails or MLflow does not answer a run creation request, a persistent sweep stops without spending the trial slot. Before the first launch, the current generation stays unchanged. Run again to try the same values. An explicit rejection of the run, such as an invalid name, fails that trial. With `storage: null`, an unanswered creation also fails the trial.
+If the first phase that needs training fails its target check or cannot create its summary, PhaseSweep leaves the current generation unchanged. If a trial's target check fails or MLflow does not answer its run creation request, a persistent sweep stops and keeps the allocated values available for retry. Run again to try the same values. An explicit rejection of the attempt run, such as an invalid name, fails that trial. With `storage: null`, an unanswered attempt creation also fails the trial.
 
 PhaseSweep records the tracking address and experiment ID in `<workdir>/<experiment>/tracking/source.json`. You can switch between `experiment_name` and its matching `experiment_id`. If the selector resolves to a different experiment, use the ID in the diagnostic.
 
@@ -69,7 +69,8 @@ Controller workers run outside GPU leases. Before the phase checks the tracking 
 
 ### Replace a lost tracking store
 
-Use `--new-store` only if the original store is permanently lost. First make sure the configured address serves the intended replacement. PhaseSweep cannot distinguish a lost database from a server pointing at the wrong one.
+> [!CAUTION]
+> Use `--new-store` only if the original store is permanently lost. Verify that the configured address serves the intended replacement. PhaseSweep cannot distinguish a lost database from a server pointing at the wrong one. Reconnecting cannot restore discarded uploads.
 
 1. Create the experiment on the replacement server or choose an existing one. Set `mlflow.experiment_name` or the ID the new store assigned.
 2. Run `phasesweep sync-tracking CONFIG --new-store` once with the same overrides as the sweep. This applies to the whole experiment and cannot be combined with `--generation`.
@@ -77,7 +78,7 @@ Use `--new-store` only if the original store is permanently lost. First make sur
 
 PhaseSweep records the missing summary run and replacement experiment in `source.json`. Delivery drops uploads addressed to missing runs and retires unconfirmed creations in the old store after their request window. A changed reader that needs missing runs fails those trials. Restoring the original reading settings recovers their scores without training.
 
-If the server still holds the latest summary, `--new-store` changes nothing. If you chose the wrong store, reconnect to the original before another summary binds. Once the replacement holds the newest summary, PhaseSweep refuses the original. Reconnecting does not recover discarded uploads.
+If the server still holds the latest summary, `--new-store` changes nothing. If you chose the wrong store, reconnect to the original before another summary binds. Once the replacement holds the newest summary, PhaseSweep refuses the original.
 
 ## Choose run ownership
 
@@ -124,7 +125,7 @@ Set `select` explicitly on each extractor. It chooses a point within a trial, in
 
 At the same step and timestamp, identical observations count once, including repeated NaNs. The trial fails if those values conflict or MLflow scopes the metric to a model or dataset. `last` and `step` require a finite selected value, so an earlier NaN can coexist with a valid final score. `min` and `max` reject any non-finite value in the history.
 
-The controller shares one capture across the objective, MLflow constraints, and the phase's MLflow gates. Each distinct metric's complete history serves every selector requesting that key. A presence gate separates namespaces:
+The controller shares one capture across the objective, MLflow constraints, and the phase's MLflow gates. Each distinct metric's complete history serves every selector requesting that key. An `mlflow_required` gate checks metrics, parameters and tags separately. Each required metric must have a finite value at the point selected by `last`.
 
 ```yaml
 gates:
@@ -166,7 +167,7 @@ Persistent `RUNNING` trials stay open until recovery settles them. With `storage
 
 ### Pending uploads
 
-A bound attempt gets an immediate upload after its terminal outcome and confirmed cleanup. Separately, a run reconciles pending work in two batch passes with one tally, before its first trial and at closeout. A replay only runs the closeout pass. Batch delivery stages records locally and sends pending generations oldest first, with each generation's summary last. Confirmed [`mcp recover-run`](mcp.md#run-state-and-recovery) retries delivery when it settles trial evidence. For recovery that only finalizes a published snapshot, use `sync-tracking`.
+A bound attempt gets an immediate upload after its terminal outcome and confirmed cleanup. Separately, a run reconciles pending work in two batch passes with one tally, before its first trial and at closeout. A replay only runs the closeout pass. Batch delivery stages records locally and orders generations by the timestamp of their oldest pending record, with each generation's summary last. Confirmed [`mcp recover-run`](mcp.md#run-state-and-recovery) retries delivery when it settles trial evidence. For recovery that only finalizes a published snapshot, use `sync-tracking`.
 
 An unanswered search or upload stops the batch pass. Individual attempt uploads have their own operation timeout and can still run. Uncertain worker cleanup blocks new launches. Interruptions and failed uploads keep records pending without changing accepted scores or winners, so MLflow can show a run as `RUNNING` until delivery succeeds.
 
@@ -178,7 +179,7 @@ phasesweep sync-tracking mlflow.yaml
 
 Use the sweep config and include any `--set` overrides needed to locate its artifacts and journal. `sync-tracking` checks the [experiment lock and formats](runtime.md#storage-and-locks), confirms tracking-worker cleanup across generations, and sends each record by run ID at the configured address.
 
-- To deliver one generation, add `--generation GENERATION_ID`. For a detached MCP run, use its run ID. A known generation with nothing pending succeeds. A scope with no tracking activity or no `mlflow` block is refused. See [exit statuses](runtime.md#following-a-run).
+- To deliver one generation, add `--generation GENERATION_ID`. For a detached MCP run that wrote a generation, use its run ID. For a replay that wrote none, use `represented_generation_id` from [MCP status](mcp.md#reading-status-responses) to sync the original publication. A scope with recorded tracking activity and nothing pending succeeds. A scope with no tracking activity or no `mlflow` block is refused. See [exit statuses](runtime.md#following-a-run).
 - Before creating a run or reconciling an unconfirmed creation, PhaseSweep [checks the target](#configure-the-source-experiment). It also checks once after MLflow refuses a record or a send fails for a run recorded at a different address.
 
 Retry after the server answers or the [worker cache is writable](runtime.md#trial-execution-and-evidence). For a refusal, use the diagnostic to distinguish these cases.

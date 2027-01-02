@@ -49,6 +49,7 @@ from phasesweep.engine.launch_environment import (
     _launch_preflight,
     _left_training,
     checkpoint_from_elsewhere,
+    same_cohort,
     warn_unset_listed,
 )
 from phasesweep.engine.ledger import (
@@ -534,6 +535,9 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
     experiment = run.experiment
     phase = run.phase
 
+    # A fatal setup error spends a retry too. Recovery must compare future raises
+    # with this target even when the attempt never gets a directory.
+    trial.set_user_attr(TRIAL_TARGET_ATTR, phase.n_trials)
     trial.set_user_attr(TRAINER_ENV_DIGEST_ATTR, run.environment_identity.digest)
     trial.set_user_attr(TRAINER_ENV_ATTR, dict(run.environment_identity.tracked))
 
@@ -565,6 +569,7 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
             attempt_id=attempt_id,
             recovered=frozenset(_cleanup_recovered_trial_numbers(run.study)),
             attempts=attempts,
+            continues=lambda source: same_cohort(run.environment_identity, source),
         )
         reusing_directory = directory.opener_attempt_id != attempt_id
         earlier_attempts: tuple[tuple[str, str], ...] = ()
@@ -631,7 +636,6 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
     )
     trial.set_user_attr(GENERATION_ID_ATTR, run.generation_id)
     trial.set_user_attr(ATTEMPT_ID_ATTR, attempt_id)
-    trial.set_user_attr(TRIAL_TARGET_ATTR, phase.n_trials)
     trial.set_user_attr(TRIAL_DIR_ATTR, str(trial_dir))
     if directory.restart_reason is not None:
         log.warning(
@@ -817,7 +821,9 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
             raise left_running
 
     with _persist_trial_evidence(run, trial):
-        for key, value in record_trial_result(trial.user_attrs, result).items():
+        for key, value in record_trial_result(
+            trial.user_attrs, result, trial_dir=trial_dir, attempt_id=attempt_id
+        ).items():
             trial.set_user_attr(key, value)
 
     if verdict.cause is not None:

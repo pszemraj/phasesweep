@@ -20,20 +20,24 @@ from phasesweep.engine.errors import (
     StudyFingerprintMismatchError,
 )
 from phasesweep.engine.fingerprints import _experiment_semantic_fingerprint
+from phasesweep.engine.optuna import _trial_run_state
 from phasesweep.engine.paths import _experiment_dir
+from phasesweep.engine.read import experiment_status
 from phasesweep.engine.state import ARTIFACT_ROOT_ATTR, TRIAL_TARGET_ATTR
 from phasesweep.errors import FRESH_STUDY
 from phasesweep.runtime.commands import compose_trainer_input
-from phasesweep.runtime.json import JsonValue
+from phasesweep.runtime.json import JsonValue, json_object
 from tests.conftest import (
     addressed_phase_study,
     count_launches,
+    held_run,
     json_key_metric,
     make_experiment,
     phase_study,
     phase_trials,
     three_cell_grid,
     write_constant_trainer,
+    write_experiment_config,
     write_launching_trainer,
     write_param_echo_trainer,
     write_trainer,
@@ -187,6 +191,151 @@ def test_a_target_below_the_finished_trials_keeps_them_and_launches_nothing(tmp_
         winner = run_experiment(_with_trial_target(experiment, n_trials))["p"]
         assert (winner.trial_number, winner.metric) == (best.trial_number, best.metric)
         assert winner.completion["finished_trials"] == len(phase_trials(experiment)) == 3
+
+
+@pytest.mark.integration
+def test_resuming_matches_numeric_zeros_in_the_trainer_config(tmp_path: Path) -> None:
+    """Zero spellings preserve a finished phase and its published winner before any replay."""
+    trainer, launches = write_launching_trainer(tmp_path, 'out.write_text(json.dumps({"loss": 1}))')
+
+    def config(value: JsonValue) -> Experiment:
+        base = make_experiment(
+            persistent=tmp_path,
+            trainer=trainer,
+            trainer_config={"optimizer": {"lr": value, "schedule": [value]}},
+            metric=json_key_metric("loss"),
+            n_trials=1,
+            gpu_policy="none",
+        )
+        child = Phase(
+            name="q", inherits=["p"], gpu_policy="none", n_trials=1, fixed_overrides={"depth": 2}
+        )
+        return base.model_copy(update={"phases": [*base.phases, child]})
+
+    winners = run_experiment(config(0))
+    for value in (-0.0, 0.0, 0):
+        edited = config(value)
+        status = experiment_status(edited)["phases"]
+        assert isinstance(status, list)
+        assert [json_object(phase)["winner_config_matches_current"] for phase in status] == [
+            True,
+            True,
+        ]
+        run_experiment(edited, dry_run=True, from_phase="q")
+        resumed = run_experiment(edited, from_phase="q")
+        assert resumed["p"].attempt_id == winners["p"].attempt_id
+        assert resumed["q"].attempt_id == winners["q"].attempt_id
+        run_experiment(edited, dry_run=True)
+        assert run_experiment(edited)["p"].attempt_id == winners["p"].attempt_id
+    for other in (False, 1):
+        edited = config(other)
+        status = experiment_status(edited)["phases"]
+        assert isinstance(status, list)
+        assert [json_object(phase)["winner_config_matches_current"] for phase in status] == [
+            False,
+            False,
+        ]
+        with pytest.raises(StudyFingerprintMismatchError, match="trainer_config.optimizer.lr"):
+            run_experiment(edited, from_phase="q")
+        with pytest.raises(StudyFingerprintMismatchError, match="trainer_config.optimizer.lr"):
+            run_experiment(edited)
+    assert count_launches(launches) == 2
+
+
+@pytest.mark.integration
+def test_a_zero_spelling_can_correct_a_trainer_that_always_failed(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A correction that only respells a zero gets a fresh study when every trainer crashed."""
+    trainer, calls = write_launching_trainer(
+        tmp_path,
+        """
+        checkpoint = out.parent / "checkpoint"
+        assert not checkpoint.exists()
+        if args.y != "0.0":
+            checkpoint.write_text("wrong input")
+            raise SystemExit("y requires a decimal point")
+        out.write_text(json.dumps({"loss": 1}))
+        """,
+        arguments=('"--out", required=True', '"--y", required=True'),
+    )
+    broken = make_experiment(
+        persistent=tmp_path,
+        trainer=trainer,
+        trainer_config={"y": 0},
+        metric=json_key_metric("loss"),
+        phases=three_cell_grid(),
+    )
+    with pytest.raises(NoFeasibleTrialError, match="all 3 trials failed"):
+        run_experiment(broken)
+    failed = phase_study(broken)
+    before = failed.trials
+    corrected = broken.model_copy(update={"trainer_config": {"y": 0.0}})
+    with caplog.at_level(logging.INFO, logger="phasesweep"):
+        run_experiment(corrected, dry_run=True)
+    assert most_launches(caplog, "p") == 3
+    assert count_launches(calls) == 3
+
+    winner = run_experiment(corrected)["p"]
+    assert winner.study_name != failed.study_name
+    assert failed.trials == before
+    assert run_experiment(corrected)["p"].attempt_id == winner.attempt_id
+    assert count_launches(calls) == 6
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("saved", [False, True], ids=["empty", "checkpoint"])
+def test_corrected_training_after_a_crash_and_an_interruption(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, saved: bool
+) -> None:
+    """An interrupted trial with saved work still binds a study after another trainer crashes."""
+    started = tmp_path / "started"
+    trainer, calls = write_launching_trainer(
+        tmp_path,
+        f"""
+        checkpoint = out.parent / "checkpoint"
+        assert not checkpoint.exists()
+        if args.y:
+            if launch == 1:
+                checkpoint.write_text("bad input")
+                raise SystemExit(1)
+            if {saved!r}:
+                checkpoint.write_text("interrupted training")
+            Path({str(started)!r}).write_text(str(checkpoint))
+            time.sleep(60)
+        out.write_text(json.dumps({{"loss": 1}}))
+        """,
+    )
+    broken = make_experiment(
+        persistent=tmp_path,
+        trainer=trainer,
+        trainer_config={"y": 1},
+        metric=json_key_metric("loss"),
+        phases=three_cell_grid(),
+    )
+    with held_run(tmp_path, write_experiment_config(tmp_path / "exp.yaml", broken)):
+        assert count_launches(calls) == 2
+
+    old_study = phase_study(broken)
+    original = old_study.trials
+    assert [_trial_run_state(row) for row in original] == ["FAIL", "INTERRUPTED"]
+    corrected = broken.model_copy(update={"trainer_config": {"y": 0}})
+    if saved:
+        for dry_run in (True, False):
+            with pytest.raises(StudyFingerprintMismatchError, match="trainer_config.y"):
+                run_experiment(corrected, dry_run=dry_run)
+        checkpoint = Path(started.read_text(encoding="utf-8"))
+        assert checkpoint.read_text(encoding="utf-8") == "interrupted training"
+        assert count_launches(calls) == 2
+    else:
+        with caplog.at_level(logging.INFO, logger="phasesweep"):
+            run_experiment(corrected, dry_run=True)
+        assert most_launches(caplog, "p") == 3
+        assert count_launches(calls) == 2
+        winner = run_experiment(corrected)["p"]
+        assert winner.study_name != old_study.study_name
+        assert count_launches(calls) == 5
+    assert old_study.trials == original
 
 
 @pytest.mark.integration
@@ -358,7 +507,9 @@ def test_corrected_training_after_every_trainer_failed(
     broken = corrected.model_copy(update={setting: wrong[setting]})
     with pytest.raises(NoFeasibleTrialError, match="all 3 trials failed") as failure:
         run_experiment(broken)
+    assert "fixed_overrides" in str(failure.value)
     assert "run --dry-run before raising n_trials" in str(failure.value)
+    assert "A fresh study needs no increase" in str(failure.value)
     failed = phase_study(broken)
     original = failed.trials
     before = count_launches(calls)

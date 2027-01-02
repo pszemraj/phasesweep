@@ -456,19 +456,22 @@ def running_sweeps(
     ]
 
 
-def sweep_marker_held(root: str) -> bool:
+def sweep_marker_held(root: str, *, generation_id: str | None = None) -> bool:
     """Say whether a held sweep marker records an artifact root, creating nothing.
 
     A sweep's trainers hold its marker (:func:`held_sweep_marker_fds`), so this stays true
     while a trainer outlives the controller that released the experiment lock.
 
     :param str root: The resolved artifact root.
+    :param str | None generation_id: Require this generation, defaults to any at this root.
     :raises UnsafeLockPathError: The lock directory is unusable.
     :raises OSError: The lock directory or a marker cannot be read.
     :return bool: Whether a process holds a marker recording that root.
     """
     return any(
-        sweep.artifact_root == root for sweep in _held_sweep_markers(own=None, remove_stale=False)
+        sweep.artifact_root == root
+        and (generation_id is None or sweep.generation_id == generation_id)
+        for sweep in _held_sweep_markers(own=None, remove_stale=False)
     )
 
 

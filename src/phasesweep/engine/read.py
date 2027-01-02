@@ -410,7 +410,11 @@ def generation_config_matches(
     else:
         comparison = judged_as_recorded(comparison, recorded, generation.recorded_root)
     return _recorded_config_matches(
-        comparison, fingerprint, phase_count=phase_count, recorded_root=generation.recorded_root
+        comparison,
+        fingerprint,
+        phase_count=phase_count,
+        recorded_root=generation.recorded_root,
+        recorded=generation.experiment,
     )
 
 
@@ -1134,7 +1138,11 @@ def _addressed_phase_studies(
             or any(continuing_phases(captured.lineage, study, replayed.layers) for study in found)
         )
     ]
-    unsettled = LeftTrials(sum(each.running for each in left), sum(each.wanted for each in left))
+    unsettled = LeftTrials(
+        sum(each.running for each in left),
+        sum(each.wanted for each in left),
+        unsupervised=sum(each.unsupervised for each in left),
+    )
     return _AddressedPhases(replayed.current(), pending, unsettled, replayed)
 
 

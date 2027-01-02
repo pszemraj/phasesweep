@@ -987,7 +987,7 @@ class GateMeasurement(NamedTuple):
 class ArtifactGateVerdicts(NamedTuple):
     """A reading's artifact gates for a finished attempt whose trial directory is gone."""
 
-    #: Gates the attempt's measurement judged under the same definition, with that verdict.
+    #: Gates decided by an exact verdict or a stronger check that passed.
     measured: tuple[tuple[Gate, GateResult], ...]
     #: Gates the measurement never judged whose artifact is gone with the trial directory,
     #: which fail.
@@ -1057,6 +1057,59 @@ def recorded_artifact_gates(
     return judged
 
 
+def _implied_artifact_verdict(
+    wanted: Gate, judged: Mapping[tuple[Gate, type[object]], GateResult]
+) -> GateResult | None:
+    """Prove a gate from passed checks of the same artifact.
+
+    :param Gate wanted: The gate to decide for this reading.
+    :param Mapping judged: Recorded verdicts for one physical attempt.
+    :return GateResult | None: The proven pass and its supporting details, if any.
+    """
+    from phasesweep.evidence.evaluation import GateResult
+    from phasesweep.evidence.models import ArtifactSizeGate, RequiredFileGate, Sha256Gate
+
+    if isinstance(wanted, ArtifactSizeGate):
+        artifact = (wanted.path, wanted.source, wanted.key)
+        minimum, maximum = wanted.min_bytes or 0, wanted.max_bytes
+    elif isinstance(wanted, RequiredFileGate):
+        artifact = (wanted.path, "file", None)
+        minimum, maximum = 0, None
+    else:
+        return None
+
+    lower = upper = None
+    for (checked, _), result in judged.items():
+        if not result.passed:
+            continue
+        if (
+            isinstance(checked, ArtifactSizeGate)
+            and (checked.path, checked.source, checked.key) == artifact
+        ):
+            checked_min, checked_max = checked.min_bytes or 0, checked.max_bytes
+        elif (
+            isinstance(checked, RequiredFileGate | Sha256Gate)
+            and (checked.path, "file", None) == artifact
+        ):
+            checked_min, checked_max = 0, None
+        else:
+            continue
+        enough = checked_min >= minimum
+        small = maximum is None or (checked_max is not None and checked_max <= maximum)
+        if enough and small:
+            return GateResult(wanted.type, True, result.detail)
+        if enough:
+            lower = lower or result
+        if small:
+            upper = upper or result
+    if lower is None or upper is None:
+        return None
+    detail = lower.detail
+    if upper.detail != detail:
+        detail = f"{detail}, {upper.detail}"
+    return GateResult(wanted.type, True, detail)
+
+
 def artifact_gate_verdicts(
     record: _AttemptRecord,
     *,
@@ -1067,7 +1120,8 @@ def artifact_gate_verdicts(
 
     Gates with retained files are read again. Otherwise the original measurement stands. A later
     reading can supply a missing pass, but a failed re-read may itself have run after pruning and
-    says nothing about the original artifact. A gate no measurement judged fails.
+    says nothing about the original artifact. Only a gate without an exact verdict can
+    use bounds proved by passing checks of the same artifact.
 
     :param _AttemptRecord record: The attempt, with its trial directory.
     :param Sequence[Gate] gates: The gates of the current reading.
@@ -1097,6 +1151,8 @@ def artifact_gate_verdicts(
         if not directory and retained_evidence_files(record.attempt_dir, path):
             continue
         verdict = judged.get(_gate_key(gate))
+        if verdict is None:
+            verdict = _implied_artifact_verdict(gate, judged)
         if verdict is not None:
             measured.append((gate, verdict))
         else:
@@ -1512,7 +1568,12 @@ def _recover_completed_trial(
         return False
     # A failure is committed, so finished training is never trained again.
     try:
-        for key, value in record_trial_result(active_trial.user_attrs, result).items():
+        for key, value in record_trial_result(
+            active_trial.user_attrs,
+            result,
+            trial_dir=finished.trial_dir,
+            attempt_id=record.attempt_id,
+        ).items():
             active_trial.set_user_attr(key, value)
         _record_stale_trial_outcome(
             study,

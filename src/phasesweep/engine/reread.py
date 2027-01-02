@@ -463,7 +463,7 @@ def kept_attempts(
             measurements=each.measurements,
             lent=not each.continued,
             unasked=each.unasked,
-            retested=each.retested,
+            retest=each.retest,
         )
         for each in lending.attempts
         if each.owner.trial.user_attrs[ATTEMPT_ID_ATTR] not in present
@@ -1054,6 +1054,10 @@ def _add_adopted(
     row.user_attrs.pop(LEFT_UNDER_ATTR, None)
     if match.left_under > launched_under:
         row.user_attrs[LEFT_UNDER_ATTR] = match.left_under
+    if match.measured and row.state != _COMPLETE:
+        # A rejected score settles the reading, but a later raise can still
+        # continue unfinished work another phase offered for this draw.
+        passed = [kept for kept in passed if kept.measured or not kept.lent or kept.counted]
     if passed:
         row.user_attrs[PASSED_OVER_ATTR] = [
             kept.owner.trial.user_attrs[ATTEMPT_ID_ATTR] for kept in passed
@@ -1129,15 +1133,17 @@ def walk(
                 draw = configuration_id(asked.params)
                 fits = [kept for kept in offers if kept.draw == draw]
         result = _read_one(fits, read) if fits else None
-        # A raise pays for another training unless an offer scores under this
-        # phase's own gates. Only the re-read can settle that.
+        # A refused result cannot spend a raise. A borrowed checkpoint leaves
+        # the launch owed and supplies the directory that launch continues.
         if (
             result is not None
             and slot.rerun is not None
+            and result[0].measured
             and result[1].state != _COMPLETE
             and draws.positions[slot.rerun.number] in draws.reopened(phase)
         ):
-            result = None
+            checkpoints = [kept for kept in fits if not kept.measured]
+            result = _read_one(checkpoints, read) if checkpoints else None
         if result is None:
             yield Launch(slot, None if asked is None else asked.number, waits=owed)
             if slot.rerun is not None and owed:
@@ -1343,7 +1349,11 @@ def _evidence_reader(
             result = replace(result, evidence_unreadable=False, failure_reason=lost)
             verdict = ResultVerdict("failure", None, lost)
         attrs = dict(trial.user_attrs)
-        attrs.update(record_trial_result(attrs, result))
+        attrs.update(
+            record_trial_result(
+                attrs, result, trial_dir=record.trial_dir, attempt_id=record.attempt_id
+            )
+        )
         if verdict.cause is None:
             attrs.pop(FAILURE_REASON_ATTR, None)
         else:

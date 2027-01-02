@@ -28,7 +28,7 @@ from phasesweep.config.search import inherited_start
 from phasesweep.engine.bounds import selection_bounds
 from phasesweep.engine.errors import StudyFingerprintMismatchError
 from phasesweep.engine.optuna import _phase_namespace
-from phasesweep.engine.paths import _artifact_root_identity
+from phasesweep.engine.paths import _artifact_root_identity, _experiment_dir
 from phasesweep.engine.state import (
     ARTIFACT_ROOT_ATTR,
     PHASE_IDENTITY_ATTR,
@@ -491,7 +491,9 @@ def _execution_identity(experiment: Experiment) -> ExecutionIdentity:
     }
 
 
-def _trainer_core(experiment: Experiment, replaced: Collection[str]) -> JsonObject:
+def _trainer_core(
+    experiment: Experiment, replaced: Collection[str], *, recorded: Experiment | None = None
+) -> JsonObject:
     """Return the experiment-level fields that say what a trainer ran and where it logged.
 
     A ``trainer_config`` value an override replaces in every trial reaches no trainer, so it is
@@ -505,14 +507,23 @@ def _trainer_core(experiment: Experiment, replaced: Collection[str]) -> JsonObje
     :param Experiment experiment: The experiment.
     :param Collection[str] replaced: Trainer keys every covered trial overrides
         (:func:`phasesweep.config.composition.replaced_keys`).
+    :param Experiment | None recorded: A published config supplying equivalent numeric zero
+        spellings for comparison with a saved fingerprint.
     :return JsonObject: The payload fragment.
     """
     excluded = set(experiment.execution.effective_passthrough_env())
     if experiment.mlflow is not None:
         excluded.update(MLFLOW_TARGET_ENV)
+    trainer_config = without_replaced(experiment.trainer_config, replaced)
+    if recorded is not None:
+        from phasesweep.engine.trainings import same_trainer_value
+
+        previous = without_replaced(recorded.trainer_config, replaced)
+        if same_trainer_value(previous, trainer_config):
+            trainer_config = previous
     core = {
         "trial_command": experiment.trial_command,
-        "trainer_config": without_replaced(experiment.trainer_config, replaced),
+        "trainer_config": trainer_config,
         "override_format": experiment.override_format,
         "env": {
             name: value for name, value in sorted(experiment.env.items()) if name not in excluded
@@ -610,19 +621,21 @@ def with_reading_of(
 
 
 def _experiment_semantic_fingerprint(
-    experiment: Experiment, *, phase_count: int | None = None
+    experiment: Experiment, *, phase_count: int | None = None, recorded: Experiment | None = None
 ) -> str:
     """Hash the experiment semantics recorded with each published result.
 
     :param Experiment experiment: The experiment to fingerprint.
     :param int | None phase_count: Producing phase-prefix length, or None for the full plan.
+    :param Experiment | None recorded: A published config supplying equivalent numeric zero
+        spellings for comparison.
     :return str: SHA-256 hex digest of the semantic payload.
     """
     phases = experiment.phases[:phase_count]
     payload = {
         "fingerprint_schema_version": EXPERIMENT_FINGERPRINT_SCHEMA_VERSION,
         "experiment": experiment.experiment,
-        **_trainer_core(experiment, plan_replaced_keys(phases)),
+        **_trainer_core(experiment, plan_replaced_keys(phases), recorded=recorded),
         **_experiment_reading(experiment),
         "bounds": selection_bounds(experiment.metric, experiment.constraints),
         "phases": _semantic_phase_plan(phases),
@@ -636,6 +649,7 @@ def _recorded_config_matches(
     *,
     phase_count: int,
     recorded_root: object = None,
+    recorded: Experiment | None = None,
 ) -> bool | None:
     """Compare recorded semantics with the current plan's producing phase prefix.
 
@@ -645,6 +659,7 @@ def _recorded_config_matches(
     :param object recorded_root: The artifact root the generation snapshot's own ``workdir``
         named, which names its trainer directory (:func:`fingerprint_as_recorded`); ``None``
         compares in today's layout only.
+    :param Experiment | None recorded: The generation's config snapshot, when available.
     :return bool | None: Semantic agreement, or unknown without a recorded fingerprint.
     """
     if not isinstance(stored_fingerprint, str) or not stored_fingerprint:
@@ -653,7 +668,9 @@ def _recorded_config_matches(
         experiment,
         recorded_root,
         stored_fingerprint,
-        lambda config: _experiment_semantic_fingerprint(config, phase_count=phase_count),
+        lambda config: _experiment_semantic_fingerprint(
+            config, phase_count=phase_count, recorded=recorded
+        ),
     )
 
 
@@ -817,7 +834,11 @@ def _recorded_goal(study: optuna.Study) -> Literal["minimize", "maximize"] | Non
 
 
 def _identity_payload(
-    experiment: Experiment, phase: Phase, inherited: Mapping[str, object]
+    experiment: Experiment,
+    phase: Phase,
+    inherited: Mapping[str, object],
+    *,
+    recorded: Experiment | None = None,
 ) -> JsonObject:
     """Return the payload a phase's study fingerprint hashes, given its inherited overrides.
 
@@ -826,11 +847,13 @@ def _identity_payload(
     :param Experiment experiment: Experiment supplying the experiment-level semantics.
     :param Phase phase: Phase whose semantic dump the payload holds.
     :param Mapping[str, object] inherited: The parent layer of the phase's overrides.
+    :param Experiment | None recorded: A published config supplying equivalent numeric zero
+        spellings for comparison.
     :return JsonObject: The payload in its hashed JSON form.
     """
     payload: JsonObject = {
         "fingerprint_schema_version": FINGERPRINT_SCHEMA_VERSION,
-        **_trainer_core(experiment, replaced_keys(phase, inherited)),
+        **_trainer_core(experiment, replaced_keys(phase, inherited), recorded=recorded),
         "phase": {
             key: value
             for key, value in _semantic_phase_dump(phase, ranking=False).items()
@@ -849,16 +872,25 @@ def _phase_fingerprint(
     experiment: Experiment,
     phase: Phase,
     inherited_winners: dict[str, Winner],
+    *,
+    recorded: Experiment | None = None,
 ) -> str:
     """Hash a phase's identity payload under its parents' winners.
 
     :param Experiment experiment: Experiment supplying the experiment-level semantics.
     :param Phase phase: Phase being fingerprinted.
     :param dict[str, Winner] inherited_winners: Parent winners supplying inherited overrides.
+    :param Experiment | None recorded: A published config supplying equivalent numeric zero
+        spellings for comparison.
     :return str: SHA-256 of the canonical payload.
     """
     return canonical_json_sha256(
-        _identity_payload(experiment, phase, _inherited_override_payload(phase, inherited_winners))
+        _identity_payload(
+            experiment,
+            phase,
+            _inherited_override_payload(phase, inherited_winners),
+            recorded=recorded,
+        )
     )
 
 
@@ -1199,6 +1231,16 @@ def _judge_record(
             **payload,
             "trainer_config": without_replaced(json_object(payload["trainer_config"]), moved),
         }
+    # A phase can reuse its results across numeric zero spellings. After failed training,
+    # the spelling may be the correction that lets it train.
+    from phasesweep.engine.launch_environment import can_restart_failed_training
+    from phasesweep.engine.trainings import same_trainer_value
+
+    previous_base, current_base = aligned["trainer_config"], payload["trainer_config"]
+    if same_trainer_value(previous_base, current_base) and not can_restart_failed_training(
+        trials, _experiment_dir(experiment)
+    ):
+        aligned["trainer_config"] = current_base
     changes = _changed_payload_keys(aligned, payload)
     if not trials or not changes:
         return _IdentityVerdict(fingerprint, fresh)
@@ -1235,7 +1277,7 @@ def refuse_changed_training(
     :param Sequence[optuna.Study] others: The phase's other studies, oldest first.
     :raises StudyFingerprintMismatchError: The edit would leave the phase's training behind.
     """
-    from phasesweep.engine.launch_environment import all_trainers_failed
+    from phasesweep.engine.launch_environment import can_restart_failed_training
 
     if not others:
         return
@@ -1248,10 +1290,11 @@ def refuse_changed_training(
     )
     alternatives = []
     refusal: StudyFingerprintMismatchError | None = None
+    root = _experiment_dir(experiment)
     for study in reversed(others):
         record, trials = _recorded_identity(study), study.get_trials(deepcopy=False)
         # A matching failed launch cannot justify leaving a later result behind.
-        if record is None or not trials or all_trainers_failed(trials):
+        if record is None or not trials or can_restart_failed_training(trials, root):
             continue
         previous = _recorded_inheritance(record)
         if values is not None and not _same_value(previous, values):

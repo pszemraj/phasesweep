@@ -12,7 +12,7 @@ directories are judged. Whatever the reason, a kept directory then keeps what it
 read from the ledger rather than from the current config's schedule, which an edit after the
 prune can change: an interrupted draw no finished row measured
 (:func:`phasesweep.engine.study_policy._scheduled_reruns`), a failure no rerun replaced
-(:func:`phasesweep.engine.state._unreplaced_attempts`), a refused result whose draw has no score, the directory a launch continues (:func:`phasesweep.engine.trial_dirs._rerun_directory_sources`), and
+(:func:`phasesweep.engine.state._unreplaced_attempts`), a refused result whose draw has no score, the directories a retry can continue (:func:`phasesweep.engine.trial_dirs.retry_sources`), and
 the trial selection picks (:func:`phasesweep.engine.selection.rank_study`).
 
 A confirmed prune holds the experiment lock, copies the files a reading reads into the scoring
@@ -142,8 +142,8 @@ from phasesweep.engine.trainings import (
 )
 from phasesweep.engine.trial_dirs import (
     ProducingAttempt,
-    _rerun_directory_sources,
     producing_attempts,
+    retry_sources,
 )
 from phasesweep.errors import OperatorAction, PhaseSweepError
 from phasesweep.evidence.baseline import (
@@ -614,7 +614,7 @@ def _read_rows(
                 continue
             found.keep(names.get(trial.number), reason)
             try:
-                for source in _rerun_directory_sources(numbered, trial, attempts=found.attempts):
+                for source in retry_sources(numbered, trial, attempts=found.attempts):
                     found.keep(_trial_dir_reference(_required_trial_dir(source)), reason)
             except PhaseSweepError:
                 found.unresolved = True

@@ -206,7 +206,7 @@ def may_be_one(one: TrainedInput, other: TrainedInput, marks: Mapping[str, Searc
     return all(
         selectable(mine[key], theirs[key])
         or selectable(theirs[key], mine[key])
-        or _same_value(mine[key], theirs[key])
+        or same_trainer_value(mine[key], theirs[key])
         for key in mine
     )
 
@@ -224,7 +224,7 @@ def _comparable(value: JsonValue) -> JsonValue:
     return 0 if isinstance(value, float) and value == 0 else value
 
 
-def _same_value(one: JsonValue, other: JsonValue) -> bool:
+def same_trainer_value(one: JsonValue, other: JsonValue) -> bool:
     """Compare values as the training key does.
 
     :param JsonValue one: A value.
@@ -368,7 +368,7 @@ class ParentLayer(NamedTuple):
             needed[mark] = inherited[key] = value
         if any(
             each.keys() <= needed.keys()
-            and all(_same_value(needed[mark], value) for mark, value in each.items())
+            and all(same_trainer_value(needed[mark], value) for mark, value in each.items())
             for each in self.ruled_out
         ):
             return None

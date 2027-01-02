@@ -249,14 +249,16 @@ def _shared_measurements(studies: Iterable[optuna.Study]) -> dict[str, _SharedFi
 
 def _preserve_shared_measurements(
     trial_dir: Path, measurements: Collection[_SharedMeasurement]
-) -> None:
+) -> list[Path]:
     """Copy measured files that still match their digest into their attempts' retained evidence.
 
-    :param Path trial_dir: Directory prune is about to delete.
+    :param Path trial_dir: The shared trainer output directory.
     :param Collection[_SharedMeasurement] measurements: Measurements read from it.
     :raises TrialEvidenceMissingError: The launch baseline needed for attribution is unreadable.
     :raises OSError: A source could not be inspected, or matching bytes could not be retained.
+    :return list[Path]: Measured files that disappeared or changed before they could be saved.
     """
+    changed: list[Path] = []
     for measurement in measurements:
         attempt_dir = _attempt_dir(trial_dir.parent, measurement.attempt_id)
         retained = retained_evidence_files(attempt_dir, measurement.path).get(measurement.digest)
@@ -266,9 +268,11 @@ def _preserve_shared_measurements(
             original = trial_file(trial_dir, attempt_dir, measurement.path)
             info = original.stat()
             if not S_ISREG(info.st_mode) or info.st_size != measurement.size:
+                changed.append(original)
                 continue
             source = original.open("rb")
         except (FileNotFoundError, TrialPathError):
+            changed.append(trial_dir / measurement.path)
             continue
         staged = None
         with source:
@@ -290,7 +294,7 @@ def _preserve_shared_measurements(
             )
             directory.mkdir(parents=True, exist_ok=True)
             prefix = f".capture-{measurement.digest}-"
-            # The experiment lock serializes prunes. A killed one can leave its stage behind.
+            # Only one writer owns this attempt. An interruption can leave its stage behind.
             for abandoned in directory.glob(f"{prefix}*"):
                 abandoned.unlink()
             try:
@@ -304,9 +308,12 @@ def _preserve_shared_measurements(
                     fsync_directory(directory)
                     fsync_directory(directory.parent)
                     fsync_directory(attempt_dir)
+                else:
+                    changed.append(original)
             finally:
                 if staged is not None:
                     staged.unlink(missing_ok=True)
+    return changed
 
 
 def _preserve_attempt_files(
@@ -342,9 +349,7 @@ def _preserve_attempt_files(
             resolve_evidence_file(trial_dir, attempt_dir, relative)
             continue
         measurement = _SharedMeasurement(attempt_id, relative, digest, source.stat().st_size)
-        _preserve_shared_measurements(trial_dir, [measurement])
-        if digest not in retained_evidence_files(attempt_dir, relative):
-            changed.append(source)
+        changed.extend(_preserve_shared_measurements(trial_dir, [measurement]))
     return changed
 
 
@@ -530,11 +535,13 @@ def _verify_recorded_file(
     """
     try:
         path, retained = resolve_evidence_file(trial_dir, attempt_dir, relative, digest=digest)
+        if retained:
+            # Retention freezes the value but must not hide an escaping trainer path.
+            trial_file(trial_dir, attempt_dir, relative)
     except TrialPathError as exc:
         raise TrialEvidenceMissingError(f"{subject}: {exc}") from exc
     if not retained and not is_captured_stream(relative):
-        # A trainer can clear its output directory or run again outside the sweep. The ledger
-        # holds this measurement, and a different reading can extract the new output.
+        # The trainer can clear its output directory. The ledger still holds the score.
         return
     named = f"{subject}: its {what} {path}"
     try:

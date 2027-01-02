@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 
 
 _OPTUNA_EXACT_INT_LIMIT = 1 << 53
+_OPTUNA_FLOAT_STEP_TOLERANCE = 1e-8
 _MAX_GRID_CARDINALITY = 4_096
 
 
@@ -103,7 +104,30 @@ class FloatParam(_RangeParam):
         """Return the value ``index`` steps above ``low``, which a range without a step holds alone.
 
         :param int index: Steps from ``low``.
-        :return float: The value in its shortest decimal spelling.
+        :raises ValueError: Neither spelling of the step point is accepted by Optuna.
+        :return float: The decimal point if Optuna accepts it, or the point float arithmetic gives.
+        """
+        step = self.step
+        if index == 0 or step is None:
+            return self.low
+        decimal = self._decimal_value_at(index)
+        # Optuna's FloatDistribution measures roundoff in units of the step.
+        for point in (decimal, self.low + index * step):
+            if (
+                self.low <= point <= self.high
+                and abs((point - self.low) / step - index) < _OPTUNA_FLOAT_STEP_TOLERANCE
+            ):
+                return point
+        raise ValueError(
+            f"Optuna cannot represent step point {decimal} with low={self.low}, "
+            f"high={self.high} and step={step}."
+        )
+
+    def _decimal_value_at(self, index: int) -> float:
+        """Convert the point on the decimal lattice to a float, preserving the sign of zero at low.
+
+        :param int index: Steps from ``low``.
+        :return float: The intended decimal point.
         """
         if index == 0:
             return self.low
@@ -112,8 +136,8 @@ class FloatParam(_RangeParam):
     def sampled_point(self, value: float) -> float | None:
         """Normalize a sampler's floating-point proposal to the configured lattice.
 
-        Optuna's float arithmetic can miss the decimal step. Use its step tolerance before a
-        proposal is stored or launched. Explicit inputs keep their exact values.
+        Optuna adds a whole number of steps in float arithmetic. Prefer the decimal
+        point unless Optuna itself rejects that spelling. Explicit inputs stay exact.
 
         :param float value: A sampler's proposed float.
         :return float | None: The matching point, or None outside the space.
@@ -121,9 +145,51 @@ class FloatParam(_RangeParam):
         if self.step is None:
             return value if self.low <= value <= self.high else None
         offset = Fraction(str(value)) - Fraction(str(self.low))
-        point = self.value_at(round(offset / Fraction(str(self.step))))
-        close = value == point or abs(value - point) < 1e-8 * self.step
-        return point if close and self.low <= point <= self.high else None
+        spacing = Fraction(str(self.step))
+        index = round(offset / spacing)
+        try:
+            point = self.value_at(index)
+        except ValueError:
+            return None
+        if value == point or offset == index * spacing:
+            return point
+        if value == self.low + index * self.step and self.low <= value <= self.high:
+            return point
+        return point if abs(value - point) < _OPTUNA_FLOAT_STEP_TOLERANCE * self.step else None
+
+    def _large_lattice_fits(self, last: int) -> bool:
+        """Bound Optuna's step error over the interior of a large lattice without enumerating it.
+
+        :param int last: Index of the upper endpoint, checked separately by :meth:`value_at`.
+        :return bool: Whether every interior float sum fits Optuna's step tolerance.
+        """
+        step = self.step
+        assert step is not None
+        if last > _OPTUNA_EXACT_INT_LIMIT:
+            return False
+
+        bounds_and_step = (self.low, self.high, step)
+        low, high, spacing = map(Fraction, bounds_and_step)
+        if (low, high, spacing) == tuple(Fraction(str(value)) for value in bounds_and_step):
+            # Everything is exact if the bounds and their difference fit on a shared binary scale.
+            scale = max(low.denominator, high.denominator, spacing.denominator)
+            if max(abs(low), abs(high), high - low) * scale < _OPTUNA_EXACT_INT_LIMIT:
+                return True
+
+        span = self.high - self.low
+        distance = last * step
+        if not math.isfinite(span) or not math.isfinite(distance):
+            return False
+        magnitude = max(abs(self.low), abs(self.high))
+        # Each multiplication and addition can round by half an ulp. Subtraction is exact
+        # for like-signed values within a factor of two, by Sterbenz's lemma.
+        error = (math.ulp(distance) / step + math.ulp(magnitude) / step) / 2
+        exact_difference = (self.low > 0 and self.high <= 2 * self.low) or (
+            self.high < 0 and self.low >= 2 * self.high
+        )
+        if not exact_difference:
+            error += math.ulp(span) / step / 2
+        return error + math.ulp(last) / 2 < _OPTUNA_FLOAT_STEP_TOLERANCE
 
 
 class IntParam(_RangeParam):
@@ -630,6 +696,22 @@ def _validate_sampler_search_space(phase: Phase, *, persistent: bool) -> None:
             raise ValueError(
                 f"phases[{name}].sampler.type cmaes needs the cmaes package: pip install cmaes"
             ) from exc
+    if sampler.type != "grid" and phase_draws(phase):
+        for key, param in phase.search_space.items():
+            if isinstance(param, FloatParam) and param.step is not None:
+                count = param.size() or 1
+                try:
+                    if count > _MAX_GRID_CARDINALITY and not param._large_lattice_fits(count - 1):
+                        raise ValueError(
+                            f"Optuna's precision cannot cover all step points with low={param.low}, "
+                            f"high={param.high} and step={param.step}. Use a larger step or narrower bounds."
+                        )
+                    # Check small axes in full and test the upper endpoint of a large axis.
+                    indices = range(1, count) if count <= _MAX_GRID_CARDINALITY else (count - 1,)
+                    for index in indices:
+                        param.value_at(index)
+                except ValueError as exc:
+                    raise ValueError(f"phases[{name}].search_space.{key}: {exc}") from exc
     if sampler.type == "grid" and phase_draws(phase):
         grid = grid_search_space(sampler_search_space(phase.search_space, repeats), phase_name=name)
         cardinality = math.prod(len(values) for values in grid.values())
@@ -687,7 +769,7 @@ def grid_search_space(
             continue
         assert param.step is not None
         count = counts[name]
-        points = [param.value_at(i) for i in range(count)]
+        points = [param._decimal_value_at(i) for i in range(count)]
         origin, spacing = Fraction(str(param.low)), Fraction(str(param.step))
         if len(set(points)) != count or any(
             round(value, 12) != value
@@ -699,7 +781,10 @@ def grid_search_space(
                 f"phases[{phase_name}].search_space.{name}: grid points round to 12 decimal "
                 f"places, which breaks low={param.low}, high={param.high} or step={param.step}."
             )
-        grid[name] = list(points)
+        try:
+            grid[name] = [param.value_at(i) for i in range(count)]
+        except ValueError as exc:
+            raise ValueError(f"phases[{phase_name}].search_space.{name}: {exc}") from exc
     return grid
 
 

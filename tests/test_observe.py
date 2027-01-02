@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import logging
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 
 import optuna
@@ -66,6 +67,7 @@ def test_retry_replaces_optional_trial_results(tmp_path: Path) -> None:
         TRIAL_DIR_ATTR: str(tmp_path / "runs" / "retry" / "p" / "trial_00000__attempt"),
     }.items():
         trial.set_user_attr(key, value)
+    record = partial(record_trial_result, trial_dir=tmp_path, attempt_id="attempt")
     original = TrialResult(
         metric=1.0,
         constraints={"old": 2.0},
@@ -75,13 +77,13 @@ def test_retry_replaces_optional_trial_results(tmp_path: Path) -> None:
         objective_provenance=log_regex_provenance(),
         observed={"old": 3.0, "kept": 4.0},
     )
-    for key, value in record_trial_result(trial.user_attrs, original).items():
+    for key, value in record(trial.user_attrs, original).items():
         trial.set_user_attr(key, value)
 
     study = optuna.load_study(study_name="retry", storage=_resolve_storage(storage))
     retained = study.get_trials()[0]
     retried = optuna.Trial(study, retained._trial_id)
-    for key, value in record_trial_result(
+    for key, value in record(
         retried.user_attrs,
         replace(original, metric=0.5, constraints={}, gate_results=None, observed={"kept": 5.0}),
     ).items():
@@ -111,16 +113,16 @@ def test_retry_replaces_optional_trial_results(tmp_path: Path) -> None:
         duration_seconds=1.0,
         failure_reason="missing evidence",
     )
-    for key, value in record_trial_result(failed.user_attrs, original).items():
+    for key, value in record(failed.user_attrs, original).items():
         failed.set_user_attr(key, value)
-    for key, value in record_trial_result(failed.user_attrs, rejected).items():
+    for key, value in record(failed.user_attrs, rejected).items():
         failed.set_user_attr(key, value)
     assert failed.user_attrs[OBJECTIVE_PROVENANCE_ATTR] is None
     assert failed.user_attrs[constraint_attr("old")] is None
     assert failed.user_attrs[observed_attr("old")] is None
 
     fresh = study.ask()
-    for key, value in record_trial_result(fresh.user_attrs, rejected).items():
+    for key, value in record(fresh.user_attrs, rejected).items():
         fresh.set_user_attr(key, value)
     assert OBJECTIVE_PROVENANCE_ATTR not in fresh.user_attrs
     assert GATES_ATTR not in fresh.user_attrs

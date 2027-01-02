@@ -33,14 +33,20 @@ from phasesweep.engine.state import ATTEMPT_ID_ATTR, FAILURE_REASON_ATTR, _trial
 from phasesweep.errors import PhaseSweepError
 from phasesweep.evidence.models import RequiredFileGate
 from phasesweep.runtime.json import JsonValue
-from phasesweep.runtime.reaper import PROCESS_IDENTITY_FILE
+from phasesweep.runtime.reaper import (
+    PROCESS_IDENTITY_FILE,
+    is_same_live_process,
+    read_stale_process_identity,
+)
 from phasesweep.runtime.supervisor import ATTEMPT_LIFECYCLE_FILE
 from tests.conftest import (
     addressed_phase_study,
     cli_refusal_text,
     cut_trial_at_phase_deadline,
+    invoke_cli,
     killed_while_training,
     phase_trials,
+    wait_for_condition,
 )
 from tests.plan_helpers import plan_lines, plan_total, plan_warnings
 from tests.recovery_helpers import RerunHarness
@@ -201,6 +207,40 @@ def test_a_ctrl_c_during_the_wait_stops_the_trainer_and_the_trial_reruns(
     assert [_trial_run_state(trial) for trial in phase_trials(experiment)] == ["INTERRUPTED"]
     harness.complete(config)
     assert _launches(harness) == 3
+
+
+def test_a_trainer_without_its_supervisor_is_stopped_on_the_next_run(harness: RerunHarness) -> None:
+    """Status and dry run report that recovery stops a live trainer whose parent run and supervisor died."""
+    experiment = harness.experiment("killed", _rates(0.001))
+    config = harness.config(experiment)
+    harness.interrupt(config, 0, signal.SIGKILL)
+    attempt = _attempt(experiment, 0)
+    identity = read_stale_process_identity(attempt, expected_attempt_id=attempt.name)
+    assert is_same_live_process(identity.guardian_pid, identity.guardian_starttime)
+    os.kill(identity.guardian_pid, signal.SIGKILL)
+    assert wait_for_condition(
+        lambda: not is_same_live_process(identity.guardian_pid, identity.guardian_starttime),
+        timeout=5.0,
+        interval=0.05,
+    )
+    assert is_same_live_process(identity.pid, identity.proc_starttime)
+
+    for args in (
+        ["status", str(config)],
+        ["status", str(config), "--trials"],
+        ["run", str(config), "--dry-run"],
+    ):
+        report = " ".join(invoke_cli(args).output.replace("\n#", " ").split())
+        assert "lost its supervisor, so the next run stops it" in report
+    assert is_same_live_process(identity.pid, identity.proc_starttime)
+    assert _trial_run_state(phase_trials(experiment)[0]) == "RUNNING"
+
+    harness.complete(config)
+    assert not is_same_live_process(identity.pid, identity.proc_starttime)
+    assert [_trial_run_state(trial) for trial in phase_trials(experiment)] == [
+        "INTERRUPTED",
+        "COMPLETE",
+    ]
 
 
 def test_the_wait_ends_at_the_runs_deadline(harness: RerunHarness) -> None:

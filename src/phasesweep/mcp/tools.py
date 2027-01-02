@@ -43,6 +43,7 @@ from phasesweep.engine.locking import (
     copy_refusal,
     probe_launch_locks,
     running_sweeps,
+    sweep_marker_held,
     unreachable_launch_path,
     unwritable_lock_directory,
 )
@@ -1289,6 +1290,21 @@ class PhaseSweepMCP:
                     if observation.terminal_status is None:
                         self._runs.mark_cleanup_uncertain(handle, failure=failure)
                     raise McpToolError(str(failure["remediation"]))
+        if (
+            after == "failed"
+            and observation.terminal_status is None
+            and view.visibility == "observable"
+        ):
+            try:
+                held = sweep_marker_held(handle.artifact_root, generation_id=run_id)
+            except BUSY_PROBE_ERRORS as exc:
+                log.info("sweep marker probe failed for run=%s: %s", run_id, exc)
+                raise McpToolError(LOCK_DIR_UNUSABLE) from None
+            if held:
+                raise McpToolError(
+                    "The runner exited and processes from this run still hold its sweep lock. "
+                    f"Ask the user to {recover_run_step(run_id)}. Add `--confirm` to stop them."
+                )
         result: JsonObject = {
             "run_id": run_id,
             "state": after,

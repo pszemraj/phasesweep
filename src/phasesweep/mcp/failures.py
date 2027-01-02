@@ -678,7 +678,8 @@ def outside_sweep_failure(
             "run_stopped",
             "execution",
             "The sweep ended without recording an outcome, as when its process is killed; "
-            f"{NEW_RUN_RESUMES} and waits for a trainer still running.",
+            f"{NEW_RUN_RESUMES} and waits for trainers that still have a live supervisor and "
+            "can give it a usable result.",
             retryable=True,
         )
     if outcome == "error":
@@ -821,8 +822,9 @@ def diagnose(
     )
     # The trials it finished are in the shared study; only its own result snapshot is missing.
     unrecorded = (
-        f"Run {handle.run_id} ended before it recorded its results. The next launch waits for "
-        "any trainer it left running whose result it can use, and keeps finished trials."
+        f"Run {handle.run_id} ended before it recorded its results. The next launch keeps "
+        "finished trials and waits for trainers that still have a live supervisor and can give "
+        "it a usable result."
     )
     if runner_exited or runner_ended_with_boot:
         # An earlier host boot took its processes with it, so nothing is left to recover.

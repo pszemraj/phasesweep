@@ -265,6 +265,85 @@ def test_mixed_gate_results_can_reject_a_replacement_and_still_launch(
 
 
 @pytest.mark.integration
+def test_tpe_can_return_to_a_trainer_default_overridden_by_the_parent(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A measured default can fill a later adaptive draw when the child starts elsewhere."""
+    trainer, launches = write_xy_trainer(tmp_path)
+    parent = Phase(name="parent", gpu_policy="none", n_trials=1, fixed_overrides={"x": 0.5})
+    child = Phase(
+        name="child",
+        gpu_policy="none",
+        inherits=["parent"],
+        n_trials=3,
+        sampler=Sampler(type="tpe", seed=7, n_startup_trials=2),
+        search_space={"x": FloatParam(type="float", low=0, high=1)},
+    )
+    pilot = make_experiment(
+        persistent=tmp_path, trainer=trainer, metric=json_key_metric("loss"), phases=[parent, child]
+    )
+    point = run_experiment(pilot)["child"].params["x"]
+    assert phase_trials(pilot, "child")[2].params["x"] == point
+    before = count_launches(launches)
+    base = Phase(name="base", gpu_policy="none", n_trials=1)
+    staged = make_experiment(
+        workdir=tmp_path / "second",
+        storage="auto",
+        trainer=trainer,
+        metric=json_key_metric("loss"),
+        trainer_config={"x": point},
+        phases=[base, parent],
+    )
+    saved = run_experiment(staged)["base"]
+    joint = staged.model_copy(update={"phases": [base, parent, child]})
+    lines = _preview(joint, tmp_path, caplog)
+    winner = run_experiment(joint)["child"]
+    assert count_launches(launches) - before == 3
+    assert winner.attempt_id == saved.attempt_id
+    assert any("child  would launch 1 to 2 trials" in line for line in lines)
+
+
+@pytest.mark.integration
+def test_tpe_can_draw_a_result_combined_from_separate_searches(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The joint search can draw both earlier winners together after its startup trials."""
+    trainer, launches = write_xy_trainer(tmp_path)
+    axis = FloatParam(type="float", low=3.1, high=4.1)
+
+    def search(*keys: str) -> Phase:
+        return Phase(
+            name="p",
+            gpu_policy="none",
+            n_trials=3,
+            sampler=Sampler(type="tpe", seed=7, n_startup_trials=2),
+            search_space={key: axis for key in keys},
+        )
+
+    def experiment(*phases: Phase) -> Experiment:
+        return make_experiment(
+            persistent=tmp_path,
+            trainer=trainer,
+            trainer_config={"x": 0, "y": 0},
+            metric=json_key_metric("loss"),
+            phases=list(phases),
+        )
+
+    point = {key: run_experiment(experiment(search(key)))["p"].params[key] for key in ("x", "y")}
+    fixed = Phase(name="q", gpu_policy="none", n_trials=1, fixed_overrides=point)
+    donor = run_experiment(experiment(fixed))["q"]
+    joint = experiment(fixed, search("x", "y"))
+    lines = _preview(joint, tmp_path, caplog)
+    winner = run_experiment(joint)["p"]
+    after = launches.read_text().splitlines()
+    assert len(after) == len(set(after)) == 9
+    assert winner.attempt_id == donor.attempt_id
+    assert "p  would launch 2 to 3 trials, depending on the values its sampler draws" in lines
+    assert run_experiment(joint)["p"].attempt_id == winner.attempt_id
+    assert launches.read_text().splitlines() == after
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize("rank_changes", [False, True], ids=["same-ranking", "changed-ranking"])
 @pytest.mark.parametrize("retest_by", ["sibling", "parent", "sibling-after-dropping-axis"])
 def test_a_continuous_tpe_retest_can_fill_a_draw_after_startup(
