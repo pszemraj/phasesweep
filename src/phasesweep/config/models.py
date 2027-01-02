@@ -287,10 +287,9 @@ def _inherited_layers(
         layer = parent_layer(phase, exports)
         yield phase, layer
         fixed = {key: (phase.name, value) for key, value in phase.fixed_overrides.items()}
+        values: dict[str, tuple[str, JsonValue]] = winner_overrides(phase, layer, fixed, {})
         exports[phase.name] = {
-            key: value
-            for key, value in winner_overrides(phase, layer, fixed, {}).items()
-            if key not in phase.search_space
+            key: value for key, value in values.items() if key not in phase.search_space
         }
 
 
