@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 
 
 _OPTUNA_EXACT_INT_LIMIT = 1 << 53
+_OPTUNA_FLOAT_STEP_TOLERANCE = 1e-8
 _MAX_GRID_CARDINALITY = 4_096
 
 
@@ -112,7 +113,10 @@ class FloatParam(_RangeParam):
         decimal = self._decimal_value_at(index)
         # Optuna's FloatDistribution measures roundoff in units of the step.
         for point in (decimal, self.low + index * step):
-            if self.low <= point <= self.high and abs((point - self.low) / step - index) < 1e-8:
+            if (
+                self.low <= point <= self.high
+                and abs((point - self.low) / step - index) < _OPTUNA_FLOAT_STEP_TOLERANCE
+            ):
                 return point
         raise ValueError(
             f"Optuna cannot represent step point {decimal} with low={self.low}, "
@@ -151,7 +155,41 @@ class FloatParam(_RangeParam):
             return point
         if value == self.low + index * self.step and self.low <= value <= self.high:
             return point
-        return point if abs(value - point) < 1e-8 * self.step else None
+        return point if abs(value - point) < _OPTUNA_FLOAT_STEP_TOLERANCE * self.step else None
+
+    def _large_lattice_fits(self, last: int) -> bool:
+        """Bound Optuna's step error over the interior of a large lattice without enumerating it.
+
+        :param int last: Index of the upper endpoint, checked separately by :meth:`value_at`.
+        :return bool: Whether every interior float sum fits Optuna's step tolerance.
+        """
+        step = self.step
+        assert step is not None
+        if last > _OPTUNA_EXACT_INT_LIMIT:
+            return False
+
+        bounds_and_step = (self.low, self.high, step)
+        low, high, spacing = map(Fraction, bounds_and_step)
+        if (low, high, spacing) == tuple(Fraction(str(value)) for value in bounds_and_step):
+            # Everything is exact if the bounds and their difference fit on a shared binary scale.
+            scale = max(low.denominator, high.denominator, spacing.denominator)
+            if max(abs(low), abs(high), high - low) * scale < _OPTUNA_EXACT_INT_LIMIT:
+                return True
+
+        span = self.high - self.low
+        distance = last * step
+        if not math.isfinite(span) or not math.isfinite(distance):
+            return False
+        magnitude = max(abs(self.low), abs(self.high))
+        # Each multiplication and addition can round by half an ulp. Subtraction is exact
+        # for like-signed values within a factor of two, by Sterbenz's lemma.
+        error = (math.ulp(distance) / step + math.ulp(magnitude) / step) / 2
+        exact_difference = (self.low > 0 and self.high <= 2 * self.low) or (
+            self.high < 0 and self.low >= 2 * self.high
+        )
+        if not exact_difference:
+            error += math.ulp(span) / step / 2
+        return error + math.ulp(last) / 2 < _OPTUNA_FLOAT_STEP_TOLERANCE
 
 
 class IntParam(_RangeParam):
@@ -662,9 +700,14 @@ def _validate_sampler_search_space(phase: Phase, *, persistent: bool) -> None:
         for key, param in phase.search_space.items():
             if isinstance(param, FloatParam) and param.step is not None:
                 count = param.size() or 1
-                # Check small axes in full. A random search can span billions of steps.
-                indices = range(1, count) if count <= _MAX_GRID_CARDINALITY else (count - 1,)
                 try:
+                    if count > _MAX_GRID_CARDINALITY and not param._large_lattice_fits(count - 1):
+                        raise ValueError(
+                            f"Optuna's precision cannot cover all step points with low={param.low}, "
+                            f"high={param.high} and step={param.step}. Use a larger step or narrower bounds."
+                        )
+                    # Check small axes in full and test the upper endpoint of a large axis.
+                    indices = range(1, count) if count <= _MAX_GRID_CARDINALITY else (count - 1,)
                     for index in indices:
                         param.value_at(index)
                 except ValueError as exc:

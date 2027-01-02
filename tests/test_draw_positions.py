@@ -10,6 +10,7 @@ from typing import Literal
 
 import optuna
 import pytest
+from pydantic import ValidationError
 
 from phasesweep import run_experiment
 from phasesweep.config.search import (
@@ -343,6 +344,48 @@ def test_rereading_fine_steps_keeps_each_draw(
     edited = original.model_copy(update={"metric": json_key_metric("loss2")})
     run_experiment(edited)
     assert len(launches.read_text().splitlines()) == len(points)
+
+
+@pytest.mark.parametrize(
+    ("low", "high", "step", "interior"),
+    [
+        pytest.param(1e16, 1.000000000001e16, 1.0, 1, id="collapsed-float"),
+        pytest.param(0.9, 0.900045, 5e-9, 2, id="loss-near-offset"),
+        pytest.param(0.0, 1e7, 0.1, 84_183_336, id="loss-at-large-index"),
+    ],
+)
+def test_large_float_axes_refuse_unrepresentable_interior_draws(
+    low: float, high: float, step: float, interior: int
+) -> None:
+    """An accepted endpoint cannot hide interior values Optuna is unable to draw."""
+    axis = FloatParam(type="float", low=low, high=high, step=step)
+    count = axis.size()
+    assert count is not None and count > 4_096
+    assert axis.value_at(count - 1) == high
+    with pytest.raises(ValueError, match="cannot represent step point"):
+        axis.value_at(interior)
+    with pytest.raises(ValidationError, match=r"phases\[p\]\.search_space\.y: Optuna's precision"):
+        make_experiment(sampler=Sampler(type="random"), search_space={"y": axis})
+
+
+@pytest.mark.parametrize(
+    ("low", "high", "step", "count"),
+    [
+        pytest.param(0.9, 0.90005, 1e-8, 5_001, id="fine-step"),
+        pytest.param(-1.0, 124_999_999.0, 0.125, 1_000_000_001, id="exact-binary-steps"),
+    ],
+)
+def test_large_float_axes_keep_drawable_steps(
+    low: float, high: float, step: float, count: int
+) -> None:
+    """Validation keeps large axes whose floating-point draws round-trip to their steps."""
+    axis = FloatParam(type="float", low=low, high=high, step=step)
+    make_experiment(sampler=Sampler(type="random"), search_space={"y": axis})
+    assert axis.size() == count
+    for index in (0, count // 2, count - 1):
+        value = axis.value_at(index)
+        assert axis.sampled_point(low + index * step) == value
+        assert space_draws(axis, value)
 
 
 def test_a_finite_search_replaces_only_a_repeated_draw() -> None:
