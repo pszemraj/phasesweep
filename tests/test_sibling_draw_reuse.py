@@ -55,6 +55,7 @@ from tests.conftest import (
 from tests.conftest import count_launches as _launches
 from tests.conftest import json_key_metric as _metric
 from tests.ledger_fixtures import tree_changes, tree_snapshot
+from tests.plan_helpers import plan_lines, plan_total
 
 _LOSS_AND_ACCURACY = {
     "body": """
@@ -152,6 +153,104 @@ def test_returning_grid_reuses_finished_draws_without_launch_resources(
     assert read_status(target)["publication_integrity"] == "ok"
     run_experiment(target)
     assert _launches(launches) == 4
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    (
+        "earlier_values",
+        "later_values",
+        "prior_later_phase",
+        "retry_slots",
+        "launches",
+        "later_line",
+    ),
+    [
+        pytest.param(
+            [1, 2, 3],
+            [2, 4, 5],
+            False,
+            3,
+            5,
+            "q  would launch 2 trials and take 1 from p",
+            id="added-phase",
+        ),
+        pytest.param(
+            [1, 2, 3, 4],
+            [1, 2, 3, 4],
+            True,
+            3,
+            3,
+            "q  would take 3 trials from p and launch none (4 already finished)",
+            id="both-retry",
+        ),
+        pytest.param(
+            [1, 2, 3, 4],
+            [1, 2, 3, 4],
+            False,
+            1,
+            3,
+            "q  would launch 2 trials and take 2 from p",
+            id="one-retry-slot",
+        ),
+    ],
+)
+def test_a_grid_preview_lends_only_the_retries_the_earlier_phase_will_launch(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    earlier_values: list[int],
+    later_values: list[int],
+    prior_later_phase: bool,
+    retry_slots: int,
+    launches: int,
+    later_line: str,
+) -> None:
+    """A raised target supplies later phases only with the failed draws it pays to retry."""
+    trainer, calls = write_launching_trainer(
+        tmp_path,
+        """
+if args.x < 4 and Path(__file__).with_name("broken").exists():
+    raise SystemExit(1)
+Path(args.out).write_text('{"loss": 1}')
+""",
+        arguments=('"--out", required=True', '"--x", type=int'),
+    )
+    broken = tmp_path / "broken"
+    broken.touch()
+
+    def grid(name: str, choices: list[int]) -> Phase:
+        return Phase(
+            name=name,
+            n_trials=len(choices),
+            gpu_policy="none",
+            max_consecutive_failures=10,
+            sampler=Sampler(type="grid", seed=0),
+            search_space={"x": CategoricalParam(type="categorical", choices=list(choices))},
+        )
+
+    p, q = grid("p", earlier_values), grid("q", later_values)
+    original = _config(tmp_path, trainer, p)
+    if prior_later_phase or 4 not in earlier_values:
+        phases = [p, q] if prior_later_phase else [p]
+        with pytest.raises(NoFeasibleTrialError):
+            run_experiment(original.model_copy(update={"phases": phases}))
+    else:
+        run_experiment(original)
+    before = _launches(calls)
+    broken.unlink()
+    raised = p.model_copy(update={"n_trials": p.n_trials + retry_slots})
+    if prior_later_phase:
+        q = q.model_copy(update={"n_trials": q.n_trials + retry_slots})
+    repaired = original.model_copy(update={"phases": [raised, q]})
+
+    caplog.set_level(logging.INFO)
+    run_experiment(repaired, dry_run=True)
+    assert later_line in plan_lines(caplog)
+    assert plan_total(caplog).startswith(f"would launch {launches} trials")
+    assert _launches(calls) == before
+
+    run_experiment(repaired)
+    assert _launches(calls) - before == launches
 
 
 @pytest.mark.integration
